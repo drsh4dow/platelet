@@ -35,8 +35,6 @@ pub enum LogindEvent {
     Failed { request: Request, name: str, message: str }
 }
 
-@derive(Copy, Eq, Show) pub enum Request { Watch, FindOwner, FindSession, ReadSession, Inhibit, ListLocks, TakeControl, TakeDevice(os.Device), ConfirmPause, SwitchTerminal }
-
 /// The error for a process that was not started from a login session.
 pub const NO_SESSION: str = "org.freedesktop.login1.NoSessionForPID"
 
@@ -44,30 +42,17 @@ pub const NO_SESSION: str = "org.freedesktop.login1.NoSessionForPID"
 /// and their outcome comes from `next`, so it fits an event loop the way `Bus` does.
 pub linear struct Logind {
     priv bus: Bus
-    /// logind's own address, or empty while it is not running. What anyone else sends is ignored.
-    priv owner: str
-    priv pending: Vec<Pending>
+    priv talk: Talk
     priv sleep_lock: Option<std.os.Fd>
-    /// Where logind answers requests about our session and its seat. Empty until it is found.
-    priv session_path: str
-    priv seat_path: str
     /// The descriptor that came with the last event.
     priv handed: Option<std.os.Fd>
 }
-
-@derive(Copy) priv struct Pending { serial: u32, request: Request }
-
-priv const LOGIND: str = "org.freedesktop.login1"
-priv const MANAGER_PATH: str = "/org/freedesktop/login1"
-priv const MANAGER: str = "org.freedesktop.login1.Manager"
-priv const SESSION: str = "org.freedesktop.login1.Session"
-priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
 
 /// Messages looked at per turn, so an app that floods us cannot hold up the event loop.
 priv const MESSAGES_PER_TURN: u64 = 64
 
 pub fn Logind.over(move bus: Bus) -> Logind {
-    let l = Logind { bus: move bus, owner: "", pending: [], sleep_lock: .None, session_path: "", seat_path: "", handed: .None }
+    let l = Logind { bus: move bus, talk: Talk {}, sleep_lock: .None, handed: .None }
     l.expect(.Watch, l.bus.ask_bus("AddMatch", ["type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$LOGIND'"]))
     l.expect(.Watch, l.bus.ask_bus("AddMatch", ["type='signal',sender='$LOGIND',path='$MANAGER_PATH',interface='$PROPERTIES'"]))
     l.expect(.FindOwner, l.bus.ask_bus("GetNameOwner", [LOGIND]))
@@ -102,18 +87,18 @@ pub fn Logind.count_locks(mut l: Logind) { l.ask(.ListLocks, MANAGER_PATH, MANAG
 /// `LogindEvent.InControl` follows. logind turns the terminal's own keyboard and text off, and
 /// puts both back when the connection closes, however that happens.
 pub fn Logind.take_control(mut l: Logind) {
-    let m = call(l.session_path, SESSION, "TakeControl")
+    let m = call(l.talk.session_path, SESSION, "TakeControl")
     m.push_bool(false)
     l.expect(.TakeControl, l.bus.call(move m))
 }
 
 /// Asks for one device. `LogindEvent.Taken` follows.
-pub fn Logind.take_device(mut l: Logind, device: os.Device) { l.ask_about(.TakeDevice(device), "TakeDevice", device) }
+pub fn Logind.take_device(mut l: Logind, device: os.Device) { l.expect(.TakeDevice(device), l.bus.call(l.talk.call_about("TakeDevice", device))) }
 
 /// Asks for another virtual terminal.
 pub fn Logind.switch_terminal(mut l: Logind, vt: u32) {
-    if l.seat_path.is_empty() { return }
-    let m = call(l.seat_path, "org.freedesktop.login1.Seat", "SwitchTo")
+    if l.talk.seat_path.is_empty() { return }
+    let m = call(l.talk.seat_path, "org.freedesktop.login1.Seat", "SwitchTo")
     m.push_u32(vt)
     l.expect(.SwitchTerminal, l.bus.call(move m))
 }
@@ -126,12 +111,12 @@ pub fn Logind.next(mut l: Logind) -> Option<LogindEvent> needs { Host } fails { 
     close_if_any(l.received())
     for _ in 0..MESSAGES_PER_TURN {
         let .Some(m) = l.bus.next()? else { return .None }
-        let event: Option<LogindEvent> = match m.kind {
-            .Reply | .Error => l.on_answer(m)
-            .Signal => try { l.on_signal(m)? } catch {
-                wire.dbus.Fault.Truncated | wire.dbus.Fault.BadLength | wire.dbus.Fault.BadValue | wire.dbus.Fault.BadDescriptors => .None
-            }
-            .Call | .Other => .None
+        let Heard { event, ask, descriptor } = l.talk.hear(m)
+        if move ask is .Some(Ask { request, call }) { l.expect(request, l.bus.call(move call)) }
+        match descriptor {
+            .None => {}
+            .Handed(index) => close_if_any(std.mem.replace(mut l.handed, l.bus.take(index)))
+            .SleepLock(index) => close_if_any(std.mem.replace(mut l.sleep_lock, l.bus.take(index)))
         }
         l.bus.close_descriptors()
         if event.is_some() { return event }
@@ -145,169 +130,7 @@ priv fn Logind.ask(mut l: Logind, request: Request, path: str, interface: str, m
     l.expect(request, l.bus.call(move m))
 }
 
-priv fn Logind.ask_about(mut l: Logind, request: Request, member: str, device: os.Device) {
-    let m = call(l.session_path, SESSION, member)
-    m.push_u32(device.major)
-    m.push_u32(device.minor)
-    l.expect(request, l.bus.call(move m))
-}
-
-priv fn call(path: str, interface: str, member: str) -> wire.dbus.Message {
-    wire.dbus.Message { kind: .Call, destination: LOGIND, path: path.clone(), interface: interface.clone(), member: member.clone() }
-}
-
-priv fn Logind.expect(mut l: Logind, request: Request, serial: u32) { l.pending.push(Pending { serial, request }) }
-
-priv fn Logind.on_answer(mut l: Logind, m: wire.dbus.Message) -> Option<LogindEvent> needs { Host } {
-    let .Some(i) = l.pending.find_index({ p => p.serial == m.reply_to }) else { return .None }
-    if !l.may_answer(l.pending[i].request, m) { return .None }
-    let .Some(asked) = l.pending.try_remove(i) else { return .None }
-    let request = asked.request
-    if m.kind == .Error {
-        return .Some(.Failed { request, name: m.error.clone(), message: explanation(m) ?? "" })
-    }
-    try { l.on_reply(request, m)? } catch {
-        wire.dbus.Fault.Truncated | wire.dbus.Fault.BadLength | wire.dbus.Fault.BadValue | wire.dbus.Fault.BadDescriptors =>
-            .Some(.Failed { request, name: "", message: "the answer could not be read" })
-    }
-}
-
-/// The bus answers calls to itself, and tells us when logind cannot answer.
-priv fn Logind.may_answer(l: Logind, request: Request, m: wire.dbus.Message) -> bool {
-    match request {
-        .Watch | .FindOwner => Bus.sent(m)
-        .FindSession | .ReadSession | .Inhibit | .ListLocks | .TakeControl | .TakeDevice(_) | .ConfirmPause | .SwitchTerminal => l.sent(m) || (Bus.sent(m) && m.kind == .Error)
-    }
-}
-
-/// Whether logind sent `m`.
-priv fn Logind.sent(l: Logind, m: wire.dbus.Message) -> bool { !l.owner.is_empty() && m.sender == l.owner }
-
-priv fn Logind.on_reply(mut l: Logind, request: Request, m: wire.dbus.Message) -> Option<LogindEvent> needs { Host } fails { wire.dbus.Fault } {
-    match request {
-        .Watch => .None
-        .FindOwner => {
-            let c = m.arguments("s")?
-            l.owner = c.text()?
-            .None
-        }
-        .FindSession => {
-            let c = m.arguments("o")?
-            l.session_path = c.text()?
-            l.ask(.ReadSession, l.session_path.clone(), PROPERTIES, "GetAll", [SESSION])
-            .None
-        }
-        .ReadSession => {
-            let s = read_session(m)?
-            l.seat_path = s.seat_path.clone()
-            .Some(.Session(move s))
-        }
-        .Inhibit => {
-            let c = m.arguments("h")?
-            close_if_any(std.mem.replace(mut l.sleep_lock, l.bus.take(c.descriptor()?)))
-            .Some(.Inhibited)
-        }
-        .ListLocks => .Some(.Locks(count_own(m)?))
-        .TakeControl => .Some(.InControl)
-        .TakeDevice(device) => {
-            let c = m.arguments("hb")?
-            l.keep(c.descriptor()?)
-            .Some(.Taken { device, paused: c.u32()? != 0 })
-        }
-        .ConfirmPause | .SwitchTerminal => .None
-    }
-}
-
-priv fn Logind.on_signal(mut l: Logind, m: wire.dbus.Message) -> Option<LogindEvent> needs { Host } fails { wire.dbus.Fault } {
-    if Bus.sent(m) && m.member == "NameOwnerChanged" {
-        let c = m.arguments("sss")?
-        if c.text()? == LOGIND {
-            let _ = c.text()?
-            l.owner = c.text()?
-        }
-        return .None
-    }
-    if l.sent(m) && m.interface == SESSION && m.path == l.session_path { return l.on_device(m)? }
-    if !l.sent(m) || m.interface != PROPERTIES || m.member != "PropertiesChanged" { return .None }
-    let c = m.arguments("sa{sv}as")?
-    if c.text()? != MANAGER { return .None }
-    let end = c.array(8)?
-    while c.before(end)? {
-        c.enter()?
-        if c.text()? == "NCurrentInhibitors" { return .Some(.LocksChanged) }
-        let signature = c.signature()?
-        c.skip(signature)?
-    }
-    .None
-}
-
-/// Holds descriptor `index` of the current message for `received`.
-priv fn Logind.keep(mut l: Logind, index: u64) needs { Host } { close_if_any(std.mem.replace(mut l.handed, l.bus.take(index))) }
-
-/// A device that logind stopped or started. It waits for our word only when it says `pause`.
-priv fn Logind.on_device(mut l: Logind, m: wire.dbus.Message) -> Option<LogindEvent> needs { Host } fails { wire.dbus.Fault } {
-    if m.member == "ResumeDevice" {
-        let c = m.arguments("uuh")?
-        let device = os.Device { major: c.u32()?, minor: c.u32()? }
-        l.keep(c.descriptor()?)
-        return .Some(.Resumed { device })
-    }
-    if m.member != "PauseDevice" { return .None }
-    let c = m.arguments("uus")?
-    let device = os.Device { major: c.u32()?, minor: c.u32()? }
-    match c.text()? {
-        "gone" => .Some(.Lost { device })
-        "pause" => {
-            l.ask_about(.ConfirmPause, "PauseDeviceComplete", device)
-            .Some(.Paused { device })
-        }
-        _ => .Some(.Paused { device })
-    }
-}
-
-/// Each entry says what is delayed, who asked, why, how, the user and the process.
-priv fn count_own(m: wire.dbus.Message) -> u64 fails { wire.dbus.Fault } {
-    let own = std.os.current_pid()
-    let count: u64 = 0
-    let c = m.arguments("a(ssssuu)")?
-    let end = c.array(8)?
-    while c.before(end)? {
-        c.enter()?
-        for _ in 0..4 { c.skip("s")? }
-        let _ = c.u32()?
-        if c.u32()? == own { count += 1 }
-    }
-    count
-}
-
-priv fn read_session(m: wire.dbus.Message) -> Session fails { wire.dbus.Fault } {
-    let s = Session {}
-    let c = m.arguments("a{sv}")?
-    let end = c.array(8)?
-    while c.before(end)? {
-        c.enter()?
-        let name = c.text()?
-        let signature = c.signature()?
-        match "$name $signature" {
-            "Id s" => { s.id = c.text()? }
-            "Type s" => { s.kind = c.text()? }
-            "VTNr u" => { s.vt = c.u32()? }
-            "Seat (so)" => {
-                c.enter()?
-                s.seat = c.text()?
-                s.seat_path = c.text()?
-            }
-            _ => c.skip(signature)?
-        }
-    }
-    if s.id.is_empty() { fail .BadValue }
-    s
-}
-
-priv fn explanation(m: wire.dbus.Message) -> str fails { wire.dbus.Fault } {
-    let c = m.arguments("s")?
-    c.text()?
-}
+priv fn Logind.expect(mut l: Logind, request: Request, serial: u32) { l.talk.expect(request, serial) }
 
 priv fn close_if_any(move held: Option<std.os.Fd>) needs { Host } {
     if move held is .Some(fd) { std.os.close_quiet(move fd) }
