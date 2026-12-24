@@ -1,0 +1,161 @@
+namespace screens
+
+/// What the main thread asks of the cards behind the other one. Every descriptor in it is handed over.
+@derive(Copy, bind.Pack) enum Order {
+    Lend { card: os.Device, fd: i32 }
+    Pause(os.Device)
+    Regain(os.Device)
+    Remove(os.Device)
+    Import { output: core.OutputId, fb: core.FbId, buffer: core.DmaBuf }
+    Release { output: core.OutputId, fb: core.FbId }
+    Show { output: core.OutputId, fb: core.FbId, fence: Option<i32> }
+}
+
+/// What the other thread answers.
+@derive(bind.Pack) enum Word {
+    /// It runs, and this is the kernel's number for it.
+    Started { thread: u64 }
+    /// It cannot run.
+    Stopped { reason: str }
+    Event(core.ScreenEvent)
+    Trouble(Trouble)
+    Took(Took)
+}
+
+/// A call to a driver that took long, and what it was for.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Took { pub work: Work, pub from_ns: u64, pub until_ns: u64 }
+
+@derive(Copy, Eq, Show, bind.Pack) pub enum Work { Cards, Monitors, News, Image(core.OutputId), Lighting(core.OutputId), Frame(core.OutputId) }
+
+/// The shortest call worth telling.
+pub const LONG_NS: u64 = 1_000_000
+
+/// The thread for the cards whose driver takes long. It decides nothing: it carries out orders and
+/// tells what happened.
+linear struct Worker {
+    cards: Cards
+    orders: os.Line
+    words: os.Line
+    watched: os.Watched
+    letter: Vec<u8>
+}
+
+/// Its monitors are numbered from here on, and those of the main thread below.
+const BEHIND: u32 = 0x8000_0000
+
+/// Whether `output` belongs to a card behind the other thread.
+pub fn behind(output: core.OutputId) -> bool { output.raw >= BEHIND }
+
+fn Worker.open(orders: os.Line, words: os.Line) -> Worker needs { os.Memory } fails { std.os.Errno } {
+    Worker { cards: Cards.new(BEHIND)?, orders, words, watched: os.Watched.new(), letter: Vec.with_capacity<u8>(os.LONGEST) }
+}
+
+fn Worker.close(move w: Worker) needs { Hardware } {
+    let Worker { cards, .. } = move w
+    cards.close()
+}
+
+/// Carries out every order that waits, then reads what the cards report and takes one step to find
+/// monitors. It waits only for a driver, and for room to answer.
+fn Worker.turn(mut w: Worker) needs { Hotplug, Hardware, os.Waiting, std.sys.Clock } {
+    let bytes: [u8; 4096] = [0; 4096]
+    while true {
+        let len = w.orders.next(mut bytes)
+        if len == 0 { break }
+        let order: Option<Order> = read(bytes[..len])
+        if move order is .Some(o) {
+            let start = std.sys.Clock.now()
+            let work = w.obey(move o)
+            w.took(work, start)
+        }
+        w.answer()
+    }
+    let start = std.sys.Clock.now()
+    let asked = w.cards.listen(start)
+    w.took(if asked { .Monitors } else { .News }, start)
+    w.answer()
+}
+
+/// Sleeps until there is something for `turn`.
+fn Worker.sleep(mut w: Worker, news: Option<i32>) needs { os.Waiting, std.sys.Clock } fails { std.os.Errno } {
+    let now = std.sys.Clock.now()
+    let wait: i32 = if w.cards.wake(now) is .Some(at) { std.os.remaining_ms(at, now) } else { -1 }
+    w.watched.clear()
+    w.watched.add(w.orders.fd())
+    if news is .Some(fd) { w.watched.add(fd) }
+    w.cards.watch(mut w.watched)
+    w.watched.sleep(wait)?
+}
+
+fn Worker.tell(mut w: Worker, word: Word) needs { os.Waiting, std.os.Libc } {
+    w.letter.clear()
+    word.pack(mut w.letter.items)
+    while !w.words.send(w.letter) { let _ = try w.words.wait_for_room(mut w.watched) }
+}
+
+priv fn Worker.obey(mut w: Worker, move o: Order) -> Work needs { Hardware } {
+    match move o {
+        .Lend { card, fd } => { w.cards.add(card, std.os.from_raw(fd)); .Cards }
+        .Pause(card) => { w.cards.pause(card); .Cards }
+        .Regain(card) => { w.cards.regain(card); .Cards }
+        .Remove(card) => { w.cards.remove(card); .Cards }
+        .Import { output, fb, buffer } => {
+            w.cards.import(output, fb, buffer)
+            std.os.close_quiet(std.os.from_raw(buffer.fd.raw))
+            .Image(output)
+        }
+        .Release { output, fb } => { w.cards.release(output, fb); .Image(output) }
+        .Show { output, fb, fence } => {
+            let work: Work = if w.cards.lights(output) { .Lighting(output) } else { .Frame(output) }
+            // The main thread asked before it heard that the monitor is gone.
+            let _ = try w.cards.show(output, fb, if fence is .Some(fd) { .Some(std.os.from_raw(fd)) } else { .None })
+            work
+        }
+    }
+}
+
+priv fn Worker.answer(mut w: Worker) needs { os.Waiting, std.os.Libc } {
+    while w.cards.next() is .Some(e) { w.tell(.Event(e)) }
+    while w.cards.trouble() is .Some(t) { w.tell(.Trouble(t)) }
+}
+
+priv fn Worker.took(mut w: Worker, work: Work, from_ns: u64) needs { os.Waiting, std.os.Libc, std.sys.Clock } {
+    let until_ns = std.sys.Clock.now()
+    if until_ns.saturating_sub(from_ns) >= LONG_NS { w.tell(.Took(Took { work, from_ns, until_ns })) }
+}
+
+/// Reads a message from the other thread.
+fn read<T: bind.Pack>(bytes: [u8]) -> Option<T> {
+    let r = bind.reader(bytes) catch { _ => return .None }
+    (try bind.Pack.unpack(bytes, mut r)).ok()
+}
+
+/// The thread itself. `given` names the lines to and from the main thread.
+@c_fn("platelet_cards_thread")
+pub fn cards_thread(given: u64) -> u64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Drm, Netlink, os.Memory, os.Threads, os.Waiting, std.os.Libc, std.Unsafe } { provide { CardDriver.Live } {
+        let (orders, words) = os.Line.received(given)
+        let stopped = try serve(orders, words)
+        if stopped is .Err(e) {
+            let letter: Vec<u8> = []
+            Word.Stopped { reason: e.message() }.pack(mut letter.items)
+            let _ = words.send(letter)
+        }
+    } }
+    0
+}
+
+/// Runs until the process ends.
+priv fn serve(orders: os.Line, words: os.Line) needs { Netlink, Hardware, os.Threads, os.Waiting, std.sys.Clock } fails { std.os.Errno } {
+    let uevents = Uevents.open()?
+    defer uevents.close()
+    let w = Worker.open(orders, words)?
+    defer w.close()
+    w.tell(.Started { thread: os.thread_number() })
+    provide { Hotplug.Live(uevents) } {
+        while true {
+            w.turn()
+            w.sleep(.Some(uevents.fd().raw_fd()))?
+        }
+    }
+}

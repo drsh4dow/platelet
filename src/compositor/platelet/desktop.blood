@@ -12,7 +12,7 @@ priv const USAGE_DESKTOP: str = "usage: platelet [--moving] [--seconds N] [--tes
 priv struct Broken { reason: str }
 
 /// What the compositor runs on besides files, signals and the clock.
-priv bundle Machine = { screens.Hardware, screens.Netlink, os.Pixels, os.Waiting, painter.GpuDriver, seat.Host }
+priv bundle Machine = { screens.Hardware, screens.Netlink, screens.CardsThread, os.Pipes, os.Threads, os.Pixels, os.Waiting, painter.GpuDriver, seat.Host }
 
 /// The compositor. It runs until Ctrl+C, a signal, or `--seconds` have passed.
 pub fn desktop(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.Unsafe, Machine } {
@@ -20,13 +20,16 @@ pub fn desktop(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Pro
         std.sys.Stdio.eprintln(USAGE_DESKTOP)
         return 2
     }
-    try { run(options)? } catch {
+    let status: u8 = try { run(options)? } catch {
         Broken { reason } => { std.sys.Stdio.eprintln("platelet: $reason"); 1 }
         std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("platelet: $path: ${kind.message()}"); 1 }
         std.Malformed { .. } => { std.sys.Stdio.eprintln("platelet: the kernel's list of devices makes no sense"); 1 }
         std.os.Errno { code } => { std.sys.Stdio.eprintln("platelet: the kernel refused: ${std.os.Errno { code }.message()}"); 1 }
         e => { std.sys.Stdio.eprintln("platelet: ${e.text()}"); 1 }
     }
+    // Returning would run the GPU drivers' own clean-up, which can wait for a GPU that never answers.
+    std.os.exit(status)
+    status
 }
 
 fn Options.parse(args: [str]) -> Option<Options> {
@@ -70,8 +73,11 @@ priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.P
     let bus = try { seat.Bus.open(seat.SYSTEM_BUS)? } catch { e => fail .Bus(e) }
     let control = std.sync.Mutex.new(seat.Control.over(seat.Logind.over(move bus), [device for (pci, device) in left], seat.keyboards()?))
     defer std.sync.Mutex.into_inner(move control).close()
-    let cards = std.sync.Mutex.new(screens.Cards.new()?)
-    defer std.sync.Mutex.into_inner(move cards).close()
+    let displays = std.sync.Mutex.new(screens.Displays.open([device for (pci, device) in left if screens.takes_long(pci)])?)
+    defer std.sync.Mutex.into_inner(move displays).close()
+    let priority = Priority.open(seat.SYSTEM_BUS)
+    defer priority.close()
+    priority.ask(os.thread_number())
     let uevents = screens.Uevents.open()?
     defer uevents.close()
     let gpus = std.sync.Mutex.new(painter.Gpus.new([(core.GpuId { raw: device.minor }, pci.clone()) for (pci, device) in left], options.slow.clone()))
@@ -89,16 +95,21 @@ priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.P
     let c = core.Core.new(settings.Settings {}, options.backdrop)
     let watched = os.Watched.new()
     while true {
-        provide { screens.Hotplug.Live(uevents), screens.Live(cards), painter.Live(gpus), seat.Live(control), clients.Live, NotedScreens(record), NotedSeat(record), NotedPainter(record), LateScreens(late) } {
-            control.with { mut s => cards.with { mut cs => record.with { mut r => hand_over(mut s, mut cs, mut r, mut left)? } } }
+        provide { screens.Hotplug.Live(uevents), screens.Live(displays), painter.Live(gpus), seat.Live(control), clients.Live, NotedScreens(record), NotedSeat(record), NotedPainter(record), LateScreens(late) } {
+            control.with { mut s => displays.with { mut d => record.with { mut r => hand_over(mut s, mut d, mut r, mut left)? } } }
             c.turn(std.sys.Clock.now())
         }
         let ended = std.sys.Signals.try_recv(signals)?.is_some() || c.leaving()
         let now = std.sys.Clock.now()
         if ended || (deadline is .Some(at) && now >= at) { break }
-        let searching = control.with { mut s => cards.with { mut cs => cs.searching(s.away()) } }
-        let wake = if searching { Option.Some(now) } else { sooner(sooner(c.wake(), deadline), late.with { mut l => l.wake() }) }
-        control.with { mut s => cards.with { mut cs => watch(mut watched, s, cs, signals) } }
+        let started = displays.with { mut d => d.started() }
+        if started is .Some(thread) { priority.ask(thread) }
+        if priority.listen() is .Some(reason) { std.sys.Stdio.eprintln("platelet: going on at normal priority: $reason") }
+        let wake = sooner(sooner(sooner(c.wake(), deadline), late.with { mut l => l.wake() }), displays.with { mut d => d.wake(now) })
+        watched.clear()
+        control.with { mut s => watch(mut watched, s, signals) }
+        displays.with { mut d => d.watch(mut watched) }
+        priority.watch(mut watched)
         watched.add(uevents.fd().raw_fd())
         watched.sleep(if wake is .Some(at) { std.os.remaining_ms(at, now) } else { -1 })?
         record.with { mut r => r.wakeups += 1 }
@@ -125,14 +136,18 @@ fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 
 /// Brings in everything that is waiting outside, and passes cards from logind to their owner.
 /// `left` are the cards that still work. The session ends without one.
-priv fn hand_over(mut control: seat.Control, mut cards: screens.Cards, mut record: Record, mut left: Vec<(str, os.Device)>) needs { screens.Hotplug, screens.Hardware, seat.Host, std.sys.Clock, std.sys.Stdio } fails { Broken, seat.ControlError } {
+priv fn hand_over(mut control: seat.Control, mut displays: screens.Displays, mut record: Record, mut left: Vec<(str, os.Device)>) needs { screens.Hotplug, screens.Hardware, seat.Host, std.sys.Clock, std.sys.Stdio } fails { Broken, seat.ControlError } {
     while control.next()? is .Some(change) {
         let start = std.sys.Clock.now()
         match change {
-            .Lent { card } => if control.received() is .Some(fd) { cards.add(card, move fd) }
-            .Returned { card } => cards.regain(card)
+            .Lent { card, paused } => {
+                if paused { displays.pause(card) }
+                if control.received() is .Some(fd) { displays.lend(card, move fd) }
+            }
+            .Stopped { card } => displays.pause(card)
+            .Returned { card } => displays.regain(card)
             .Lost { card, reason } => {
-                cards.remove(card)
+                displays.remove(card)
                 lose(mut left, card, reason)
             }
         }
@@ -140,9 +155,10 @@ priv fn hand_over(mut control: seat.Control, mut cards: screens.Cards, mut recor
     }
     control.listen()
     let start = std.sys.Clock.now()
-    let asked = cards.listen(control.away())
+    let asked = displays.listen(start)
     record.on_call(if asked { .Monitors } else { .News }, start, std.sys.Clock.now(), asked)
-    while cards.trouble() is .Some(trouble) {
+    while displays.call() is .Some(call) { record.on_far(call) }
+    while displays.trouble() is .Some(trouble) {
         match trouble {
             .Card { card, reason } => {
                 control.forget(card)
@@ -161,17 +177,11 @@ priv fn lose(mut left: Vec<(str, os.Device)>, card: os.Device, reason: str) need
     left.retain { entry => entry.1 != card }
 }
 
-/// Lists everything that can have something for us.
-priv fn watch(mut watched: os.Watched, control: seat.Control, cards: screens.Cards, signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
-    watched.clear()
+/// Lists what logind, the keyboards and signals come through.
+priv fn watch(mut watched: os.Watched, control: seat.Control, signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
     if control.wants_write() { watched.add_both_ways(control.fd().raw_fd()) } else { watched.add(control.fd().raw_fd()) }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { watched.add(fd.raw_fd()) }
     for i in 0..control.keyboards() {
         if control.keyboard(i) is .Some(fd) { watched.add(fd) }
-    }
-    let i: u64 = 0
-    while cards.fd(i) is .Some(fd) {
-        watched.add(fd)
-        i += 1
     }
 }

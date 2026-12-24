@@ -9,9 +9,11 @@ struct Record {
     slow: Vec<Call>
     unlisted: u64
     drawn: Vec<Drawn>
-    /// The last calls that light monitors or look for them, which nothing else runs beside.
-    priv blocked: [Span; 8]
+    /// The last calls that light monitors or look for them. Nothing else on the same thread runs beside them.
+    priv blocked: [Span; 16]
     priv blocks: u64
+    /// The longest display call on the main thread, and on the one for cards whose driver takes long.
+    priv longest: [Option<Call>; 2]
 }
 
 /// One monitor from when it was plugged in until it was unplugged.
@@ -53,7 +55,8 @@ struct Run {
 @derive(Copy) struct Flip { sequence: u32 = 0, at_ns: u64 = 0 }
 @derive(Copy) struct Miss { after: Flip, count: u64 }
 @derive(Copy) struct Gap { missed: u64 = 0, held_up: u64 = 0, listed: bool = false }
-@derive(Copy) priv struct Span { from_ns: u64 = 0, until_ns: u64 = 0 }
+/// `far` on the thread for cards whose driver takes long.
+@derive(Copy) priv struct Span { from_ns: u64 = 0, until_ns: u64 = 0, far: bool = false }
 @derive(Copy) priv struct Call { what: Work, span: Span }
 
 /// The calls to one GPU's driver, all on the main thread.
@@ -66,7 +69,7 @@ priv const MOST_MISSES: u64 = 32
 priv const MOST_CALLS: u64 = 2048
 priv const LONG_NS: u64 = 1_000_000
 
-fn Record.new() -> Record { Record { runs: Vec.with_capacity<Run>(8), wakeups: 0, away: false, drawn: Vec.with_capacity<Drawn>(4), slow: Vec.with_capacity<Call>(MOST_CALLS), unlisted: 0, blocked: [Span {}; 8], blocks: 0 } }
+fn Record.new() -> Record { Record { runs: Vec.with_capacity<Run>(8), wakeups: 0, away: false, drawn: Vec.with_capacity<Drawn>(4), slow: Vec.with_capacity<Call>(MOST_CALLS), unlisted: 0, blocked: [Span {}; 16], blocks: 0, longest: [.None, .None] } }
 
 /// Notes what passes between the core and the monitors, and changes nothing.
 priv layer NotedScreens(record: view std.sync.Mutex<Record>): core.Screens needs { core.Screens, std.sys.Clock } {
@@ -141,14 +144,34 @@ fn Record.on_seat(mut r: Record, e: core.SeatEvent) {
 
 /// Notes a call that kept everything else waiting. `excused` when it lit a monitor or looked for one.
 fn Record.on_call(mut r: Record, what: Work, from_ns: u64, until_ns: u64, excused: bool) {
-    if until_ns.saturating_sub(from_ns) < LONG_NS { return }
-    let span = Span { from_ns, until_ns }
-    if r.slow.len() < MOST_CALLS { r.slow.push(Call { what, span }) } else { r.unlisted += 1 }
+    r.note(Call { what, span: Span { from_ns, until_ns } }, excused)
+}
+
+priv fn Record.note(mut r: Record, call: Call, excused: bool) {
+    let took = call.span.took()
+    let side = if call.span.far { 1 } else { 0 }
+    let displays = !(call.what is .Drawing(_) || call.what is .Image(_) && !call.span.far)
+    if displays && took > (if r.longest[side] is .Some(l) { l.span.took() } else { 0 }) { r.longest[side] = .Some(call) }
+    if took < LONG_NS { return }
+    if r.slow.len() < MOST_CALLS { r.slow.push(call) } else { r.unlisted += 1 }
     if !excused { return }
-    r.blocked[r.blocks % 8] = span
+    r.blocked[r.blocks % 16] = call.span
     r.blocks += 1
 }
 
+priv fn Span.took(s: Span) -> u64 { s.until_ns.saturating_sub(s.from_ns) }
+/// Notes a long call on the thread for cards whose driver takes long. It holds up only their monitors.
+fn Record.on_far(mut r: Record, call: screens.Took) {
+    let what: Work = match call.work {
+        .Cards => .Cards
+        .Monitors => .Monitors
+        .News => .News
+        .Image(output) => r.about(output, { i => .Image(i) })
+        .Frame(output) => r.about(output, { i => .Frame(i) })
+        .Lighting(output) => r.about(output, { i => .Lighting(i) })
+    }
+    r.note(Call { what, span: Span { from_ns: call.from_ns, until_ns: call.until_ns, far: true } }, !(what is .Frame(_) || what is .News))
+}
 /// Making and freeing images belongs to a monitor that comes or goes.
 fn Record.on_image(mut r: Record, output: core.OutputId, from_ns: u64, until_ns: u64) {
     let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
@@ -191,7 +214,7 @@ fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
         }
         .Flipped { output, sequence, at_ns } => {
             let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
-            let blocked_ns = r.blocked_ns(r.runs[i].last.at_ns, at_ns)
+            let blocked_ns = r.blocked_ns(screens.behind(output), r.runs[i].last.at_ns, at_ns)
             let counted = r.runs[i].ticks.at(at_ns)
             r.runs[i].counted = sequence.is_some()
             r.runs[i].flipped(Flip { sequence: sequence ?? counted, at_ns }, r.away, blocked_ns)
@@ -205,13 +228,21 @@ fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
     }
 }
 
-/// How long calls that light monitors or look for them took between two times.
-priv fn Record.blocked_ns(r: Record, from_ns: u64, until_ns: u64) -> u64 {
-    let sum: u64 = 0
-    for span in r.blocked { sum += std.num.min(span.until_ns, until_ns).saturating_sub(std.num.max(span.from_ns, from_ns)) }
+/// How long between two times calls that light monitors or look for them kept one waiting. `far` is
+/// whether its card is behind the other thread, which waits for the main thread as well.
+priv fn Record.blocked_ns(r: Record, far: bool, from_ns: u64, until_ns: u64) -> u64 {
+    let (sum, at): (u64, u64) = (0, from_ns)
+    while true {
+        let next: Option<Span> = .None
+        for span in r.blocked {
+            if (far || !span.far) && span.until_ns > at && span.from_ns < (if next is .Some(n) { n.from_ns } else { until_ns }) { next = .Some(span) }
+        }
+        let .Some(span) = next else { break }
+        sum += std.num.min(span.until_ns, until_ns).saturating_sub(std.num.max(span.from_ns, at))
+        at = span.until_ns
+    }
     sum
 }
-
 priv fn Run.flipped(mut run: Run, flip: Flip, away: bool, blocked_ns: u64) {
     if run.frames == 0 { run.first = flip }
     if run.unbroken {
@@ -279,7 +310,10 @@ fn Record.report(r: Record) -> str {
     for d in r.drawn {
         out.push("drawing on card${d.gpu.raw}, on the main thread\n  frames     ${d.frames} drawn, ${d.failed} not, longest ${ms(d.longest_ns)} ms\n  images     ${d.images} calls to make or free them, longest ${ms(d.longest_image_ns)} ms\n")
     }
-    for call in r.slow { out.push("waited ${ms(call.span.until_ns - call.span.from_ns)} ms at ${call.span.from_ns} ns: ${r.name(call.what)}\n") }
+    for l in r.longest {
+        if l is .Some(call) { out.push("longest display call on ${call.span.thread()}: ${ms(call.span.took())} ms, ${r.name(call.what)}\n") }
+    }
+    for call in r.slow { out.push("waited ${ms(call.span.took())} ms at ${call.span.from_ns} ns on ${call.span.thread()}: ${r.name(call.what)}\n") }
     if r.unlisted > 0 { out.push("waited ${r.unlisted} more times\n") }
     out.push("woke up ${r.wakeups} times\n")
     out
@@ -295,6 +329,13 @@ priv fn Record.name(r: Record, what: Work) -> str {
         .Image(i) => "making or freeing images for ${r.runs[i].title}"
         .Drawing(i) => "drawing a frame for ${r.runs[i].title}"
     }
+}
+
+priv fn Span.thread(s: Span) -> str { if s.far { "NVIDIA's thread" } else { "the main thread" } }
+
+/// A monitor may be gone, or not heard of yet.
+priv fn Record.about(r: Record, output: core.OutputId, what: fn(u64) -> Work) -> Work {
+    if r.runs.find_index({ run => run.output == output }) is .Some(i) { what(i) } else { .Cards }
 }
 
 fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1e6, 3) }
