@@ -1,6 +1,6 @@
-This is a Blood package (`package.blood` + `.blood` files).
+Platelet is a Wayland desktop environment, built as a Blood workspace (`workspace.blood`). Start at `src/compositor/core/core.blood`. Read `CODING_STANDARDS.md` before you write code.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+Run `blood check` and `blood test` after edits (both auto-sync disk). Before you finish, also run `blood lint` and `blood run purity.main`.
 
 ## Agent skills
 
@@ -14,4 +14,4 @@ The five default triage labels, each named after its role. See `docs/agents/tria
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Single-context: use the terms in `GLOSSARY.md`, and add missing ones there. This repo has no ADRs. Specs and decisions live in GitHub issues.
