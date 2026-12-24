@@ -1,0 +1,157 @@
+namespace seat
+
+/// The messages that can come, by what is different about them for the reader. `Largest` just fits,
+/// and `TooLarge` is one byte longer. `Bare` ends where its length is known. `Bare` and `Damaged` have
+/// a length but make no sense, and `Garbage` has no length at all.
+@derive(Copy, Eq, Hash, Show) priv enum Post { Small, Largest, TooLarge, Bare, Damaged, Garbage }
+
+priv const POSTS: [Post; 6] = [.Small, .Largest, .TooLarge, .Bare, .Damaged, .Garbage]
+
+/// One message after another, cut into reads. The code only adds, subtracts and compares, with a
+/// message's length, `PREFIX` and `LARGEST_MESSAGE`, so cuts next to those and one far from them stand
+/// for all. "the session is found without ever waiting" feeds a message byte by byte.
+@derive(Copy, Eq, Hash, Show) priv struct PostState {
+    /// The message that is being read, and how much of it was.
+    post: Option<Post> = .None
+    at: u64 = 0
+    last: Fate = .Coming
+}
+
+/// What became of the bytes just read.
+@derive(Copy, Eq, Hash, Show) priv enum Fate { Coming, HandedOut(Post), Dropped, Hopeless }
+
+/// Reads until `to` bytes of `post` have come.
+@derive(Copy, Eq, Hash, Show) priv struct PostAct { post: Post, to: u64 }
+
+@derive(Copy, Eq) priv enum PostBug { None, KeepsTooLarge, ReadsOn }
+
+@derive(Copy) priv struct PostModel { sizes: [u64; 6], bug: PostBug = .None }
+
+priv fn Post.index(p: Post) -> u64 { match p { .Small => 0, .Largest => 1, .TooLarge => 2, .Bare => 3, .Damaged => 4, .Garbage => 5 } }
+
+priv fn PostModel.size(m: PostModel, p: Post) -> u64 { m.sizes[p.index()] }
+
+impl verify.Model<PostState, PostAct> for PostModel {
+    fn init(_m: Self, mut out: Vec<PostState>) { out.push(PostState {}) }
+
+    fn actions(m: Self, _s: PostState, mut out: Vec<PostAct>) {
+        for post in POSTS {
+            let size = m.size(post)
+            let cuts: Vec<u64> = []
+            for to in [1u64, 15, 16, 17, size / 2, size - 1, size, size + 1] { if !cuts.contains(to) { cuts.push(to) } }
+            for to in cuts { out.push(PostAct { post, to }) }
+        }
+    }
+
+    fn step(m: Self, s: PostState, a: PostAct) -> Option<PostState> {
+        if s.last == .Hopeless || (s.post is .Some(p) && p != a.post) { return .None }
+        let size = m.size(a.post)
+        // Nobody knows the length before `PREFIX` bytes, and no read goes past the end.
+        let most = if s.at < wire.dbus.PREFIX { wire.dbus.PREFIX } else { size }
+        if m.bug == .ReadsOn { most = size + 1 }
+        if a.to <= s.at || a.to > most { return .None }
+        if a.post == .Garbage && a.to >= wire.dbus.PREFIX { return .Some(PostState { post: .Some(.Garbage), at: a.to, last: .Hopeless }) }
+        if a.to < size { return .Some(PostState { post: .Some(a.post), at: a.to, last: .Coming }) }
+        let whole = a.post == .Small || a.post == .Largest || (m.bug == .KeepsTooLarge && a.post == .TooLarge)
+        .Some(PostState { post: .None, at: a.to - size, last: if whole { .HandedOut(a.post) } else { .Dropped } })
+    }
+
+    fn check(_m: Self, s: PostState, mut broken: Vec<verify.FailureId>) {
+        if s.last is .HandedOut(p) && p != .Small && p != .Largest { broken.push(verify.FailureId.invariant("post", .Custom("handed out"))) }
+        if s.post is .None && s.at > 0 { broken.push(verify.FailureId.invariant("post", .Custom("read the next one"))) }
+    }
+}
+
+impl verify.Named<PostAct> for PostModel { fn action_name(_m: Self, a: PostAct) -> str { let _ = a; "read" } }
+
+/// The real reader, and what `Bus` keeps for it. `kept` is compared by its length alone, because it is
+/// always the start of `post` unless the message was dropped.
+priv struct PostCode { posts: Vec<std.bytes.Bytes>, reading: Reading = NEXT_MESSAGE, kept: std.bytes.Bytes = std.bytes.Bytes.new(), state: PostState = PostState {}, bug: PostBug = .None }
+
+impl verify.Snapshot<(Reading, u64, PostState)> for PostCode {
+    fn save(c: Self) -> (Reading, u64, PostState) { (c.reading, c.kept.len(), c.state) }
+    fn restore(mut c: Self, move saved: (Reading, u64, PostState)) {
+        c.reading = saved.0
+        c.state = saved.2
+        c.kept.clear()
+        if saved.2.post is .Some(p) { c.kept.push_bytes(c.posts[p.index()].view_of()[0..saved.1]) }
+    }
+}
+
+impl verify.Sut<PostState, PostAct> for PostCode {
+    fn reset(mut c: Self) { verify.Snapshot.restore(mut c, (NEXT_MESSAGE, 0u64, PostState {})) }
+
+    fn apply(mut c: Self, a: PostAct) fails { verify.Refused } {
+        let s = c.state
+        let i = a.post.index()
+        if s.last == .Hopeless || (s.post is .Some(p) && p != a.post) || a.to <= s.at { fail verify.Refused {} }
+        let more = a.to - s.at
+        if more > c.reading.wants() + (if c.bug == .ReadsOn { 1 } else { 0 }) { fail verify.Refused {} }
+        c.kept.push_bytes(c.posts[i].view_of()[s.at..std.num.min(a.to, c.posts[i].len())])
+        // The next message starts right behind.
+        if a.to > c.posts[i].len() { c.kept.push_bytes(std.bytes.of_str("l")) }
+        c.state = PostState { post: .Some(a.post), at: a.to, last: .Coming }
+        match try { c.reading.got(more, c.kept)? } catch { wire.dbus.Fault.Truncated | wire.dbus.Fault.BadLength | wire.dbus.Fault.BadValue | wire.dbus.Fault.BadDescriptors => { c.state.last = .Hopeless; return } } {
+            .Part => {}
+            .Unwanted => c.kept.clear()
+            .Whole => {
+                let read = try wire.dbus.Message.decode(c.kept, 0)
+                c.state.last = if move read is .Ok(m) { .HandedOut(if m.member == "Largest" { .Largest } else { .Small }) } else { .Dropped }
+                c.kept.clear()
+            }
+        }
+        if c.bug == .KeepsTooLarge && a.post == .TooLarge && c.reading == NEXT_MESSAGE { c.state.last = .HandedOut(.TooLarge) }
+        if c.reading == NEXT_MESSAGE {
+            if c.state.last == .Coming { c.state.last = .Dropped }
+            c.state.post = .None
+            c.state.at = a.to - c.posts[i].len()
+        }
+    }
+
+    fn observe(c: Self) -> PostState { c.state }
+}
+
+priv fn call_of(member: str, size: u64) -> std.bytes.Bytes {
+    let m = wire.dbus.Message { kind: .Call, serial: 1, path: "/", member: member.clone(), signature: "s" }
+    let bare = m.encode().len()
+    m.payload.resize(std.num.max(size, bare + 5) - bare, 0)
+    m.encode()
+}
+
+priv fn posts() -> Vec<std.bytes.Bytes> {
+    let small = call_of("Small", 0)
+    let bare = std.bytes.Bytes.from_vec(small.view_of()[0..16].to_vec())
+    for at in [4u64, 5, 12, 13] { bare.set(at, 0) }
+    let damaged = std.bytes.Bytes.from_vec(small.view_of().to_vec())
+    damaged.set(8, 0)
+    let garbage = std.bytes.Bytes.from_vec(small.view_of().to_vec())
+    garbage.set(0, 'x')
+    [move small, call_of("Largest", LARGEST_MESSAGE), call_of("TooLarge", LARGEST_MESSAGE + 1), move bare, move damaged, move garbage]
+}
+
+priv fn post_model(bug: PostBug) -> PostModel {
+    let m = PostModel { sizes: [0; 6], bug }
+    let all = posts()
+    for i in 0..6u64 { m.sizes[i] = all[i].len() }
+    m
+}
+
+test "messages are told apart wherever they are cut, and only whole ones that fit are handed out" {
+    let sp = verify.spec<PostModel, PostState, PostAct>(post_model(.None))
+    let space = sp.explore(.{ name: "post" })
+    assert space.states_len() == 34
+    let code = PostCode { posts: posts() }
+    assert code.posts[1].len() == LARGEST_MESSAGE && code.posts[2].len() == LARGEST_MESSAGE + 1 && code.posts[3].len() == wire.dbus.PREFIX
+    sp.refine(space, mut code, .{ name: "post" }) { s: PostState => s }
+}
+
+test "the proof about the message reader catches a bug against each rule" {
+    let sp = verify.spec<PostModel, PostState, PostAct>(post_model(.None))
+    let space = sp.explore(.{ name: "post" })
+    for (bug, rule) in [(PostBug.KeepsTooLarge, "handed out"), (.ReadsOn, "read the next one")] {
+        let found = verify.spec<PostModel, PostState, PostAct>(post_model(bug)).try_explore(.{ name: "post" })
+        verify.breaks(rule, found.verdict, op: .Some("post"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+        let code = PostCode { posts: posts(), bug }
+        verify.breaks(rule, sp.try_refine(space, mut code, .{ name: "post" }) { s: PostState => s }, .{}).assert_caught()
+    }
+}

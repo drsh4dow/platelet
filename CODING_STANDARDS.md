@@ -54,6 +54,8 @@ Code whose next step depends on what happened before, such as locking, pausing o
 - Keep decisions in functions that need no services, so they can be proved. The layer around them stays thin.
 - Make impossible states impossible to write, with enums and `linear` types, before proving that they never happen.
 - `requires` and `ensures` are checked while the program runs. They are not proofs.
+- `liveness` only sees runs that go on. Give the model a step in which nothing happens, or it can't find a missed wakeup.
+- Then plant bugs in the real code too, by hand, and see that a proof or test fails. A bug planted in the model or the test doesn't show that they are tied to the code.
 - What the kernel, a driver or logind does is an assumption in the model. Name it there, and test it against the real thing.
 
 ## Tests
