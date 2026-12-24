@@ -1,0 +1,123 @@
+namespace platelet
+
+priv const USAGE_DESKTOP: str = "usage: platelet [--moving] [--seconds N]"
+
+/// The card we light. Every other one is left alone.
+priv const CARD: str = "0000:00:02.0"
+
+/// How long a monitor that was busy is left before the next try.
+priv const RETRY_NS: u64 = 10_000_000
+
+@derive(Copy, Eq, Show) priv struct Options { backdrop: core.Backdrop, limit_ns: Option<u64> }
+
+/// Everything that can end the session early, in words for people.
+priv struct Broken { reason: str }
+
+/// The compositor. It runs until Ctrl+C, a signal, or `--seconds` have passed.
+pub fn desktop(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.Unsafe, screens.Drm, os.Pixels, seat.Host } {
+    let .Some(options) = Options.parse(args) else {
+        std.sys.Stdio.eprintln(USAGE_DESKTOP)
+        return 2
+    }
+    try { run(options)? } catch {
+        Broken { reason } => { std.sys.Stdio.eprintln("platelet: $reason"); 1 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("platelet: $path: ${kind.message()}"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("platelet: the kernel's list of devices makes no sense"); 1 }
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("platelet: the display card refused: ${std.os.Errno { code }.message()}"); 1 }
+        e => { std.sys.Stdio.eprintln("platelet: ${e.text()}"); 1 }
+    }
+}
+
+fn Options.parse(args: [str]) -> Option<Options> {
+    let options = Options { backdrop: .Still, limit_ns: .None }
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--moving" => { options.backdrop = .Moving }
+            "--seconds" => {
+                i += 1
+                if i == args.len() { return .None }
+                let seconds = std.num.parse_u64(args[i]) ?? 0
+                if seconds == 0 || seconds > 86400 { return .None }
+                options.limit_ns = .Some(seconds * 1_000_000_000)
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(options)
+}
+
+priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.Unsafe, screens.Drm, os.Pixels, seat.Host } fails { Broken, seat.ControlError, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let deadline: Option<u64> = if options.limit_ns is .Some(limit) { .Some(std.sys.Clock.now() + limit) } else { .None }
+    let lit = [device for (pci, device) in screens.cards()? if pci == CARD]
+    if lit.is_empty() { fail Broken { reason: "no monitor is plugged into the graphics card at $CARD" } }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move signals)?
+    let bus = try { seat.Bus.open(seat.SYSTEM_BUS)? } catch { e => fail .Bus(e) }
+    let control = std.sync.Mutex.new(seat.Control.over(seat.Logind.over(move bus), lit, seat.keyboards()?))
+    defer std.sync.Mutex.into_inner(move control).close()
+    let cards = std.sync.Mutex.new(screens.Cards.new()?)
+    defer std.sync.Mutex.into_inner(move cards).close()
+    let brush = std.sync.Mutex.new(painter.Brush.new())
+    defer { let _ = std.sync.Mutex.into_inner(move brush) }
+    let record = std.sync.Mutex.new(Record.new())
+    defer { let _ = std.sync.Mutex.into_inner(move record) }
+
+    let c = core.Core.new(settings.Settings {}, options.backdrop)
+    while true {
+        control.with { mut s => cards.with { mut cs => hand_over(mut s, mut cs)? } }
+        provide { screens.Live(cards), painter.Cpu(cards, brush), seat.Live(control), clients.Live, NotedScreens(record), NotedSeat(record) } { c.turn() }
+        let ended = std.sys.Signals.try_recv(signals)?.is_some() || c.leaving()
+        let now = std.sys.Clock.now()
+        if ended || (deadline is .Some(at) && now >= at) { break }
+        let wake: Option<u64> = if c.busy() { .Some(now + RETRY_NS) } else { deadline }
+        control.with { mut s => cards.with { mut cs => sleep(s, cs, signals, wake, now)? } }
+        record.with { mut r => r.wakeups += 1 }
+    }
+    let report = record.with { mut r => cards.with { mut cs => r.report(cs) } }
+    std.sys.Stdio.write_out(report)?
+    let saw_one = record.with { mut r => r.saw_one() }
+    if !saw_one { fail Broken { reason: "no monitor showed a frame" } }
+    0
+}
+
+/// Brings in everything that is waiting outside, and passes cards from logind to their owner.
+priv fn hand_over(mut control: seat.Control, mut cards: screens.Cards) needs { std.sys.Fs, std.Unsafe, screens.Drm, seat.Host } fails { Broken, seat.ControlError, std.os.Errno } {
+    while control.next()? is .Some(change) {
+        match change {
+            .Lent { card } => {
+                let .Some(fd) = control.received() else { fail Broken { reason: "logind sent no descriptor for the graphics card" } }
+                cards.add(card, move fd)?
+            }
+            .Returned { card } => cards.regain(card)?
+        }
+    }
+    control.listen()
+    cards.listen()?
+}
+
+/// Waits until a descriptor has something for us, or until `wake`.
+priv fn sleep(control: seat.Control, cards: screens.Cards, signals: std.sys.SignalWatcher, wake: Option<u64>, now: u64) needs { std.os.Libc, std.sys.Signals } fails { std.os.Errno } {
+    let batch = std.os.poll_batch_fd(control.fd(), if control.wants_write() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN })
+    let count: u64 = 1
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        batch.items[count] = std.os.PollFd { fd: fd.raw_fd(), events: std.os.POLLIN, revents: 0 }
+        count += 1
+    }
+    for i in 0..seat.MOST_KEYBOARDS {
+        if control.keyboard(i) is .Some(fd) {
+            batch.items[count] = std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }
+            count += 1
+        }
+    }
+    let card: u64 = 0
+    while cards.fd(card) is .Some(fd) {
+        batch.items[count] = std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }
+        count += 1
+        card += 1
+    }
+    let limit: i32 = if wake is .Some(at) { std.os.remaining_ms(at, now) } else { -1 }
+    let waited = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), limit)
+    if waited is .Err(e) && e.code != std.os.EINTR { fail e }
+}
