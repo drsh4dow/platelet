@@ -32,6 +32,10 @@ _Avoid_: Direct scanout, bypass, unredirect
 A hidden **workspace** that a key shows over the current one.
 _Avoid_: Special workspace, dropdown
 
+**Login session**:
+One person's stay at one screen and keyboard, from logging in to logging out, as systemd-logind records it. The **compositor** takes over the display on its behalf.
+_Avoid_: Seat, user session
+
 **Login screen**:
 What people see before a session starts. It exits once the session is running. The **shell**'s lock screen is something else: it guards a session that is already running.
 _Avoid_: Greeter, display manager
