@@ -13,7 +13,6 @@ pub struct Core {
     /// Another virtual terminal has the displays.
     priv paused: bool
     priv leaving: bool
-    priv again: Again
     priv serial: u32
     priv message: Message
     priv scratch: Scratch
@@ -25,10 +24,6 @@ priv const MESSAGES_PER_TURN: u64 = 64
 /// What monitors show behind windows. The moving one asks for a new frame at every refresh.
 @derive(Copy, Eq, Show) pub enum Backdrop { Still, Moving }
 
-/// When `turn` is due again without an event: `Soon` for a monitor that could not take its frame
-/// yet, `Now` for a picture that is not finished.
-@derive(Copy, Eq, Hash, Show) pub enum Again { No, Soon, Now }
-
 pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
     Core {
         settings
@@ -39,7 +34,6 @@ pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
         backdrop
         paused: false
         leaving: false
-        again: .No
         serial: 0
         message: Message { client: ClientId { raw: 0 }, object: 0, opcode: 0, words: Vec.with_capacity<u32>(1024), fds: Vec.with_capacity<FdRef>(32) }
         scratch: Scratch.new()
@@ -47,23 +41,31 @@ pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
 }
 
 /// Handles everything that is waiting, input first, then shows what changed.
-/// Never waits. The caller sleeps until the next event.
-pub fn Core.turn(mut c: Core) needs { Clients, Painter, Screens, Seat } {
+/// Never waits. The caller sleeps until the next event or `wake`.
+pub fn Core.turn(mut c: Core, now: u64) needs { Clients, Painter, Screens, Seat } {
     while Seat.next() is .Some(e) { c.on_seat(e) }
-    while Screens.next() is .Some(e) { c.on_screen(e) }
+    while Screens.next() is .Some(e) { c.on_screen(e, now) }
     for _ in 0..MESSAGES_PER_TURN {
         if !Clients.next(mut c.message) { break }
         Clients.drop(c.message.client, 0, "no protocol is implemented yet")
     }
     // Keys leave before any frame work starts.
     Clients.flush()
-    c.present()
+    c.present(now)
 }
 
 /// Whether someone asked to end the session.
 pub fn Core.leaving(c: Core) -> bool { c.leaving }
 
-pub fn Core.again(c: Core) -> Again { c.again }
+/// When `turn` is due again without an event: a monitor could not take its frame and gets another try.
+pub fn Core.wake(c: Core) -> Option<u64> {
+    if c.paused { return .None }
+    let first: Option<u64> = .None
+    for o in c.outputs {
+        if o.due() is .Some(at) && !(first is .Some(f) && f <= at) { first = .Some(at) }
+    }
+    first
+}
 
 fn Core.on_seat(mut c: Core, e: SeatEvent) needs { Clients, Seat } {
     match e {
@@ -91,18 +93,41 @@ fn Core.on_seat(mut c: Core, e: SeatEvent) needs { Clients, Seat } {
     }
 }
 
-fn Core.on_screen(mut c: Core, e: ScreenEvent) {
+fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Painter, Screens } {
     match e {
-        .Connected { output, connector, w, h, .. } => c.place(output, c.settings.turn(connector), w, h)
-        .Gone { output } => c.outputs.retain { o => o.id != output }
+        .Connected { output, connector, gpu, w, h, layouts, .. } => {
+            c.place(output, c.settings.turn(connector), w, h)
+            Painter.connect(output, connector, gpu, w.to_u32(), h.to_u32(), layouts)
+        }
+        .Gone { output } => {
+            c.outputs.retain { o => o.id != output }
+            Painter.disconnect(output)
+        }
         .Flipped { output, .. } => {
             for i in 0..c.outputs.len() {
                 if c.outputs[i].id != output { continue }
+                if !c.outputs[i].flipping { continue }
                 c.outputs[i].flipping = false
+                c.outputs[i].refusals = 0
+                c.outputs[i].images.flipped()
                 if c.backdrop == Backdrop.Moving {
                     c.outputs[i].step = if c.outputs[i].step == std.u32.MAX { 0 } else { c.outputs[i].step + 1 }
                     c.outputs[i].dirty = true
                 }
+            }
+        }
+        .Cleared { output } => for o in mut c.outputs {
+            if o.id != output { continue }
+            o.images.cleared()
+            while o.images.spent() is .Some(fb) { Screens.release(output, fb) }
+        }
+        .Failed { output, .. } => {
+            for o in mut c.outputs {
+                if o.id != output || !o.flipping { continue }
+                o.flipping = false
+                o.dirty = true
+                o.images.failed()
+                o.refused(now)
             }
         }
     }
@@ -116,27 +141,25 @@ priv fn Core.place(mut c: Core, id: OutputId, turn: settings.Turn, w: i32, h: i3
     c.outputs.push(Output { id, area, turn })
 }
 
-priv fn Core.present(mut c: Core) needs { Painter, Screens } {
-    c.again = .No
+priv fn Core.present(mut c: Core, now: u64) needs { Painter, Screens } {
     if c.paused { return }
     for i in 0..c.outputs.len() {
         let o = c.outputs[i]
-        if !o.due() { continue }
-        if o.rest > 0 {
-            c.outputs[i].rest -= 1
-            continue
-        }
+        if !(o.due() is .Some(at) && at <= now) { continue }
         // Locked monitors show no windows.
         let count = if c.lock.locked { 0 } else { c.windows.len() }
-        let shown = try { c.scratch.present(o, c.windows.view_of()[0..count])?; true } catch {
-            ScreenError.Busy => { if c.again == Again.No { c.again = .Soon }; continue }
-            PaintError.Unfinished => { c.again = .Now; continue }
-            ScreenError.Refused | ScreenError.Paused | ScreenError.Gone => false
-            PaintError.Unsupported | PaintError.OutOfMemory | PaintError.DeviceLost => false
+        try {
+            c.scratch.present(mut o, c.windows.view_of()[0..count])?
+            o.dirty = false
+            o.flipping = true
+        } catch {
+            PaintError.DeviceLost => {
+                o.images.lost()
+                while o.images.spent() is .Some(fb) { Screens.release(o.id, fb) }
+                o.lost(now)
+            }
+            _ => o.refused(now)
         }
-        // A refused frame stays dirty and is retried after a later event.
-        c.outputs[i].dirty = !shown
-        c.outputs[i].flipping = shown
-        if shown { c.outputs[i].refusals = 0 } else { c.outputs[i].refused() }
+        c.outputs[i] = o
     }
 }
