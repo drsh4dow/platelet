@@ -8,11 +8,15 @@ priv struct Bench {
     abandoned: u64 = 0
     /// The number that every GPU opened before it was lost stays below.
     lost_below: u64 = 0
+    /// The fence of the next image.
+    fence: Option<i32> = .None
+    /// No drawing gets its fence.
+    no_fences: bool = false
     /// Something was drawn into or let go while the GPU still used it, or a lost GPU was used.
     wrong: u64 = 0
 }
 
-@derive(Copy) priv struct BenchFrame { gpu: u64, drawing: bool = false, gone: bool = false, lane: u32 }
+@derive(Copy) priv struct BenchFrame { gpu: u64, drawing: bool = false, unfenced: bool = false, gone: bool = false, lane: u32 }
 
 priv fn Bench.new() -> Bench { Bench { frames: [] } }
 
@@ -34,21 +38,33 @@ priv layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.
         gpu.abandon()
     }
     fn abandon(move gpu: Gpu) { bench.with { mut b => b.abandoned += 1 }; gpu.abandon() }
-    fn frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, layouts: [u64]) -> Frame fails { DriverError } {
+    fn frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, layouts: [u64], times: u32) -> Frame fails { DriverError } {
+        let _ = times
         if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkCreateImage", code: DEVICE_LOST } }
         let image = bench.with { mut b => b.frames.push(BenchFrame { gpu: gpu.device, lane }); b.frames.len() - 1 }
         let buffer = core.DmaBuf { fd: core.FdRef { raw: image.to_i32() }, format: FORMAT, modifier: layouts[0], w, h, stride: w * 4, offset: 0 }
-        Frame { image, memory: 0, view: 0, commands: 0, queue: 0, done: 0, unfenced: false, fence: .None, fd: std.os.from_raw(-1), buffer }
+        let fence = bench.with { mut b => std.mem.replace(mut b.fence, .None) }
+        Frame { image, memory: 0, view: 0, commands: 0, queue: 0, look: Shared { buffer: 0, memory: 0, at: 0 }, done: 0, unfenced: false, fence: if fence is .Some(raw) { .Some(std.os.from_raw(raw)) } else { .None }, fd: std.os.from_raw(-1), buffer }
     }
-    fn draw(mut gpu: Gpu, mut frame: Frame, look: Look, times: u32) fails { DriverError } {
-        let _ = (look, times)
+    fn draw(mut gpu: Gpu, mut frame: Frame, look: Look) fails { DriverError } {
+        let _ = look
         if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkQueueSubmit", code: DEVICE_LOST } }
-        bench.with { mut b =>
+        let fenced = bench.with { mut b =>
             if b.frames[frame.image].drawing || b.frames[frame.image].gone { b.wrong += 1 }
             b.frames[frame.image].drawing = true
+            b.frames[frame.image].unfenced = b.no_fences
+            !b.no_fences
         }
+        if !fenced { fail .Refused { call: "vkGetSemaphoreFdKHR", code: OUT_OF_HOST_MEMORY } }
     }
-    fn finished(gpu: Gpu, mut frame: Frame) -> bool { let _ = gpu; bench.with { mut b => !b.frames[frame.image].drawing } }
+    fn finished(gpu: Gpu, mut frame: Frame) -> bool fails { DriverError } {
+        let f = bench.with { mut b =>
+            if !b.no_fences && !b.lost(gpu.device) { b.frames[frame.image].unfenced = false }
+            b.frames[frame.image]
+        }
+        if f.unfenced { fail .Refused { call: "vkGetSemaphoreFdKHR", code: if bench.with({ mut b => b.lost(gpu.device) }) { DEVICE_LOST } else { OUT_OF_HOST_MEMORY } } }
+        !f.drawing
+    }
     fn free(gpu: Gpu, move frame: Frame) {
         bench.with { mut b =>
             let was = b.frames[frame.image]
@@ -116,7 +132,11 @@ test "a lost GPU is opened again for every monitor it has, and an unplugged moni
         for id in 0..2u32 { assert show(mut gs, id, 0).is_none() }
         assert bench.with { mut b => b.opened == 2 && b.closed == 1 }
         gs.disconnect(monitor(1))
+        assert !gs.sweep()
+        // They go although nothing else is plugged in.
         bench.with { mut b => for f in mut b.frames { f.drawing = false } }
+        assert gs.sweep() && !gs.sweep()
+        assert bench.with { mut b => [f for f in b.frames if !f.gone].len() } == 1
         plug(mut gs, 2, NVIDIA)
         assert show(mut gs, 2, 0).is_none()
         assert bench.with { mut b => [f for f in b.frames if !f.gone].len() } == 2
@@ -125,12 +145,93 @@ test "a lost GPU is opened again for every monitor it has, and an unplugged moni
     assert std.sync.Mutex.into_inner(move bench).wrong == 0
 }
 
-@derive(Copy, Show) priv enum Happens { Show(u32), FinishOldest, FinishNewest, Lose, Replug }
+test "a GPU that is lost while a drawing has no fence yet is noticed" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, BenchDriver(bench) } {
+        let gs = two_gpus()
+        plug(mut gs, 0, NVIDIA)
+        bench.with { mut b => b.no_fences = true }
+        assert show(mut gs, 0, 0) == .Some(.OutOfMemory) && paint(mut gs, 0, 0) == .Some(.OutOfMemory)
+        bench.with { mut b => b.lost_below = b.opened }
+        assert paint(mut gs, 0, 0) == .Some(.DeviceLost)
+        bench.with { mut b => b.no_fences = false }
+        assert show(mut gs, 0, 0).is_none()
+        gs.close()
+    } }
+    let b = std.sync.Mutex.into_inner(move bench)
+    assert b.wrong == 0 && b.opened == 2
+}
+
+test "losing one GPU leaves the images of the other, and an image that exists is not made again" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, BenchDriver(bench) } {
+        let gs = two_gpus()
+        plug(mut gs, 0, NVIDIA)
+        plug(mut gs, 1, INTEL)
+        for id in 0..2u32 { assert show(mut gs, id, 0).is_none() }
+        bench.with { mut b => b.lost_below = 1; for f in mut b.frames { f.drawing = false } }
+        assert paint(mut gs, 0, 0) == .Some(.DeviceLost)
+        assert paint(mut gs, 1, 0).is_none()
+        // The benches number images in the order they are made.
+        assert (try gs.image(monitor(1), 0)) is .Ok(image) && image.fd.raw == 1
+        assert bench.with { mut b => b.frames.len() == 2 && !b.frames[1].gone }
+        gs.close()
+    } }
+    assert std.sync.Mutex.into_inner(move bench).wrong == 0
+}
+
+/// Whether the event loop wakes up within 4 s, when a fence is done.
+priv fn wakes(gs: Gpus) -> bool needs { os.Waiting, std.sys.Clock } fails { std.os.Errno } {
+    let watched = os.Watched.new()
+    gs.watch(mut watched)
+    let start = std.sys.Clock.now()
+    watched.sleep(5000)?
+    std.sys.Clock.now() - start < 4_000_000_000
+}
+
+test "the loop wakes up when an unplugged monitor's last drawing is done" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pipes, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, BenchDriver(bench) } {
+        let l = os.Line.open()?
+        defer l.close()
+        let fence = std.os.into_raw(os.keep(l.fd())?)
+        bench.with { mut b => b.fence = .Some(fence) }
+        let gs = two_gpus()
+        defer gs.close()
+        plug(mut gs, 0, NVIDIA)
+        assert show(mut gs, 0, 0).is_none()
+        gs.disconnect(monitor(0))
+        assert l.send(b"done")
+        assert wakes(gs)?
+    } }
+}
+
+@derive(Copy, Show) priv enum Happens { Show(u64), FinishOldest, FinishNewest, Lose, Replug }
 
 priv const HAPPENS: [Happens; 6] = [.Show(0), .Show(1), .FinishOldest, .FinishNewest, .Lose, .Replug]
 priv const STEPS: u32 = 6
 
-test "no order of answers, losses and unplugging makes a GPU draw into an image in use, or let one go" {
+/// What the core knows of a monitor: which images it has. `behind` when their GPU was lost and it did not
+/// hear so.
+@derive(Copy) priv struct Known { id: u32, has: [bool; 2] = [false, false], behind: bool = false, losses: u32 = 0, heard: u32 = 0 }
+
+/// Shows a frame the way the core does. It asks for an image only if it has none in that slot.
+priv fn Known.show(mut k: Known, mut gs: Gpus, slot: u32) -> Option<core.PaintError> needs { GpuDriver, std.sys.Process } {
+    if !k.has[slot.to_u64()] {
+        if (try gs.image(monitor(k.id), slot)) is .Err(e) { return k.hear(.Some(e)) }
+    }
+    k.has[slot.to_u64()] = true
+    let answer = paint(mut gs, k.id, slot)
+    k.hear(answer)
+}
+
+priv fn Known.hear(mut k: Known, answer: Option<core.PaintError>) -> Option<core.PaintError> {
+    if answer == .Some(.DeviceLost) { k = Known { heard: k.heard + 1, has: [false, false], behind: false, ..k } }
+    answer
+}
+
+test "no order of answers, losses and unplugging makes a GPU draw into an image in use or let one go, and both its monitors hear of a loss once" {
     let runs = 1u64
     for _ in 0..STEPS { runs *= 6 }
     provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess } {
@@ -138,32 +239,47 @@ test "no order of answers, losses and unplugging makes a GPU draw into an image 
             let bench = std.sync.Mutex.new(Bench.new())
             provide { BenchDriver(bench) } {
                 let gs = two_gpus()
-                let ids: [u32; 2] = [0, 1]
-                for id in ids { plug(mut gs, id, NVIDIA) }
+                let known = [Known { id: 0 }, Known { id: 1 }]
+                for k in known { plug(mut gs, k.id, NVIDIA) }
                 let left = run
                 for step in 0..STEPS {
                     match HAPPENS[left % 6] {
-                        .Show(i) => { let _ = show(mut gs, ids[i.to_u64()], step % 2) }
+                        .Show(i) => {
+                            let behind = known[i].behind
+                            let answer = known[i].show(mut gs, step % 2)
+                            // Its old images are gone, so it has to hear that before it gets a new one.
+                            assert !behind || answer == .Some(.DeviceLost)
+                        }
                         .FinishOldest => bench.with { mut b => for f in mut b.frames { if f.drawing { f.drawing = false; break } } }
                         .FinishNewest => bench.with { mut b => if b.frames.find_index({ f => f.drawing }).is_some() {
                             let i = b.frames.len() - 1
                             while !b.frames[i].drawing { i -= 1 }
                             b.frames[i].drawing = false
                         } }
-                        .Lose => bench.with { mut b => b.lost_below = b.opened }
+                        .Lose => {
+                            // The kernel ends the drawings of a GPU it finds lost.
+                            let new = bench.with { mut b =>
+                                let working = b.opened > b.lost_below
+                                b.lost_below = b.opened
+                                for f in mut b.frames { f.drawing = false }
+                                working
+                            }
+                            if new { for k in mut known { k.losses += 1; k.behind = k.behind || k.has[0] || k.has[1] } }
+                        }
                         .Replug => {
-                            gs.disconnect(monitor(ids[0]))
-                            ids[0] += 2
-                            plug(mut gs, ids[0], NVIDIA)
+                            gs.disconnect(monitor(known[0].id))
+                            known[0] = Known { id: known[0].id + 2, losses: known[0].losses - known[0].heard }
+                            plug(mut gs, known[0].id, NVIDIA)
                         }
                     }
+                    for k in known { assert k.heard <= k.losses }
                     left /= 6
                 }
                 // The GPU works again and finishes everything. A monitor
                 // then needs one more try for a drawing that was not finished, and one for the loss.
-                for id in ids {
+                for k in mut known {
                     let tries: u32 = 1
-                    while show(mut gs, id, 0).is_some() {
+                    while k.show(mut gs, 0).is_some() {
                         assert tries < 3
                         tries += 1
                         bench.with { mut b => for f in mut b.frames { f.drawing = false } }

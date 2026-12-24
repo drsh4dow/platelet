@@ -1,13 +1,16 @@
 namespace painter
 
 /// An image a monitor can show, and the one drawing at a time that fills it. `fence` turns readable
-/// when the GPU has finished. Without one it already has.
+/// when the GPU has finished. Without one it already has. The commands are recorded once, and read what
+/// to draw from `look`: NVIDIA's driver can take 100 ms to record into commands that it has seen before,
+/// because it first waits for a thread of its own.
 pub linear struct Frame {
     priv image: u64
     priv memory: u64
     priv view: u64
     priv commands: u64
     priv queue: u64
+    priv look: Shared
     /// The semaphore for the drawing. While `unfenced`, its fence could not be had yet.
     priv done: u64
     priv unfenced: bool
@@ -15,6 +18,9 @@ pub linear struct Frame {
     priv fd: std.os.Fd
     pub buffer: core.DmaBuf
 }
+
+/// Memory that this program writes and the GPU reads.
+linear struct Shared { buffer: u64, memory: u64, at: u64 }
 
 /// `XR24`, which every primary plane on both vendors accepts.
 pub const FORMAT: u32 = 0x34325258
@@ -31,6 +37,9 @@ priv const DEVICE_LOCAL: u32 = 1
 const FOREIGN: u32 = 0xffff_fffd
 priv const COMPUTE: u32 = 1
 const GENERAL: u32 = 1
+priv const UNIFORMS: u32 = 16
+/// Writes reach the GPU without a call.
+priv const WRITABLE: u32 = 6
 priv const SHADER_WRITE: u32 = 64
 priv const START: u32 = 1
 priv const SHADER: u32 = 2048
@@ -63,8 +72,8 @@ priv fn Gpu.can_draw(mut gpu: Gpu, modifier: u64, w: u32, h: u32) -> bool needs 
 }
 
 /// Allocates a frame in whichever of `modifiers` the driver prefers. Frames of different lanes are
-/// drawn side by side, if the GPU can.
-pub fn Gpu.frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, modifiers: [u64]) -> Frame needs { Driver, std.Unsafe } fails { DriverError } {
+/// drawn side by side, if the GPU can. Each drawing is done `times` times over.
+pub fn Gpu.frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, modifiers: [u64], times: u32) -> Frame needs { Driver, std.Unsafe } fails { DriverError } {
     if modifiers.len() == 0 { fail .NoUsableLayout }
     let device = gpu.device
     gpu.scratch.clear()
@@ -90,38 +99,44 @@ pub fn Gpu.frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, modifiers: [u64]) -> F
     check("vkGetImageDrmFormatModifierPropertiesEXT", Vk.modifier(gpu.calls.image_modifier, device, image, mut modifier))?
     let plane = PlaneLayout {}
     Vk.plane(gpu.calls.image_plane, device, image, Subresource { aspect: MEMORY_PLANE }, mut plane)
+    let shared = gpu.shared(std.mem.size_of<Constants>(), UNIFORMS, WRITABLE)?
+    errdefer gpu.unshare(move shared)
     let commands = gpu.commands()?
     errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: commands })
+    gpu.record(commands, image, view, shared.buffer, w, h, times)?
     let done = gpu.semaphore()?
     errdefer Vk.destroy_child(gpu.calls.destroy_semaphore, device, done, 0)
     let raw: i32 = -1
     check("vkGetMemoryFdKHR", Vk.export(gpu.calls.export_memory, device, ExportInfo { kind: MEMORY_FD, object: memory, handle: DMA_BUF }, mut raw))?
     let buffer = core.DmaBuf { fd: core.FdRef { raw }, format: FORMAT, modifier: modifier.modifier, w, h, stride: plane.stride.to_u32(), offset: plane.offset.to_u32() }
-    Frame { image, memory, view, commands, queue: gpu.queues[(lane % gpu.lanes).to_u64()], done, unfenced: false, fence: .None, fd: std.os.from_raw(raw), buffer }
+    Frame { image, memory, view, commands, queue: gpu.queues[(lane % gpu.lanes).to_u64()], look: move shared, done, unfenced: false, fence: .None, fd: std.os.from_raw(raw), buffer }
 }
 
-/// Starts drawing `look`, `times` times over, and returns at once. The GPU must have finished with the
-/// frame.
-pub fn Gpu.draw(mut gpu: Gpu, mut frame: Frame, look: Look, times: u32) needs { Driver, std.Unsafe, std.os.Libc, std.sys.Fs } fails { DriverError } {
-    if frame.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
-    let commands = frame.commands
-    gpu.scratch.clear()
+priv fn Gpu.record(mut gpu: Gpu, commands: u64, image: u64, view: u64, buffer: u64, w: u32, h: u32, times: u32) needs { Vk, std.Unsafe } fails { DriverError } {
     check("vkBeginCommandBuffer", Vk.begin(gpu.calls.begin, commands, BeginInfo {}))?
-    let discard = Barrier { from_access: 0, to_access: SHADER_WRITE, from_layout: 0, to_layout: GENERAL, from_family: gpu.family, to_family: gpu.family, image: frame.image }
+    let discard = Barrier { from_access: 0, to_access: SHADER_WRITE, from_layout: 0, to_layout: GENERAL, from_family: gpu.family, to_family: gpu.family, image }
     Vk.barrier(gpu.calls.barrier, commands, START, SHADER, 0, 0, 0, 0, 0, 1, discard)
     Vk.bind_pipeline(gpu.calls.bind_pipeline, commands, COMPUTE, gpu.pipeline)
-    let images = gpu.scratch.put(ImageRef { view: frame.view, layout: GENERAL })
-    Vk.push_set(gpu.calls.push_set, commands, COMPUTE, gpu.layout, 0, 1, Write { descriptor: STORAGE_IMAGE, images })
-    Vk.push_constants(gpu.calls.push_constants, commands, gpu.layout, COMPUTE_STAGE, 0, std.mem.size_of<Constants>().to_u32(), look.constants())
+    let images = gpu.scratch.put(ImageRef { view, layout: GENERAL })
+    Vk.push_set(gpu.calls.push_set, commands, COMPUTE, gpu.layout, 0, 1, Write { binding: 0, descriptor: STORAGE_IMAGE, images })
+    let buffers = gpu.scratch.put(BufferRef { buffer, size: std.mem.size_of<Constants>() })
+    Vk.push_set(gpu.calls.push_set, commands, COMPUTE, gpu.layout, 0, 1, Write { binding: 1, descriptor: UNIFORM_BUFFER, buffers })
     let again = Barrier { from_access: SHADER_WRITE, to_access: SHADER_WRITE, from_layout: GENERAL, ..discard }
     for i in 0..times {
         if i > 0 { Vk.barrier(gpu.calls.barrier, commands, SHADER, SHADER, 0, 0, 0, 0, 0, 1, again) }
-        Vk.dispatch(gpu.calls.dispatch, commands, (frame.buffer.w + TILE - 1) / TILE, (frame.buffer.h + TILE - 1) / TILE, 1)
+        Vk.dispatch(gpu.calls.dispatch, commands, (w + TILE - 1) / TILE, (h + TILE - 1) / TILE, 1)
     }
-    let hand_over = Barrier { from_access: SHADER_WRITE, to_access: 0, from_layout: GENERAL, to_layout: GENERAL, from_family: gpu.family, to_family: FOREIGN, image: frame.image }
+    let hand_over = Barrier { from_access: SHADER_WRITE, to_access: 0, from_layout: GENERAL, to_layout: GENERAL, from_family: gpu.family, to_family: FOREIGN, image }
     Vk.barrier(gpu.calls.barrier, commands, SHADER, EVERYTHING, 0, 0, 0, 0, 0, 1, hand_over)
     check("vkEndCommandBuffer", Vk.end(gpu.calls.end, commands))?
-    let command = gpu.scratch.put(commands)
+}
+
+/// Starts drawing `look` and returns at once. The GPU must have finished with the frame.
+pub fn Gpu.draw(mut gpu: Gpu, mut frame: Frame, look: Look) needs { Driver, std.Unsafe, std.os.Libc, std.sys.Fs } fails { DriverError } {
+    if frame.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
+    std.ffi.MutPtr.from_raw<Constants>(frame.look.at).write(look.constants())
+    gpu.scratch.clear()
+    let command = gpu.scratch.put(frame.commands)
     let signal = gpu.scratch.put(frame.done)
     check("vkQueueSubmit", Vk.submit(gpu.calls.submit, frame.queue, 1, SubmitInfo { command, signals: 1, signal }, 0))?
     frame.unfenced = true
@@ -137,8 +152,8 @@ priv fn Gpu.fence(gpu: Gpu, mut frame: Frame) needs { Vk, std.sys.Fs } fails { D
 }
 
 /// Whether the GPU is done with the frame. Never waits.
-pub fn Gpu.finished(gpu: Gpu, mut frame: Frame) -> bool needs { Vk, std.os.Libc, std.sys.Fs } {
-    if frame.unfenced && (try gpu.fence(mut frame)).is_err() { return false }
+pub fn Gpu.finished(gpu: Gpu, mut frame: Frame) -> bool needs { Vk, std.os.Libc, std.sys.Fs } fails { DriverError } {
+    if frame.unfenced { gpu.fence(mut frame)? }
     match frame.fence {
         .Some(fd) => {
             let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
@@ -166,12 +181,15 @@ pub fn Gpu.free(gpu: Gpu, move frame: Frame) needs { Driver, std.sys.Fs } {
     Vk.destroy_child(gpu.calls.destroy_view, device, frame.view, 0)
     Vk.destroy_child(gpu.calls.destroy_image, device, frame.image, 0)
     Vk.destroy_child(gpu.calls.free, device, frame.memory, 0)
+    Vk.destroy_child(gpu.calls.destroy_buffer, device, frame.look.buffer, 0)
+    Vk.destroy_child(gpu.calls.free, device, frame.look.memory, 0)
     frame.abandon()
 }
 
 /// Closes what is ours and leaves the rest to the kernel.
 pub fn Frame.abandon(move frame: Frame) needs { std.sys.Fs } {
-    let Frame { fence, fd, .. } = move frame
+    let Frame { fence, fd, look, .. } = move frame
+    let Shared { .. } = move look
     match move fence { .Some(f) => std.sys.Fs.close_quiet(move f), .None => {} }
     std.sys.Fs.close_quiet(move fd)
 }
@@ -181,6 +199,28 @@ priv fn Gpu.semaphore(mut gpu: Gpu) -> u64 needs { Vk, std.Unsafe } fails { Driv
     let semaphore: u64 = 0
     check("vkCreateSemaphore", Vk.create_semaphore(gpu.calls.create_semaphore, gpu.device, Info { kind: SEMAPHORE, next: sync_file }, 0, mut semaphore))?
     semaphore
+}
+
+/// Memory with a buffer in it, for both this program and the GPU.
+fn Gpu.shared(gpu: Gpu, size: u64, usage: u32, memory: u32) -> Shared needs { Vk } fails { DriverError } {
+    let device = gpu.device
+    let buffer: u64 = 0
+    check("vkCreateBuffer", Vk.create_buffer(gpu.calls.create_buffer, device, BufferInfo { size, usage }, 0, mut buffer))?
+    errdefer Vk.destroy_child(gpu.calls.destroy_buffer, device, buffer, 0)
+    let needs_memory = Requirements {}
+    Vk.requirements(gpu.calls.buffer_requirements, device, buffer, mut needs_memory)
+    let held = gpu.allocate(needs_memory, memory, 0)?
+    errdefer Vk.destroy_child(gpu.calls.free, device, held, 0)
+    check("vkBindBufferMemory", Vk.bind(gpu.calls.bind_buffer, device, buffer, held, 0))?
+    let at: u64 = 0
+    check("vkMapMemory", Vk.map(gpu.calls.map, device, held, 0, size, 0, mut at))?
+    Shared { buffer, memory: held, at }
+}
+
+fn Gpu.unshare(gpu: Gpu, move s: Shared) needs { Vk } {
+    let Shared { buffer, memory, .. } = move s
+    Vk.destroy_child(gpu.calls.destroy_buffer, gpu.device, buffer, 0)
+    Vk.destroy_child(gpu.calls.free, gpu.device, memory, 0)
 }
 
 fn Gpu.commands(gpu: Gpu) -> u64 needs { Vk } fails { DriverError } {
