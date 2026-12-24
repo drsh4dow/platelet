@@ -1,0 +1,275 @@
+namespace painter
+
+/// Why a GPU cannot draw. Other GPUs are unaffected.
+@derive(Eq) pub enum DriverError {
+    NoGpu
+    UnknownVendor { id: str }
+    CannotLoad { reason: str }
+    MissingCall { name: str }
+    NotListed
+    ShadersMissing
+    NoUsableLayout
+    Refused { call: str, code: i32 }
+    CannotSave { path: str }
+}
+
+pub fn DriverError.explain(e: DriverError) -> str {
+    match e {
+        .NoGpu => "there is no GPU at this address"
+        .UnknownVendor { id } => "no Vulkan driver is known for vendor $id"
+        .CannotLoad { reason } => "cannot load the Vulkan driver: $reason"
+        .MissingCall { name } => "the driver does not offer $name"
+        .NotListed => "the driver loaded but does not list this GPU"
+        .ShadersMissing => "the shaders are not compiled for this driver"
+        .NoUsableLayout => "the driver cannot draw into any of the allowed layouts"
+        .Refused { call, code } => "$call failed with Vulkan error $code"
+        .CannotSave { path } => "cannot write $path"
+    }
+}
+
+/// One GPU with its vendor's driver open.
+pub linear struct Gpu {
+    priv library: u64
+    priv calls: Calls
+    priv scratch: os.Page
+    priv instance: u64
+    priv physical: u64
+    priv device: u64
+    priv family: u32
+    priv queue: u64
+    priv pool: u64
+    priv set_layout: u64
+    priv layout: u64
+    priv pipeline: u64
+}
+
+@derive(Copy) priv enum Shaders { FromCache, Compile }
+
+priv const SCRATCH: u64 = 65536
+priv const COMPILE_LIMIT_NS: u64 = 10_000_000_000
+priv const RESOLVE_NOW: i32 = 2
+priv const DRIVER_INTERFACE: u32 = 5
+priv const VULKAN_1_3: u32 = 4206592
+priv const COMPUTE_QUEUE: u32 = 2
+priv const COMPILE_REQUIRED: i32 = 1000297000
+priv const FAIL_IF_COMPILING: u32 = 256
+priv const PUSH_DESCRIPTORS: u32 = 1
+priv const RESETTABLE_COMMANDS: u32 = 2
+const STORAGE_IMAGE: u32 = 3
+priv const COMPUTE_STAGE: u32 = 32
+priv const WRITE_WITHOUT_FORMAT: u64 = 32
+
+/// Opens the driver for the GPU at a PCI address such as `0000:01:00.0`.
+/// The first time with each driver version it waits for this program to run again as
+/// `compile-shaders ADDRESS`, because memory a driver uses to compile is never given back.
+pub fn Gpu.open(address: str) -> Gpu needs { Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DriverError } {
+    start(address, .FromCache)?
+}
+
+/// Compiles the shaders for one GPU and saves them for `open`.
+pub fn compile_shaders(address: str) needs { Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DriverError } {
+    start(address, .Compile)?.close()
+}
+
+/// If this fails, `start` compiles in this process and gives the driver's own reason.
+priv fn compile_elsewhere(address: str) needs { std.sys.Process } {
+    let compiler = std.sys.command("/proc/self/exe")
+    compiler.args = ["compile-shaders", address.clone()]
+    compiler.timeout_ns = COMPILE_LIMIT_NS
+    let _ = std.sys.Process.run(compiler) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return }
+}
+
+pub fn Gpu.close(move gpu: Gpu) needs { Driver } {
+    let Gpu { library, calls, scratch, instance, physical, device, family, queue, pool, set_layout, layout, pipeline } = move gpu
+    let _ = (physical, family, queue)
+    let _ = Vk.wait_idle(calls.wait_device, device)
+    Vk.destroy_child(calls.destroy_pool, device, pool, 0)
+    Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
+    Vk.destroy_child(calls.destroy_layout, device, layout, 0)
+    Vk.destroy_child(calls.destroy_set_layout, device, set_layout, 0)
+    Vk.destroy(calls.destroy_device, device, 0)
+    Vk.destroy(calls.destroy_instance, instance, 0)
+    scratch.unmap()
+    let _ = Loader.dlclose(library)
+}
+
+priv fn start(address: str, shaders: Shaders) -> Gpu needs { Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DriverError } {
+    let library = Loader.dlopen(driver_for(address)?, RESOLVE_NOW)
+    if library == 0 { fail .CannotLoad { reason: Loader.dlerror().to_str() ?? "unknown reason" } }
+    errdefer { let _ = Loader.dlclose(library) }
+    let scratch = map(SCRATCH)?
+    errdefer scratch.unmap()
+
+    let negotiate = symbol(library, c"vk_icdNegotiateLoaderICDInterfaceVersion")?
+    let lookup = symbol(library, c"vk_icdGetInstanceProcAddr")?
+    let version = DRIVER_INTERFACE
+    check("vk_icdNegotiateLoaderICDInterfaceVersion", Vk.negotiate(negotiate, mut version))?
+    let app = scratch.put(AppInfo { api: VULKAN_1_3 })
+    let instance: u64 = 0
+    check("vkCreateInstance", Vk.create_instance(find(lookup, 0, c"vkCreateInstance")?, InstanceInfo { app }, 0, mut instance))?
+    let destroy_instance = find(lookup, instance, c"vkDestroyInstance")?
+    errdefer Vk.destroy(destroy_instance, instance, 0)
+
+    let physical = physical_at(lookup, instance, address, mut scratch)?
+    let count: u32 = 16
+    let families = Families { items: [Family {}; 16] }
+    Vk.families(find(lookup, instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?, physical, mut count, mut families)
+    let family: u32 = 0
+    while family < count && families.items[family.to_u64()].flags & COMPUTE_QUEUE == 0 { family += 1 }
+    if family == count { fail .MissingCall { name: "a compute queue" } }
+
+    let device = open_device(lookup, instance, physical, family, mut scratch)?
+    let destroy_device = find(lookup, instance, c"vkDestroyDevice")?
+    errdefer Vk.destroy(destroy_device, device, 0)
+    let calls = Calls.load(lookup, instance, device)?
+    let queue: u64 = 0
+    Vk.queue(calls.queue, device, family, 0, mut queue)
+
+    scratch.clear()
+    let bindings = scratch.put(Binding { descriptor: STORAGE_IMAGE, stages: COMPUTE_STAGE })
+    let set_layout: u64 = 0
+    check("vkCreateDescriptorSetLayout", Vk.create_set_layout(calls.create_set_layout, device, SetLayoutInfo { flags: PUSH_DESCRIPTORS, bindings }, 0, mut set_layout))?
+    errdefer Vk.destroy_child(calls.destroy_set_layout, device, set_layout, 0)
+    let set_layouts = scratch.put(set_layout)
+    let layout: u64 = 0
+    check("vkCreatePipelineLayout", Vk.create_layout(calls.create_layout, device, LayoutInfo { set_layouts }, 0, mut layout))?
+    errdefer Vk.destroy_child(calls.destroy_layout, device, layout, 0)
+    let path = cache_path(address)
+    let pipeline = match shaders {
+        .Compile => compiled(calls, device, layout, path, mut scratch)?
+        .FromCache => cached(calls, device, layout, path, mut scratch) catch {
+            DriverError.ShadersMissing => {
+                compile_elsewhere(address)
+                cached(calls, device, layout, path, mut scratch) catch {
+                    DriverError.ShadersMissing => create_pipeline(calls, device, layout, 0, 0, mut scratch)?
+                    _ => ?
+                }
+            }
+            _ => ?
+        }
+    }
+    errdefer Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
+    let pool: u64 = 0
+    check("vkCreateCommandPool", Vk.create_pool(calls.create_pool, device, PoolInfo { flags: RESETTABLE_COMMANDS, family }, 0, mut pool))?
+    Gpu { library, calls, scratch: move scratch, instance, physical, device, family, queue, pool, set_layout, layout, pipeline }
+}
+
+priv fn driver_for(address: str) -> std.ffi.CStr needs { std.sys.Fs } fails { DriverError } {
+    let vendor = std.sys.Fs.read_text("/sys/bus/pci/devices/$address/vendor") catch { _ => fail .NoGpu }
+    match vendor.trim() {
+        "0x8086" => c"libvulkan_intel.so"
+        "0x10de" => c"libGLX_nvidia.so.0"
+        id => fail .UnknownVendor { id }
+    }
+}
+
+priv fn physical_at(lookup: u64, instance: u64, address: str, mut scratch: os.Page) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+    let count: u32 = 8
+    let devices = Devices {}
+    check("vkEnumeratePhysicalDevices", Vk.devices(find(lookup, instance, c"vkEnumeratePhysicalDevices")?, instance, mut count, mut devices))?
+    let properties = find(lookup, instance, c"vkGetPhysicalDeviceProperties2")?
+    for i in 0..count.to_u64() {
+        let at = scratch.put(PciAddress {})
+        let found = Properties { next: at }
+        Vk.properties(properties, devices.items[i], mut found)
+        let pci = std.ffi.Ptr.from_raw<PciAddress>(at).read()
+        if pci.address() == address { return devices.items[i] }
+    }
+    fail .NotListed
+}
+
+priv fn PciAddress.address(pci: PciAddress) -> str {
+    let text = std.text.Builder.new()
+    text.push_hex(pci.domain.to_u64(), 4, .Lower)
+    text.push_str(":")
+    text.push_hex(pci.bus.to_u64(), 2, .Lower)
+    text.push_str(":")
+    text.push_hex(pci.device.to_u64(), 2, .Lower)
+    "${text.to_str()}.${pci.function}"
+}
+
+priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, mut scratch: os.Page) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+    let extensions = [
+        c"VK_KHR_external_memory_fd".as_ptr()
+        c"VK_EXT_external_memory_dma_buf".as_ptr()
+        c"VK_EXT_image_drm_format_modifier".as_ptr()
+        c"VK_EXT_queue_family_foreign".as_ptr()
+        c"VK_KHR_external_semaphore_fd".as_ptr()
+        c"VK_KHR_push_descriptor".as_ptr()
+    ]
+    let features: [u32; 55] = [0; 55]
+    features[WRITE_WITHOUT_FORMAT] = 1
+    let priorities = scratch.put(1.0f32)
+    let info = DeviceInfo {
+        next: scratch.put(Tail { kind: CACHE_CONTROL_FEATURE, value: 1 })
+        queue: scratch.put(QueueInfo { family, priorities })
+        extensions: extensions.len().to_u32()
+        extension_names: scratch.put_all(extensions)
+        features: scratch.put_all(features)
+    }
+    let device: u64 = 0
+    check("vkCreateDevice", Vk.create_device(find(lookup, instance, c"vkCreateDevice")?, physical, info, 0, mut device))?
+    device
+}
+
+priv fn compiled(calls: Calls, device: u64, layout: u64, path: str, mut scratch: os.Page) -> u64 needs { Vk, os.Mapping, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    let cache: u64 = 0
+    check("vkCreatePipelineCache", Vk.create_cache(calls.create_cache, device, CacheInfo { size: 0, data: 0 }, 0, mut cache))?
+    defer Vk.destroy_child(calls.destroy_cache, device, cache, 0)
+    let pipeline = create_pipeline(calls, device, layout, cache, 0, mut scratch)?
+    errdefer Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
+    save(calls, device, cache, path)?
+    pipeline
+}
+
+/// Fails with `ShadersMissing` if the file is absent or was made by another driver version.
+priv fn cached(calls: Calls, device: u64, layout: u64, path: str, mut scratch: os.Page) -> u64 needs { Vk, os.Mapping, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    let saved = std.sys.Fs.read(path) catch { _ => fail .ShadersMissing }
+    let blob = map(saved.len() + 1)?
+    defer blob.unmap()
+    let cache: u64 = 0
+    check("vkCreatePipelineCache", Vk.create_cache(calls.create_cache, device, CacheInfo { size: saved.len(), data: blob.put_all(saved) }, 0, mut cache))?
+    defer Vk.destroy_child(calls.destroy_cache, device, cache, 0)
+    create_pipeline(calls, device, layout, cache, FAIL_IF_COMPILING, mut scratch)?
+}
+
+priv fn create_pipeline(calls: Calls, device: u64, layout: u64, cache: u64, flags: u32, mut scratch: os.Page) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+    let shader: u64 = 0
+    check("vkCreateShaderModule", Vk.create_shader(calls.create_shader, device, ShaderInfo { size: PATTERN.len() * 4, code: scratch.put_all(PATTERN) }, 0, mut shader))?
+    defer Vk.destroy_child(calls.destroy_shader, device, shader, 0)
+    let stage = Stage { stage: COMPUTE_STAGE, shader, entry: c"main".as_ptr() }
+    let pipeline: u64 = 0
+    let code = Vk.create_pipeline(calls.create_pipeline, device, cache, 1, PipelineInfo { flags, stage, layout }, 0, mut pipeline)
+    if code == COMPILE_REQUIRED { fail .ShadersMissing }
+    check("vkCreateComputePipelines", code)?
+    pipeline
+}
+
+priv fn save(calls: Calls, device: u64, cache: u64, path: str) needs { Vk, os.Mapping, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    let size: u64 = 0
+    check("vkGetPipelineCacheData", Vk.cache_data(calls.cache_data, device, cache, mut size, 0))?
+    let blob = map(size)?
+    defer blob.unmap()
+    let data = blob.put_all(Vec.filled(size, 0u8))
+    check("vkGetPipelineCacheData", Vk.cache_data(calls.cache_data, device, cache, mut size, data))?
+    let from = std.ffi.Ptr.from_raw<u8>(data)
+    let bytes = [from.read_at(i) for i in 0..size]
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch { _ => fail .CannotSave { path: path.clone() } }
+}
+
+priv fn cache_path(address: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let caches = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
+    "$caches/platelet/shaders-$address"
+}
+
+fn map(len: u64) -> os.Page needs { os.Mapping } fails { DriverError } {
+    os.Page.map(len) catch { _ => fail .Refused { call: "mmap", code: -1 } }
+}
+
+fn check(call: str, code: i32) fails { DriverError } {
+    if code < 0 { fail .Refused { call: call.clone(), code } }
+}
