@@ -29,11 +29,9 @@ pub fn DriverError.explain(e: DriverError) -> str {
 
 /// One GPU with its vendor's driver open.
 pub linear struct Gpu {
-    priv library: u64
+    priv connection: Connection
     priv calls: Calls
     priv scratch: os.Pinned
-    priv instance: u64
-    priv physical: u64
     priv device: u64
     priv family: u32
     priv queue: u64
@@ -45,10 +43,7 @@ pub linear struct Gpu {
 
 @derive(Copy) priv enum Shaders { FromCache, Compile }
 
-priv const SCRATCH: u64 = 65536
-priv const RESOLVE_NOW: i32 = 2
-priv const DRIVER_INTERFACE: u32 = 5
-priv const VULKAN_1_3: u32 = 4206592
+const SCRATCH: u64 = 65536
 priv const COMPUTE_QUEUE: u32 = 2
 priv const PUSH_DESCRIPTORS: u32 = 1
 priv const RESETTABLE_COMMANDS: u32 = 2
@@ -59,57 +54,45 @@ priv const WRITE_WITHOUT_FORMAT: u64 = 32
 /// Opens the driver for the GPU at a PCI address such as `0000:01:00.0`.
 /// Without a cache file it can use, it first waits for this program to run again as
 /// `compile-shaders ADDRESS`, because memory a driver uses to compile is never given back.
+/// The driver is closed meanwhile, because NVIDIA's reads its own cache only when opened.
 pub fn Gpu.open(address: str) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DriverError } {
-    start(address, .FromCache)?
+    let path = cache_path(address)
+    let found = connect(address)?
+    if saved(found.origin, path).is_some() { return start(move found, path, .FromCache)? }
+    found.close()
+    compile_elsewhere(address)
+    start(connect(address)?, path, .FromCache)?
 }
 
 /// Compiles the shaders for one GPU and saves them for `open`.
-pub fn compile_shaders(address: str) needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DriverError } {
-    start(address, .Compile)?.close()
+pub fn compile_shaders(address: str) needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env } fails { DriverError } {
+    start(connect(address)?, cache_path(address), .Compile)?.close()
 }
 
 pub fn Gpu.close(move gpu: Gpu) needs { Driver, os.Memory } {
-    let Gpu { library, calls, scratch, instance, physical, device, family, queue, pool, set_layout, layout, pipeline } = move gpu
-    let _ = (physical, family, queue)
+    let Gpu { connection, calls, scratch, device, family, queue, pool, set_layout, layout, pipeline } = move gpu
+    let _ = (family, queue)
     let _ = Vk.wait_idle(calls.wait_device, device)
     Vk.destroy_child(calls.destroy_pool, device, pool, 0)
     Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
     Vk.destroy_child(calls.destroy_layout, device, layout, 0)
     Vk.destroy_child(calls.destroy_set_layout, device, set_layout, 0)
     Vk.destroy(calls.destroy_device, device, 0)
-    Vk.destroy(calls.destroy_instance, instance, 0)
     scratch.close()
-    let _ = Loader.dlclose(library)
+    connection.close()
 }
 
-priv fn start(address: str, shaders: Shaders) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DriverError } {
-    let library = Loader.dlopen(driver_for(address)?, RESOLVE_NOW)
-    if library == 0 { fail .CannotLoad { reason: Loader.dlerror().to_str() ?? "unknown reason" } }
-    errdefer { let _ = Loader.dlclose(library) }
+priv fn start(move connection: Connection, path: str, shaders: Shaders) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    errdefer connection.close()
     let scratch = map(SCRATCH)?
     errdefer scratch.close()
-
-    let negotiate = symbol(library, c"vk_icdNegotiateLoaderICDInterfaceVersion")?
-    let lookup = symbol(library, c"vk_icdGetInstanceProcAddr")?
-    let version = DRIVER_INTERFACE
-    check("vk_icdNegotiateLoaderICDInterfaceVersion", Vk.negotiate(negotiate, mut version))?
-    let app = scratch.put(AppInfo { api: VULKAN_1_3 })
-    let instance: u64 = 0
-    check("vkCreateInstance", Vk.create_instance(find(lookup, 0, c"vkCreateInstance")?, InstanceInfo { app }, 0, mut instance))?
-    let destroy_instance = find(lookup, instance, c"vkDestroyInstance")?
-    errdefer Vk.destroy(destroy_instance, instance, 0)
-
-    let (physical, driver) = physical_at(lookup, instance, address, mut scratch)?
+    let (lookup, instance, physical, origin) = (connection.lookup, connection.instance, connection.physical, connection.origin.clone())
     let count: u32 = 16
     let families = Families { items: [Family {}; 16] }
     Vk.families(find(lookup, instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?, physical, mut count, mut families)
     let family: u32 = 0
     while family < count && families.items[family.to_u64()].flags & COMPUTE_QUEUE == 0 { family += 1 }
     if family == count { fail .MissingCall { name: "a compute queue" } }
-
-    let path = cache_path(address)
-    let origin = Origin { driver, program: std.sys.Fs.read_link(THIS_PROGRAM) ?? "" }
-    if shaders is .FromCache && saved(origin, path).is_none() { compile_elsewhere(address) }
 
     let device = open_device(lookup, instance, physical, family, mut scratch)?
     let destroy_device = find(lookup, instance, c"vkDestroyDevice")?
@@ -134,54 +117,7 @@ priv fn start(address: str, shaders: Shaders) -> Gpu needs { Driver, os.Memory, 
     errdefer Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
     let pool: u64 = 0
     check("vkCreateCommandPool", Vk.create_pool(calls.create_pool, device, PoolInfo { flags: RESETTABLE_COMMANDS, family }, 0, mut pool))?
-    Gpu { library, calls, scratch: move scratch, instance, physical, device, family, queue, pool, set_layout, layout, pipeline }
-}
-
-priv fn driver_for(address: str) -> std.ffi.CStr needs { std.sys.Fs } fails { DriverError } {
-    let vendor = std.sys.Fs.read_text("/sys/bus/pci/devices/$address/vendor") catch { _ => fail .NoGpu }
-    match vendor.trim() {
-        "0x8086" => c"libvulkan_intel.so"
-        "0x10de" => c"libGLX_nvidia.so.0"
-        id => fail .UnknownVendor { id }
-    }
-}
-
-priv fn physical_at(lookup: u64, instance: u64, address: str, mut scratch: os.Pinned) -> (u64, [u8; 32]) needs { Vk, std.Unsafe } fails { DriverError } {
-    let count: u32 = 8
-    let devices = Devices {}
-    check("vkEnumeratePhysicalDevices", Vk.devices(find(lookup, instance, c"vkEnumeratePhysicalDevices")?, instance, mut count, mut devices))?
-    let properties = find(lookup, instance, c"vkGetPhysicalDeviceProperties2")?
-    for i in 0..count.to_u64() {
-        let at = scratch.put(PciAddress {})
-        let found = Properties { next: at }
-        Vk.properties(properties, devices.items[i], mut found)
-        let pci = std.ffi.Ptr.from_raw<PciAddress>(at).read()
-        if pci.address() == address { return (devices.items[i], found.cache_header()) }
-    }
-    fail .NotListed
-}
-
-/// What this driver's pipeline cache data starts with, as Vulkan defines it.
-priv fn Properties.cache_header(p: Properties) -> [u8; 32] {
-    let header = std.bytes.Bytes.new()
-    header.push_u32_le(32)
-    header.push_u32_le(1)
-    header.push_u32_le(p.vendor)
-    header.push_u32_le(p.device)
-    header.push_bytes(p.cache_id)
-    let bytes: [u8; 32] = [0; 32]
-    for i in 0..32u64 { bytes[i] = header.view_of()[i] }
-    bytes
-}
-
-priv fn PciAddress.address(pci: PciAddress) -> str {
-    let text = std.text.Builder.new()
-    text.push_hex(pci.domain.to_u64(), 4, .Lower)
-    text.push_str(":")
-    text.push_hex(pci.bus.to_u64(), 2, .Lower)
-    text.push_str(":")
-    text.push_hex(pci.device.to_u64(), 2, .Lower)
-    "${text.to_str()}.${pci.function}"
+    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queue, pool, set_layout, layout, pipeline }
 }
 
 priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, mut scratch: os.Pinned) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
