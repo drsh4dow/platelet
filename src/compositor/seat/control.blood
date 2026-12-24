@@ -1,0 +1,180 @@
+namespace seat
+
+/// Our hold on the login session: the display cards and keyboards that logind lends us, and what
+/// people type. Nothing here waits. When the process ends, in any way, logind takes the devices
+/// back and gives the terminal its text and keyboard back.
+pub linear struct Control {
+    priv logind: Logind
+    priv cards: Vec<os.Device>
+    /// The cards another terminal has now.
+    priv away: Vec<os.Device>
+    priv keyboards: Vec<Keyboard>
+    priv events: std.VecDeque<core.SeatEvent>
+}
+
+/// `fd` is missing while another terminal has the keyboard.
+@derive(Copy) priv struct Keyboard { device: os.Device, fd: Option<i32> }
+
+/// What happened to one of the display cards. `main` passes it on to their owner.
+@derive(Copy) pub enum Change {
+    /// `Control.received` has the card's descriptor.
+    Lent { card: os.Device }
+    Returned { card: os.Device }
+}
+
+@derive(Eq) pub enum ControlError {
+    Bus(BusError)
+    /// The login session has no screen, such as one over SSH.
+    NoScreen
+    Declined { message: str, name: str }
+    /// Another program took control of the login session.
+    TakenOver
+}
+
+pub fn ControlError.text(e: ControlError) -> str {
+    match e {
+        .Bus(cause) => cause.text()
+        .NoScreen => "this login session has no screen. Start Platelet from a text terminal"
+        .Declined { message, name } => if name == NO_SESSION {
+            "this process is not part of a login session. Start Platelet from a text terminal"
+        } else { "logind said: $message ($name)" }
+        .TakenOver => "another program took over the display"
+    }
+}
+
+priv const MONOTONIC_TIMES: u64 = 0x400445A0
+
+/// `ENODEV`, which the standard library does not name.
+priv const UNPLUGGED: i32 = 19
+
+/// Asks logind for `cards` and `keyboards`. `next` tells what comes of it.
+pub fn Control.over(move logind: Logind, cards: [os.Device], keyboards: [os.Device]) -> Control {
+    let c = Control {
+        logind: move logind
+        cards: cards.to_vec()
+        away: []
+        keyboards: [Keyboard { device: d, fd: .None } for d in keyboards]
+        events: std.VecDeque.with_capacity<core.SeatEvent>(64)
+    }
+    c.logind.find_session("self")
+    c
+}
+
+pub fn Control.close(move c: Control) needs { Host } {
+    for i in 0..c.keyboards.len() { c.silence(i) }
+    let Control { logind, .. } = move c
+    logind.close()
+}
+
+/// logind's connection, for an event loop to watch.
+pub fn Control.fd(c: view Control) -> std.os.BorrowedFd from { c } { c.logind.fd() }
+
+pub fn Control.wants_write(c: Control) -> bool { c.logind.wants_write() }
+
+/// The descriptor of keyboard `i`, for an event loop to watch.
+pub fn Control.keyboard(c: Control, i: u64) -> Option<i32> { if i < c.keyboards.len() { c.keyboards[i].fd } else { .None } }
+
+pub fn Control.received(mut c: Control) -> Option<std.os.Fd> { c.logind.received() }
+
+pub fn Control.switch_terminal(mut c: Control, vt: u32) { c.logind.switch_terminal(vt) }
+
+/// What people typed and whether we have the displays, in order.
+pub fn Control.event(mut c: Control) -> Option<core.SeatEvent> { c.events.pop_front() }
+
+/// Handles what logind says, up to the next change to a card. Nothing once it would have to wait.
+pub fn Control.next(mut c: Control) -> Option<Change> needs { Host } fails { ControlError } {
+    while true {
+        let event = try { c.logind.next()? } catch { e => fail .Bus(e) }
+        let .Some(e) = move event else { return .None }
+        match e {
+            .Session(s) => {
+                if s.seat.is_empty() { fail .NoScreen }
+                c.logind.take_control()
+            }
+            .InControl => {
+                for card in c.cards { c.logind.take_device(card) }
+                for k in c.keyboards { c.logind.take_device(k.device) }
+            }
+            .Taken { device, paused } => {
+                if c.cards.contains(device) {
+                    if paused { c.lose(device) }
+                    return .Some(.Lent { card: device })
+                }
+                if !paused { c.hear(device) }
+            }
+            .Paused { device } => if c.cards.contains(device) { c.lose(device) } else { c.silence_device(device) }
+            .Resumed { device } => {
+                if c.cards.contains(device) {
+                    c.away.retain { d => d != device }
+                    if c.away.is_empty() { c.events.push_back(.Resumed) }
+                    return .Some(.Returned { card: device })
+                }
+                c.hear(device)
+            }
+            .Lost { device } => {
+                if c.cards.contains(device) { fail .TakenOver }
+                c.silence_device(device)
+                c.keyboards.retain { k => k.device != device }
+            }
+            .Failed { request, name, message } => match request {
+                // The session goes on without that keyboard, or on the terminal it is on.
+                .TakeDevice(device) if !c.cards.contains(device) => {}
+                .SwitchTerminal | .ConfirmPause => {}
+                _ => fail .Declined { message: message.clone(), name: name.clone() }
+            }
+            .Inhibited | .LocksChanged | .Locks(_) => {}
+        }
+    }
+    .None
+}
+
+/// Reads what was typed, for `event`. Never waits.
+pub fn Control.listen(mut c: Control) needs { Host } {
+    for i in 0..c.keyboards.len() {
+        while c.keyboards[i].fd is .Some(fd) {
+            let bytes: [u8; 1536] = [0; 1536]
+            let read = try std.os.Libc.read(fd, mut bytes)
+            if read is .Err(e) && e.code == std.os.EAGAIN { break }
+            let count = read.unwrap_or(0).to_u64()
+            // logind cuts a keyboard off before it says so. Watching it any longer would never sleep.
+            if count == 0 { c.silence(i) }
+            for at in 0..count / EVENT_LEN {
+                if key_event(bytes[at * EVENT_LEN..(at + 1) * EVENT_LEN]) is .Some(e) { c.events.push_back(e) }
+            }
+        }
+    }
+}
+
+priv fn Control.lose(mut c: Control, card: os.Device) {
+    if c.away.is_empty() { c.events.push_back(.Paused) }
+    if !c.away.contains(card) { c.away.push(card) }
+}
+
+/// Listens to a keyboard through the descriptor logind just sent.
+priv fn Control.hear(mut c: Control, device: os.Device) needs { Host } {
+    let .Some(fd) = c.logind.received() else { return }
+    let .Some(i) = c.keyboards.find_index({ k => k.device == device }) else {
+        std.os.close_quiet(move fd)
+        return
+    }
+    c.silence(i)
+    let raw = std.os.into_raw(move fd)
+    let clock = std.os.SockValue { bytes: [0; 128] }
+    clock.bytes[0] = 1
+    let timed = try std.os.Libc.ioctl(raw, MONOTONIC_TIMES, mut clock)
+    // logind already cut it off again. A new descriptor comes when it works.
+    if timed is .Err(e) && e.code == UNPLUGGED {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return
+    }
+    c.keyboards[i].fd = .Some(raw)
+}
+
+priv fn Control.silence_device(mut c: Control, device: os.Device) needs { Host } {
+    if c.keyboards.find_index({ k => k.device == device }) is .Some(i) { c.silence(i) }
+}
+
+priv fn Control.silence(mut c: Control, i: u64) needs { Host } {
+    if c.keyboards[i].fd is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) }
+    c.keyboards[i].fd = .None
+}
