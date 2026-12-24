@@ -60,8 +60,7 @@ Code whose next step depends on what happened before, such as locking, pausing o
 
 These have tests but no proof:
 
-- Which of a monitor's pictures is shown, pending or free to draw into (`screens/cards.blood`). It is mixed with calls to the kernel, so it has to be split from them first.
-- Which card drives which monitor, and what plugging in does (`screens/route.blood`, `screens/hotplug.blood`). They were being rewritten while the proofs were made.
+- Which of a monitor's pictures is shown, pending or free to draw into (`screens/cards.blood`), and what happens when cards and monitors come and go (`screens/cards.blood`, `screens/search.blood`). They were being rewritten while the other proofs were made. `screens/sim_tests.blood` has the simulated cards that a proof needs.
 - The D-Bus greeting, message reader and pending requests (`seat/bus.blood`, `seat/logind.blood`). What the bus sends is bytes without a limit, so a test feeds them one reply byte by byte instead.
 - Frames on the GPU (`painter/gpu.blood`). Each step is up to the driver.
 
