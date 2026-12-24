@@ -39,3 +39,15 @@ _Avoid_: Seat, user session
 **Login screen**:
 What people see before a session starts. It exits once the session is running. The **shell**'s lock screen is something else: it guards a session that is already running.
 _Avoid_: Greeter, display manager
+
+**Service**:
+A named set of operations that Platelet's code can require without knowing who carries them out. The **compositor** reaches monitors, input and apps only through services.
+_Avoid_: Port, interface, daemon
+
+**Layer**:
+One way to carry out a **service**, including its setup and cleanup. A service can have several, such as a live one and a simulated one.
+_Avoid_: Adapter, implementation, handler, backend
+
+**Hardware layer**:
+An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
+_Avoid_: Layer, plane, overlay

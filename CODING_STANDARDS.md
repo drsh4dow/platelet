@@ -13,18 +13,20 @@ Take the first match.
 
 Make a folder a package only when its permissions or outside dependencies differ.
 
-## Services
+Policy we expect to swap or extend goes in one of two places:
 
-Design in terms of our own services. Name what the caller needs, then write the layer that does it.
+- If people can change it while Platelet runs, such as the tiling layout, make it data: an enum with one function per choice.
+- If it is fixed at startup, put it behind a service with one layer per choice.
 
-- Add a service where code meets the outside world, or where we expect to swap a policy, such as the tiling layout. Everything else is plain functions and values.
-- Name operations in our terms, not the kernel's or a library's: `Screens.commit`, not `atomic_ioctl`. No raw descriptors, C structs or error numbers from below in its types.
-- The package that decides owns the service. The package that does the work exports the layer.
-- Raw `extern service`s stay inside the adapter that owns them. Only its layers and `main` name them.
-- Ask for the fewest services a function needs. Fail with our own error types.
-- Add behavior such as counting, logging or limits with a wrapping layer, not inside a live one.
-- Every service has a simulated layer, and tests go through it.
-- Wire layers in one place, in the entry package.
+## Services and layers
+
+- Add a service only to reach outside the program or to swap policy at startup. Otherwise, write a plain function.
+- Declare a service where it is used, in that package's own terms. No Vulkan, DRM or logind types in its operations.
+- Ask for the narrowest `needs`. A function that only sends keys needs `Clients`, not all four services.
+- Call `provide` only in `main` and tests. Everything else declares `needs`.
+- Name layers for what sets them apart: `Live` for the real machine, `Sim*` for tests, and the choice itself for policy.
+- Declare expected failures in `fails`, as cases the caller can act on. Translate system errors inside the layer.
+- A layer that acquires a resource releases it, with `defer` or by ownership.
 
 ## Pure Blood
 
@@ -43,7 +45,7 @@ Input, frames and client messages are the hot path.
 
 ## Tests
 
-- Test compositor behavior through `Core.turn` with the simulated services in `core/sim/`.
+- Test compositor behavior through `Core.turn` with the simulated layers in `core/sim/`.
 - Say what a person or an app would notice, not how the code does it.
 
 ## Documents
