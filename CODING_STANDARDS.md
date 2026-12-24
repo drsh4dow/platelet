@@ -13,6 +13,8 @@ Take the first match.
 
 Make a folder a package only when its permissions or outside dependencies differ.
 
+Put policy we expect to swap or extend, such as the tiling layout, behind a Blood service with one layer per choice.
+
 ## Pure Blood
 
 - The only C we link is libc and the GPU vendors' Vulkan drivers. `src/helpers/` may also use libpam and libpipewire until Blood versions prove worth it. Ask the maintainer before adding any other C library.

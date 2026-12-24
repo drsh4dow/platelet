@@ -27,3 +27,11 @@ _Avoid_: Panel, desktop environment
 **Direct display**:
 Showing a window's own image on a monitor without the **compositor** redrawing it. A fullscreen game uses it whenever the hardware allows.
 _Avoid_: Direct scanout, bypass, unredirect
+
+**Scratchpad**:
+A hidden **workspace** that a key shows over the current one.
+_Avoid_: Special workspace, dropdown
+
+**Login screen**:
+What people see before a session starts. It exits once the session is running. The **shell**'s lock screen is something else: it guards a session that is already running.
+_Avoid_: Greeter, display manager
