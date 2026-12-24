@@ -1,0 +1,281 @@
+namespace screens
+
+/// The cards we show pictures on, and the monitors plugged into them. A test pattern or anything
+/// else drawn on the CPU goes into the pictures from `canvas`.
+pub linear struct Cards {
+    priv cards: Vec<Card>
+    priv devices: Vec<os.Device>
+    priv heads: Vec<Head>
+    priv events: std.VecDeque<core.ScreenEvent>
+    priv request: os.Pinned
+    priv batch: Batch
+    priv ids: u32
+}
+
+/// One monitor we light.
+struct Head {
+    id: core.OutputId
+    card: u64
+    route: Route
+    timings: u32
+    pictures: [Canvas; 2]
+    /// Which picture is on screen, and which one is on its way there.
+    shown: Option<u64>
+    pending: Option<u64>
+    /// Whether the card still has every setting of `route`, so a commit need only name a picture.
+    settled: bool
+}
+
+/// A picture in the card's own memory, 32 bits a pixel.
+@derive(Copy) pub struct Canvas { pub fb: core.FbId, pub pixels: os.SharedMap, pub w: u32, pub h: u32, pub stride: u32, priv handle: u32 }
+
+/// What one commit changes, in the four lists the kernel reads. Reused, so a frame allocates nothing.
+struct Batch { objects: Vec<u32>, counts: Vec<u32>, properties: Vec<u32>, values: Vec<u64> }
+
+priv const REQUEST_ROOM: u64 = 65536
+priv const ATOMIC_CAP: u64 = 3
+/// `XR24`: blue in the lowest byte, the highest one unused.
+priv const FORMAT: u32 = 0x34325258
+
+/// `ENODEV`, which the standard library does not name.
+priv const UNPLUGGED: i32 = 19
+
+priv const EVENT: u32 = 0x1
+priv const NONBLOCK: u32 = 0x200
+priv const ALLOW_MODESET: u32 = 0x400
+
+const EVENT_LEN: u64 = 32
+const EVENT_USER_DATA: u64 = 8
+const EVENT_SECONDS: u64 = 16
+const EVENT_MICROSECONDS: u64 = 20
+const EVENT_SEQUENCE: u64 = 24
+const FLIP_COMPLETE: u32 = 2
+
+/// Everything driving a card takes. `main` provides it.
+pub bundle Hardware = { Drm, os.Memory, std.Unsafe, std.os.Libc }
+
+pub fn Cards.new() -> Cards needs { os.Memory } fails { std.os.Errno } {
+    Cards {
+        cards: Vec.new_linear<Card>()
+        devices: []
+        heads: []
+        events: std.VecDeque.with_capacity<core.ScreenEvent>(64)
+        request: os.Pinned.open(REQUEST_ROOM)?
+        batch: Batch { objects: Vec.with_capacity<u32>(16), counts: Vec.with_capacity<u32>(16), properties: Vec.with_capacity<u32>(64), values: Vec.with_capacity<u64>(64) }
+        ids: 0
+    }
+}
+
+pub fn Cards.close(move cs: Cards) needs { Hardware, std.sys.Fs } {
+    while cs.heads.len() > 0 { cs.unplug(0) }
+    let Cards { cards, request, .. } = move cs
+    cards.drain_with { move c => Card.close(move c) }
+    request.close()
+}
+
+/// Takes a card logind gave us, and finds its monitors. Closes `fd` if this fails.
+pub fn Cards.add(mut cs: Cards, device: os.Device, move fd: std.os.Fd) needs { Hardware, std.sys.Fs } fails { std.os.Errno } {
+    let card = Card.over(move fd)?
+    let cap = ClientCap { capability: ATOMIC_CAP, value: 1 }
+    let atomic = try Drm.client_cap(card.raw(), SET_CLIENT_CAP, mut cap)
+    if atomic is .Err(e) {
+        card.close()
+        fail e
+    }
+    cs.cards.push_linear(move card)
+    cs.devices.push(device)
+    cs.scan(cs.devices.len() - 1)?
+}
+
+/// Has the card back after another program used it, which may have changed anything.
+pub fn Cards.regain(mut cs: Cards, device: os.Device) needs { Hardware } fails { std.os.Errno } {
+    if cs.devices.find_index({ d => d == device }) is .Some(card) { cs.scan(card)? }
+}
+
+/// Every card, for an event loop to watch for reading.
+pub fn Cards.fd(cs: view Cards, card: u64) -> Option<i32> {
+    let cards = cs.cards.view_linear()
+    if card < cards.len() { .Some(cards[card].raw()) } else { .None }
+}
+
+/// The connector and mode of a monitor.
+pub fn Cards.monitor(cs: Cards, output: core.OutputId) -> Option<(str, Mode)> {
+    let .Some(i) = cs.find(output) else { return .None }
+    .Some((cs.heads[i].route.name.clone(), mode(cs.heads[i].route.timings)))
+}
+
+/// The picture of `output` that is safe to draw into: neither on screen nor on its way there.
+pub fn Cards.canvas(cs: Cards, output: core.OutputId) -> Option<Canvas> {
+    let .Some(i) = cs.find(output) else { return .None }
+    if cs.heads[i].pending.is_some() { return .None }
+    let free: u64 = if cs.heads[i].shown == .Some(0) { 1 } else { 0 }
+    .Some(cs.heads[i].pictures[free])
+}
+
+/// Reads what the cards have to report, for `next`. Never waits.
+pub fn Cards.listen(mut cs: Cards) needs { std.os.Libc } fails { std.os.Errno } {
+    for card in 0..cs.devices.len() {
+        while true {
+            let bytes: [u8; 1024] = [0; 1024]
+            let read = try std.os.Libc.read(cs.cards.view_linear()[card].raw(), mut bytes)
+            let count = match read {
+                .Ok(n) => n.to_u64()
+                .Err(e) => { if e.code == std.os.EAGAIN { 0 } else { fail e } }
+            }
+            if count == 0 { break }
+            cs.on_events(bytes[..count])
+        }
+    }
+}
+
+pub fn Cards.next(mut cs: Cards) -> Option<core.ScreenEvent> { cs.events.pop_front() }
+
+fn Cards.on_events(mut cs: Cards, bytes: [u8]) {
+    let at: u64 = 0
+    while at + EVENT_LEN <= bytes.len() {
+        let len = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        if std.bytes.load_u32_le(bytes, at) == FLIP_COMPLETE {
+            let output = core.OutputId { raw: std.bytes.load_u32_le(bytes, at + EVENT_USER_DATA) }
+            if cs.find(output) is .Some(i) {
+                cs.heads[i].shown = cs.heads[i].pending
+                cs.heads[i].pending = .None
+                let seconds = std.bytes.load_u32_le(bytes, at + EVENT_SECONDS).to_u64()
+                let microseconds = std.bytes.load_u32_le(bytes, at + EVENT_MICROSECONDS).to_u64()
+                cs.events.push_back(.Flipped { output, sequence: std.bytes.load_u32_le(bytes, at + EVENT_SEQUENCE), at_ns: seconds * 1_000_000_000 + microseconds * 1000 })
+            }
+        }
+        at += if len < EVENT_LEN { EVENT_LEN } else { len }
+    }
+}
+
+/// Queues `plan` for the next refresh and returns at once.
+pub fn Cards.commit(mut cs: Cards, output: core.OutputId, plan: core.Plan) needs { Drm, std.Unsafe } fails { core.ScreenError } {
+    let .Some(i) = cs.find(output) else { fail .Gone }
+    let picture = cs.heads[i].picture_for(plan)?
+    cs.batch.clear()
+    let flags = EVENT | NONBLOCK
+    if !cs.heads[i].settled {
+        flags |= ALLOW_MODESET
+        cs.batch.add(Setting { object: cs.heads[i].route.crtc, property: cs.heads[i].route.timings_property, value: cs.heads[i].timings.to_u64() })
+        for s in cs.heads[i].route.settings { cs.batch.add(s) }
+    }
+    cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.picture_property, value: cs.heads[i].pictures[picture].fb.raw.to_u64() })
+    cs.request.clear()
+    let request = Atomic {
+        flags, count_objs: cs.batch.objects.len().to_u32()
+        objs_ptr: cs.request.put_all(cs.batch.objects), count_props_ptr: cs.request.put_all(cs.batch.counts)
+        props_ptr: cs.request.put_all(cs.batch.properties), prop_values_ptr: cs.request.put_all(cs.batch.values)
+        user_data: output.raw.to_u64()
+    }
+    let sent = try Drm.atomic(cs.cards.view_linear()[cs.heads[i].card].raw(), ATOMIC, mut request)
+    if sent is .Err(e) { fail refusal(e.code) }
+    cs.heads[i].settled = true
+    cs.heads[i].pending = .Some(picture)
+}
+
+/// logind takes the display away before it says so, and the kernel then answers `EACCES`.
+fn refusal(errno: i32) -> core.ScreenError {
+    if errno == std.os.EACCES { return .Paused }
+    if errno == std.os.EBUSY { return .Busy }
+    if errno == UNPLUGGED { return .Gone }
+    .Refused
+}
+
+/// Which picture `plan` shows. Only one that fills the monitor can be shown so far.
+priv fn Head.picture_for(h: Head, plan: core.Plan) -> u64 fails { core.ScreenError } {
+    if plan.layers.len() != 1 || plan.vrr || plan.tearing || plan.layers[0].ready.is_some() { fail .Refused }
+    for i in 0..2u64 {
+        let p = h.pictures[i]
+        if p.fb == plan.layers[0].fb && plan.layers[0].to == (core.Rect { x: 0, y: 0, w: p.w.to_i32(), h: p.h.to_i32() }) { return i }
+    }
+    fail .Refused
+}
+
+priv fn Cards.find(cs: Cards, output: core.OutputId) -> Option<u64> { cs.heads.find_index { h => h.id == output } }
+
+/// Lights what is plugged in and forgets what is not.
+priv fn Cards.scan(mut cs: Cards, card: u64) needs { Hardware } fails { std.os.Errno } {
+    let routes = cs.cards.view_linear()[card].routes()?
+    let i: u64 = 0
+    while i < cs.heads.len() {
+        let kept = cs.heads[i].card != card || routes.find_index({ r => r.connector == cs.heads[i].route.connector && mode(r.timings) == mode(cs.heads[i].route.timings) }).is_some()
+        if kept { i += 1 } else { cs.unplug(i) }
+    }
+    for r in routes {
+        if cs.heads.find_index({ h => h.card == card && h.route.connector == r.connector }) is .Some(known) {
+            cs.heads[known].route = r.clone()
+            cs.heads[known].settled = false
+        } else { cs.plug_in(card, r)? }
+    }
+}
+
+priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route) needs { Hardware } fails { std.os.Errno } {
+    let fd = cs.cards.view_linear()[card].fd.borrow()
+    cs.request.clear()
+    let blob = CreateBlob { data: cs.request.put(r.timings), length: std.mem.size_of<ModeInfo>().to_u32() }
+    let _ = Drm.create_blob(fd.raw_fd(), CREATE_BLOB, mut blob)?
+    errdefer drop_object(fd.raw_fd(), DESTROY_BLOB, blob.blob_id)
+    let (w, h) = (r.timings.hdisplay.to_u32(), r.timings.vdisplay.to_u32())
+    let first = canvas(fd, w, h)?
+    errdefer first.free(fd.raw_fd())
+    let second = canvas(fd, w, h)?
+    let x: i32 = 0
+    for other in cs.heads { x += other.pictures[0].w.to_i32() }
+    let id = core.OutputId { raw: cs.ids }
+    cs.ids += 1
+    cs.heads.push(Head { id, card, route: r.clone(), timings: blob.blob_id, pictures: [first, second], shown: .None, pending: .None, settled: false })
+    cs.events.push_back(.Connected { output: id, area: core.Rect { x, y: 0, w: w.to_i32(), h: h.to_i32() } })
+}
+
+priv fn Cards.unplug(mut cs: Cards, i: u64) needs { Hardware } {
+    let .Some(h) = cs.heads.try_remove(i) else { return }
+    let fd = cs.cards.view_linear()[h.card].raw()
+    for p in h.pictures { p.free(fd) }
+    drop_object(fd, DESTROY_BLOB, h.timings)
+    cs.events.push_back(.Gone { output: h.id })
+}
+
+priv fn canvas(fd: std.os.BorrowedFd, w: u32, h: u32) -> Canvas needs { Hardware } fails { std.os.Errno } {
+    let dumb = CreateDumb { width: w, height: h, bpp: 32 }
+    let _ = Drm.create_dumb(fd.raw_fd(), CREATE_DUMB, mut dumb)?
+    errdefer drop_object(fd.raw_fd(), DESTROY_DUMB, dumb.handle)
+    let fb = FbCmd2 { width: w, height: h, pixel_format: FORMAT, handles: [dumb.handle, 0, 0, 0], pitches: [dumb.pitch, 0, 0, 0] }
+    let _ = Drm.add_fb(fd.raw_fd(), ADD_FB, mut fb)?
+    errdefer drop_object(fd.raw_fd(), REMOVE_FB, fb.fb_id)
+    let map = MapDumb { handle: dumb.handle }
+    let _ = Drm.map_dumb(fd.raw_fd(), MAP_DUMB, mut map)?
+    let pixels = os.SharedMap.open(fd, map.offset, dumb.size)?
+    Canvas { fb: core.FbId { raw: fb.fb_id }, pixels, w, h, stride: dumb.pitch, handle: dumb.handle }
+}
+
+/// The monitor goes dark if it still shows `c`.
+priv fn Canvas.free(c: Canvas, fd: i32) needs { Drm, os.Memory } {
+    c.pixels.close()
+    drop_object(fd, REMOVE_FB, c.fb.raw)
+    drop_object(fd, DESTROY_DUMB, c.handle)
+}
+
+/// Only a card that was unplugged can refuse, and that took the object with it.
+priv fn drop_object(fd: i32, request: u64, id: u32) needs { Drm } {
+    let object = ObjectId { id }
+    let dropped = try Drm.drop(fd, request, mut object)
+    assert !(dropped is .Err(e) && e.code != UNPLUGGED)
+}
+
+priv fn Batch.clear(mut b: Batch) {
+    b.objects.clear()
+    b.counts.clear()
+    b.properties.clear()
+    b.values.clear()
+}
+
+/// Settings of the same object take less room when they follow each other.
+fn Batch.add(mut b: Batch, s: Setting) {
+    let last = b.objects.len()
+    if last > 0 && b.objects[last - 1] == s.object { b.counts[last - 1] += 1 } else {
+        b.objects.push(s.object)
+        b.counts.push(1)
+    }
+    b.properties.push(s.property)
+    b.values.push(s.value)
+}
