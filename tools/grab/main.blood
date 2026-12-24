@@ -1,0 +1,124 @@
+namespace grab
+
+priv const USAGE: str = "usage: grab PCI-ADDRESS FRAMEBUFFER FILE.ppm
+Copies one framebuffer, by its number in the kernel's display state, while a monitor shows it. Prints
+how many nanoseconds the copy took. Needs root."
+
+priv extern service Buffers {
+    fn framebuffer(fd: i32, request: u64, ...mut arg: screens.FbCmd2) -> i32 fails { std.os.Errno } = "ioctl";
+    fn give(fd: i32, request: u64, ...mut arg: screens.PrimeHandle) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+priv const DROP_MASTER: u64 = 0x641F
+priv const GET_PLANE: u64 = 0xC02064B6
+priv const GET_PLANES: u64 = 0xC01064B5
+priv const SET_CLIENT_CAP: u64 = 0x4010640D
+priv const ALL_PLANES: u64 = 2
+priv const GET_FRAMEBUFFER: u64 = 0xC06864CE
+priv const GIVE_BUFFER: u64 = 0xC00C642D
+priv const CLOSED_ON_EXEC: u32 = 0x80000
+
+/// How often to look which image a monitor shows, and how long to wait for one that takes turns.
+priv const LOOK_NS: u64 = 100_000
+priv const LIMIT_NS: u64 = 300_000_000
+priv const TRIES: u32 = 50
+
+/// What went wrong, in words for people.
+priv struct Failed { reason: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } { provide { std.os.Libc, os.Memory, painter.Driver, screens.Drm, Buffers } {
+        let args = std.os.args()
+        if args.len() != 3 { std.sys.Stdio.eprintln(USAGE); return 2 }
+        try { grab(args[0], (std.num.parse_u64(args[1]) ?? 0).to_u32(), args[2])?; 0 } catch {
+            Failed { reason } => { std.sys.Stdio.eprintln("grab: $reason"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("grab: $path: ${kind.message()}"); 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("grab: the kernel refused: ${std.os.Errno { code }.message()}"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("grab: the kernel's list of devices makes no sense"); 1 }
+            e => { std.sys.Stdio.eprintln("grab: ${e.explain()}"); 1 }
+        }
+    } }
+}
+
+priv fn grab(pci: str, number: u32, path: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, os.Memory, painter.Driver, screens.Drm, Buffers } fails { Failed, painter.DriverError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let minor: Option<u32> = .None
+    for (address, device) in screens.cards()? { if address == pci { minor = .Some(device.minor) } }
+    let .Some(m) = minor else { fail Failed { reason: "no graphics card at $pci" } }
+    let card = std.sys.Fs.open("/dev/dri/card$m", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move card)
+    let fd = card.borrow().raw_fd()
+    // Opening a card makes us its owner if nobody was.
+    let _ = try screens.Drm.plain(fd, DROP_MASTER)
+    let cap = screens.ClientCap { capability: ALL_PLANES, value: 1 }
+    let _ = screens.Drm.client_cap(fd, SET_CLIENT_CAP, mut cap)?
+
+    let fb = screens.FbCmd2 { fb_id: number }
+    let _ = Buffers.framebuffer(fd, GET_FRAMEBUFFER, mut fb)?
+    if fb.handles[0] == 0 { fail Failed { reason: "only root may have the image" } }
+    if fb.pixel_format != painter.FORMAT || fb.handles[1] != 0 { fail Failed { reason: "it is not an image of Platelet's" } }
+    let given = screens.PrimeHandle { handle: fb.handles[0], flags: CLOSED_ON_EXEC }
+    let _ = Buffers.give(fd, GIVE_BUFFER, mut given)?
+    let image = std.os.from_raw(given.fd)
+    defer std.sys.Fs.close_quiet(move image)
+
+    let gpu = painter.Gpu.open(pci, .Here)?
+    defer gpu.close()
+    let original = gpu.original(core.DmaBuf { fd: core.FdRef { raw: given.fd }, format: fb.pixel_format, modifier: fb.modifier[0], w: fb.width, h: fb.height, stride: fb.pitches[0], offset: fb.offsets[0] })?
+    defer gpu.forget(move original)
+    let took = whole(mut gpu, original, fd, number)?
+    std.sys.Fs.write(path, ppm(original.pixels(), fb.width, fb.height))?
+    std.sys.Stdio.write_out("$took\n")?
+}
+
+/// Copies the image while it is on screen from the start of the copy to its end. The kernel names the next
+/// image as soon as it is sent, and this one is then on screen for one refresh more.
+priv fn whole(mut gpu: painter.Gpu, original: painter.Original, fd: i32, number: u32) -> u64 needs { std.sys.Clock, std.Unsafe, os.Memory, painter.Driver, screens.Drm } fails { Failed, painter.DriverError, std.os.Errno } {
+    let plane = 0u32
+    let since = std.sys.Clock.now()
+    while plane == 0 {
+        for p in planes(fd)? { if shown(fd, p)? == number { plane = p } }
+        if std.sys.Clock.now() - since > LIMIT_NS { fail Failed { reason: "no monitor shows framebuffer $number" } }
+    }
+    for _ in 0..TRIES {
+        if !until(fd, plane, number, true)? { fail Failed { reason: "no monitor shows framebuffer $number any more" } }
+        // A still picture has no next one.
+        let _ = until(fd, plane, number, false)?
+        let next = shown(fd, plane)?
+        let start = std.sys.Clock.now()
+        gpu.take_copy(original)?
+        let took = std.sys.Clock.now() - start
+        if shown(fd, plane)? == next { return took }
+    }
+    fail Failed { reason: "no copy was finished before the next refresh in $TRIES tries" }
+}
+
+/// Looks until a plane shows framebuffer `number`, or does not any more. False if that takes too long.
+priv fn until(fd: i32, plane: u32, number: u32, there: bool) -> bool needs { std.sys.Clock, screens.Drm } fails { std.os.Errno } {
+    let since = std.sys.Clock.now()
+    while (shown(fd, plane)? == number) != there {
+        if std.sys.Clock.now() - since > LIMIT_NS { return false }
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+    }
+    true
+}
+
+priv fn shown(fd: i32, plane_id: u32) -> u32 needs { screens.Drm } fails { std.os.Errno } {
+    let plane = screens.GetPlane { plane_id }
+    let _ = screens.Drm.plane(fd, GET_PLANE, mut plane)?
+    plane.fb_id
+}
+
+priv fn planes(fd: i32) -> Vec<u32> needs { os.Memory, std.Unsafe, screens.Drm } fails { std.os.Errno } {
+    let memory = os.Pinned.open(4096)?
+    defer memory.close()
+    let list = screens.GetPlaneRes { plane_id_ptr: memory.address(0), count_planes: 256 }
+    let _ = screens.Drm.plane_resources(fd, GET_PLANES, mut list)?
+    memory.read<u32>(0, std.num.min(list.count_planes, 256).to_u64())
+}
+
+priv fn ppm(pixels: [u32], w: u32, h: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(pixels.len() * 3 + 32)
+    out.push_str("P6 $w $h 255\n")
+    for p in pixels { out.push_u24_be(p & 0xFF_FF_FF) }
+    out.into_vec()
+}
