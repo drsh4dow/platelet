@@ -13,7 +13,18 @@ Take the first match.
 
 Make a folder a package only when its permissions or outside dependencies differ.
 
-Put policy we expect to swap or extend, such as the tiling layout, behind a Blood service with one layer per choice.
+## Services
+
+Design in terms of our own services. Name what the caller needs, then write the layer that does it.
+
+- Add a service where code meets the outside world, or where we expect to swap a policy, such as the tiling layout. Everything else is plain functions and values.
+- Name operations in our terms, not the kernel's or a library's: `Screens.commit`, not `atomic_ioctl`. No raw descriptors, C structs or error numbers from below in its types.
+- The package that decides owns the service. The package that does the work exports the layer.
+- Raw `extern service`s stay inside the adapter that owns them. Only its layers and `main` name them.
+- Ask for the fewest services a function needs. Fail with our own error types.
+- Add behavior such as counting, logging or limits with a wrapping layer, not inside a live one.
+- Every service has a simulated layer, and tests go through it.
+- Wire layers in one place, in the entry package.
 
 ## Pure Blood
 
