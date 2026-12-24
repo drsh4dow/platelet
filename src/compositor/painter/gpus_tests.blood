@@ -1,0 +1,178 @@
+namespace painter
+
+/// Two GPUs that finish only when told to. A drawing is meant by the number of its image.
+priv struct Bench {
+    frames: Vec<BenchFrame>
+    opened: u64 = 0
+    closed: u64 = 0
+    abandoned: u64 = 0
+    /// The number that every GPU opened before it was lost stays below.
+    lost_below: u64 = 0
+    /// Something was drawn into or let go while the GPU still used it, or a lost GPU was used.
+    wrong: u64 = 0
+}
+
+@derive(Copy) priv struct BenchFrame { gpu: u64, drawing: bool = false, gone: bool = false, lane: u32 }
+
+priv fn Bench.new() -> Bench { Bench { frames: [] } }
+
+priv fn Bench.lost(b: Bench, gpu: u64) -> bool { gpu < b.lost_below }
+
+priv layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memory, std.Unsafe, std.sys.Fs } {
+    fn open(address: str, compiling: Compiling) -> Gpu fails { DriverError } {
+        let _ = compiling
+        let scratch = map(4096)?
+        let number = bench.with { mut b => b.opened += 1; b.opened - 1 }
+        let connection = Connection { library: 0, destroy: 0, lookup: 0, instance: 0, physical: 0, origin: Origin { driver: [0; 32], program: address.clone() } }
+        Gpu { connection: move connection, calls: Calls.default(), scratch: move scratch, device: number, family: 0, queues: [0; 4], lanes: 1, pool: 0, set_layout: 0, layout: 0, pipeline: 0 }
+    }
+    fn close(move gpu: Gpu) {
+        bench.with { mut b =>
+            b.closed += 1
+            for f in b.frames { if f.gpu == gpu.device && (!f.gone || (f.drawing && !b.lost(gpu.device))) { b.wrong += 1 } }
+        }
+        gpu.abandon()
+    }
+    fn abandon(move gpu: Gpu) { bench.with { mut b => b.abandoned += 1 }; gpu.abandon() }
+    fn frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, layouts: [u64]) -> Frame fails { DriverError } {
+        if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkCreateImage", code: DEVICE_LOST } }
+        let image = bench.with { mut b => b.frames.push(BenchFrame { gpu: gpu.device, lane }); b.frames.len() - 1 }
+        let buffer = core.DmaBuf { fd: core.FdRef { raw: image.to_i32() }, format: FORMAT, modifier: layouts[0], w, h, stride: w * 4, offset: 0 }
+        Frame { image, memory: 0, view: 0, commands: 0, queue: 0, done: 0, unfenced: false, fence: .None, fd: std.os.from_raw(-1), buffer }
+    }
+    fn draw(mut gpu: Gpu, mut frame: Frame, look: Look, times: u32) fails { DriverError } {
+        let _ = (look, times)
+        if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkQueueSubmit", code: DEVICE_LOST } }
+        bench.with { mut b =>
+            if b.frames[frame.image].drawing || b.frames[frame.image].gone { b.wrong += 1 }
+            b.frames[frame.image].drawing = true
+        }
+    }
+    fn finished(gpu: Gpu, mut frame: Frame) -> bool { let _ = gpu; bench.with { mut b => !b.frames[frame.image].drawing } }
+    fn free(gpu: Gpu, move frame: Frame) {
+        bench.with { mut b =>
+            let was = b.frames[frame.image]
+            if was.gone || (was.drawing && !b.lost(gpu.device)) { b.wrong += 1 }
+            b.frames[frame.image].gone = true
+        }
+        frame.abandon()
+    }
+}
+
+priv const NVIDIA: core.GpuId = core.GpuId { raw: 1 }
+priv const INTEL: core.GpuId = core.GpuId { raw: 2 }
+
+priv fn monitor(id: u32) -> core.OutputId { core.OutputId { raw: id } }
+
+priv fn plug(mut gs: Gpus, id: u32, gpu: core.GpuId) { gs.connect(monitor(id), "DP-1", gpu, 64, 64, [LINEAR]) }
+
+/// Draws a monitor's next frame the way the core does into an image it does not have yet.
+priv fn show(mut gs: Gpus, id: u32, slot: u32) -> Option<core.PaintError> needs { GpuDriver, std.sys.Process } {
+    if (try gs.image(monitor(id), slot)) is .Err(e) { return .Some(e) }
+    paint(mut gs, id, slot)
+}
+
+priv fn paint(mut gs: Gpus, id: u32, slot: u32) -> Option<core.PaintError> needs { GpuDriver } {
+    (try gs.paint(monitor(id), slot, core.Scene { turn: .Upright, step: 0, quads: [] })).err()
+}
+
+priv fn two_gpus() -> Gpus { Gpus.new([(NVIDIA, "0000:01:00.0"), (INTEL, "0000:00:02.0")], Slow {}) }
+
+test "a GPU that never answers holds back only its own monitors, and nobody waits for it at the end" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, BenchDriver(bench) } {
+        let gs = two_gpus()
+        plug(mut gs, 0, NVIDIA)
+        plug(mut gs, 1, INTEL)
+        assert show(mut gs, 0, 0).is_none() && show(mut gs, 0, 0) == .Some(.Busy)
+        for slot in [0u32, 1, 0, 1, 0] {
+            assert show(mut gs, 1, slot).is_none()
+            bench.with { mut b => for f in mut b.frames { if f.gpu == 1 { f.drawing = false } } }
+            assert show(mut gs, 0, 0) == .Some(.Busy)
+        }
+        // Its monitor is unplugged. The image stays, because the GPU may still draw into it.
+        gs.disconnect(monitor(0))
+        assert bench.with { mut b => !b.frames[0].gone }
+        gs.close()
+    } }
+    let b = std.sync.Mutex.into_inner(move bench)
+    assert b.wrong == 0 && b.closed == 0 && b.abandoned == 2
+}
+
+test "a lost GPU is opened again for every monitor it has, and an unplugged monitor's images go once it is done with them" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, BenchDriver(bench) } {
+        let gs = two_gpus()
+        assert (try gs.warm(NVIDIA)).is_ok()
+        for id in 0..2u32 { plug(mut gs, id, NVIDIA); assert show(mut gs, id, 0).is_none() }
+        assert bench.with { mut b => b.opened == 1 && b.frames[1].lane != b.frames[2].lane }
+        // The kernel ends the drawings of a GPU it finds lost.
+        bench.with { mut b =>
+            b.lost_below = b.opened
+            for f in mut b.frames { f.drawing = false }
+        }
+        // The core still has an image of each, so it draws before it asks for another.
+        for id in 0..2u32 { assert paint(mut gs, id, 0) == .Some(.DeviceLost) }
+        for id in 0..2u32 { assert show(mut gs, id, 0).is_none() }
+        assert bench.with { mut b => b.opened == 2 && b.closed == 1 }
+        gs.disconnect(monitor(1))
+        bench.with { mut b => for f in mut b.frames { f.drawing = false } }
+        plug(mut gs, 2, NVIDIA)
+        assert show(mut gs, 2, 0).is_none()
+        assert bench.with { mut b => [f for f in b.frames if !f.gone].len() } == 2
+        gs.close()
+    } }
+    assert std.sync.Mutex.into_inner(move bench).wrong == 0
+}
+
+@derive(Copy, Show) priv enum Happens { Show(u32), FinishOldest, FinishNewest, Lose, Replug }
+
+priv const HAPPENS: [Happens; 6] = [.Show(0), .Show(1), .FinishOldest, .FinishNewest, .Lose, .Replug]
+priv const STEPS: u32 = 6
+
+test "no order of answers, losses and unplugging makes a GPU draw into an image in use, or let one go" {
+    let runs = 1u64
+    for _ in 0..STEPS { runs *= 6 }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess } {
+        for run in 0..runs {
+            let bench = std.sync.Mutex.new(Bench.new())
+            provide { BenchDriver(bench) } {
+                let gs = two_gpus()
+                let ids: [u32; 2] = [0, 1]
+                for id in ids { plug(mut gs, id, NVIDIA) }
+                let left = run
+                for step in 0..STEPS {
+                    match HAPPENS[left % 6] {
+                        .Show(i) => { let _ = show(mut gs, ids[i.to_u64()], step % 2) }
+                        .FinishOldest => bench.with { mut b => for f in mut b.frames { if f.drawing { f.drawing = false; break } } }
+                        .FinishNewest => bench.with { mut b => if b.frames.find_index({ f => f.drawing }).is_some() {
+                            let i = b.frames.len() - 1
+                            while !b.frames[i].drawing { i -= 1 }
+                            b.frames[i].drawing = false
+                        } }
+                        .Lose => bench.with { mut b => b.lost_below = b.opened }
+                        .Replug => {
+                            gs.disconnect(monitor(ids[0]))
+                            ids[0] += 2
+                            plug(mut gs, ids[0], NVIDIA)
+                        }
+                    }
+                    left /= 6
+                }
+                // The GPU works again and finishes everything. A monitor
+                // then needs one more try for a drawing that was not finished, and one for the loss.
+                for id in ids {
+                    let tries: u32 = 1
+                    while show(mut gs, id, 0).is_some() {
+                        assert tries < 3
+                        tries += 1
+                        bench.with { mut b => for f in mut b.frames { f.drawing = false } }
+                    }
+                }
+                gs.close()
+            }
+            let b = std.sync.Mutex.into_inner(move bench)
+            assert b.wrong == 0
+        }
+    } }
+}
