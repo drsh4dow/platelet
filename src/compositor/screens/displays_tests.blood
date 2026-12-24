@@ -1,0 +1,241 @@
+namespace screens
+
+priv bundle Sides = { Hardware, Hotplug, os.Pipes, os.Waiting, std.sys.Clock }
+
+priv const FAR_FIRST: core.OutputId = core.OutputId { raw: BEHIND }
+priv const PLAIN: core.HardwareLayer = core.HardwareLayer { fb: core.FbId { raw: 1 }, to: core.Rect { x: 0, y: 0, w: 1920, h: 1200 }, ready: .None }
+
+priv fn plan(h: core.HardwareLayer) -> core.Plan { core.Plan { hardware_layers: [h], vrr: false, tearing: false } }
+
+/// Displays with NVIDIA's card behind the worker, and the worker, both on this thread.
+priv fn both_sides(sim: view std.sync.Mutex<Sim>) -> (Displays, Worker) needs { Sides, os.Shm } fails { std.os.Errno } {
+    let d = Displays.over([NVIDIA])?
+    errdefer d.close()
+    let w = Worker.open(d.orders, d.words)?
+    errdefer w.close()
+    for i in 0..2u64 {
+        let fd = std.os.from_raw(os.shared_memory()?)
+        let raw = fd.borrow().raw_fd()
+        sim.with { mut s => { s.fds[i] = raw } }
+        d.lend([NVIDIA, INTEL][i], move fd)
+    }
+    (move d, move w)
+}
+
+/// Ends both, which only a test does: the lines last as long as the program.
+priv fn end(move d: Displays, move w: Worker) needs { Hardware } {
+    let (orders, words) = (d.orders, d.words)
+    w.close()
+    d.close()
+    orders.close()
+    words.close()
+}
+
+/// Lets both sides run until neither has anything to do.
+priv fn settle_down(mut d: Displays, mut w: Worker) needs { Sides } {
+    for _ in 0..12u8 {
+        w.turn()
+        let _ = d.listen(0)
+    }
+}
+
+priv fn hear_all(mut d: Displays) -> str {
+    let all: Vec<str> = []
+    while d.next() is .Some(e) {
+        match e {
+            .Connected { output, connector, .. } => all.push("${output.raw % BEHIND} is $connector")
+            .Gone { output } => all.push("${output.raw % BEHIND} is gone")
+            .Flipped { output, .. } => all.push("${output.raw % BEHIND} showed a frame")
+            .Cleared { output } => all.push("${output.raw % BEHIND} let the last one go")
+            .Failed { output, error } => all.push("${output.raw % BEHIND} failed: $error")
+        }
+    }
+    while d.trouble() is .Some(t) {
+        match t {
+            .Card { card, reason } => all.push("card ${card.minor}: $reason")
+            .Monitor { connector, reason } => all.push("$connector: $reason")
+        }
+    }
+    std.text.join(all, ", ")
+}
+
+/// How many descriptors this process has open.
+priv fn open_now() -> u64 needs { std.os.Libc } {
+    let count: u64 = 0
+    for fd in 0..1024i32 { if (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() { count += 1 } }
+    count
+}
+
+test "a monitor behind the other thread is lit and shows a frame, and its descriptors are closed on both sides" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, os.Memory, os.Shm, os.Pipes, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let before = open_now()
+        let (d, w) = both_sides(sim)?
+        errdefer end(move d, move w)
+        settle_down(mut d, mut w)
+        assert hear_all(mut d) == "0 is DP-1, 0 is DP-4"
+        let fence = std.os.from_raw(os.shared_memory()?)
+        errdefer std.os.close_quiet(move fence)
+        let ready = core.FdRef { raw: fence.borrow().raw_fd() }
+        let buffer = core.DmaBuf { fd: ready, format: FORMAT, modifier: 0, w: 1920, h: 1200, stride: 7680, offset: 0 }
+        let fb = d.import(FAR_FIRST, buffer)?
+        d.commit(FAR_FIRST, plan(core.HardwareLayer { fb, ready: .Some(ready), ..PLAIN }))?
+        std.os.close_quiet(move fence)
+        assert (try d.commit(FAR_FIRST, plan(PLAIN))) is .Err(.Busy)
+        settle_down(mut d, mut w)
+        assert sim.with { mut s => s.commits == 1 && s.lighting && s.shown == 11 && s.fence.is_some() }
+        w.cards.on_events(report(FLIP_COMPLETE, FAR_FIRST, 9), true)
+        settle_down(mut d, mut w)
+        assert hear_all(mut d) == "0 showed a frame, 0 let the last one go"
+        d.release(FAR_FIRST, fb)
+        settle_down(mut d, mut w)
+        assert sim.with { mut s => s.images.is_empty() }
+        end(move d, move w)
+        assert open_now() == before
+    } }
+}
+
+test "no frame that could tear or come at any time is sent, on either thread" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, os.Memory, os.Shm, os.Pipes, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let (d, w) = both_sides(sim)?
+        errdefer end(move d, move w)
+        settle_down(mut d, mut w)
+        for output in [FAR_FIRST, core.OutputId { raw: 0 }] {
+            for plan in [core.Plan { vrr: true, ..plan(PLAIN) }, core.Plan { tearing: true, ..plan(PLAIN) }] {
+                assert (try d.commit(output, plan)) is .Err(.Refused)
+            }
+        }
+        end(move d, move w)
+    } }
+}
+
+test "a thread that does not answer is given up, takes only its own monitors along, and leaves nothing open" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, os.Memory, os.Shm, os.Pipes, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let before = open_now()
+        let (d, w) = both_sides(sim)?
+        errdefer end(move d, move w)
+        settle_down(mut d, mut w)
+        let _ = hear_all(mut d)
+        let buffer = core.DmaBuf { fd: core.FdRef { raw: d.orders.fd() }, format: FORMAT, modifier: 0, w: 1920, h: 1200, stride: 7680, offset: 0 }
+        for _ in 0..os.HOLDS { let _ = d.import(FAR_FIRST, buffer)? }
+        assert hear_all(mut d) == "" && (try d.import(FAR_FIRST, buffer)) is .Err(.Gone)
+        assert d.wake(5) == .Some(5) && hear_all(mut d) == "0 is gone, card 1: its driver does not answer"
+        assert (try d.commit(FAR_FIRST, plan(PLAIN))) is .Err(.Gone)
+        d.pause(NVIDIA)
+        d.regain(NVIDIA)
+        d.remove(NVIDIA)
+        let ours = core.OutputId { raw: 0 }
+        let fb = d.import(ours, PICTURE_OF_1920)?
+        d.commit(ours, plan(core.HardwareLayer { fb, ..PLAIN }))?
+        settle_down(mut d, mut w)
+        assert sim.with { mut s => s.commits == 1 } && hear_all(mut d) == ""
+        end(move d, move w)
+        assert open_now() == before
+    } }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn send_frame(mut d: Displays, plan: core.Plan) needs { CardDriver, std.os.Libc } fails { core.ScreenError } { d.commit(FAR_FIRST, plan)? }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn carry_out(mut w: Worker) needs { Sides } { w.turn() }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hear_answer(mut d: Displays) needs { Sides } { let _ = d.listen(0); while d.next().is_some() {} }
+
+test "handing over a frame and its answer allocates nothing, on either side" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, os.Memory, os.Shm, os.Pipes, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let (d, w) = both_sides(sim)?
+        errdefer end(move d, move w)
+        settle_down(mut d, mut w)
+        let _ = hear_all(mut d)
+        let fb = d.import(FAR_FIRST, core.DmaBuf { fd: core.FdRef { raw: d.orders.fd() }, ..PICTURE_OF_1920 })?
+        let frame = plan(core.HardwareLayer { fb, ready: .Some(core.FdRef { raw: d.orders.fd() }), ..PLAIN })
+        settle_down(mut d, mut w)
+        for sent in 1..4u32 {
+            send_frame(mut d, frame)?
+            carry_out(mut w)
+            w.cards.on_events(report(FLIP_COMPLETE, FAR_FIRST, sent), false)
+            carry_out(mut w)
+            hear_answer(mut d)
+            assert sim.with { mut s => s.commits == sent }
+        }
+        end(move d, move w)
+    } }
+}
+
+/// Which side runs next is up to a fixed sequence of numbers that looks random. In every fourth run the
+/// other thread stops for good, which fills the line and gives it up.
+test "whatever order the two threads run in, core hears one answer to each frame, and no descriptor is left" {
+    for seed in 1..40u64 {
+        let sim = std.sync.Mutex.new(Sim.new([1]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        provide { std.sys.SystemFs, std.sys.Clock.Live, os.Memory, os.Shm, os.Pipes, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+            let before = open_now()
+            let (d, w) = both_sides(sim)?
+            errdefer end(move d, move w)
+            let dice = seed * 0x9E37_79B9 & 0x7FFF_FFFF
+            let (lit, out, paused): (Option<core.OutputId>, bool, bool) = (.None, false, false)
+            let fb = PLAIN.fb
+            for step in 0..2000u64 {
+                dice = dice * 1103515245 + 12345 & 0x7FFF_FFFF
+                match dice >> 12 & 15 {
+                    0 | 1 | 2 => if seed % 4 != 0 || step < 100 { w.turn() }
+                    3 => { sim.with { mut s => { s.plugged = if s.plugged.is_empty() { [1u32] } else { [] } } }; sim.with { mut s => { s.news.push_back(.Card(NVIDIA)) } } }
+                    4 | 5 | 6 => { if paused { d.regain(NVIDIA) } else { d.pause(NVIDIA) }; paused = !paused }
+                    7 | 8 => if lit is .Some(output) { w.cards.on_events(report(FLIP_COMPLETE, output, 1), true) }
+                    9 | 10 | 11 | 12 => if lit is .Some(output) {
+                        let sent = try d.commit(output, plan(core.HardwareLayer { fb, ready: .Some(core.FdRef { raw: d.orders.fd() }), ..PLAIN }))
+                        assert !out || sent.is_err()
+                        if sent.is_ok() { out = true }
+                    }
+                    _ => { let _ = d.listen(0) }
+                }
+                while d.next() is .Some(e) {
+                    match e {
+                        .Connected { output, .. } => {
+                            assert lit.is_none()
+                            lit = .Some(output)
+                            fb = (try d.import(output, core.DmaBuf { fd: core.FdRef { raw: d.orders.fd() }, ..PICTURE_OF_1920 })).unwrap_or(fb)
+                        }
+                        .Gone { output } => { assert lit == .Some(output); lit = .None; out = false }
+                        .Flipped { output, .. } | .Failed { output, .. } => { assert lit == .Some(output) && out; out = false }
+                        .Cleared { .. } => {}
+                    }
+                }
+            }
+            // What the other side has not read yet still holds descriptors.
+            assert d.ledger.given_up == (seed % 4 == 0)
+            settle_down(mut d, mut w)
+            end(move d, move w)
+            assert open_now() == before
+        } }
+    }
+}
+
+test "the real thread starts, says who it is, and leaves the main thread alone" {
+    let sim = std.sync.Mutex.new(Sim.new([]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, os.Memory, os.Pipes, os.Waiting, os.Threads, CardsThread, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let d = Displays.open([NVIDIA])?
+        defer d.close()
+        let watched = os.Watched.new()
+        let thread: Option<u64> = .None
+        for _ in 0..50u8 {
+            let _ = d.listen(0)
+            thread = d.started()
+            if thread.is_some() { break }
+            watched.clear()
+            d.watch(mut watched)
+            watched.sleep(100)?
+        }
+        assert thread is .Some(number) && number != os.thread_number() && hear_all(mut d) == ""
+    } }
+}
