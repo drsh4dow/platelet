@@ -5,6 +5,7 @@ namespace seat
     cards: [Loan; 3] = [.Asked, .Asked, .Asked]
     keyboard: Loan = .Asked
     /// What the last `Paused` or `Resumed` said, and whether one ever came twice in a row.
+    /// Also whether a key was reported as let go that was not down.
     paused: bool = false
     twice: bool = false
     /// No card is left.
@@ -13,6 +14,10 @@ namespace seat
     /// yet as let go.
     listening: bool = false
     down: bool = false
+    /// How many of the descriptors we got for the keyboard we still hold open.
+    open: u8 = 0
+    /// `Control` still counts the keyboard among its own. A refused one stays, an unplugged one goes.
+    known: bool = true
     /// How often the last key was heard that was typed on all descriptors we ever got.
     heard: u8 = 0
 }
@@ -39,10 +44,12 @@ namespace seat
     Type
 }
 
-@derive(Copy, Eq) priv enum HoldBug { None, ResumesEarly, RepeatsPause, HearsAfterCut, KeepsKeysDown }
+@derive(Copy, Eq) priv enum HoldBug { None, ResumesEarly, RepeatsPause, HearsAfterCut, KeepsKeysDown, KeepsOldDescriptor }
 
 /// The cards and the keyboard share nothing but logind's connection, so each is proved with the
-/// other left waiting. Three cards are enough for one to come, one to go and one to stay.
+/// other left waiting. Three cards are enough for one to come, one to go and one to stay. What both
+/// have to tell goes through one queue, `Control.events`, which only ever grows at its end and is
+/// read from its front. How the events of a card and a keyboard mix there is not tried.
 @derive(Copy, Eq) priv enum HoldPart { Cards, Keyboard }
 
 @derive(Copy) priv struct HoldModel { part: HoldPart, bug: HoldBug = .None }
@@ -104,6 +111,8 @@ impl verify.Model<HoldState, HoldAct> for HoldModel {
             .Type => { next.heard = if s.listening || (m.bug == .HearsAfterCut && s.keyboard == .Stopped) { 1 } else { 0 } }
             .LendKeyboard { .. } | .RefuseKeyboard | .PauseKeyboard | .ResumeKeyboard | .RemoveKeyboard | .CutOff => {
                 next.listening = next.keyboard == .Ours
+                next.open = if !next.listening { 0 } else if m.bug == .KeepsOldDescriptor && s.listening { 2 } else { 1 }
+                next.known = a != .RemoveKeyboard
                 // A new descriptor starts with nothing down as well.
                 if m.bug != .KeepsKeysDown { next.down = false }
             }
@@ -116,6 +125,7 @@ impl verify.Model<HoldState, HoldAct> for HoldModel {
         if s.twice { broken.push(verify.FailureId.invariant("display", .Custom("told twice"))) }
         if !s.over && s.paused != s.stopped() { broken.push(verify.FailureId.invariant("display", .Custom("told wrong"))) }
         if s.heard > 0 && s.keyboard != .Ours { broken.push(verify.FailureId.invariant("keyboard", .Custom("read while cut off"))) }
+        if s.open > 1 || (s.open > 0 && s.keyboard != .Ours) { broken.push(verify.FailureId.invariant("keyboard", .Custom("descriptor left open"))) }
         if s.down && s.keyboard != .Ours { broken.push(verify.FailureId.invariant("keyboard", .Custom("key stays down"))) }
     }
 }
@@ -133,12 +143,17 @@ impl verify.Named<HoldAct> for HoldModel {
 /// Every step of the real `Control` on a real socket, with this test as logind at the other end.
 /// `verify` cannot run code that needs the machine, so the test takes each step first and writes
 /// down where it led. Sockets cannot go back in time, so each step plays everything since the start
-/// again. Two runs that leave `Control` with the same fields count as one.
+/// again. Two runs count as one when they look the same to logind and to whoever types, and leave
+/// `Control` with the same fields. Only the numbers of its descriptors are left out, because the
+/// kernel picks those. Instead `HoldState.open` counts how many descriptors were not closed. A run
+/// that does what the model forbids ends there, for `refine` to find.
 priv struct HoldCode { seen: Vec<Played>, acts: Vec<HoldAct>, led: Vec<Vec<Option<u64>>>, at: u64 = 0 }
 
-priv struct Played { script: Vec<HoldAct> = [], state: HoldState = HoldState {}, cards: Vec<os.Device> = [], away: Vec<os.Device> = [] }
+priv struct Played { strayed: bool = false, script: Vec<HoldAct> = [], state: HoldState = HoldState {}, cards: Vec<os.Device> = [], away: Vec<os.Device> = [], keyboards: Vec<PlayedKeyboard> = [] }
 
-priv fn Played.same(a: Played, b: Played) -> bool { a.state == b.state && a.cards == b.cards && a.away == b.away }
+@derive(Eq) priv struct PlayedKeyboard { device: os.Device, listening: bool, down: [u64; 12] }
+
+priv fn Played.same(a: Played, b: Played) -> bool { a.strayed == b.strayed && a.state == b.state && a.cards == b.cards && a.away == b.away && a.keyboards == b.keyboards }
 
 /// Far more than a right `Control` has, so that a wrong one ends too.
 priv const MOST_PLAYED: u64 = 2000
@@ -151,10 +166,11 @@ priv fn record(part: HoldPart, bug: HoldBug) -> HoldCode needs { Host } fails { 
         let from = c.seen[c.led.len()].clone()
         let led: Vec<Option<u64>> = []
         for a in c.acts {
-            if moved(from.state, a).is_none() { led.push(.None); continue }
+            if from.strayed || moved(from.state, a).is_none() { led.push(.None); continue }
             let script = from.script.clone()
             script.push(a)
             let to = play(script, bug)?
+            to.strayed = verify.Model.step(HoldModel { part }, from.state, a) != .Some(to.state)
             let known = c.seen.find_index { p => p.same(to) }
             led.push(.Some(known ?? c.seen.len()))
             if known.is_none() { c.seen.push(to) }
@@ -189,7 +205,7 @@ priv fn play(script: [HoldAct], bug: HoldBug) -> Played needs { Host } fails { s
     defer keys.drain_with { move k => k.close() }
     let s = HoldState {}
     for a in script {
-        let (was_down, was_paused) = (s.down, s.paused)
+        let (was_down, was_paused, was_listening) = (s.down, s.paused, s.listening)
         s = moved(s, a) ?? s
         match a {
             .Lend { card, paused } => lend(mut peer, FIRST + 3 + card.to_u32(), paused)?.close()
@@ -224,7 +240,11 @@ priv fn play(script: [HoldAct], bug: HoldBug) -> Played needs { Host } fails { s
                     if paused == s.paused { s.twice = true }
                     s.paused = paused
                 }
-                .Key { code, down, .. } => if code == 30 { if down { s.heard += 1 } } else { s.down = down }
+                .Key { code, down, .. } => if code == 30 { if down { s.heard += 1 } } else {
+                    // Nobody touched the key, so it can only be let go, and only once.
+                    if a != .Press && a != .Release && (down || !s.down) { s.twice = true }
+                    s.down = down
+                }
                 .Move { .. } => {}
             }
         }
@@ -232,8 +252,21 @@ priv fn play(script: [HoldAct], bug: HoldBug) -> Played needs { Host } fails { s
         if bug == .ResumesEarly && a is .Resume(_) { s.paused = false }
         if bug == .KeepsKeysDown && was_down && a != .Release { s.down = true }
         s.listening = c.keyboard(0).is_some()
+        s.known = c.keyboards() == 1
+        s.open = 0
+        for i in 0..keys.len_linear() { if held_open(mut keys.items[i]) { s.open += 1 } }
+        if bug == .KeepsOldDescriptor && a == .ResumeKeyboard && was_listening { s.open += 1 }
     }
-    Played { script: script.to_vec(), state: s, cards: c.cards.clone(), away: c.away.clone() }
+    Played { script: script.to_vec(), state: s, cards: c.cards.clone(), away: c.away.clone(), keyboards: [PlayedKeyboard { device: k.device, listening: k.fd.is_some(), down: k.down.words } for k in c.keyboards] }
+}
+
+/// Whether `Control` still has the other end of `key`.
+priv fn held_open(mut key: os.UnixStream) -> bool needs { Host } {
+    let bytes = std.bytes.Bytes.new()
+    let fds = Vec.new_linear<std.os.Fd>()
+    defer fds.drain_with { move fd => std.os.close_quiet(move fd) }
+    let got = try key.recv(1, mut bytes, mut fds)
+    got is .Err(e) && e.code == std.os.EAGAIN
 }
 
 /// Descriptors that `Control` closed refuse this, as they should.
@@ -259,12 +292,12 @@ priv fn device_resumed(device: os.Device) -> wire.dbus.Message {
 
 test "pauses and resumes alternate, and a keyboard that was cut off is never read" {
     provide { Host } {
-        for (part, states, played) in [(HoldPart.Cards, 65u64, 82u64), (.Keyboard, 7, 7)] {
+        for (part, states, played) in [(HoldPart.Cards, 65u64, 82u64), (.Keyboard, 8, 8)] {
             let sp = verify.spec<HoldModel, HoldState, HoldAct>(HoldModel { part })
             let space = sp.explore(.{ name: "hold" })
             let code = record(part, .None)?
-            assert space.states_len() == states && code.seen.len() == played
             sp.refine(space, mut code, .{ name: "hold" }) { s: HoldState => s }
+            assert space.states_len() == states && code.seen.len() == played
         }
     }
 }
@@ -273,7 +306,7 @@ test "the proof about the login session catches a bug against each rule" {
     provide { Host } {
         for (part, bug, op, rule, action) in [
             (HoldPart.Cards, HoldBug.ResumesEarly, "display", "told wrong", "resume"), (.Cards, .RepeatsPause, "display", "told twice", "pause")
-            (.Keyboard, .HearsAfterCut, "keyboard", "read while cut off", "pause keyboard"), (.Keyboard, .KeepsKeysDown, "keyboard", "key stays down", "pause keyboard")
+            (.Keyboard, .HearsAfterCut, "keyboard", "read while cut off", "pause keyboard"), (.Keyboard, .KeepsKeysDown, "keyboard", "key stays down", "pause keyboard"), (.Keyboard, .KeepsOldDescriptor, "keyboard", "descriptor left open", "resume keyboard")
         ] {
             let found = verify.spec<HoldModel, HoldState, HoldAct>(HoldModel { part, bug }).try_explore(.{ name: "hold" })
             verify.breaks(rule, found.verdict, op: .Some(op.clone()), kind: .Some(.Custom(rule.clone()))).assert_caught()

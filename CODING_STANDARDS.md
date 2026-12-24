@@ -54,7 +54,16 @@ Code whose next step depends on what happened before, such as locking, pausing o
 - Keep decisions in functions that need no services, so they can be proved. The layer around them stays thin.
 - Make impossible states impossible to write, with enums and `linear` types, before proving that they never happen.
 - `requires` and `ensures` are checked while the program runs. They are not proofs.
+- `liveness` only sees runs that go on. Give the model a step in which nothing happens, or it can't find a missed wakeup.
+- Then plant bugs in the real code too, by hand, and see that a proof or test fails. A bug planted in the model or the test doesn't show that they are tied to the code.
 - What the kernel, a driver or logind does is an assumption in the model. Name it there, and test it against the real thing.
+
+These have tests but no proof:
+
+- Which of a monitor's pictures is shown, pending or free to draw into (`screens/cards.blood`). It is mixed with calls to the kernel, so it has to be split from them first.
+- Which card drives which monitor, and what plugging in does (`screens/route.blood`, `screens/hotplug.blood`). They were being rewritten while the proofs were made.
+- The D-Bus greeting, message reader and pending requests (`seat/bus.blood`, `seat/logind.blood`). What the bus sends is bytes without a limit, so a test feeds them one reply byte by byte instead.
+- Frames on the GPU (`painter/gpu.blood`). Each step is up to the driver.
 
 ## Tests
 
