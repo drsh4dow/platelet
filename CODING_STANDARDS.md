@@ -58,12 +58,6 @@ Code whose next step depends on what happened before, such as locking, pausing o
 - Then plant bugs in the real code too, by hand, and see that a proof or test fails. A bug planted in the model or the test doesn't show that they are tied to the code.
 - What the kernel, a driver or logind does is an assumption in the model. Name it there, and test it against the real thing.
 
-These have tests but no proof:
-
-- Which of a monitor's pictures is shown, pending or free to draw into (`screens/cards.blood`), and what happens when cards and monitors come and go (`screens/cards.blood`, `screens/search.blood`). They were being rewritten while the other proofs were made. `screens/sim_tests.blood` has the simulated cards that a proof needs.
-- The D-Bus greeting, message reader and pending requests (`seat/bus.blood`, `seat/logind.blood`). What the bus sends is bytes without a limit, so a test feeds them one reply byte by byte instead.
-- Frames on the GPU (`painter/gpu.blood`). Each step is up to the driver.
-
 ## Tests
 
 - Test compositor behavior through `Core.turn` with the simulated layers in `core/sim/`.
