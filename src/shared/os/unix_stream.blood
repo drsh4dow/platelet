@@ -1,0 +1,114 @@
+namespace os
+
+/// What descriptor passing needs from the C library. Addresses cross as plain numbers.
+pub extern service SocketSys {
+    fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn put_head(to: u64, from: Head, len: std.ffi.CSize) = "memcpy";
+    fn get_head(mut to: Head, from: u64, len: std.ffi.CSize) = "memcpy";
+    fn put_bytes(to: u64, from: [u8]) = "memcpy";
+    fn get_bytes(from: u64, mut to: [u8]) = "bcopy";
+}
+
+/// `struct msghdr`.
+@derive(Copy) @repr(C)
+pub struct MsgHdr {
+    name: u64 = 0
+    name_len: u32 = 0
+    pad: u32 = 0
+    iov: u64
+    iov_len: u64 = 1
+    control: u64
+    control_len: u64
+    flags: i32 = 0
+    pad_end: i32 = 0
+}
+
+/// `struct iovec`, then `struct cmsghdr` with room for the most descriptors a message can carry.
+@repr(C)
+pub struct Head {
+    bytes: u64
+    count: u64
+    control_len: u64 = 0
+    level: i32 = 0
+    kind: i32 = 0
+    fds: [i32; 254] = [0; 254]
+}
+
+/// The kernel's limit on descriptors in one message.
+pub const MAX_DESCRIPTORS: u64 = 253
+
+/// The most bytes one `send` or `recv` moves.
+pub const MAX_BYTES: u64 = 65536
+
+priv const HEAD_LEN: std.ffi.CSize = std.ffi.CSize.from_u64(1048)
+priv const CONTROL_AT: u64 = 16
+priv const CONTROL_LEN: u64 = 1032
+priv const CMSG_HEADER: u64 = 16
+priv const BYTES_AT: u64 = 4096
+
+priv const SOL_SOCKET: i32 = 1
+priv const SCM_RIGHTS: i32 = 1
+priv const MSG_CTRUNC: i32 = 0x8
+priv const MSG_DONTWAIT: i32 = 0x40
+priv const MSG_NOSIGNAL: i32 = 0x4000
+priv const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000
+
+/// A Unix stream socket that carries descriptors beside its bytes. No call ever waits, so
+/// a signal cannot interrupt one. The kernel follows addresses inside the message, so it is
+/// staged in memory that never moves.
+pub linear struct UnixStream { priv fd: std.os.Fd, priv staged: Pinned }
+
+/// Takes over a connected socket, and closes it if this fails.
+pub fn UnixStream.over(move fd: std.os.Fd) -> UnixStream needs { Memory, std.os.Libc } fails { std.os.Errno } {
+    errdefer std.os.close_quiet(move fd)
+    let staged = Pinned.open(BYTES_AT + MAX_BYTES)?
+    UnixStream { fd, staged }
+}
+
+pub fn UnixStream.close(move s: UnixStream) needs { Memory, std.os.Libc } {
+    let UnixStream { fd, staged } = move s
+    staged.close()
+    std.os.close_quiet(move fd)
+}
+
+/// The socket, for an event loop to watch.
+pub fn UnixStream.fd(s: view UnixStream) -> std.os.BorrowedFd from { s } { s.fd.borrow() }
+
+/// Sends what fits and returns how many bytes went out. `fds` stay open here and travel with
+/// the first byte. Fails `EAGAIN` when the socket is full.
+pub fn UnixStream.send(mut s: UnixStream, bytes: [u8], fds: [i32]) -> u64 needs { SocketSys } fails { std.os.Errno } {
+    let count = std.num.min(bytes.len(), MAX_BYTES)
+    if count == 0 { return 0 }
+    if fds.len() > MAX_DESCRIPTORS { fail std.os.Errno { code: std.os.EINVAL } }
+    let head = Head { bytes: s.staged.address(BYTES_AT), count, control_len: CMSG_HEADER + fds.len() * 4, level: SOL_SOCKET, kind: SCM_RIGHTS }
+    for i in 0..fds.len() { head.fds[i] = fds[i] }
+    SocketSys.put_head(s.staged.address(0), head, HEAD_LEN)
+    SocketSys.put_bytes(s.staged.address(BYTES_AT), bytes[0..count])
+    let msg = MsgHdr { iov: s.staged.address(0), control: s.staged.address(CONTROL_AT), control_len: if fds.len() == 0 { 0 } else { (head.control_len + 7) / 8 * 8 } }
+    SocketSys.sendmsg(s.fd.borrow().raw_fd(), msg, MSG_DONTWAIT | MSG_NOSIGNAL)?.to_u64()
+}
+
+/// Appends at most `max` bytes to `into`, and the descriptors that came with them to `fds`.
+/// Returns 0 when the other side has closed, and fails `EAGAIN` when nothing is waiting. Fails
+/// `EMFILE` when the kernel had to drop descriptors; the ones it kept are in `fds`.
+pub fn UnixStream.recv(mut s: UnixStream, max: u64, mut into: std.bytes.Bytes, mut fds: Vec<std.os.Fd>) -> u64 needs { SocketSys } fails { std.os.Errno } {
+    let head = Head { bytes: s.staged.address(BYTES_AT), count: std.num.min(max, MAX_BYTES) }
+    SocketSys.put_head(s.staged.address(0), head, HEAD_LEN)
+    let msg = MsgHdr { iov: s.staged.address(0), control: s.staged.address(CONTROL_AT), control_len: CONTROL_LEN }
+    let count = SocketSys.recvmsg(s.fd.borrow().raw_fd(), mut msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)?.to_u64()
+    SocketSys.get_head(mut head, s.staged.address(0), HEAD_LEN)
+    for i in 0..descriptors_in(head, msg.control_len) { fds.push_linear(std.os.from_raw(head.fds[i])) }
+    if msg.flags & MSG_CTRUNC != 0 { fail std.os.Errno { code: std.os.EMFILE } }
+    let start = into.len()
+    into.resize(start + count, 0)
+    SocketSys.get_bytes(s.staged.address(BYTES_AT), mut into.slice_mut(start, start + count))
+    count
+}
+
+/// How many descriptors came, when the kernel wrote `received` bytes of control data.
+priv fn descriptors_in(h: Head, received: u64) -> u64 {
+    let len = std.num.min(std.num.min(h.control_len, received), CONTROL_LEN)
+    if len < CMSG_HEADER || h.level != SOL_SOCKET || h.kind != SCM_RIGHTS { return 0 }
+    std.num.min((len - CMSG_HEADER) / 4, MAX_DESCRIPTORS)
+}
