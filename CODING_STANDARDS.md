@@ -43,6 +43,19 @@ Input, frames and client messages are the hot path.
 - Bound everything an app can grow, and decide what happens at the limit.
 - Wake only for an event or a deadline. Never poll.
 
+## State machines
+
+Code whose next step depends on what happened before, such as locking, pausing or one monitor's frames, is a state machine.
+
+- Prove it with `pkg/verify`: write a small model, explore every state, and check the rules that must always hold. Use `liveness` for what must happen in the end, such as a frame after a resume.
+- Tie the model to the real code with `refine`, or `conform` if the code can't be restored to an earlier state. A proof about the model alone says nothing about Platelet.
+- Accept only `.Proved`. `.Bounded` and `.Sampled` are not proofs. If a counter or queue has no limit, shrink it in the model and say why that loses nothing.
+- Plant a bug for each rule and show with `verify.breaks` that the proof catches it.
+- Keep decisions in functions that need no services, so they can be proved. The layer around them stays thin.
+- Make impossible states impossible to write, with enums and `linear` types, before proving that they never happen.
+- `requires` and `ensures` are checked while the program runs. They are not proofs.
+- What the kernel, a driver or logind does is an assumption in the model. Name it there, and test it against the real thing.
+
 ## Tests
 
 - Test compositor behavior through `Core.turn` with the simulated layers in `core/sim/`.
