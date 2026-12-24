@@ -25,41 +25,85 @@ priv const OPAQUE: u64 = 0xFFFF
 
 priv struct Layerable { id: u32, crtc: u32, possible_crtcs: u32, primary: bool, properties: Vec<Property> }
 
-/// A way to every connected monitor the card has room for.
-fn Card.routes(c: Card) -> Vec<Route> needs { Drm, std.Unsafe } fails { std.os.Errno } {
-    let res = CardRes { crtc_id_ptr: c.memory.address(FIRST), count_crtcs: MAX_IDS, connector_id_ptr: c.memory.address(SECOND), count_connectors: MAX_IDS }
+/// Every connected monitor that has a mode to show. With `ask`, the driver asks each connector what
+/// is on it now; otherwise it answers with what it knew. NVIDIA's knows no better until asked, not
+/// even after it reported a change.
+fn Card.connected(c: Card, ask: bool) -> Vec<Plugged> needs { Drm, std.Unsafe } fails { std.os.Errno } {
+    let res = CardRes { connector_id_ptr: c.memory.address(FIRST), count_connectors: MAX_IDS }
     let _ = Drm.resources(c.raw(), GET_RESOURCES, mut res)?
-    let crtcs = c.array<u32>(FIRST, res.count_crtcs, MAX_IDS)?
-    let plugged: Vec<Plugged> = []
-    for id in c.array<u32>(SECOND, res.count_connectors, MAX_IDS)? {
-        if c.plugged(id)? is .Some(p) && p.modes.len() > 0 { plugged.push(p.clone()) }
-    }
-    let planes = c.layerables()?
-    let chosen = share_out(crtcs, [Wish { crtc: p.crtc, possible: p.possible_crtcs } for p in plugged])
-    let found: Vec<Route> = []
-    for i in 0..plugged.len() {
-        let .Some(at) = chosen[i] else { continue }
-        for plane in planes {
-            if !plane.primary || plane.possible_crtcs >> at.to_u32() & 1 == 0 { continue }
-            found.push(c.route(plugged[i], crtcs[at], plane, planes)?)
-            break
+    let found: Vec<Plugged> = []
+    for connector_id in c.array<u32>(FIRST, res.count_connectors, MAX_IDS)? {
+        if ask {
+            let question = GetConnector { connector_id }
+            let asked = try Drm.connector(c.raw(), GET_CONNECTOR, mut question)
+            if asked is .Err(e) && e.code != std.os.ENOENT { fail e }
+        }
+        // A dock takes its connectors along when it is unplugged.
+        match try c.plugged(connector_id) {
+            .Ok(.Some(p)) => if p.modes.len() > 0 { found.push(p.clone()) }
+            .Ok(.None) => {}
+            .Err(e) => if e.code != std.os.ENOENT { fail e }
         }
     }
     found
 }
 
-/// The CRTC a monitor has now, or 0, and the ones it could have, as bits.
-@derive(Copy) struct Wish { crtc: u32, possible: u32 }
+/// Whether the card's driver counts refreshes. NVIDIA's does not by default.
+fn Card.counts_refreshes(c: Card) -> bool needs { Drm } {
+    let question = GetSequence {}
+    let answer = try Drm.sequence(c.raw(), GET_SEQUENCE, mut question)
+    !(answer is .Err(e) && e.code == std.os.ENOTSUP)
+}
 
-/// Which of `crtcs` each monitor gets. One that is lit keeps its own, so it need not go dark.
-fn share_out(crtcs: [u32], wishes: [Wish]) -> Vec<Option<u64>> {
+/// A way to each of `monitors` the card has room for, without touching the ways in `lit`.
+fn Card.routes(c: Card, monitors: [Plugged], lit: [Route]) -> Vec<Route> needs { Drm, std.Unsafe } fails { std.os.Errno } {
+    let res = CardRes { crtc_id_ptr: c.memory.address(FIRST), count_crtcs: MAX_IDS }
+    let _ = Drm.resources(c.raw(), GET_RESOURCES, mut res)?
+    let crtcs = c.array<u32>(FIRST, res.count_crtcs, MAX_IDS)?
+    let planes = c.layerables()?
+    let chosen = share_out(crtcs, [Wish { own: p.crtc, possible: p.possible_crtcs } for p in monitors], [r.crtc for r in lit])
+    let primary = [p.clone() for p in planes if p.primary]
+    let wishes: Vec<Wish> = []
+    for at in chosen {
+        let w = Wish { own: 0, possible: 0 }
+        if at is .Some(crtc) {
+            for i in 0..primary.len() {
+                if primary[i].possible_crtcs >> crtc.to_u32() & 1 == 0 { continue }
+                w.possible |= 1u32 << i.to_u32()
+                if primary[i].crtc == crtcs[crtc] { w.own = primary[i].id }
+            }
+        }
+        wishes.push(w)
+    }
+    let pictures = share_out([p.id for p in primary], wishes, [r.plane for r in lit])
+    let found: Vec<Route> = []
+    for i in 0..monitors.len() {
+        if chosen[i] is .Some(crtc) && pictures[i] is .Some(plane) { found.push(c.route(monitors[i], crtcs[crtc], primary[plane], planes)?) }
+    }
+    found
+}
+
+/// Whether the way still leads to the monitor `m`, at the best it can show.
+fn Route.fits(r: Route, m: Plugged) -> bool { r.connector == m.id && mode(r.timings) == mode(m.modes[native(m.modes)]) }
+
+/// The CRTC or plane a monitor has now, or 0, and the ones it could have, as bits.
+@derive(Copy) struct Wish { own: u32, possible: u32 }
+
+/// Which of the card's `parts` each monitor gets, never one of `used`. One that is lit keeps its
+/// own, so it need not go dark.
+fn share_out(parts: [u32], wishes: [Wish], used: [u32]) -> Vec<Option<u64>> {
     let taken: u32 = 0
+    for at in 0..parts.len() {
+        for u in used {
+            if parts[at] == u { taken |= 1u32 << at.to_u32() }
+        }
+    }
     let chosen: Vec<Option<u64>> = []
     for w in wishes {
         let own: Option<u64> = .None
-        for at in 0..crtcs.len() {
+        for at in 0..parts.len() {
             let bit = 1u32 << at.to_u32()
-            if w.crtc != 0 && crtcs[at] == w.crtc && taken & bit == 0 {
+            if w.own != 0 && parts[at] == w.own && taken & bit == 0 {
                 own = .Some(at)
                 taken |= bit
             }
@@ -68,7 +112,7 @@ fn share_out(crtcs: [u32], wishes: [Wish]) -> Vec<Option<u64>> {
     }
     for i in 0..wishes.len() {
         if chosen[i].is_some() { continue }
-        for at in 0..crtcs.len() {
+        for at in 0..parts.len() {
             let bit = 1u32 << at.to_u32()
             if wishes[i].possible & bit == 0 || taken & bit != 0 { continue }
             chosen[i] = .Some(at)
