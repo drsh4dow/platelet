@@ -1,0 +1,176 @@
+namespace screens
+
+priv const CONNECTORS: [str; 21] = [
+    "Unknown", "VGA", "DVI-I", "DVI-D", "DVI-A", "Composite", "SVIDEO", "LVDS", "Component", "DIN", "DP",
+    "HDMI-A", "HDMI-B", "TV", "eDP", "Virtual", "DSI", "DPI", "Writeback", "SPI", "USB",
+]
+
+priv const UNIVERSAL_PLANES: u64 = 2
+priv const CONNECTED: u32 = 1
+priv const PRIMARY: u64 = 1
+priv const CONNECTOR: u32 = 0xC0C0C0C0
+priv const PLANE: u32 = 0xEEEEEEEE
+priv const UPRIGHT: u32 = 1
+priv const INTERLACED: u32 = 16
+priv const DOUBLE_SCAN: u32 = 32
+
+/// Two arrays fit in the memory the kernel writes to. A card that reports more is refused.
+priv const FIRST: u64 = 0
+priv const SECOND: u64 = 65536
+priv const ROOM: u64 = 131072
+priv const MAX_IDS: u32 = 8192
+priv const MAX_MODES: u32 = 960
+
+/// A card opened only to be read. It is never left as the display's owner (DRM master).
+pub linear struct Card { priv fd: std.os.Fd, priv memory: os.Pinned }
+
+/// A plane that can fill a monitor: the CRTCs it works with, and its rotations as the kernel's bits.
+@derive(Copy) priv struct Plane { crtcs: u32, turns: u32 }
+
+@derive(Copy) priv struct Property { id: u32, value: u64 }
+
+pub fn Card.open(path: str) -> Card needs { std.sys.Fs, Drm, os.Memory } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    give_up_master(fd.borrow().raw_fd())?
+    let memory = os.Pinned.open(ROOM)?
+    Card { fd, memory }
+}
+
+pub fn Card.close(move c: Card) needs { std.sys.Fs, os.Memory } {
+    let Card { fd, memory } = move c
+    memory.close()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Opening a card that has no master makes the opener its master.
+priv fn give_up_master(fd: i32) needs { Drm } fails { std.os.Errno } {
+    let dropped = try Drm.plain(fd, DROP_MASTER)
+    if dropped is .Err(e) && e.code != std.os.EACCES && e.code != std.os.EINVAL { fail e }
+}
+
+/// Every connected monitor. A card that only renders has none, and a dock unplugged while
+/// this runs counts as disconnected.
+pub fn Card.monitors(c: Card) -> Vec<Monitor> needs { Drm, std.Unsafe } fails { std.os.Errno } {
+    let cap = ClientCap { capability: UNIVERSAL_PLANES, value: 1 }
+    let modeset = try Drm.client_cap(c.raw(), SET_CLIENT_CAP, mut cap)
+    if modeset is .Err(e) {
+        if e.code == std.os.ENOTSUP { return [] }
+        fail e
+    }
+    let planes = c.planes()?
+    let res = CardRes { connector_id_ptr: c.memory.address(FIRST), count_connectors: MAX_IDS }
+    let _ = Drm.resources(c.raw(), GET_RESOURCES, mut res)?
+    let found: Vec<Monitor> = []
+    for id in c.array<u32>(FIRST, res.count_connectors, MAX_IDS)? {
+        match move (try c.monitor(id, planes)) {
+            .Ok(.Some(m)) => found.push(m)
+            .Ok(.None) => {}
+            .Err(e) => if e.code != std.os.ENOENT { fail e }
+        }
+    }
+    found
+}
+
+priv fn Card.raw(c: Card) -> i32 { c.fd.borrow().raw_fd() }
+
+priv fn Card.array<T: Copy>(c: Card, at: u64, count: u32, most: u32) -> Vec<T> needs { std.Unsafe } fails { std.os.Errno } {
+    if count > most { fail std.os.Errno { code: std.os.ENOBUFS } }
+    c.memory.read<T>(at, count.to_u64())
+}
+
+priv fn Card.monitor(c: Card, id: u32, planes: [Plane]) -> Option<Monitor> needs { Drm, std.Unsafe } fails { std.os.Errno } {
+    let got = GetConnector {
+        connector_id: id, modes_ptr: c.memory.address(FIRST), count_modes: MAX_MODES
+        encoders_ptr: c.memory.address(SECOND), count_encoders: MAX_IDS
+    }
+    let _ = Drm.connector(c.raw(), GET_CONNECTOR, mut got)?
+    if got.connection != CONNECTED { return .None }
+    let modes = [mode(m) for m in c.array<ModeInfo>(FIRST, got.count_modes, MAX_MODES)?]
+    let encoders = c.array<u32>(SECOND, got.count_encoders, MAX_IDS)?
+    let crtcs: u32 = 0
+    let current: Option<Mode> = .None
+    for encoder_id in encoders {
+        let encoder = GetEncoder { encoder_id }
+        let _ = Drm.encoder(c.raw(), GET_ENCODER, mut encoder)?
+        crtcs |= encoder.possible_crtcs
+        if encoder_id == got.encoder_id && encoder.crtc_id != 0 { current = c.shown(encoder.crtc_id)? }
+    }
+    let adaptive_sync = c.property(id, CONNECTOR, "vrr_capable")? is .Some(p) && p.value == 1
+    let name = if got.connector_type < CONNECTORS.len() { CONNECTORS[got.connector_type.to_u64()] } else { "Unknown" }
+    .Some(Monitor { connector: "$name-${got.connector_type_id}", current, modes, adaptive_sync, rotations: rotations(planes, crtcs) })
+}
+
+priv fn Card.shown(c: Card, crtc_id: u32) -> Option<Mode> needs { Drm } fails { std.os.Errno } {
+    let crtc = Crtc { crtc_id }
+    let _ = Drm.crtc(c.raw(), GET_CRTC, mut crtc)?
+    if crtc.mode_valid == 0 { .None } else { .Some(mode(crtc.mode)) }
+}
+
+/// The card's primary planes, which hold a monitor's full-screen image.
+priv fn Card.planes(c: Card) -> Vec<Plane> needs { Drm, std.Unsafe } fails { std.os.Errno } {
+    let res = GetPlaneRes { plane_id_ptr: c.memory.address(FIRST), count_planes: MAX_IDS }
+    let _ = Drm.plane_resources(c.raw(), GET_PLANE_RESOURCES, mut res)?
+    let found: Vec<Plane> = []
+    for plane_id in c.array<u32>(FIRST, res.count_planes, MAX_IDS)? {
+        let kind = c.property(plane_id, PLANE, "type")?
+        if !(kind is .Some(p) && p.value == PRIMARY) { continue }
+        let plane = GetPlane { plane_id }
+        let _ = Drm.plane(c.raw(), GET_PLANE, mut plane)?
+        let turns = UPRIGHT
+        if c.property(plane_id, PLANE, "rotation")? is .Some(p) {
+            for bit in c.choices(p.id)? { turns |= 1u32 << bit.to_u32() }
+        }
+        found.push(Plane { crtcs: plane.possible_crtcs, turns })
+    }
+    found
+}
+
+priv fn Card.property(c: Card, object: u32, kind: u32, name: str) -> Option<Property> needs { Drm, std.Unsafe } fails { std.os.Errno } {
+    let got = ObjGetProperties {
+        obj_id: object, obj_type: kind, count_props: MAX_IDS
+        props_ptr: c.memory.address(FIRST), prop_values_ptr: c.memory.address(SECOND)
+    }
+    let _ = Drm.object_properties(c.raw(), OBJ_GET_PROPERTIES, mut got)?
+    let ids = c.array<u32>(FIRST, got.count_props, MAX_IDS)?
+    let values = c.array<u64>(SECOND, got.count_props, MAX_IDS)?
+    for i in 0..ids.len() {
+        let property = GetProperty { prop_id: ids[i] }
+        let _ = Drm.property(c.raw(), GET_PROPERTY, mut property)?
+        if text(property.name) == name { return .Some(Property { id: ids[i], value: values[i] }) }
+    }
+    .None
+}
+
+/// The values a property can take. For a bitmask they are bit positions.
+priv fn Card.choices(c: Card, prop_id: u32) -> Vec<u64> needs { Drm, std.Unsafe } fails { std.os.Errno } {
+    let property = GetProperty { prop_id, values_ptr: c.memory.address(FIRST), count_values: MAX_IDS }
+    let _ = Drm.property(c.raw(), GET_PROPERTY, mut property)?
+    c.array<u64>(FIRST, property.count_values, MAX_IDS)?
+}
+
+priv fn text(name: [u8; 32]) -> str {
+    let len: u64 = 0
+    while len < 32 && name[len] != 0 { len += 1 }
+    std.text.from_utf8_lossy(name[..len])
+}
+
+/// The degrees `planes` can turn an image by on any of `crtcs`.
+priv fn rotations(planes: [Plane], crtcs: u32) -> Vec<u32> {
+    let turns: u32 = 0
+    for p in planes {
+        if p.crtcs & crtcs != 0 { turns |= p.turns }
+    }
+    [quarter * 90 for quarter in 0u32..4 if turns & (1u32 << quarter) != 0]
+}
+
+/// The kernel's own `vrefresh` is rounded to whole hertz, so this works it out from the timings.
+priv fn mode(m: ModeInfo) -> Mode {
+    let millihertz = m.clock.to_u64() * 1_000_000
+    let pixels = m.htotal.to_u64() * m.vtotal.to_u64()
+    if m.flags & INTERLACED != 0 { millihertz *= 2 }
+    if m.flags & DOUBLE_SCAN != 0 { pixels *= 2 }
+    if m.vscan > 1 { pixels *= m.vscan.to_u64() }
+    let refresh = if pixels == 0 { 0 } else { (millihertz + pixels / 2) / pixels }
+    Mode { width: m.hdisplay.to_u32(), height: m.vdisplay.to_u32(), refresh_millihertz: refresh.to_u32() }
+}
