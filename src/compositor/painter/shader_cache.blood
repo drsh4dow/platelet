@@ -1,0 +1,112 @@
+namespace painter
+
+/// Whose compiled shaders a cache file holds. Any other driver, GPU or program has to compile
+/// its own. `program` is this program's path, because NVIDIA's own cache is kept per path: a
+/// child that fills ours fills NVIDIA's too, before the compositor needs it.
+@derive(Eq) struct Origin { driver: [u8; 32], program: str }
+
+priv const DRIVER_HEADER: u64 = 32
+priv const SEAL: u64 = 32
+const THIS_PROGRAM: str = "/proc/self/exe"
+priv const COMPILE_LIMIT_NS: u64 = 10_000_000_000
+priv const COMPILE_REQUIRED: i32 = 1000297000
+priv const FAIL_IF_COMPILING: u32 = 256
+
+priv fn Origin.seal_of(origin: Origin, data: [u8]) -> [u8; 32] {
+    let sealed = std.bytes.Bytes.new()
+    sealed.push_bytes(origin.driver)
+    sealed.push_bytes(std.hash.blake3(std.bytes.of_str(origin.program)))
+    for word in PATTERN { sealed.push_u32_le(word) }
+    sealed.push_bytes(data)
+    std.hash.blake3(sealed.view_of())
+}
+
+/// The file to save for what a driver returned.
+fn Origin.seal(origin: Origin, data: [u8]) -> Vec<u8> {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(origin.seal_of(data))
+    file.push_bytes(data)
+    file.into_vec()
+}
+
+/// What the driver returned, or `.None` if the file is damaged or belongs to another origin.
+fn Origin.unseal(origin: Origin, file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < SEAL + DRIVER_HEADER { return .None }
+    let data = file[SEAL..]
+    if file[..SEAL] == origin.seal_of(data) && data[..DRIVER_HEADER] == origin.driver { .Some(data.to_vec()) } else { .None }
+}
+/// If this fails, `loaded` compiles in this process and gives the driver's own reason.
+fn compile_elsewhere(address: str) needs { std.sys.Process } {
+    let compiler = std.sys.command(THIS_PROGRAM)
+    compiler.args = ["compile-shaders", address.clone()]
+    compiler.timeout_ns = COMPILE_LIMIT_NS
+    let _ = std.sys.Process.run(compiler) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return }
+}
+
+/// Compiles in this process and saves the result.
+fn compiled(calls: Calls, device: u64, layout: u64, origin: Origin, path: str, mut scratch: os.Page) -> u64 needs { Vk, os.Mapping, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    let cache: u64 = 0
+    check("vkCreatePipelineCache", Vk.create_cache(calls.create_cache, device, CacheInfo { size: 0, data: 0 }, 0, mut cache))?
+    defer Vk.destroy_child(calls.destroy_cache, device, cache, 0)
+    let pipeline = create_pipeline(calls, device, layout, cache, 0, mut scratch)?
+    errdefer Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
+    save(calls, device, cache, origin, path)?
+    pipeline
+}
+
+/// Uses the saved shaders. If there are none, or the driver refuses them, compiles in this process.
+fn loaded(calls: Calls, device: u64, layout: u64, origin: Origin, path: str, mut scratch: os.Page) -> u64 needs { Vk, os.Mapping, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    if saved(origin, path) is .Some(data) {
+        if (try cached(calls, device, layout, data, mut scratch)) is .Ok(pipeline) { return pipeline }
+        let _ = std.sys.Fs.remove(path) ?? ()
+    }
+    create_pipeline(calls, device, layout, 0, 0, mut scratch)?
+}
+
+/// Fails if the driver would have to compile, or refuses the data.
+priv fn cached(calls: Calls, device: u64, layout: u64, data: [u8], mut scratch: os.Page) -> u64 needs { Vk, os.Mapping, std.Unsafe } fails { DriverError } {
+    let blob = map(data.len())?
+    defer blob.unmap()
+    let cache: u64 = 0
+    check("vkCreatePipelineCache", Vk.create_cache(calls.create_cache, device, CacheInfo { size: data.len(), data: blob.put_all(data) }, 0, mut cache))?
+    defer Vk.destroy_child(calls.destroy_cache, device, cache, 0)
+    create_pipeline(calls, device, layout, cache, FAIL_IF_COMPILING, mut scratch)?
+}
+
+priv fn create_pipeline(calls: Calls, device: u64, layout: u64, cache: u64, flags: u32, mut scratch: os.Page) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+    let shader: u64 = 0
+    check("vkCreateShaderModule", Vk.create_shader(calls.create_shader, device, ShaderInfo { size: PATTERN.len() * 4, code: scratch.put_all(PATTERN) }, 0, mut shader))?
+    defer Vk.destroy_child(calls.destroy_shader, device, shader, 0)
+    let stage = Stage { stage: COMPUTE_STAGE, shader, entry: c"main".as_ptr() }
+    let pipeline: u64 = 0
+    let code = Vk.create_pipeline(calls.create_pipeline, device, cache, 1, PipelineInfo { flags, stage, layout }, 0, mut pipeline)
+    if code == COMPILE_REQUIRED { fail .Refused { call: "vkCreateComputePipelines", code } }
+    check("vkCreateComputePipelines", code)?
+    pipeline
+}
+
+fn saved(origin: Origin, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    origin.unseal(std.sys.Fs.read(path) ?? [])
+}
+
+priv fn save(calls: Calls, device: u64, cache: u64, origin: Origin, path: str) needs { Vk, os.Mapping, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    let size: u64 = 0
+    check("vkGetPipelineCacheData", Vk.cache_data(calls.cache_data, device, cache, mut size, 0))?
+    if size == 0 { return }
+    let blob = map(size)?
+    defer blob.unmap()
+    let data = blob.put_all(Vec.filled(size, 0u8))
+    check("vkGetPipelineCacheData", Vk.cache_data(calls.cache_data, device, cache, mut size, data))?
+    let from = std.ffi.Ptr.from_raw<u8>(data)
+    let file = origin.seal([from.read_at(i) for i in 0..size])
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_atomic(path, file)?
+    } catch { _ => fail .CannotSave { path: path.clone() } }
+}
+
+fn cache_path(address: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let caches = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
+    "$caches/platelet/shaders-$address"
+}
