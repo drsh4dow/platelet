@@ -27,10 +27,11 @@ Policy we expect to swap or extend goes in one of two places:
 - Name layers for what sets them apart: `Live` for the real machine, `Sim*` for tests, and the choice itself for policy.
 - Declare expected failures in `fails`, as cases the caller can act on. Translate system errors inside the layer.
 - A layer that acquires a resource releases it, with `defer` or by ownership.
+- Whatever can wake an event loop is a layer over `os.Sources`. Test that everything that waits in it is listed: a loop sleeps through what isn't.
 
 ## Pure Blood
 
-- The only C we link is libc and the GPU vendors' Vulkan drivers. `src/helpers/` may also use libpam and libpipewire until Blood versions prove worth it. Ask the maintainer before adding any other C library.
+- The only C we use is libc and the GPU vendors' Vulkan drivers. `src/helpers/` may also use libpam and libpipewire until Blood versions prove worth it. `tools/purity/libraries.blood` lists what each program may be linked with and which functions may open a library, and `blood run purity.main` checks every finished program against it. Ask the maintainer before adding to it.
 - `core`, `widgets`, `wire` and `settings` never touch the machine. They reach it through a service, and `blood run purity.main` enforces that.
 
 ## Hot path
