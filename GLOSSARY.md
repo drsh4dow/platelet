@@ -40,6 +40,22 @@ _Avoid_: Window manager, display server
 A rectangle that an app draws into and changes all at once. A window has at least one, and so do menus and mouse cursors.
 _Avoid_: Window, buffer
 
+**Scene graph**:
+The relationships between the **surfaces**, decorations and effects on a monitor across successive pictures. They tell the **compositor** what a change can affect, even through a translucent window.
+_Avoid_: Frame, window list
+
+**Damage**:
+The regions of an image that may need redrawing. Two images used in turn on a monitor can have different damage because they last showed different pictures.
+_Avoid_: Changed pixels, window size
+
+**Target refresh**:
+The refresh of a particular monitor at which a new picture is intended to appear.
+_Avoid_: Refresh rate, frame rate
+
+**Latest safe start**:
+The latest time the **compositor** estimates it can begin the remaining work and still meet the **target refresh**, allowing for uncertainty.
+_Avoid_: Presentation time
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
@@ -55,6 +71,10 @@ _Avoid_: Special workspace, dropdown
 **Action**:
 Something a person can do with the desktop, such as focusing a window. Keys, the `platelet` command and the **shell** all name the same actions.
 _Avoid_: Command, dispatcher
+
+**Desktop policy**:
+A rule for choosing among allowed outcomes, such as where to place a new window or which **action** a swipe requests.
+_Avoid_: Plugin, script
 
 **Chord**:
 A key or mouse button together with the modifiers held for it, such as Super+Shift+Q.
@@ -80,6 +100,14 @@ _Avoid_: Port, interface, daemon
 One way to carry out a **service**, including its setup and cleanup. A service can have several, such as a live one and a simulated one.
 _Avoid_: Adapter, implementation, handler, backend
 
+**Session trace**:
+An ordered account of what the desktop observed and decided, with the timing of each event. It can describe why a picture was late without containing the picture.
+_Avoid_: Screen recording, video
+
+**Replay**:
+Running the desktop decisions again from the observations in a **session trace** and comparing the results with the original decisions.
+_Avoid_: Video playback
+
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
@@ -87,6 +115,15 @@ _Avoid_: Layer, plane, overlay
 **Virtual monitor**:
 A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `platelet --headless` runs on it.
 _Avoid_: Headless output, fake monitor
+
+**Drawing deadline**:
+The latest time to start work on a changed picture for its target refresh. Each monitor estimates its own deadline.
+
+**Frame callback**:
+An app's request to hear when it can draw again. A covered window on the shown workspace can still get one. A window on a hidden workspace waits.
+
+**Presentation feedback**:
+What an app hears about a particular commit: when it reached a monitor, or that it was discarded.
 
 **Stretch**:
 A part of a `platelet --headless` script that is measured on its own.
@@ -123,3 +160,11 @@ _Avoid_: Gesture
 **Palm**:
 A touch that does nothing until it is lifted, such as the side of a hand or a thumb that rests on the touchpad.
 _Avoid_: Accidental touch
+
+**Route**:
+How a picture gets from the GPU that draws it to the graphics card that its monitor is plugged into. It is drawn straight where the card reads it, drawn and then copied there, or drawn by the monitor's own GPU. When one is refused, the next one takes over.
+_Avoid_: Path, PRIME, offload
+
+**Drawing ahead**:
+Drawing a monitor's next picture while the one before it is still on its way to the screen. It gives a slow GPU a second refresh of time, and shows every picture one refresh later.
+_Avoid_: Triple buffering, prerendering
