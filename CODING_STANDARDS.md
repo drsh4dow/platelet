@@ -23,7 +23,7 @@ Policy we expect to swap or extend goes in one of two places:
 - Add a service only to reach outside the program or to swap policy at startup. Otherwise, write a plain function.
 - Declare a service where it is used, in that package's own terms. No Vulkan, DRM or logind types in its operations.
 - Ask for the narrowest `needs`. A function that only sends keys needs `Clients`, not all four services.
-- Call `provide` only in `main` and tests. Everything else declares `needs`.
+- Call `provide` only in `main`, in the first function of another thread, and in tests. Everything else declares `needs`.
 - Name layers for what sets them apart: `Live` for the real machine, `Sim*` for tests, and the choice itself for policy.
 - Declare expected failures in `fails`, as cases the caller can act on. Translate system errors inside the layer.
 - A layer that acquires a resource releases it, with `defer` or by ownership.
