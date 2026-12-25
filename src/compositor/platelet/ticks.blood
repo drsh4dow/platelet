@@ -1,19 +1,64 @@
 namespace platelet
 
-/// Counts a monitor's refreshes from the times of its flips, for a card whose driver counts none.
-/// NVIDIA's reports each flip with the number 0 and the time it heard of it. A frame sent in time is
-/// reported at a refresh. One sent late is reported at once, anywhere between two refreshes. There is
-/// always a refresh between two reports.
-@derive(Copy, Eq) struct Ticks {
+/// Counts the refreshes a monitor left out from the times of its flips, for a card whose driver counts
+/// none. NVIDIA's reports each flip with the number 0 and the time it heard of it, which can be late by
+/// any amount.
+///
+/// Every frame takes a refresh of its own. So a report's height, its time less one period for each frame
+/// before it, stays on a line, and each refresh left out lifts that line by a period for good. A report
+/// can only be above the line. This follows the lowest report of each stretch and takes one thing for
+/// granted: at least one report in every stretch is prompt, which means at most `1 / PROMPT` of a period
+/// above the line. What was left out before the first prompt report after a start may not be counted.
+///
+/// Refreshes come as often as the mode says, give or take one in `DRIFT`.
+@derive(Eq, Hash) struct Ticks {
     period_ns: u64
-    /// The refresh that the last flip was counted at. Missing until two flips have told: the first one
-    /// after a mode was set is reported at once, not at a refresh.
-    refresh_ns: Option<u64> = .None
-    /// The last flip was reported just before that refresh.
-    early: bool = false
-    seen: u64 = 0
-    count: u32 = 0
+    /// Reports in a stretch.
+    stretch: u64 = STRETCH
+    priv last_ns: i64 = 0
+    /// Of the last report. Heights are in nanoseconds above the first report after the start.
+    priv height: i64 = 0
+    /// The lowest report of this stretch, and how many there are.
+    priv lowest: i64 = 0
+    priv reports: u64 = 0
+    /// How far the line may have moved in this stretch.
+    priv drift: i64 = 0
+    /// Where the line was at the start is between these two, once the first stretch is over.
+    priv settled: bool = false
+    priv from: i64 = 0
+    priv until: i64 = 0
+    /// Refreshes left out since the start, at least.
+    priv least: i64 = 0
+    /// What was left out before the last start.
+    priv before: Left = Left {}
+    priv start_ns: i64 = 0
+    /// How long the first stretch after a start took at most. Its first prompt report came by then.
+    longest_wait_ns: u64 = 0
+    starts: u64 = 0
+    doubts: Doubts = Doubts {}
 }
+
+/// Refreshes without a new frame.
+@derive(Copy, Eq, Hash, Show) struct Left { least: u64 = 0, most: u64 = 0 }
+
+fn Left.plus(a: Left, b: Left) -> Left { Left { least: a.least + b.least, most: a.most + b.most } }
+
+/// Why a count is uncertain for good. Only the first ones are kept.
+@derive(Eq, Hash) struct Doubts { first: [Option<Doubt>; 4] = [.None, .None, .None, .None], count: u64 = 0 }
+
+@derive(Copy, Eq, Hash, Show) enum Doubt {
+    /// Too few reports between a start and the next one.
+    Short { from_ns: i64, reports: u64 }
+    /// The line is not where the stretches before had it.
+    Moved { at_ns: i64 }
+}
+
+/// More than a crystal's error and the rounding of the mode together. Measured: one in 21,000.
+priv const DRIFT: i64 = 10_000
+
+priv const STRETCH: u64 = 50
+
+priv const PROMPT: i64 = 4
 
 /// For a monitor that refreshes `millihertz` times in 1000 seconds.
 fn Ticks.new(millihertz: u32) -> Ticks {
@@ -21,36 +66,98 @@ fn Ticks.new(millihertz: u32) -> Ticks {
     Ticks { period_ns: (1_000_000_000_000 + rate / 2) / rate }
 }
 
-/// Reports within this part of a refresh around one are taken to be at it, and the refreshes follow
-/// them by the same part of the difference, because clocks drift apart.
-priv const NEAR: u64 = 10
-
-/// The number of the refresh that a flip reported at `at_ns` is counted at. It is the same number
-/// again where the last flip was sent late, just before a refresh, and counted at that refresh.
-fn Ticks.at(mut t: Ticks, at_ns: u64) -> u32 {
-    t.seen += 1
-    let .Some(last) = t.refresh_ns else {
-        if t.seen > 1 { t.refresh_ns = .Some(at_ns) }
-        t.count = t.count.wrapping_add(1)
-        return t.count
-    }
-    let near = t.period_ns / NEAR
-    let step = (at_ns.saturating_sub(last) + near) / t.period_ns
-    let refresh = last + step * t.period_ns
-    if step == 0 && !t.early {
-        // There was a refresh since the last flip, so refreshes are earlier than they seemed.
-        step = 1
-        refresh = at_ns
-    }
-    t.early = at_ns < refresh
-    t.refresh_ns = .Some(if t.early { refresh - (refresh - at_ns) / NEAR } else if at_ns - refresh <= near { refresh + (at_ns - refresh) / NEAR } else { refresh })
-    t.count = t.count.wrapping_add((step % 4294967296).to_u32())
-    t.count
+/// A flip that says nothing about the refreshes before it: the first one, or the first one after a pause
+/// or a mode set. What was counted stays.
+fn Ticks.begin(mut t: Ticks, at_ns: u64) {
+    t.before = t.left_out()
+    if t.is_short() { t.doubt(t.short()) }
+    if t.reports != 1 || t.settled { t.starts += 1 }
+    t.last_ns = at_ns.to_i64()
+    t.start_ns = t.last_ns
+    t.height = 0
+    t.lowest = 0
+    t.reports = 1
+    t.drift = 0
+    t.settled = false
+    t.least = 0
 }
 
-/// Forgets when refreshes were, because the mode is set again.
-fn Ticks.restart(mut t: Ticks) {
-    t.refresh_ns = .None
-    t.early = false
-    t.seen = 0
+/// The next flip.
+fn Ticks.next(mut t: Ticks, at_ns: u64) {
+    let at = at_ns.to_i64()
+    let lasted = at - t.last_ns
+    // The last report may have been late, so its refresh may be up to a period further back.
+    let moved = moved(lasted + t.period())
+    t.last_ns = at
+    t.height += lasted - t.period()
+    t.drift += moved
+    t.from -= moved
+    t.until += moved
+    if t.reports == 0 || t.height < t.lowest { t.lowest = t.height }
+    t.reports += 1
+    if t.reports == t.stretch { t.end_stretch() }
+}
+
+/// How far refreshes may move in `ns`.
+priv fn moved(ns: i64) -> i64 { ns / DRIFT + 1 }
+
+/// What was left out so far, as far as the times tell. Until the first stretch is over, `is_short` holds
+/// and this is a guess.
+fn Ticks.left_out(t: Ticks) -> Left {
+    let from = if t.settled { t.from } else { t.lowest - t.near() - t.drift }
+    let most = std.num.max(whole(t.height - from, t.period()), t.least)
+    Left { least: t.before.least + t.least.to_u64(), most: t.before.most + most.to_u64() }
+}
+
+/// Whether too few reports came since the last start to know where the line is.
+fn Ticks.is_short(t: Ticks) -> bool { !t.settled && t.reports > 1 }
+
+fn Ticks.short(t: Ticks) -> Doubt { .Short { from_ns: t.start_ns, reports: t.reports } }
+
+/// Whether `left_out` holds: the times say where the line is, and never contradicted it.
+fn Ticks.fits(t: Ticks) -> bool { t.doubts.count == 0 && !t.is_short() }
+
+fn Ticks.period(t: Ticks) -> i64 { t.period_ns.to_i64() }
+
+/// How far above the line a prompt report is, at most.
+priv fn Ticks.near(t: Ticks) -> i64 { t.period() / PROMPT }
+
+priv fn Ticks.end_stretch(mut t: Ticks) {
+    let period = t.period()
+    if t.settled {
+        // A prompt report is at least as high as the lowest, and at most as high as the line then allows.
+        let least = std.num.max(t.least, whole(t.lowest - t.until - t.near() + period - 1, period))
+        let most = whole(t.height - t.from, period)
+        t.until = std.num.min(t.until, t.lowest - t.least * period + t.drift)
+        t.from = std.num.max(t.from, t.lowest - most * period - t.near() - t.drift)
+        if least > most || t.from > t.until || t.until - t.from >= period {
+            t.doubt(.Moved { at_ns: t.last_ns })
+            t.before = Left { least: t.before.least + t.least.to_u64(), most: t.before.most + std.num.max(least, most).to_u64() }
+            t.settled = false
+        } else { t.least = least }
+    } else { t.longest_wait_ns = std.num.max(t.longest_wait_ns, (t.last_ns - t.start_ns).to_u64()) }
+    if !t.settled {
+        t.settled = true
+        t.least = 0
+        t.from = t.lowest - t.near() - t.drift
+        t.until = t.lowest + t.drift
+    }
+    t.reports = 0
+    t.drift = 0
+}
+
+priv fn Ticks.doubt(mut t: Ticks, why: Doubt) {
+    if t.doubts.count < 4 { t.doubts.first[t.doubts.count] = .Some(why) }
+    t.doubts.count += 1
+}
+
+/// How many whole periods fit into `ns`, rounded down also below 0.
+priv fn whole(ns: i64, period: i64) -> i64 { if ns >= 0 { ns / period } else { -((period - 1 - ns) / period) } }
+
+/// How many refreshes left out during a call that kept us waiting are surely, and possibly, its fault.
+/// `part` of the call lies between two reports. At most one frame was on its way to the card before.
+fn held_up_by(part_ns: u64, whole_ns: u64, period_ns: u64) -> Left {
+    if whole_ns < period_ns / 2 { return Left {} }
+    let (part, all) = (part_ns.to_i64(), whole_ns.to_i64())
+    Left { least: (std.num.max(part - moved(part), 0).to_u64() / period_ns).saturating_sub(1), most: (all + moved(all)).to_u64() / period_ns + 1 }
 }
