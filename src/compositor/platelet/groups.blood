@@ -1,0 +1,155 @@
+namespace platelet
+
+/// The keypress fills a reserved slot. Only the event loop talks to the user's systemd.
+layer Groups(display: view str, desktop: view str): core.Programs, os.Sources needs { os.Sources, seat.Host, os.Polling, std.sys.Env, core.Notices } {
+    let starts: std.sync.Mutex<Starts> = app_starts(display, desktop)
+    defer close_starts(move starts)
+    fn start(words: [str]) fails { core.StartError } { starts.with { mut s => s.queue(words)? } }
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        starts.with { mut s => s.watch(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        for reason in starts.with({ mut s => s.hear() }) { core.Notices.tell(.ProgramFailed { reason }) }
+    }
+}
+
+priv fn app_starts(display: str, desktop: str) -> std.sync.Mutex<Starts> needs { std.sys.Env } {
+    let path = if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) { "$dir/bus" } else { "" }
+    std.sync.Mutex.new(Starts.new(path, AppSession.new(display, desktop, std.sys.Env.vars())))
+}
+
+priv fn close_starts(move starts: std.sync.Mutex<Starts>) needs { seat.Host } { std.sync.Mutex.into_inner(move starts).close() }
+
+linear struct Starts { priv path: str, priv session: AppSession, priv slots: Vec<Launch>, priv count: u64 = 0 }
+
+priv const PLACES: u64 = 8
+priv const ANSWER_NS: u64 = 10_000_000_000
+
+/// Each start has its own connection, so an unanswered call can be discarded together
+/// with its unsent bytes. A later key cannot send it again.
+linear struct Launch {
+    priv args: Arguments
+    priv bus: Vec<seat.Bus>
+    priv phase: Phase = .Free
+    priv unit: str = ""
+    priv deadline: u64 = 0
+}
+
+@derive(Eq, Show) enum Phase { Free, Queued, Asked(u32), Job { sender: str, path: str } }
+
+fn Starts.new(move path: str, move session: AppSession) -> Starts {
+    let slots = Vec.new_linear<Launch>()
+    for _ in 0..PLACES { slots.push_linear(Launch { args: Arguments.new(), bus: Vec.new_linear<seat.Bus>() }) }
+    Starts { path, session, slots: move slots }
+}
+
+fn Starts.close(move s: Starts) needs { seat.Host } {
+    let Starts { slots, .. } = move s
+    slots.drain_with { move slot => {
+        let Launch { bus, .. } = move slot
+        bus.drain_with { move b => b.close() }
+    } }
+}
+
+fn Starts.queue(mut s: Starts, words: [str]) fails { core.StartError } {
+    if words.is_empty() || words[0].is_empty() { fail .NoProgram }
+    if words.len() > MOST_WORDS { fail .TooLong }
+    let left = MOST_TEXT
+    for word in words {
+        if word.len() > left { fail .TooLong }
+        left -= word.len()
+        if word.contains("\0") { fail .NoProgram }
+    }
+    if s.path.is_empty() { fail .Unreachable }
+    for i in 0..PLACES {
+        if s.slots.items[i].phase != .Free { continue }
+        s.slots.items[i].args.fill(words)
+        s.slots.items[i].phase = .Queued
+        return
+    }
+    fail .Busy
+}
+
+fn Starts.watch(s: Starts, mut into: os.Listing) {
+    for slot in s.slots.view_linear() {
+        match slot.phase {
+            .Free => {}
+            .Queued => into.wake_at("starting apps", 0, s.count)
+            _ => {
+                slot.bus.view_linear()[0].watch("starting apps", mut into)
+                into.wake_at("starting apps", slot.deadline, s.count)
+            }
+        }
+    }
+}
+
+fn Starts.hear(mut s: Starts) -> Vec<core.ProgramFailure> needs { seat.Host, os.Polling } {
+    let problems: Vec<core.ProgramFailure> = []
+    for i in 0..PLACES {
+        if s.slots.items[i].phase == .Free { continue }
+        if s.slots.items[i].phase == .Queued { s.count += 1 }
+        if s.slots.items[i].hear(s.path, s.session, s.count, os.Polling.now()) is .Some(reason) { problems.push(reason) }
+    }
+    problems
+}
+
+@derive(Copy, Eq, Show) enum Answer { Waiting, Started, Problem(core.ProgramFailure) }
+
+priv fn Launch.hear(mut l: Launch, path: str, session: AppSession, count: u64, now: u64) -> Option<core.ProgramFailure> needs { seat.Host } {
+    let answer = l.progress(path, session, count, now) ?? Answer.Problem(.NoAnswer)
+    if answer == .Waiting { return .None }
+    if l.bus.try_remove(0) is .Some(b) { b.close() }
+    l.phase = .Free
+    if answer is .Problem(reason) { .Some(reason) } else { .None }
+}
+
+priv fn Launch.progress(mut l: Launch, path: str, session: AppSession, count: u64, now: u64) -> Answer needs { seat.Host } fails { seat.BusError } {
+    if l.phase == .Queued {
+        let b = seat.Bus.open(path)?
+        l.unit = "app-platelet-$now-$count.service"
+        l.deadline = now + ANSWER_NS
+        let _ = b.ask_bus("AddMatch", ["type='signal',sender='org.freedesktop.systemd1',interface='$MANAGER',member='JobRemoved',arg2='${l.unit}'"])
+        let _ = b.call(manager_call("Subscribe"))
+        l.phase = .Asked(b.call(session.start(l.unit, l.args)))
+        l.bus.push_linear(move b)
+    }
+    if deadline(now, l.deadline) is .Problem(reason) { return .Problem(reason) }
+    for _ in 0..8 {
+        let .Some(m) = l.bus.items[0].next()? else { break }
+        let answer = l.phase.answer(l.unit, m)
+        if answer != .Waiting { return answer }
+    }
+    .Waiting
+}
+
+fn deadline(now: u64, end: u64) -> Answer { if now >= end { .Problem(.NoAnswer) } else { .Waiting } }
+
+fn Phase.answer(mut p: Phase, unit: str, m: wire.dbus.Message) -> Answer {
+    match p {
+        .Asked(serial) if m.reply_to == serial => {
+            if m.kind == .Error { return .Problem(.Refused) }
+            if m.kind != .Reply || m.sender.is_empty() { return .Waiting }
+            let .Ok(path) = try job_path(m) else { return .Problem(.NoAnswer) }
+            p = .Job { sender: m.sender.clone(), path }
+        }
+        .Job { sender, path } if m.kind == .Signal && m.sender == sender && m.path == MANAGER_PATH && m.interface == MANAGER && m.member == "JobRemoved" => {
+            return job_result(m, path, unit) ?? Answer.Waiting
+        }
+        _ => {}
+    }
+    .Waiting
+}
+
+priv fn job_path(m: wire.dbus.Message) -> str fails { wire.dbus.Fault } {
+    let c = m.arguments("o")?
+    c.text()?
+}
+
+priv fn job_result(m: wire.dbus.Message, path: str, unit: str) -> Answer fails { wire.dbus.Fault } {
+    let c = m.arguments("uoss")?
+    let _ = c.u32()?
+    if c.text()? != path || c.text()? != unit { return .Waiting }
+    if c.text()? == "done" { .Started } else { .Problem(.LaunchFailed) }
+}
