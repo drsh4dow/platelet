@@ -1,40 +1,10 @@
 #!/bin/sh
-# Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
-set -u
-repo=$(cd "$(dirname "$0")/../../../.." && pwd)
-work=$(mktemp -d)
-trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
-mkdir "$work/bin"
-cat > "$work/bin/blood" <<'STANDIN'
-#!/bin/sh
-[ -z "${FAIL:-}" ] || exit 1
-echo "program $VERSION" > "$4"
-chmod 755 "$4"
-STANDIN
-printf '#!/bin/sh\necho "sudo was asked"\nexit 1\n' > "$work/bin/sudo"
-chmod +x "$work/bin/blood" "$work/bin/sudo"
-PATH=$work/bin:$PATH
-VERSION=1
-export PATH VERSION
-failed=0
-
-run() { DESTDIR=$root "$repo/install.sh" "$@" > "$work/said" 2>&1; got=$?; }
-new() { root=$work/$1; run; before=$(all); }
-all() { (cd "$root" && find . \( -type f -o -type l \) | LC_ALL=C sort); }
-sums() { (cd "$root" && find . -type f -exec sha256sum {} + | LC_ALL=C sort); }
-check() {
-    what=$1; shift
-    if "$@"; then return; fi
-    echo "WRONG: $what"; sed 's/^/    /' "$work/said"; failed=1
-}
-says() { grep -q -- "$1" "$work/said"; }
-no() { ! "$@"; }
-gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
-ended() { [ "$got" = "$1" ]; }
+# Installs, updates and removes, with all kinds of things in the way.
+. "$(dirname "$0")/install_testing.sh"
 
 new plain
 check "installs into a folder that is not there yet" ended 0
-for file in "$repo"/src/compositor/platelet/session/platelet*; do
+for file in "$repo"/src/compositor/platelet/session/platelet* "$repo"/src/compositor/platelet/session/omarchy/*; do
     check "installs $(basename "$file")" [ -n "$(find "$root" -name "$(basename "$file")" -exec cmp -s "$file" {} \; -print)" ]
 done
 (cd "$repo" && find LICENSE licenses -type f) > "$work/licenses"
