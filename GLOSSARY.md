@@ -21,8 +21,16 @@ Room shared by two sides, next to each other or on top of each other. Each side 
 _Avoid_: Container, node
 
 **Workspace**:
-A set of windows shown together on one monitor. Each workspace is tiling or floating, which decides how new windows open in it; any window can still be switched individually.
+A set of windows shown together on one monitor. Every monitor has its own ten, which stay its own while it is unplugged. Each workspace is tiling or floating, which decides how new windows open in it; any window can still be switched individually.
 _Avoid_: Virtual desktop, desktop
+
+**Guest**:
+A **workspace** of an unplugged monitor that another monitor shows in the meantime, under a free number of its own.
+_Avoid_: Orphan, moved workspace
+
+**Monitor in use**:
+The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard.
+_Avoid_: Active output, focused monitor
 
 **Compositor**:
 The part of Platelet that owns the screen, input and windows. The session lasts as long as it does.
