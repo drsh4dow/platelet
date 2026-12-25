@@ -68,6 +68,14 @@ _Avoid_: Adapter, implementation, handler, backend
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
 
+**Scene**:
+Everything one monitor shows at one moment, as a list of items from back to front. The **compositor** decides it, and drawing it takes no further decisions.
+_Avoid_: Frame, render list, scene graph
+
+**Texture**:
+An app's picture that a graphics card can draw. It is a copy of the app's memory, or the app's own image.
+_Avoid_: Surface, buffer
+
 **Speaker**:
 Anything that plays the computer's sound, such as built-in speakers, headphones or a monitor.
 _Avoid_: Output, sink
