@@ -92,6 +92,14 @@ _Avoid_: Headless output, fake monitor
 A part of a `platelet --headless` script that is measured on its own.
 _Avoid_: Phase, section, span
 
+**Unit**:
+What apps, the mouse and the desktop measure in, so that a window of 800 units looks equally large on every monitor, however fine its pixels are.
+_Avoid_: Logical pixel, point, scaled pixel
+
+**Scale**:
+How many pixels of a monitor a **unit** takes, such as 1.25. The settings name it in percent, and Wayland in 120ths. Every monitor has its own.
+_Avoid_: DPI, zoom
+
 **Scene**:
 Everything one monitor shows at one moment, as a list of items from back to front. The **compositor** decides it, and drawing it takes no further decisions.
 _Avoid_: Frame, render list, scene graph
