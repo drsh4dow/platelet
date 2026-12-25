@@ -53,16 +53,16 @@ priv struct Said { trouble: Trouble, last_ns: u64, told: bool = false }
 }
 
 /// `lost` until the core heard that this monitor's images went with their GPU.
-priv struct Monitor { output: core.OutputId, lane: u32, name: [u8; 12], w: u32, h: u32, layouts: Vec<u64>, times: u32, route: core.Route, lost: bool = false, waits: Option<Wait> = .None }
+priv struct Monitor { epoch: u64 = 0, output: core.OutputId, lane: u32, name: [u8; 12], w: u32, h: u32, layouts: Vec<u64>, times: u32, route: core.Route, lost: bool = false, waits: Option<Wait> = .None }
 
 /// The core waits for this drawing, because the kernel would not.
-@derive(Copy) priv struct Wait { slot: u32, from_ns: u64 }
+@derive(Copy) priv struct Wait { ticket: Ticket, from_ns: u64 }
 
 /// A drawing that can be shown now, or one to wait for.
 @derive(Copy) enum Painted { Ready(Option<events.Lent>), Drawing }
 
 /// Once its monitor is `gone`, it goes too, as soon as the GPU has finished with it.
-priv linear struct Image { output: core.OutputId, slot: u32, frame: Frame, began_ns: u64 = 0, gone: bool = false }
+priv linear struct Image { epoch: u64 = 0, output: core.OutputId, slot: u32, frame: Frame, began_ns: u64 = 0, gone: bool = false }
 
 fn Easel.new() -> Easel {
     Easel { open: Vec.new_linear<Gpu>(), monitors: [], images: Vec.new_linear<Image>(), compiling: Vec.new_linear<Compile>(), said: Vec.with_capacity<Said>(MOST_SAID) }
@@ -114,9 +114,13 @@ fn Easel.regained(mut es: Easel) {
 }
 
 fn Easel.connect(mut es: Easel, output: core.OutputId, connector: str, w: u32, h: u32, layouts: [u64], times: u32, route: core.Route) {
+    es.attach(output, 0, short(connector), w, h, layouts, times, route)
+}
+
+fn Easel.attach(mut es: Easel, output: core.OutputId, epoch: u64, name: [u8; 12], w: u32, h: u32, layouts: [u64], times: u32, route: core.Route) {
     let lane: u32 = 0
     while es.monitors.find_index({ m => m.lane == lane }).is_some() { lane += 1 }
-    es.monitors.push(Monitor { output, lane, name: short(connector), w, h, layouts: layouts.to_vec(), times, route })
+    es.monitors.push(Monitor { output, epoch, lane, name, w, h, layouts: layouts.to_vec(), times, route })
 }
 
 fn Easel.disconnect(mut es: Easel, output: core.OutputId) needs { GpuDriver, std.sys.Clock } {
@@ -157,7 +161,7 @@ fn Easel.nap(es: Easel, now: u64) -> Option<u64> {
     let nap: Option<u64> = .None
     for i in 0..es.images.len_linear() {
         let (output, slot, began_ns) = (es.images.view_linear()[i].output, es.images.view_linear()[i].slot, es.images.view_linear()[i].began_ns)
-        let awaited = es.monitors.find_index({ m => m.output == output && m.waits is .Some(w) && w.slot == slot }).is_some()
+        let awaited = es.monitors.find_index({ m => m.output == output && m.waits is .Some(w) && w.ticket.slot == slot }).is_some()
         if es.images.view_linear()[i].frame.ready().is_some() || es.needed(i) && !awaited { continue }
         nap = sooner(nap, now.saturating_sub(began_ns))
     }
@@ -180,16 +184,31 @@ priv fn Easel.drop(mut es: Easel, image: u64) needs { GpuDriver } {
 }
 
 fn Easel.image(mut es: Easel, output: core.OutputId, slot: u32) -> core.DmaBuf needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
+    es.prepare(Ticket { output, epoch: 0, slot, request: 0 }, .None)?
+}
+
+priv fn Easel.prepare(mut es: Easel, ticket: Ticket, from: Option<core.DmaBuf>) -> core.DmaBuf needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
+    let (output, slot) = (ticket.output, ticket.slot)
     let _ = es.sweep()
-    let .Some(m) = es.monitors.find_index({ m => m.output == output }) else { fail .Unsupported }
+    let .Some(m) = es.monitors.find_index({ m => m.output == output && m.epoch == ticket.epoch }) else { fail .Unsupported }
     if es.tell(m) { fail .DeviceLost }
-    if es.find(output, slot) is .Some(i) { return es.images[i].frame.buffer }
+    if es.find(ticket) is .Some(i) { return es.images[i].frame.buffer }
+    if es.images.len_linear() >= 64 { fail .Unsupported }
     es.opened()?
-    match move (try GpuDriver.frame(mut es.open[0], es.monitors[m].lane, es.monitors[m].w, es.monitors[m].h, es.monitors[m].layouts, es.monitors[m].times, es.monitors[m].route)) {
+    let monitor = es.monitors[m]
+    let made = if from is .Some(buffer) {
+        if !(monitor.route is .Pulled(_)) || buffer.w != monitor.w || buffer.h != monitor.h { fail .Unsupported }
+        try GpuDriver.target(mut es.open[0], monitor.lane, buffer, monitor.layouts)
+    } else if monitor.route is .Pulled(source) {
+        try GpuDriver.frame(mut es.open[0], monitor.lane, monitor.w, monitor.h, [LINEAR], monitor.times, .Straight(source))
+    } else {
+        try GpuDriver.frame(mut es.open[0], monitor.lane, monitor.w, monitor.h, monitor.layouts, monitor.times, monitor.route)
+    }
+    match move made {
         .Ok(frame) => {
             let buffer = frame.buffer
             es.changed = true
-            es.images.push_linear(Image { output, slot, frame })
+            es.images.push_linear(Image { output, epoch: ticket.epoch, slot, frame })
             buffer
         }
         .Err(e) => fail es.trouble_of(m, e)
@@ -198,23 +217,31 @@ fn Easel.image(mut es: Easel, output: core.OutputId, slot: u32) -> core.DmaBuf n
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 fn Easel.paint(mut es: Easel, output: core.OutputId, slot: u32, turn: settings.Turn, step: u32) -> Painted needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
-    let .Some(m) = es.monitors.find_index({ m => m.output == output }) else { fail .Unsupported }
+    es.submit(Ticket { output, epoch: 0, slot, request: 0 }, .Some((turn, step)))?
+}
+
+priv fn Easel.submit(mut es: Easel, ticket: Ticket, scene: Option<(settings.Turn, u32)>) -> Painted needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
+    let .Some(m) = es.monitors.find_index({ m => m.output == ticket.output && m.epoch == ticket.epoch }) else { fail .Unsupported }
     if es.tell(m) { fail .DeviceLost }
-    let .Some(i) = es.find(output, slot) else { fail .DeviceLost }
+    let .Some(i) = es.find(ticket) else { fail .DeviceLost }
     match try GpuDriver.finished(es.open[0], mut es.images[i].frame) {
         .Ok(done) => if !done { fail .Busy }
         .Err(e) => fail es.trouble_of(m, e)
     }
-    let seen = look(es.monitors[m].name, es.monitors[m].w, es.monitors[m].h, turn, step)
     es.images[i].began_ns = std.sys.Clock.now()
-    let drawn = try GpuDriver.draw(mut es.open[0], mut es.images[i].frame, seen)
+    let drawn = if scene is .Some((turn, step)) {
+        let seen = look(es.monitors[m].name, es.monitors[m].w, es.monitors[m].h, turn, step)
+        try GpuDriver.draw(mut es.open[0], mut es.images[i].frame, seen)
+    } else {
+        try GpuDriver.pull(mut es.open[0], mut es.images[i].frame)
+    }
     if drawn is .Err(e) { fail es.trouble_of(m, e) }
     es.did_well()
-    if es.images[i].frame.ready() is .Some(fence) { return .Ready(.Some(fence)) }
+    if !(es.monitors[m].route is .Pulled(_)) && es.images[i].frame.ready() is .Some(fence) { return .Ready(.Some(fence)) }
     match try GpuDriver.finished(es.open[0], mut es.images[i].frame) {
         .Ok(true) => .Ready(.None)
         .Ok(false) => {
-            es.monitors[m].waits = .Some(Wait { slot, from_ns: es.images[i].began_ns })
+            es.monitors[m].waits = .Some(Wait { ticket, from_ns: es.images[i].began_ns })
             .Drawing
         }
         .Err(e) => fail es.trouble_of(m, e)
@@ -224,36 +251,38 @@ fn Easel.paint(mut es: Easel, output: core.OutputId, slot: u32, turn: settings.T
 /// The answer for a monitor that waited for its drawing, once that is over or lost, and how long the GPU
 /// took.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Easel.finish(mut es: Easel) -> Option<(core.PaintEvent, Took)> needs { GpuDriver, std.sys.Clock } {
+fn Easel.finish(mut es: Easel) -> Option<(core.PaintEvent, Took, Ticket)> needs { GpuDriver, std.sys.Clock } {
     for m in 0..es.monitors.len() {
         let .Some(wait) = es.monitors[m].waits else { continue }
         let output = es.monitors[m].output
-        let image: Option<u64> = if es.tell(m) { .None } else { es.find(output, wait.slot) }
+        let image: Option<u64> = if es.tell(m) { .None } else { es.find(wait.ticket) }
         let event: core.PaintEvent = if image is .Some(i) {
             match try GpuDriver.finished(es.open[0], mut es.images[i].frame) {
                 .Ok(false) => continue
-                .Ok(true) => .Drawn { output, slot: wait.slot, ready: .None }
+                .Ok(true) => .Drawn { output, slot: wait.ticket.slot, ready: .None }
                 .Err(e) => .Failed { output, error: es.trouble_of(m, e) }
             }
         } else { .Failed { output, error: .DeviceLost } }
         es.monitors[m].waits = .None
-        return .Some((event, es.took(.Finished { output, drawn: event is .Drawn { .. } }, wait.from_ns)))
+        return .Some((event, es.took(.Finished { output, drawn: event is .Drawn { .. } }, wait.from_ns), wait.ticket))
     }
     .None
 }
 
 /// `image` as an answer to the core, and how long it took.
-fn Easel.make(mut es: Easel, output: core.OutputId, slot: u32) -> (core.PaintEvent, Took) needs { GpuDriver, std.sys.Clock } {
+fn Easel.make(mut es: Easel, ticket: Ticket, from: Option<core.DmaBuf>) -> (core.PaintEvent, Took) needs { GpuDriver, std.sys.Clock } {
     let from_ns = std.sys.Clock.now()
-    let event: core.PaintEvent = match try es.image(output, slot) { .Ok(buffer) => .Made { output, slot, buffer }, .Err(error) => .Failed { output, error } }
+    let (output, slot) = (ticket.output, ticket.slot)
+    let event: core.PaintEvent = match try es.prepare(ticket, from) { .Ok(buffer) => .Made { output, slot, buffer }, .Err(error) => .Failed { output, error } }
     (event, es.took(.Image { output, made: event is .Made { .. } }, from_ns))
 }
 
 /// `paint` as an answer to the core, and how long it took. While it waits, `finish` answers.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Easel.draw(mut es: Easel, output: core.OutputId, slot: u32, turn: settings.Turn, step: u32) -> (Option<core.PaintEvent>, Took) needs { GpuDriver, std.sys.Clock } {
+fn Easel.draw(mut es: Easel, ticket: Ticket, scene: Option<(settings.Turn, u32)>) -> (Option<core.PaintEvent>, Took) needs { GpuDriver, std.sys.Clock } {
     let from_ns = std.sys.Clock.now()
-    let painted = try es.paint(output, slot, turn, step)
+    let (output, slot) = (ticket.output, ticket.slot)
+    let painted = try es.submit(ticket, scene)
     let event: Option<core.PaintEvent> = match painted { .Ok(.Ready(ready)) => .Some(.Drawn { output, slot, ready }), .Ok(.Drawing) => .None, .Err(error) => .Some(.Failed { output, error }) }
     let drawn: Option<bool> = if event is .Some(answer) { .Some(answer is .Drawn { .. }) } else { .None }
     (event, es.took(.Frame { output, drawn }, from_ns))
@@ -403,4 +432,4 @@ fn Easel.uses(mut es: Easel) -> Option<(u64, Took)> needs { GpuDriver, std.sys.C
     .Some((used, es.took(.Memory, from_ns)))
 }
 
-priv fn Easel.find(es: Easel, output: core.OutputId, slot: u32) -> Option<u64> { es.images.view_linear().find_index { i => !i.gone && i.output == output && i.slot == slot } }
+priv fn Easel.find(es: Easel, ticket: Ticket) -> Option<u64> { es.images.view_linear().find_index { i => !i.gone && i.output == ticket.output && i.epoch == ticket.epoch && i.slot == ticket.slot } }
