@@ -1,0 +1,155 @@
+namespace os
+
+/// A line that something can come through, and how much came.
+priv struct Bell { line: Line, heard: u64 = 0, due: Option<u64> = .None, deaf: bool = false }
+
+priv layer Rings(bell: view std.sync.Mutex<Bell>): Sources needs { Sources, std.os.Libc } {
+    fn list(mut into: Listing) {
+        Sources.list(mut into)
+        bell.with { mut b => {
+            into.add(b.line.fd(), b.heard)
+            if b.due is .Some(at) { into.wake_at(at) }
+        } }
+    }
+    fn hear() {
+        Sources.hear()
+        bell.with { mut b => {
+            let into: [u8; 4096] = [0; 4096]
+            while !b.deaf && b.line.next(mut into) > 0 { b.heard += 1 }
+        } }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn waits(until: Option<u64>) -> events.Woke needs { events.Rest } fails { events.Sleepless } { events.Rest.sleep(until)? }
+
+/// Rings once and returns why the loop ended.
+priv fn ends_with(bell: view std.sync.Mutex<Bell>) -> str needs { events.Rest, std.os.Libc } {
+    bell.with { mut b => let _ = b.line.send([7]) }
+    for turn in 0..1000u32 { if (try events.Rest.sleep(.Some(0))) is .Err(e) { return "${e.reason} after $turn turns" } }
+    "it never did"
+}
+
+test "the loop sleeps until something comes, a source is due, its time is up or a signal asks it to end, and allocates nothing" {
+    provide { Pairs, Polling.Live, Waiting, std.os.Libc, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let line = Line.open()?
+        defer line.close()
+        let bell = std.sync.Mutex.new(Bell { line })
+        defer { let _ = std.sync.Mutex.into_inner(move bell) }
+        provide { Signalled, Rings(bell), Poll } {
+            let start = events.Rest.now()
+            assert waits(.Some(start + 2_000_000))? == .Again
+            assert events.Rest.now() >= start + 2_000_000
+            // A source's own time counts too.
+            bell.with { mut b => { b.due = .Some(start + 4_000_000) } }
+            assert waits(.None)? == .Again && events.Rest.now() >= start + 4_000_000
+            bell.with { mut b => { b.due = .None } }
+            assert waits(.Some(start + 6_000_000))? == .Again && events.Rest.now() >= start + 6_000_000
+            bell.with { mut b => let _ = b.line.send([7]) }
+            assert waits(.None)? == .Again && bell.with({ mut b => b.heard }) == 1
+            std.sys.Signals.Test.inject(.Term)
+            assert waits(.Some(0))? == .Asked
+        }
+    }
+}
+
+test "a source that does not read what it listed, or listed something that is closed, ends the loop with a reason" {
+    provide { Pairs, Polling.Live, Waiting, std.os.Libc, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let line = Line.open()?
+        let fd = line.fd()
+        let bell = std.sync.Mutex.new(Bell { line, deaf: true })
+        defer { let _ = std.sync.Mutex.into_inner(move bell) }
+        provide { Signalled, Rings(bell), Poll } {
+            assert ends_with(bell) == "descriptor $fd stays ready, but nobody reads it after 99 turns"
+            line.close()
+            assert ends_with(bell) == "descriptor $fd is not open after 0 turns"
+        }
+    }
+}
+
+test "a source that is read now and then, or falls silent, is never taken for one that nobody reads" {
+    provide { Pairs, Polling.Live, Waiting, std.os.Libc, std.sys.Clock.Live } {
+        let l = Line.open()?
+        defer l.close()
+        let _ = l.send([7])
+        let listing = Listing.new()
+        for turn in 0..1000u64 {
+            listing.clear()
+            listing.add(l.fd(), turn / 50)
+            listing.rest(.None)?
+        }
+        for turn in 0..1000u64 {
+            listing.clear()
+            if turn % 50 != 0 { listing.add(l.fd(), 0) }
+            listing.rest(.Some(0))?
+        }
+    }
+}
+
+test "more descriptors than there is room for are never left out unnoticed" {
+    provide { Pairs, Polling.Live, Waiting, std.os.Libc, std.sys.Clock.Live } {
+        let l = Line.open()?
+        defer l.close()
+        let listing = Listing.new()
+        listing.rest(.Some(0))?
+        crowd(mut listing, l.fd(), MOST)?
+        listing.add(l.fd(), 0)
+        assert (try listing.rest(.Some(0))) is .Err(e) && e.reason == "there is more to wait for than 512 descriptors"
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn crowd(mut l: Listing, fd: i32, count: u64) needs { Polling } fails { events.Sleepless } {
+    l.clear()
+    for _ in 0..count { l.add(fd, 0) }
+    l.rest(.Some(0))?
+}
+
+/// What the kernel does in a wait: a stray signal ends it early, or it returns too early for no reason,
+/// both after some time. Or something comes, or the whole time passes.
+@derive(Copy, Eq, Show) priv enum Kernel { Stray(u64), Early(u64), Ready(u64), Passes }
+
+priv struct Naps { script: Vec<Kernel>, polls: u64 = 0, now: u64 = 1_000 }
+
+priv layer Dozes(naps: view std.sync.Mutex<Naps>): Polling {
+    fn now() -> u64 { naps.with { mut n => n.now } }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
+        let limit = limit_ns ?? 1_000
+        let did = naps.with { mut n => {
+            n.polls += 1
+            let next = if n.polls <= n.script.len() { n.script[n.polls - 1] } else { Kernel.Passes }
+            let after = match next { .Stray(ns) | .Early(ns) | .Ready(ns) => ns, .Passes => limit }
+            n.now += std.num.min(after, limit)
+            if after < limit { next } else { Kernel.Passes }
+        } }
+        fds[0].revents = if did is .Ready(_) { std.os.POLLIN } else { 0 }
+        if did is .Stray(_) { fail std.os.Errno { code: std.os.EINTR } }
+    }
+}
+
+test "a wait that is cut short goes on until something comes or its time is over, to the nanosecond" {
+    let answers = [Kernel.Stray(0), .Stray(30), .Early(0), .Early(30), .Ready(0), .Ready(30), .Passes]
+    for a in answers { for b in answers { for c in answers { for end in [0u64, 1, 50, 100] {
+        let script = [a, b, c]
+        let naps = std.sync.Mutex.new(Naps { script: script.to_vec() })
+        // When the first one comes or the time is over, whichever is sooner.
+        let expected: u64 = end
+        let now: u64 = 0
+        for k in script {
+            match k {
+                .Stray(ns) | .Early(ns) => { now += ns }
+                .Ready(ns) => { expected = std.num.min(end, now + ns); break }
+                .Passes => break
+            }
+            if now >= end { break }
+        }
+        let woke: Option<u64> = provide { Dozes(naps) } {
+            let start = Polling.now()
+            let l = Listing.new()
+            l.add(3, 0)
+            if (try l.rest(.Some(start + end))).is_ok() { .Some(Polling.now() - start) } else { .None }
+        }
+        let _ = std.sync.Mutex.into_inner(move naps)
+        assert woke == .Some(expected)
+    } } } }
+}
