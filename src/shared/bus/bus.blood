@@ -1,6 +1,6 @@
-namespace seat
+namespace bus
 
-/// The services a live connection runs on. `main` provides them.
+/// The services a connection runs on. `main` provides them.
 pub bundle Host = { os.Memory, os.SocketSys, std.os.Libc }
 
 @derive(Copy, Eq, Show) pub enum BusError {
@@ -14,11 +14,11 @@ pub bundle Host = { os.Memory, os.SocketSys, std.os.Libc }
 
 pub fn BusError.text(e: BusError) -> str {
     match e {
-        .Missing { errno } => "cannot reach the system bus at $SYSTEM_BUS: ${std.os.Errno { code: errno }.message()}"
-        .Refused => "the system bus refused to let us in"
-        .Closed => "the system bus closed the connection"
-        .Failed { errno } => "the connection to the system bus failed: ${std.os.Errno { code: errno }.message()}"
-        .Garbled => "the system bus sent something that is not D-Bus"
+        .Missing { errno } => "cannot reach the message bus: ${std.os.Errno { code: errno }.message()}"
+        .Refused => "the message bus refused to let us in"
+        .Closed => "the message bus closed the connection"
+        .Failed { errno } => "the connection to the message bus failed: ${std.os.Errno { code: errno }.message()}"
+        .Garbled => "the message bus sent something that is not D-Bus"
     }
 }
 
@@ -32,23 +32,33 @@ pub linear struct Bus {
     /// The descriptors that came with the message being read, or with the one handed out last.
     priv descriptors: Vec<std.os.Fd>
     priv reading: Reading
+    /// Any app may send us a message, so a larger one is passed over without being kept.
+    priv largest: u64
     /// How many bytes went in and out.
     priv moved: u64 = 0
 }
 
 pub const SYSTEM_BUS: str = "/run/dbus/system_bus_socket"
 
-priv const BUS_NAME: str = "org.freedesktop.DBus"
+/// What the bus calls itself.
+pub const NAME: str = "org.freedesktop.DBus"
+
+/// Large enough for everything but pictures.
+pub const LARGEST_MESSAGE: u64 = 65536
+
+/// Once this much waits to be sent, nothing more is read. So whoever asks without listening to the
+/// answers can't fill our memory.
+priv const MOST_UNSENT: u64 = 262_144
 
 priv const READS_PER_TURN: u64 = 64
 
-pub fn Bus.open(path: str) -> Bus needs { Host } fails { BusError } {
+pub fn Bus.open(path: str, largest: u64 = LARGEST_MESSAGE) -> Bus needs { Host } fails { BusError } {
     let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { code } => fail .Missing { errno: code } }
-    Bus.over(move fd)?
+    Bus.over(move fd, largest)?
 }
 
 /// Greets the bus at the other end of a connected, non-blocking socket.
-pub fn Bus.over(move fd: std.os.Fd) -> Bus needs { Host } fails { BusError } {
+pub fn Bus.over(move fd: std.os.Fd, largest: u64 = LARGEST_MESSAGE) -> Bus needs { Host } fails { BusError } {
     let stream = try { os.UnixStream.over(move fd)? } catch { std.os.Errno { code } => fail .Failed { errno: code } }
     let b = Bus {
         stream: move stream
@@ -56,6 +66,7 @@ pub fn Bus.over(move fd: std.os.Fd) -> Bus needs { Host } fails { BusError } {
         incoming: std.bytes.Bytes.new()
         descriptors: Vec.new_linear<std.os.Fd>()
         reading: NEXT_MESSAGE
+        largest
     }
     let _ = b.ask_bus("Hello", [])
     b
@@ -69,12 +80,12 @@ pub fn Bus.close(move b: Bus) needs { Host } {
 
 pub fn Bus.fd(b: view Bus) -> std.os.BorrowedFd from { b } { b.stream.fd() }
 
-fn Bus.wants_write(b: Bus) -> bool { !b.outbox.waiting().is_empty() }
+pub fn Bus.wants_write(b: Bus) -> bool { !b.outbox.waiting().is_empty() }
 
 /// Lists the connection for an event loop. `what` is as in `os.Listing.add`.
 pub fn Bus.watch(b: Bus, what: str, mut into: os.Listing) {
     let fd = b.fd().raw_fd()
-    if b.wants_write() { into.add_both_ways(what, fd, b.moved) } else { into.add(what, fd, b.moved) }
+    if b.is_full() { into.add_room(what, fd, b.moved) } else if b.wants_write() { into.add_both_ways(what, fd, b.moved) } else { into.add(what, fd, b.moved) }
 }
 
 /// Queues a call and returns its serial, which the answer carries as `reply_to`.
@@ -82,13 +93,29 @@ pub fn Bus.call(mut b: Bus, move m: wire.dbus.Message) -> u32 { b.outbox.call(mo
 
 /// Queues a call to the bus itself.
 pub fn Bus.ask_bus(mut b: Bus, member: str, arguments: [str]) -> u32 {
-    let m = wire.dbus.Message { kind: .Call, destination: BUS_NAME.clone(), path: "/org/freedesktop/DBus", interface: BUS_NAME.clone(), member: member.clone() }
+    let m = to_bus(member)
     for a in arguments { m.push_text(a) }
     b.call(move m)
 }
 
+priv fn to_bus(member: str) -> wire.dbus.Message {
+    wire.dbus.Message { kind: .Call, destination: NAME, path: "/org/freedesktop/DBus", interface: NAME, member: member.clone() }
+}
+
+/// Queues an answer or a signal.
+pub fn Bus.say(mut b: Bus, move m: wire.dbus.Message) { let _ = b.outbox.call(move m) }
+
+/// Asks for a name of our own, under which apps find us. The answer to the serial is 1 or 4 if it is
+/// ours. Otherwise another program has it, and the bus sends `NameAcquired` once that one is gone.
+pub fn Bus.own(mut b: Bus, name: str) -> u32 {
+    let m = to_bus("RequestName")
+    m.push_text(name)
+    m.push_u32(0)
+    b.call(move m)
+}
+
 /// Whether the bus itself sent `m`.
-pub fn Bus.sent(m: wire.dbus.Message) -> bool { m.sender == BUS_NAME }
+pub fn Bus.sent(m: wire.dbus.Message) -> bool { m.sender == NAME }
 
 /// Sends what is queued, then returns the next message, or nothing once it would have to wait.
 /// Closes the previous message's descriptors, as `close_descriptors` does.
@@ -100,15 +127,15 @@ pub fn Bus.next(mut b: Bus) -> Option<wire.dbus.Message> needs { Host } fails { 
         b.flush()?
     }
     for _ in 0..READS_PER_TURN {
-        if !b.outbox.greeted() { return .None }
+        if !b.outbox.greeted() || b.is_full() { return .None }
         let have = b.incoming.len()
         if !b.read(b.reading.wants())? { return .None }
-        match try { b.reading.got(b.incoming.len() - have, b.incoming)? } catch { _ => fail .Garbled } {
+        match try { b.reading.got(b.incoming.len() - have, b.incoming, b.largest)? } catch { _ => fail .Garbled } {
             .Part => {}
             .Unwanted => b.forget()
             .Whole => {
                 let read = try wire.dbus.Message.decode(b.incoming, b.descriptors.len_linear())
-                b.incoming.clear()
+                b.empty()
                 if move read is .Ok(m) { return .Some(m) }
                 b.close_descriptors()
             }
@@ -129,8 +156,13 @@ pub fn Bus.close_descriptors(mut b: Bus) needs { Host } {
     while (try b.descriptors.pop_linear()).ok() is .Some(fd) { std.os.close_quiet(move fd) }
 }
 
+priv fn Bus.is_full(b: Bus) -> bool { b.outbox.waiting().len() > MOST_UNSENT }
+
+/// Keeps the room for the next message, unless a picture made it large.
+priv fn Bus.empty(mut b: Bus) { if b.incoming.len() > LARGEST_MESSAGE { b.incoming = std.bytes.Bytes.new() } else { b.incoming.clear() } }
+
 priv fn Bus.forget(mut b: Bus) needs { Host } {
-    b.incoming.clear()
+    b.empty()
     b.close_descriptors()
 }
 

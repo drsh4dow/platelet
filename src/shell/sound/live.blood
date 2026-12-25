@@ -1,39 +1,29 @@
 namespace sound
 
 /// The services a live connection to the sound server runs on. `main` provides them.
-pub bundle Host = { os.Memory, os.SocketSys, FolderNews, std.os.Libc }
-
-/// How the kernel tells of new files.
-pub extern service FolderNews {
-    fn open(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";
-    fn add(fd: i32, path: std.ffi.CStr, kinds: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch";
-}
+pub bundle Host = { os.Memory, os.SocketSys, os.FolderNews, std.os.Libc }
 
 /// The sound server of the login session, through the PulseAudio socket that PipeWire provides. Finds
-/// it again whenever it restarts. Nothing here waits: an event loop watches what `watch` adds, and
-/// calls `turn` when one of those is ready or the time of `wake` has come.
+/// it again whenever it restarts. Nothing here waits: `Live` is a layer over `os.Sources`.
 pub linear struct Server {
     priv folder: str
     priv stream: Option<os.UnixStream>
     /// Tells of new files where the socket belongs. Only open while there is no connection.
-    priv news: Option<std.os.Fd>
+    priv news: Option<os.FolderWatch>
     priv reach: Reach
     /// These start anew with each connection.
     priv talk: Talk
     priv outgoing: std.bytes.Bytes
     /// The message being read.
     priv incoming: std.bytes.Bytes
+    /// How many turns had something to do, so that the event loop sees that it is heard.
+    priv moved: u64 = 0
     /// What `changed` returned last.
     priv told: Vec<widgets.SoundDevice>
 }
 
 /// Messages looked at in one turn, so that a flood can't hold up the shell.
 priv const MESSAGES_PER_TURN: u64 = 64
-
-/// Files that were made there or moved there.
-priv const NEW_FILES: u32 = 0x180
-priv const NEWS_LOST: u32 = 0x4000
-priv const CLOSED_ON_EXEC_NEVER_WAITS: i32 = 0x8_0800
 
 /// `folder` is the session's own, from `XDG_RUNTIME_DIR`.
 pub fn Server.new(folder: str) -> Server {
@@ -43,24 +33,25 @@ pub fn Server.new(folder: str) -> Server {
 pub fn Server.close(move s: Server) needs { Host } {
     let Server { stream, news, .. } = move s
     hang_up(move stream)
-    close_if_any(move news)
+    stop_watching(move news)
 }
 
 priv fn hang_up(move stream: Option<os.UnixStream>) needs { os.Memory, std.os.Libc } {
     if move stream is .Some(open) { open.close() }
 }
 
-priv fn close_if_any(move fd: Option<std.os.Fd>) needs { std.os.Libc } {
-    if move fd is .Some(f) { std.os.close_quiet(move f) }
+priv fn stop_watching(move news: Option<os.FolderWatch>) needs { std.os.Libc } {
+    if move news is .Some(w) { w.close() }
 }
 
-/// Adds what the event loop has to watch.
-pub fn Server.watch(s: Server, mut watched: os.Watched) {
+/// Lists what the event loop has to wait for.
+fn Server.list(s: Server, mut into: os.Listing) {
     if s.stream is .Some(open) {
         let fd = open.fd().raw_fd()
-        if s.outgoing.is_empty() { watched.add(fd) } else { watched.add_both_ways(fd) }
+        if s.outgoing.is_empty() { into.add("the sound server", fd, s.moved) } else { into.add_both_ways("the sound server", fd, s.moved) }
     }
-    if s.news is .Some(fd) { watched.add(fd.borrow().raw_fd()) }
+    if s.news is .Some(w) { w.list("a new sound server", mut into) }
+    if s.wake() is .Some(at) { into.wake_at("the sound server", at, 0) }
 }
 
 /// When to call `turn` even if nothing is ready.
@@ -102,7 +93,15 @@ fn Server.change(mut s: Server, device: widgets.SoundDevice, what: What) {
     s.talk.change(side, device.name, what, mut s.outgoing)
 }
 
-pub layer Live(server: view std.sync.Mutex<Server>): widgets.Sound {
+pub layer Live(server: view std.sync.Mutex<Server>): widgets.Sound, os.Sources needs { os.Sources, Host, os.Polling } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        server.with { mut s => s.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        server.with { mut s => s.turn(os.Polling.now()) }
+    }
     fn next() -> Option<Vec<widgets.SoundDevice>> { server.with { mut s => s.changed() } }
     fn set_volume(device: widgets.SoundDevice, percent: u32) { server.with { mut s => s.change(device, .Percent(std.num.min(percent, widgets.LOUDEST))) } }
     fn set_muted(device: widgets.SoundDevice, muted: bool) { server.with { mut s => s.change(device, .Muted(muted)) } }
@@ -115,7 +114,7 @@ priv fn Server.look(mut s: Server, now_ns: u64) needs { Host } {
     match move (try connect("${s.folder}/pulse/native")) {
         .Ok(stream) => {
             hang_up(std.mem.replace(mut s.stream, .Some(move stream)))
-            close_if_any(std.mem.replace(mut s.news, .None))
+            stop_watching(std.mem.replace(mut s.news, .None))
             s.incoming.clear()
             s.outgoing.clear()
             s.talk = Talk.start(mut s.outgoing)
@@ -128,50 +127,23 @@ priv fn Server.look(mut s: Server, now_ns: u64) needs { Host } {
 
 /// Watches for the socket, and for its folder in case that is missing too. The one around both comes
 /// first, so that a folder made in between is news. False if a server could start unnoticed.
-priv fn Server.watch_folders(mut s: Server) -> bool needs { FolderNews, std.os.Libc } {
+priv fn Server.watch_folders(mut s: Server) -> bool needs { os.FolderNews, std.os.Libc } {
     if s.news.is_none() {
-        let raw = FolderNews.open(CLOSED_ON_EXEC_NEVER_WAITS) ?? return false
-        close_if_any(std.mem.replace(mut s.news, .Some(std.os.from_raw(raw))))
+        let .Ok(opened) = try os.FolderWatch.open() else { return false }
+        stop_watching(std.mem.replace(mut s.news, .Some(move opened)))
     }
-    let .Some(fd) = s.news else { return false }
-    let raw = fd.borrow().raw_fd()
-    if watch_folder(raw, s.folder) != 0 { return false }
-    let trouble = watch_folder(raw, "${s.folder}/pulse")
-    trouble == 0 || trouble == std.os.ENOENT
-}
-
-/// The error, or 0.
-priv fn watch_folder(fd: i32, path: str) -> i32 needs { FolderNews } {
-    provide { std.mem.Arena } {
-        let name = std.ffi.CStr.from_str(path) ?? return std.os.EINVAL
-        if (try FolderNews.add(fd, name, NEW_FILES)) is .Err(e) { e.code } else { 0 }
-    }
+    let .Some(w) = s.news else { return false }
+    if (try w.add(s.folder)).is_err() { return false }
+    let inner = try w.add("${s.folder}/pulse")
+    inner.is_ok() || inner is .Err(e) && e.code == std.os.ENOENT
 }
 
 /// Whether the server's folder or its socket is new.
 priv fn Server.has_news(mut s: Server) -> bool needs { std.os.Libc } {
-    let .Some(fd) = s.news else { return false }
-    let found = false
-    let news: [u8; 4096] = [0; 4096]
-    while true {
-        let len = std.os.Libc.read(fd.borrow().raw_fd(), mut news) ?? 0
-        if len <= 0 { break }
-        found = found || is_about_server(news[..len.to_u64()])
-    }
+    let .Some(w) = std.mem.replace(mut s.news, .None) else { return false }
+    let found = w.hears_of(["pulse", "native"])
+    stop_watching(std.mem.replace(mut s.news, .Some(move w)))
     found
-}
-
-/// Reads `struct inotify_event`s: the watch, what happened, a cookie, the length of the name, the name.
-priv fn is_about_server(news: [u8]) -> bool {
-    let at: u64 = 0
-    while at < news.len() {
-        let end = at + 16 + std.bytes.load_u32_le(news, at + 12).to_u64()
-        let name = news[at + 16..end]
-        if std.bytes.load_u32_le(news, at + 4) & NEWS_LOST != 0 { return true }
-        if std.bytes.starts_with(name, b"pulse\0") || std.bytes.starts_with(name, b"native\0") { return true }
-        at = end
-    }
-    false
 }
 
 priv fn connect(path: str) -> os.UnixStream needs { os.Memory, std.os.Libc } fails { std.os.Errno } {
@@ -183,6 +155,7 @@ priv fn Server.converse(mut s: Server, mut stream: os.UnixStream, now_ns: u64) n
     s.talk.expire(now_ns)
     for _ in 0..MESSAGES_PER_TURN {
         if !read_message(mut stream, mut s.incoming)? { break }
+        s.moved += 1
         s.talk.hear(s.incoming, mut s.outgoing)?
         s.incoming.clear()
     }
