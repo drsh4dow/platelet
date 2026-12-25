@@ -40,14 +40,15 @@ struct Run {
     last: Flip = Flip {}
     /// Whether the next frame belongs right after the last one.
     unbroken: bool = false
-    refreshes: u64 = 0
+    /// Frames that came right after another one.
+    followed: u64 = 0
     lasted_ns: u64 = 0
-    /// Refreshes that showed no new frame.
+    /// Refreshes that showed no new frame. Where only times tell, it may be too many, never too few.
     missed: u64 = 0
+    /// How many of `missed` there were at least.
+    certain: u64 = 0
     /// The same, but explained by how long lighting or looking for monitors took.
     held_up: u64 = 0
-    /// What the last gap added to `missed` and to `held_up`, while it may still be taken back.
-    newest: Gap = Gap {}
     /// The first of `missed`.
     misses: Vec<Miss>
     /// Counts refreshes for a driver that does not.
@@ -57,7 +58,7 @@ struct Run {
 
 @derive(Copy) struct Flip { sequence: u32 = 0, at_ns: u64 = 0 }
 @derive(Copy) struct Miss { after: Flip, count: u64 }
-@derive(Copy) struct Gap { missed: u64 = 0, held_up: u64 = 0, listed: bool = false }
+
 /// The thread that a call kept busy: the main one, the one for cards whose driver takes long, or the one
 /// that draws on their GPUs.
 @derive(Copy, Eq) priv enum Thread { Main, Cards, Drawing }
@@ -119,10 +120,7 @@ fn Record.on_seat(mut r: Record, e: core.SeatEvent) {
     }
     if e is .Resumed {
         r.away = false
-        for run in mut r.runs {
-            run.lit = false
-            run.ticks.restart()
-        }
+        for run in mut r.runs { run.lit = false }
     }
 }
 
@@ -145,6 +143,7 @@ priv fn Record.note(mut r: Record, call: Call, excused: bool) {
 }
 
 priv fn Span.took(s: Span) -> u64 { s.until_ns.saturating_sub(s.from_ns) }
+
 /// Notes a long call on the thread for cards whose driver takes long. It holds up only their monitors.
 fn Record.on_far(mut r: Record, call: screens.Took) {
     let what: Work = match call.work {
@@ -200,12 +199,11 @@ fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
             if r.drawn.find_index({ d => d.gpu == gpu }).is_none() { r.drawn.push(Drawn { gpu }) }
             r.runs.push(Run { output, gpu, title, ticks: Ticks.new(millihertz), misses: Vec.with_capacity<Miss>(MOST_MISSES) })
         }
-        .Flipped { output, sequence, at_ns } => {
+        .Flipped { output, sequence, at_ns, sent_ns } => {
             let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
             let blocked_ns = r.blocked_ns(i, screens.behind(output), r.runs[i].last.at_ns, at_ns)
-            let counted = r.runs[i].ticks.at(at_ns)
             r.runs[i].counted = sequence.is_some()
-            r.runs[i].flipped(Flip { sequence: sequence ?? counted, at_ns }, r.away, blocked_ns)
+            r.runs[i].flipped(Flip { sequence: sequence ?? 0, at_ns }, sent_ns, r.away, blocked_ns)
         }
         .Cleared { .. } | .Failed { .. } => {}
         .Gone { output } => {
@@ -231,46 +229,48 @@ priv fn Record.blocked_ns(r: Record, run: u64, far: bool, from_ns: u64, until_ns
     }
     sum
 }
-priv fn Run.flipped(mut run: Run, flip: Flip, away: bool, blocked_ns: u64) {
-    if run.frames == 0 { run.first = flip }
+
+priv fn Run.flipped(mut run: Run, flip: Flip, sent_ns: Option<u64>, away: bool, blocked_ns: u64) {
+    let counted = run.counted
+    let waited = waited(sent_ns, flip.at_ns)
+    let known = Left { least: run.certain, most: run.missed, all: run.missed + run.held_up }
     if run.unbroken {
-        let passed = flip.sequence.wrapping_sub(run.last.sequence).to_u64()
         let lasted = flip.at_ns.saturating_sub(run.last.at_ns)
         run.lasted_ns += lasted
-        run.refreshes += passed
-        if passed > 1 { run.leave_out(passed - 1, lasted, blocked_ns) }
-        // Two frames never share a refresh, so one before was counted a refresh too late.
-        if passed == 0 && !run.counted { run.take_back() }
-    } else { run.newest = Gap {} }
+        run.followed += 1
+        if counted {
+            // The kernel may report the same refresh twice.
+            let count = flip.sequence.wrapping_sub(run.last.sequence).to_u64().saturating_sub(1)
+            let missed = missed_of(count, lasted, blocked_ns, run.ticks.period_ns)
+            known = Left { least: known.least + missed, most: known.most + missed, all: known.all + count }
+        } else {
+            run.ticks.next(flip.at_ns, waited, blocked_ns)
+            known = run.ticks.left_out()
+        }
+    } else { run.ticks.begin(flip.at_ns, waited) }
+    run.note(known)
     run.frames += 1
-    run.last = flip
+    run.last = if counted { flip } else { Flip { sequence: ((run.frames + known.all) % 4294967296).to_u32(), at_ns: flip.at_ns } }
+    if run.frames == 1 { run.first = run.last }
     run.unbroken = !away && !run.lighting
     run.lighting = false
 }
 
-/// `count` refreshes in `lasted_ns` showed no new frame. The ones that would not have fit without
-/// the calls of `blocked_ns` are held up. Calls shorter than half a refresh explain none.
-priv fn Run.leave_out(mut run: Run, count: u64, lasted_ns: u64, blocked_ns: u64) {
-    let period = run.ticks.period_ns
-    let unblocked = (lasted_ns.saturating_sub(blocked_ns) + period / 10) / period
-    let missed = if blocked_ns < period / 2 { count } else { std.num.min(count, unblocked.saturating_sub(1)) }
-    run.newest = Gap { missed, held_up: count - missed, listed: missed > 0 && run.misses.len() < MOST_MISSES }
-    run.missed += missed
-    run.held_up += count - missed
-    if run.newest.listed { run.misses.push(Miss { after: run.last, count: missed }) }
-}
-
-/// The newest gap was counted one refresh too long.
-priv fn Run.take_back(mut run: Run) {
-    let gap = std.mem.replace(mut run.newest, Gap {})
-    if gap.missed == 0 {
-        if gap.held_up > 0 { run.held_up -= 1 }
-        return
+/// Takes over the new count, and lists what it added after the last frame. A frame can also show that
+/// the newest miss was none.
+fn Run.note(mut run: Run, left: Left) {
+    if left.most > run.missed && run.misses.len() < MOST_MISSES { run.misses.push(Miss { after: run.last, count: left.most - run.missed }) }
+    let listed: u64 = 0
+    for m in run.misses { listed += m.count }
+    while listed > left.most {
+        let last = run.misses.len() - 1
+        run.misses[last].count -= 1
+        listed -= 1
+        if run.misses[last].count == 0 { let _ = run.misses.try_remove(last) }
     }
-    run.missed -= 1
-    if !gap.listed { return }
-    let last = run.misses.len() - 1
-    if gap.missed > 1 { run.misses[last].count -= 1 } else { let _ = run.misses.try_remove(last) }
+    run.certain = left.least
+    run.missed = left.most
+    run.held_up = left.all - left.most
 }
 
 /// Whether any monitor showed a frame.
@@ -285,9 +285,11 @@ fn Record.report(r: Record) -> str {
         out.push("  refreshes  first ${run.first.sequence} at ${run.first.at_ns} ns, last ${run.last.sequence} at ${run.last.at_ns} ns\n")
         out.push("  counted    ${if run.counted { "by the kernel" } else { "from the times of the frames, because the driver counts no refreshes" }}\n")
         if run.lasted_ns > 0 {
-            let rate = std.text.fmt_f64_fixed(run.refreshes.to_f64() * 1e9 / run.lasted_ns.to_f64(), 3)
-            out.push("  moving     ${run.refreshes} refreshes at $rate Hz, ${run.missed} missed, ${run.held_up} held up while a monitor was lit or looked for\n")
+            let refreshes = run.followed + run.missed + run.held_up
+            let rate = std.text.fmt_f64_fixed(refreshes.to_f64() * 1e9 / run.lasted_ns.to_f64(), 3)
+            out.push("  moving     $refreshes refreshes at $rate Hz, ${run.missed} missed, ${run.held_up} held up while a monitor was lit or looked for\n")
         }
+        if run.certain < run.missed { out.push("  uncertain  only ${run.certain} of ${run.missed} surely missed, because the times of the frames fit both\n") }
         let unlisted = run.missed
         for m in run.misses {
             out.push("  missed     ${m.count} after refresh ${m.after.sequence} at ${m.after.at_ns} ns\n")
