@@ -12,6 +12,14 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Layout**:
+The rule that turns the **splits** of a workspace into a place for each **tiled window**.
+_Avoid_: Tiling mode
+
+**Split**:
+Room shared by two sides, next to each other or on top of each other. Each side is a **tiled window** or another split.
+_Avoid_: Container, node
+
 **Workspace**:
 A set of windows shown together on one monitor. Each workspace is tiling or floating, which decides how new windows open in it; any window can still be switched individually.
 _Avoid_: Virtual desktop, desktop
