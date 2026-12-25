@@ -31,7 +31,7 @@ Policy we expect to swap or extend goes in one of two places:
 
 ## Pure Blood
 
-- The only C we link is libc and the GPU vendors' Vulkan drivers. `src/helpers/` may also use libpam and libpipewire until Blood versions prove worth it. Each program has its own list in `tools/purity/libraries.blood`, and `blood run purity.main` enforces it. Ask the maintainer before adding any other C library.
+- The only C we use is libc and the GPU vendors' Vulkan drivers. `src/helpers/` may also use libpam and libpipewire until Blood versions prove worth it. `tools/purity/libraries.blood` lists what each program may be linked with and which functions may open a library, and `blood run purity.main` checks every finished program against it. Ask the maintainer before adding to it.
 - `core`, `widgets`, `wire` and `settings` never touch the machine. They reach it through a service, and `blood run purity.main` enforces that.
 
 ## Hot path

@@ -39,8 +39,17 @@ struct Run {
     h: i32 = 0
     millihertz: u32 = 0
     route: core.Route = .Own
-    /// How many pictures each GPU drew for it.
+    /// How many pictures each GPU told that it drew for it.
     painters: Vec<(core.GpuId, u64)> = []
+    /// How many pictures the core got for it, and how many frames were sent without a new one.
+    drawn: u64 = 0
+    stale: u64 = 0
+    priv images: [Image; 4] = [Image {}; 4]
+    /// The step that the core last asked to be drawn, the slot that it last had an image for, and the step in the last
+    /// frame that was sent.
+    priv asked: u32 = 0
+    priv made: u64 = 0
+    priv shown: Option<u32> = .None
     gone: bool = false
     commits: u64 = 0
     refused: u64 = 0
@@ -57,9 +66,14 @@ struct Run {
     refused_ns: Option<u64> = .None
     frames: u64 = 0
     first: Flip = Flip {}
+    second: Flip = Flip {}
     /// When each step to its first frame was over.
     steps: [Option<u64>; 5] = [.None, .None, .None, .None, .None]
     last: Flip = Flip {}
+    /// When the last frame came up to which the count is certain.
+    sure_ns: u64 = 0
+    /// Frames that the driver reported at the same refresh as the one before.
+    shared: u64 = 0
     /// Whether the next frame belongs right after the last one.
     unbroken: bool = false
     /// Frames that came right after another one.
@@ -81,6 +95,9 @@ struct Run {
     ticks: Ticks
     counted: bool = true
 }
+
+/// An image of a monitor, and the step of the picture in it that no frame has shown yet.
+@derive(Copy) priv struct Image { fb: Option<core.FbId> = .None, step: Option<u32> = .None }
 
 /// The frame that the card has not answered yet.
 @derive(Copy, Eq) enum Flying {
@@ -109,7 +126,7 @@ struct Run {
 @derive(Copy, Eq) enum Part { Session, Displays, Painting, Core, Rest }
 
 /// What everything else has to wait for. A monitor is meant by its place in `runs`.
-@derive(Copy) enum Work { Cards, Monitors, News, Opening { compiling_ns: u64 }, Leftovers, Lighting(u64), Frame(u64), Image(u64), Drawing(u64) }
+@derive(Copy) enum Work { Cards, Monitors, News, Opening { compiling_ns: u64 }, Leftovers, Memory, Lighting(u64), Frame(u64), Image(u64), Drawing(u64) }
 
 /// The steps to a monitor's first frame.
 const FOUND: u64 = 0
@@ -134,7 +151,7 @@ layer NotedScreens(record: view std.sync.Mutex<Record>): core.Screens needs { co
             record.with { mut r =>
                 r.on_screen(e)
                 if e is .Connected { output, .. } { r.reached(output, FOUND, now) }
-                if e is .Imported { output, .. } { r.reached(output, READY, now) }
+                if e is .Imported { output, fb } { r.reached(output, READY, now); r.on_import(output, fb) }
             }
         }
         event
@@ -147,13 +164,25 @@ layer NotedScreens(record: view std.sync.Mutex<Record>): core.Screens needs { co
         let sent = try core.Screens.commit(output, plan)
         let end = std.sys.Clock.now()
         let refused = sent.err()
-        record.with { mut r => r.on_commit(output, refused, start, end) }
+        record.with { mut r => {
+            if refused.is_none() { r.on_sent(output, plan) }
+            r.on_commit(output, refused, start, end)
+        } }
         if sent is .Err(e) { fail e }
     }
 }
 
-/// Notes which way each monitor's pictures take.
-layer NotedRoutes(record: view std.sync.Mutex<Record>): core.Painter needs { core.Painter } {
+/// Notes which way each monitor's pictures take, and whether each one is new.
+layer NotedPainter(record: view std.sync.Mutex<Record>): core.Painter needs { core.Painter } {
+    fn next() -> Option<core.PaintEvent> {
+        let event = core.Painter.next()
+        if event is .Some(e) { record.with { mut r => r.on_paint(e) } }
+        event
+    }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene) {
+        core.Painter.paint(output, slot, scene)
+        record.with { mut r => r.on_ask(output, scene.step) }
+    }
     fn route(output: core.OutputId, route: core.Route) {
         core.Painter.route(output, route)
         record.with { mut r => r.on_route(output, route) }
@@ -210,9 +239,7 @@ fn Record.on_call(mut r: Record, what: Work, from_ns: u64, until_ns: u64) { r.no
 
 priv fn Record.note(mut r: Record, call: Call, excused: bool) {
     let took = call.span.took()
-    if !(call.span.on is .Drawing(_)) {
-        keep_longest(mut r.longest, call)
-    }
+    keep_longest(mut r.longest, call)
     keep_longest(mut r.steady, call)
     if took < LONG_NS { return }
     if r.slow.len() < MOST_CALLS { r.slow.push(call) } else { r.unlisted += 1 }
@@ -236,7 +263,7 @@ fn Record.longest_calls(r: Record) -> Vec<LongCall> { [r.told(call) for call in 
 /// The longest call of all.
 fn Record.longest_call(r: Record) -> Option<LongCall> {
     let all: Vec<Call> = []
-    for calls in [r.slow.view_of(), r.longest.view_of(), r.steady.view_of()] { for call in calls { if all.is_empty() || call.span.took() > all[0].span.took() { all = [call] } } }
+    for call in r.longest { if all.is_empty() || call.span.took() > all[0].span.took() { all = [call] } }
     if all.is_empty() { .None } else { .Some(r.told(all[0])) }
 }
 
@@ -286,6 +313,7 @@ fn Record.on_drawing(mut r: Record, call: painter.Took) {
     let output = match call.work {
         .Opening { compiling_ns } => { r.note(Call { what: .Opening { compiling_ns }, span }, false); return }
         .Leftovers => { r.note(Call { what: .Leftovers, span }, false); return }
+        .Memory => { r.note(Call { what: .Memory, span }, false); return }
         .Finished { output, .. } | .Image { output, .. } | .Frame { output, .. } => output
     }
     let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
@@ -310,6 +338,30 @@ fn Record.on_drawing(mut r: Record, call: painter.Took) {
 }
 
 priv fn Run.drew(mut run: Run, gpu: core.GpuId) { if run.painters.find_index({ p => p.0 == gpu }) is .Some(i) { run.painters[i].1 += 1 } else { run.painters.push((gpu, 1)) } }
+
+/// The core asks for a picture of this step. It has one question about a monitor open at a time.
+fn Record.on_ask(mut r: Record, output: core.OutputId, step: u32) { for run in mut r.runs { if run.output == output { run.asked = step } } }
+
+fn Record.on_paint(mut r: Record, e: core.PaintEvent) {
+    match e {
+        .Made { output, slot, .. } => for run in mut r.runs { if run.output == output { run.made = slot.to_u64() } }
+        .Drawn { output, slot, .. } => for run in mut r.runs { if run.output == output { run.drawn += 1; run.images[slot.to_u64()].step = .Some(run.asked) } }
+        .Failed { .. } => {}
+    }
+}
+
+/// The card can show the image that was made last.
+fn Record.on_import(mut r: Record, output: core.OutputId, fb: core.FbId) { for run in mut r.runs { if run.output == output { run.images[run.made] = Image { fb: .Some(fb) } } } }
+
+/// The card took this frame.
+fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) { for run in mut r.runs { if run.output == output { run.sends(plan) } } }
+
+priv fn Run.sends(mut run: Run, plan: core.Plan) {
+    let step: Option<u32> = .None
+    for image in mut run.images { if plan.hardware_layers.len() == 1 && image.fb == .Some(plan.hardware_layers[0].fb) { step = std.mem.replace(mut image.step, .None) } }
+    if step.is_none() || step == run.shown { run.stale += 1 }
+    run.shown = step
+}
 
 /// A monitor's pictures take this route from now on.
 fn Record.on_route(mut r: Record, output: core.OutputId, route: core.Route) { for run in mut r.runs { if run.output == output { run.route = route } } }
@@ -373,9 +425,12 @@ priv fn Run.failed(mut run: Run, error: core.ScreenError) {
     }
     if run.frames == 0 { run.steps[SENT] = .None }
     run.flying = .None
+    run.shown = .None
 }
 
 fn Run.flipped(mut run: Run, flip: Flip, away: bool, calls: [Span]) {
+    if run.counted && run.frames > 0 && flip.sequence == run.last.sequence { run.shared += 1 }
+    if run.frames == 1 { run.second = flip }
     if run.unbroken {
         let lasted = flip.at_ns.saturating_sub(run.last.at_ns)
         run.lasted_ns += lasted
@@ -404,6 +459,7 @@ fn Run.flipped(mut run: Run, flip: Flip, away: bool, calls: [Span]) {
     if run.flying == .Lighting { run.lit = true }
     run.flying = .None
     run.refused_ns = .None
+    if run.is_sure() { run.sure_ns = flip.at_ns }
 }
 
 /// Notes what these calls held up between the last frame and the one at `until_ns`. A frame that lands during a call
@@ -515,7 +571,7 @@ fn Record.report(r: Record) -> str {
         if d.longest_finish_ns > 0 { out.push("  finished   longest ${ms(d.longest_finish_ns)} ms after the GPU was told to draw\n") }
     }
     out.push("display calls\n")
-    for call in r.longest { out.push("  longest  on ${call.span.on.name()}: ${ms(call.span.took())} ms, ${r.name(call)}\n") }
+    for call in r.longest { if !(call.span.on is .Drawing(_)) { out.push("  longest  on ${call.span.on.name()}: ${ms(call.span.took())} ms, ${r.name(call)}\n") } }
     for call in r.slow { out.push("waited ${ms(call.span.took())} ms at ${call.span.from_ns} ns: ${r.name(call)}${if call.span.on == .Main { "" } else { "  on ${call.span.on.name()}" }}\n") }
     if r.unlisted > 0 { out.push("waited ${r.unlisted} more times\n") }
     out.push("woke up ${r.wakeups} times\nallocated memory in ${r.allocating} turns, the last after ${r.allocated_at ?? 0} wakeups, ${r.allocated_for.name()}\n")
@@ -543,6 +599,7 @@ priv fn Record.name(r: Record, call: Call) -> str {
         .News => "reading news of frames"
         .Opening { compiling_ns } => "opening the GPU, ${ms(compiling_ns)} ms of it waiting for its shaders to compile"
         .Leftovers => "freeing images of monitors that are gone"
+        .Memory => "asking how much memory the GPU has in use"
         .Lighting(i) => "lighting ${r.runs[i].title}"
         .Frame(i) => "a frame for ${r.runs[i].title}"
         .Image(i) => "making or freeing images for ${r.runs[i].title}"
