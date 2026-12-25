@@ -25,7 +25,7 @@ A set of windows shown together on one monitor. Every monitor has its own ten, w
 _Avoid_: Virtual desktop, desktop
 
 **Guest**:
-A **workspace** of an unplugged monitor that another monitor shows in the meantime, under a free number of its own.
+A **workspace** of an unplugged monitor that another monitor shows in the meantime, under the number it has at home.
 _Avoid_: Orphan, moved workspace
 
 **Monitor in use**:
