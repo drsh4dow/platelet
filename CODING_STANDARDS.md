@@ -39,6 +39,20 @@ The policy proposes a result. The owner checks it and keeps authority over input
 - A layer that acquires a resource releases it, with `defer` or by ownership.
 - Whatever can wake an event loop is a layer over `os.Sources`. Test that everything that waits in it is listed: a loop sleeps through what isn't.
 
+## Our own rules
+
+Platelet stops at once when it breaks one of its own rules. Going on could show windows on a locked screen, or give one app the memory of another.
+
+- Say what must be true, in `requires` and `ensures`, or with `assert` in between. Better still, choose a type that makes the wrong value impossible. Leave out what a type or the line above already says.
+- Such a check is only for our own mistakes. What an app, a file, a driver, the network or a person did wrong is an expected failure: refuse it with `fails` or a protocol error before it can reach one.
+- Check an important rule in two places that work differently, such as when a buffer is lent and when it comes back.
+- One condition for each `assert`, so that the report names the one that broke.
+- These checks stay on in the released program, where one costs less than a nanosecond. One that walks a list goes where that list is walked anyway, never into a loop. Before a check stops the program no `defer` runs, so nothing may count on cleaning up.
+- Name a limit for every loop, queue, table and wait, and say what happens there. Don't recurse over anything that an app or a file can nest.
+- A function has at most 70 lines. The caller decides, and small pure functions calculate.
+- Put the unit in a name: `rest_ns`, `size_bytes`. Arithmetic that overflows stops the program too, so limit numbers from outside before you calculate with them. Converting to a smaller type never stops, it just cuts.
+- Then break each rule in the real code, by hand, and see that the check catches it.
+
 ## Pure Blood
 
 - The only C we use is libc and the GPU vendors' Vulkan drivers. `src/helpers/` may also use libpam and libpipewire until Blood versions prove worth it. `tools/purity/libraries.blood` lists what each program may be linked with and which functions may open a library, and `blood run purity.main` checks every finished program against it. Ask the maintainer before adding to it.
