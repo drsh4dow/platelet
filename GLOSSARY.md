@@ -88,6 +88,15 @@ _Avoid_: Layer, plane, overlay
 A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `platelet --headless` runs on it.
 _Avoid_: Headless output, fake monitor
 
+**Drawing deadline**:
+The latest time to start work on a changed picture for its target refresh. Each monitor estimates its own deadline.
+
+**Frame callback**:
+An app's request to hear when it can draw again. A covered window on the shown workspace can still get one. A window on a hidden workspace waits.
+
+**Presentation feedback**:
+What an app hears about a particular commit: when it reached a monitor, or that it was discarded.
+
 **Stretch**:
 A part of a `platelet --headless` script that is measured on its own.
 _Avoid_: Phase, section, span
