@@ -15,8 +15,6 @@ linear struct Control {
     /// How many pauses of cards there were.
     priv pauses: u64
     priv inputs: Vec<Input>
-    /// Which of them `listen` reads next, counted on without end.
-    priv next_input: u64
     /// Whether logind lets us ask for devices yet.
     priv in_control: bool
     priv untold: Untold
@@ -25,12 +23,6 @@ linear struct Control {
     /// How all touchpads behave.
     priv habits: settings.Touchpad
 }
-
-/// A keyboard, a mouse or a touchpad. `fd` is missing until logind lends it, and while another terminal has it.
-/// `heard` counts the bytes that came from it, and `more` is set when some still wait. `again` is set when udev
-/// announces a device whose number we know already. If logind then says that ours is gone, there is a new one to
-/// ask for.
-priv struct Input { found: Found, reader: Reader, fd: Option<i32> = .None, heard: u64 = 0, more: bool = false, again: bool = false }
 
 @derive(Copy) priv struct Owed { card: os.Device, pause: u64, until_ns: u64 }
 
@@ -78,7 +70,6 @@ fn Control.over(move logind: Logind, cards: [os.Device], inputs: [Found], habits
         back: []
         pauses: 0
         inputs: Vec.with_capacity<Input>(MOST_INPUTS)
-        next_input: 0
         in_control: false
         untold: Untold.new()
         locks: core.Locks {}
@@ -102,6 +93,7 @@ fn Control.watch(c: Control, mut into: os.Listing) {
     for i in c.inputs {
         if i.fd is .Some(fd) { into.add("the keyboards, mice and touchpads", fd, i.heard) }
         if i.reader.pad.wake() is .Some(at) { into.wake_at("the touchpads", at, i.heard) }
+        if !i.batch.is_judged() { into.wake_at("the keyboards, mice and touchpads", 0, i.heard) }
     }
     if c.wake() is .Some(at) { into.wake_at("the login session", at, 0) }
     if !c.untold.events.is_empty() || !c.back.is_empty() { into.wake_at("the login session", 0, 0) }
@@ -232,65 +224,46 @@ fn Control.next(mut c: Control, now_ns: u64) -> Option<Change> needs { Host } fa
 }
 
 /// Reads all that people did, for `event`. Never waits. If devices say more at once than any person could, the
-/// next call goes on with those that are left.
+/// next call goes on with what is left.
 fn Control.listen(mut c: Control) needs { Host } {
-    for _ in 0..c.inputs.len() {
-        if c.untold.is_full() { return }
-        c.next_input += 1
-        c.read(c.next_input % c.inputs.len())
-    }
+    // Keyboards last, so that no pad says something later than what they are known to have said.
+    for pads in [true, false] { for i in 0..c.inputs.len() { if c.inputs[i].reader.is_pad == pads { c.read(i) } } }
+    while judge(mut c.inputs, mut c.untold) is .Some(i) { if c.inputs[i].fd is .Some(fd) { c.ask_again(i, fd) } }
 }
 
-/// Does what the touchpads have to do at `now_ns` although no finger moves. First `listen`: a finger can have
-/// left in time, and what one says at once is not always all of it.
-fn Control.tick(mut c: Control, now_ns: u64) {
-    if c.untold.is_full() { return }
-    for i in mut c.inputs { if i.reader.is_pad && !i.more { i.reader.pad.due(now_ns, mut c.untold) } }
-}
+/// Does what is due at `now_ns` although nothing happened. First `listen`.
+fn Control.tick(mut c: Control, now_ns: u64) { tick(mut c.inputs, now_ns, mut c.untold) }
 
-/// Pauses the touchpads while someone writes on a keyboard that is part of the computer.
-priv fn Control.pause_pads(mut c: Control, keyboard: u64) {
-    if !c.inputs[keyboard].found.built_in { return }
-    let wrote_ns = std.mem.take(mut c.inputs[keyboard].reader.wrote_ns)
-    let held = c.inputs.find_index({ i => i.found.built_in && i.reader.down.writes() }).is_some()
-    for i in mut c.inputs {
-        i.reader.pad.key_held = held
-        if i.reader.is_pad && wrote_ns is .Some(at_ns) { i.reader.pad.typed(at_ns, mut c.untold) }
-    }
-}
-
-/// Reads all that waits of device `i`.
+/// Reads what waits of device `i`, once all that was read before is judged.
 priv fn Control.read(mut c: Control, i: u64) needs { Host } {
     let .Some(fd) = c.inputs[i].fd else { return }
-    // The kernel never has more than 256 events waiting for a mouse or a keyboard. A touchpad's may take two turns.
-    let bytes: [u8; 6144] = [0; 6144]
-    let read = try std.os.Libc.read(fd, mut bytes)
-    if read is .Err(e) { if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return } }
+    if !c.inputs[i].batch.asks() { return }
+    let read = try std.os.Libc.read(fd, mut c.inputs[i].read)
+    if read is .Err(e) {
+        if e.code == std.os.EAGAIN { c.inputs[i].batch.drop() }
+        if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return }
+    }
     let count = read.unwrap_or(0).to_u64()
     // logind cuts a device off before it says so. Watching it any longer would never sleep.
     if count == 0 { c.silence(i); return }
     c.inputs[i].heard += count
-    c.inputs[i].more = count == bytes.len()
-    if c.inputs[i].reader.hear(bytes[..count], mut c.untold) { c.ask_again(i, fd) }
-    c.pause_pads(i)
+    c.inputs[i].batch.took(count, c.inputs[i].read.len())
 }
 
 /// Catches up with device `i` after the kernel lost events, or at first. If it cannot say which keys and fingers
 /// are down, none is: better a key too few than one that stays down.
 priv fn Control.ask_again(mut c: Control, i: u64, fd: i32) needs { Host } {
-    let answer = std.os.SockValue { bytes: [0; 128] }
-    if c.inputs[i].reader.is_pad {
+    let is_pad = c.inputs[i].reader.is_pad
+    if is_pad {
         // Older events would move fingers away from where the kernel now says they are.
-        let bytes: [u8; 6144] = [0; 6144]
-        for _ in 0..16 { if (try std.os.Libc.read(fd, mut bytes)).unwrap_or(0).to_u64() < bytes.len() { break } }
-        c.inputs[i].more = false
+        for _ in 0..16 { if (try std.os.Libc.read(fd, mut c.inputs[i].read)).unwrap_or(0).to_u64() < c.inputs[i].read.len() { break } }
         if asked_shape(fd) is .Some(shape) { c.inputs[i].reader.pad.shape = shape }
     }
+    let answer = std.os.SockValue { bytes: [0; 128] }
     let asked = try std.os.Libc.ioctl(fd, KEYS_DOWN, mut answer)
     let now = Down {}
     if asked.is_ok() { for word in 0..12u64 { now.words[word] = std.bytes.load_u64_le(answer.bytes, word * 8) } }
-    let contacts = if c.inputs[i].reader.is_pad { asked_contacts(fd) } else { touchpad.Contacts {} }
-    c.inputs[i].reader.catch_up(now, contacts, mut c.untold)
+    caught_up(mut c.inputs, i, now, if is_pad { asked_contacts(fd) } else { touchpad.Contacts {} }, mut c.untold)
 }
 
 /// Goes on without `card`. The displays are ours again if it was the last one away.
@@ -357,7 +330,5 @@ priv fn Control.part_with(mut c: Control, device: os.Device) needs { Host } {
 priv fn Control.silence(mut c: Control, i: u64) needs { Host } {
     if c.inputs[i].fd is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) }
     c.inputs[i].fd = .None
-    c.inputs[i].more = false
-    c.inputs[i].reader.catch_up(Down {}, touchpad.Contacts {}, mut c.untold)
-    c.pause_pads(i)
+    caught_up(mut c.inputs, i, Down {}, touchpad.Contacts {}, mut c.untold)
 }
