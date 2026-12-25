@@ -12,6 +12,9 @@ linear struct Easel {
     /// What `scene`s can show, and what was asked for and is not done yet.
     priv textures: Vec<Texture>
     priv jobs: Vec<Job>
+    /// Copies of apps' buffers for other GPUs, and those that were lost before they were done.
+    priv carries: Vec<Carry>
+    priv dropped: Vec<core.TextureId> = []
     /// How many jobs were worked on.
     priv steps: u64 = 0
     /// No new texture before that, because the last one took so long.
@@ -28,6 +31,8 @@ linear struct Easel {
     priv rests_until: u64 = 0
     /// When it drew for the first time since its last loss.
     priv draws_since: Option<u64> = .None
+    /// Since when nobody needs it.
+    priv idle_since: Option<u64> = .None
 }
 
 const NOWHERE: core.OutputId = core.OutputId { raw: 0xffff_ffff }
@@ -37,6 +42,8 @@ priv const SHORTEST_REST_NS: u64 = 10_000_000
 priv const MOST_LOSSES: u32 = 10
 /// A GPU that has drawn for this long since its last loss is as good as new.
 priv const GOOD_AGAIN_NS: u64 = 10_000_000_000
+/// How long a GPU that nobody needs stays open. A window that moves to and fro would otherwise open it each time.
+priv const IDLE_NS: u64 = 10_000_000_000
 /// How long to leave a drawing alone before asking about it, and then for which part of its time so far.
 priv const SHORTEST_NAP_NS: u64 = 100_000
 priv const NAP_PART: u64 = 8
@@ -71,12 +78,15 @@ priv struct Monitor { output: core.OutputId, lane: u32, name: [u8; 12], w: u32, 
 /// A drawing that can be shown now, or one to wait for.
 @derive(Copy) enum Painted { Ready(Option<events.Lent>), Drawing }
 
+/// `flies` while the GPU copies, and `fresh` until someone heard of the rows.
+linear struct Carry { carrier: Carrier, began_ns: u64 = 0, flies: bool = false, fresh: bool = true }
+
 /// Once its monitor is gone, it goes too, as soon as the GPU has finished with it.
 /// `reads` what the drawing into it uses, until that is known to be over.
 priv linear struct Image { output: core.OutputId, slot: u32, frame: Frame, began_ns: u64 = 0, reads: Vec<core.TextureId> = Vec.with_capacity<core.TextureId>(core.MOST_ITEMS) }
 
 fn Easel.new() -> Easel {
-    Easel { open: Vec.new_linear<Gpu>(), monitors: [], images: Vec.new_linear<Image>(), textures: Vec.new_linear<Texture>(), jobs: Vec.with_capacity<Job>(256), compiling: Vec.new_linear<Compile>(), said: Vec.with_capacity<Said>(MOST_SAID) }
+    Easel { open: Vec.new_linear<Gpu>(), monitors: [], images: Vec.new_linear<Image>(), textures: Vec.new_linear<Texture>(), jobs: Vec.with_capacity<Job>(256), carries: Vec.new_linear<Carry>(), compiling: Vec.new_linear<Compile>(), said: Vec.with_capacity<Said>(MOST_SAID) }
 }
 
 /// Says which GPU this is, and its PCI address.
@@ -119,7 +129,8 @@ fn Easel.took(es: Easel, work: Work, from_ns: u64) -> Took needs { std.sys.Clock
 /// For the end of the program. It leaves the GPU to the kernel, because one that does not answer would
 /// keep us waiting.
 fn Easel.close(move es: Easel) needs { GpuDriver, std.sys.Fs } {
-    let Easel { open, images, textures, compiling, .. } = move es
+    let Easel { open, images, textures, carries, compiling, .. } = move es
+    carries.drain_with { move c => let Carry { carrier, .. } = move c; carrier.abandon() }
     textures.drain_with { move t => t.abandon() }
     images.drain_with { move i => let Image { frame, .. } = move i; frame.abandon() }
     open.drain_with { move gpu => GpuDriver.abandon(move gpu) }
@@ -166,10 +177,11 @@ fn Easel.watch(es: Easel, mut watched: os.Watched) needs { std.os.Libc } {
     for i in 0..es.images.len_linear() {
         if (!es.needed(i) || es.holds_up(i)) && es.images.view_linear()[i].frame.ready() is .Some(fence) { watched.add(fence.raw()) }
     }
+    for i in 0..es.carries.len_linear() { if es.carries.view_linear()[i].flies && es.carries.view_linear()[i].carrier.ending.ready() is .Some(fence) { watched.add(fence.raw()) } }
 }
 
-/// For how long nobody has to ask the GPU about a drawing, or whether a compiler that was killed is gone. That
-/// grows with their age, so one that never ends costs nothing. Spare memory and the next texture have their time too.
+/// For how long nobody has to ask the GPU about a drawing or a copy, or whether a compiler that was killed is gone, or
+/// to close a GPU that nobody needs. It grows with their age, so one that never ends costs nothing.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 fn Easel.nap(es: Easel, now: u64) -> Option<u64> {
     let nap: Option<u64> = .None
@@ -179,6 +191,11 @@ fn Easel.nap(es: Easel, now: u64) -> Option<u64> {
         if es.images.view_linear()[i].frame.ready().is_some() || es.needed(i) && !awaited && !es.holds_up(i) { continue }
         nap = sooner(nap, now.saturating_sub(began_ns))
     }
+    for i in 0..es.carries.len_linear() {
+        let (flies, began_ns) = (es.carries.view_linear()[i].flies, es.carries.view_linear()[i].began_ns)
+        if flies && es.carries.view_linear()[i].carrier.ending.ready().is_none() { nap = sooner(nap, now.saturating_sub(began_ns)) }
+    }
+    if es.idle_since is .Some(since) { let left = std.num.max((since + IDLE_NS).saturating_sub(now), SHORTEST_NAP_NS); nap = .Some(std.num.min(nap ?? left, left)) }
     if es.killed() is .Some(at) { nap = sooner(nap, now.saturating_sub(at)) }
     if es.jobs.any({ j => es.makes(j.task) }) { nap = earlier(nap, es.makes_after.saturating_sub(now)) }
     if es.open.len_linear() == 0 { return nap }
@@ -301,8 +318,25 @@ priv fn Easel.let_go(mut es: Easel) needs { GpuDriver, std.sys.Clock } {
     for m in mut es.monitors { m.lost = true }
     while es.images.len_linear() > 0 { es.drop(0) }
     while es.textures.try_remove(0) is .Some(t) { GpuDriver.discard(mut es.open[0], move t, 0); es.emptied = true }
+    while es.carries.len_linear() > 0 {
+        if es.carries.view_linear()[0].flies { es.dropped.push(es.carries.view_linear()[0].carrier.id) }
+        es.dismiss(0)
+        es.emptied = true
+    }
     if es.open.try_remove(0) is .Some(lost) { GpuDriver.close(move lost) }
     es.rest()
+}
+
+/// Closes the GPU once nobody has needed it for a while, so that it can sleep.
+fn Easel.retire(mut es: Easel) needs { GpuDriver, std.sys.Clock } {
+    let used = es.open.len_linear() == 0 || es.images.len_linear() + es.textures.len_linear() + es.carries.len_linear() + es.monitors.len() + es.jobs.len() > 0
+    if used { es.idle_since = .None; return }
+    let now = std.sys.Clock.now()
+    let since = es.idle_since ?? now
+    es.idle_since = .Some(since)
+    if now - since < IDLE_NS { return }
+    if es.open.try_remove(0) is .Some(gpu) { GpuDriver.close(move gpu) }
+    es.idle_since = .None
 }
 
 /// `trouble` for a monitor that hears of it right now, and not again later.
