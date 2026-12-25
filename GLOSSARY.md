@@ -59,3 +59,11 @@ _Avoid_: Adapter, implementation, handler, backend
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
+
+**Keymap**:
+The text that tells apps what every key means. Platelet has one, made ahead of time.
+_Avoid_: Keyboard layout, key table
+
+**Modifier**:
+Something like Shift or Caps Lock that changes what other keys mean. It is held while its key is down, and locked if it stays on afterwards.
+_Avoid_: Modifier key, for what the key turns on
