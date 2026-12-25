@@ -95,21 +95,23 @@ pub fn Monitors.hear(mut m: Monitors, settings: settings.Settings, e: core.Scree
             if o.id != output { continue }
             if std.mem.replace(mut o.importing, .None) is .Some(slot) { o.clock.imported(o.started, now); o.images.fill(slot, fb) }
         }
-        .Failed { output, error } => {
-            for o in mut m.all {
-                if o.id != output || (!o.flipping && o.importing.is_none()) { continue }
-                o.flipping = false
-                o.importing = .None
-                o.dirty = true
-                if o.readers.sent.is_some() {
-                    o.readers.failed(mut buffers)
-                    o.retry_painted = error == .Refused
-                    o.display.route = .Refused
-                    o.display.refusals += 1
-                }
-                o.images.failed()
-                o.refused(now)
-            }
+        .Borrowed { output, fb } => for o in mut m.all { if o.id == output { o.lent(fb) } }
+        .NotBorrowed { output, error } => for o in mut m.all {
+            if o.id == output && std.mem.replace(mut o.borrowing, .None) is .Some(buffer) { o.denied(buffer, error, now) }
+        }
+        .Failed { output, error } => for o in mut m.all {
+            if o.id != output || (!o.flipping && o.importing.is_none()) { continue }
+            o.flipping = false
+            o.importing = .None
+            o.dirty = true
+            o.images.failed()
+            // Another picture is drawn at once. Only if that fails too the monitor has to rest.
+            if o.readers.sent is .Some(read) {
+                let buffer = buffers.shown_key(read.commit)
+                let _ = o.readers.failed(mut buffers)
+                o.deadline = .None
+                o.denied(buffer, error, now)
+            } else { o.refused(now) }
         }
     }
 }
@@ -150,11 +152,12 @@ priv fn Monitors.add(mut m: Monitors, id: core.OutputId, monitor: MonitorId, gpu
 }
 
 pub fn Monitors.present(mut m: Monitors, lock: core.lock.Lock, desk: core.desk.Desk, pictures: core.pictures.Pictures, textures: Textures, mut surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, now: u64) needs { core.Painter, core.Screens } {
+    for o in mut m.all { while o.borrowed.next_gone(buffers) is .Some(fb) { core.Screens.release(o.id, fb) } }
     if m.holds_back() { return }
     for o in mut m.all {
         let windows = desk.on_screen(o.id)
         if m.changes.look(o.id, windows, pictures) { o.dirty = true }
-        if !o.flipping && o.asked.is_none() && o.importing.is_none() {
+        if !o.flipping && o.asked.is_none() && o.importing.is_none() && o.borrowing.is_none() {
             o.notify = !o.dirty && !lock.locked && windows.any({ w => pictures.waiting(surfaces, w.picture) })
             if !o.dirty && !o.notify { o.deadline = .None }
         }
@@ -163,14 +166,19 @@ pub fn Monitors.present(mut m: Monitors, lock: core.lock.Lock, desk: core.desk.D
         let o = m.all[i]
         if o.due().is_none() { continue }
         let windows = desk.on_screen(o.id)
-        let choice = o.choose(lock.locked, windows, pictures, surfaces)
-        let path = o.path(choice)
-        if m.all[i].ready(path, now) { m.frame(i, choice, lock, desk, pictures, textures, mut surfaces, mut buffers, now) }
+        let direct: Option<Read> = match o.choose(lock.locked, windows, pictures, buffers, now) {
+            .Direct(read) => .Some(read)
+            .Draw(reason) => { m.all[i].display.route = reason; .None }
+            // That needs no time before the refresh, so it is done as early as possible.
+            .Ask(image) => { if o.rests_until > now || m.all[i].asks(image, now) { continue }; .None }
+        }
+        let path = m.all[i].path(direct.is_some())
+        if m.all[i].ready(path, now) { m.frame(i, direct, lock, desk, pictures, textures, mut surfaces, mut buffers, now) }
     }
 }
 
-/// Gets one monitor's next frame on its way.
-priv fn Monitors.frame(mut m: Monitors, output: u64, choice: Choice, lock: core.lock.Lock, desk: core.desk.Desk, pictures: core.pictures.Pictures, textures: Textures, mut surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, now: u64) needs { core.Painter, core.Screens } {
+/// Gets one monitor's next frame on its way: a window's own image, or else a drawn one.
+priv fn Monitors.frame(mut m: Monitors, output: u64, direct: Option<Read>, lock: core.lock.Lock, desk: core.desk.Desk, pictures: core.pictures.Pictures, textures: Textures, mut surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, now: u64) needs { core.Painter, core.Screens } {
     let o = m.all[output]
     // Locked monitors show no windows.
     let visible = desk.on_screen(o.id)
@@ -192,31 +200,18 @@ priv fn Monitors.frame(mut m: Monitors, output: u64, choice: Choice, lock: core.
         m.all[output] = o
         return
     }
-    let shown = match choice {
-        .Draw(reason) => { o.display.route = reason; false }
-        .Direct { fb, buffer } => {
-            match try m.scratch.direct(o, fb) {
-                .Ok(true) => {
-                    o.readers.sent_to(mut buffers, buffer)
-                    o.display.route = .Direct
-                    o.display.direct += 1
-                    true
-                }
-                .Ok(false) => {
-                    o.display.route = .Refused
-                    o.retry_painted = true
-                    o.display.refusals += 1
-                    false
-                }
-                .Err(error) => {
-                    o.retry_painted = error == .Refused
-                    o.display.route = .Refused
-                    o.display.refusals += 1
-                    o.dirty = true
-                    o.refused(now)
-                    m.all[output] = o
-                    return
-                }
+    let shown = false
+    if direct is .Some(read) {
+        match try m.scratch.direct(o, read.fb) {
+            .Ok(_) => {
+                o.readers.sent_to(mut buffers, read)
+                o.display.route = .Direct
+                o.display.direct += 1
+                shown = true
+            }
+            .Err(error) => {
+                o.denied(buffers.shown_key(read.commit), error, now)
+                if error is .Paused | .Gone { o.dirty = true; o.refused(now); m.all[output] = o; return }
             }
         }
     }
