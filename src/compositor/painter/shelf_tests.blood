@@ -1,0 +1,353 @@
+namespace painter
+
+/// Everything that can happen to an app's texture on a GPU with two monitors that show it, with the real
+/// `Easel` and a simulated driver. The app draws its next picture as soon as the last one was taken, the way
+/// `core.Textures` lets it.
+///
+/// The GPU has to act as if it did one thing after the other. So a picture that was asked for after an upload
+/// shows all of it, and one that was asked for before shows none.
+priv struct Shelf {
+    seen: [Option<Viewer>; 2] = [.None, .None]
+    next: u32 = 0
+    texture: core.TextureId = core.TextureId { raw: 1 }
+    /// What the texture has to show, row by row, going by what was answered. 0 is a row that can show anything.
+    truth: Option<[u32; 4]> = .None
+    /// The question about the texture that is not answered yet.
+    asked: Option<Question> = .None
+    questions: u32 = 0
+    uploads: u32 = 0
+    forgets: u8 = 0
+    losses: u8 = 0
+    faults: u8 = 0
+    swaps: u8 = 0
+    broken: Option<str> = .None
+}
+
+/// One monitor. `asked` numbers the picture it waits for, and `draws` once the GPU draws that.
+@derive(Copy) priv struct Viewer { id: u32, image: bool = false, asked: Option<u32> = .None, draws: bool = false, drawn: u32 = 0 }
+
+@derive(Copy) priv struct Question { number: u32, does: Does }
+
+@derive(Copy, Eq, Show) priv enum Does { Upload { version: u32, whole: bool }, Import, Forget }
+
+@derive(Copy, Eq, Show) priv enum ShelfAct {
+    /// A monitor asks for what it needs next, an image or a picture with the texture.
+    Show(u64)
+    /// The app drew all of it anew, or the last row.
+    Upload { whole: bool }
+    /// The app has a GPU buffer of its own.
+    Import
+    Forget
+    /// The thread works on what is most urgent.
+    Step
+    /// The GPU finishes a monitor's drawings.
+    Finish(u64)
+    Lose
+    /// The app's memory turns out too short, or the GPU's is full.
+    Short
+    Full
+    /// The first monitor is unplugged, or another one plugged in.
+    Swap
+}
+
+@derive(Copy, Eq) priv enum ShelfBug { None, ForgetsReaders, Overtakes, LosesJobs, HidesALoss, SkipsRows, NeverLooks }
+
+priv const SHELF_COPIES: [ShelfAct; 8] = [.Show(0), .Show(1), .Upload { whole: true }, .Upload { whole: false }, .Forget, .Step, .Finish(0), .Finish(1)]
+priv const SHELF_TROUBLE: [ShelfAct; 9] = [.Show(0), .Upload { whole: false }, .Import, .Forget, .Step, .Finish(0), .Lose, .Short, .Full]
+priv const SHELF_SWAPS: [ShelfAct; 7] = [.Show(0), .Upload { whole: true }, .Forget, .Step, .Finish(0), .Lose, .Swap]
+
+/// So wide that only two rows are copied at once.
+priv const WIDE: u32 = 65536
+priv const ROW: core.Rect = core.Rect { x: 0, y: 3, w: 65536, h: 1 }
+priv const SHEET: core.Rect = core.Rect { x: 0, y: 0, w: 65536, h: 4 }
+
+priv fn Shelf.key(s: Shelf, es: Easel, bench: view std.sync.Mutex<Bench>) -> str needs { std.sys.Clock } {
+    let all: Vec<str> = ["${if s.truth is .Some(t) { rows(t) } else { "none" }} ${s.uploads} ${s.forgets} ${s.losses} ${s.faults} ${s.swaps} ${s.broken}"]
+    let first = if s.asked is .Some(q) { q.number } else { s.questions }
+    all.push(if s.asked is .Some(q) { "${q.does}" } else { "quiet" })
+    for v in s.seen {
+        all.push(if v is .Some(m) { "${m.image} ${if m.asked is .Some(n) { if n < first { "before" } else { "after" } } else { "none" }} ${m.draws}" } else { "dark" })
+    }
+    for m in es.monitors { all.push("m ${m.lane} ${m.lost} ${m.waits.is_some()}") }
+    for j in es.jobs { all.push(match j.task { .Copy { part, row, fresh, .. } => "copy $part $row $fresh", .Import { .. } => "import", .Forget { .. } => "forget", .Paint { output, .. } => "paint ${output.raw + 2 - s.next}" }) }
+    for i in 0..es.textures.len_linear() {
+        let at = es.textures.view_linear()[i].image
+        let t = bench.with { mut b => b.textures[at] }
+        all.push("t ${rows([(if t.rows[k] { t.picture[k] } else { 1 }) for k in 0..4u64])}")
+    }
+    for i in 0..es.images.len_linear() {
+        let f = bench.with { mut b => b.frames[es.images.view_linear()[i].frame.image] }
+        all.push("i ${f.lane} ${f.drawing} ${f.reads[0].is_some()} ${f.wanted} ${es.images.view_linear()[i].reads.len()}")
+    }
+    let (short, full) = bench.with { mut b => (b.short, b.no_room) }
+    all.push("${es.emptied} ${es.open.len_linear()} ${es.losses} $short $full")
+    std.text.join(all, ";")
+}
+
+priv fn rows(of: [u32]) -> str { std.text.join(["$y" for y in of], ",") }
+
+priv fn Shelf.plug(mut s: Shelf, mut es: Easel, i: u64) {
+    s.seen[i] = .Some(Viewer { id: s.next })
+    es.connect(monitor(s.next), "DP-1", 64, 64, [LINEAR], 1)
+    s.next += 1
+}
+
+priv fn Shelf.ask(mut s: Shelf, does: Does) {
+    s.asked = .Some(Question { number: s.questions, does })
+    s.questions += 1
+}
+
+priv fn a_sheet(texture: core.TextureId) -> core.Scene {
+    let s = core.Scene { turn: .Upright, items: [] }
+    s.put(core.Item { to: ALL, seen: ALL, fill: .Texture { texture, from: core.Crop { x: 0, y: 0, w: 64 * 256, h: 4 * 256 } } }, ALL)
+    s
+}
+
+/// Takes step `a`. False if it can't happen.
+priv fn Shelf.take(mut s: Shelf, mut es: Easel, bench: view std.sync.Mutex<Bench>, a: ShelfAct, bug: ShelfBug) -> bool needs { GpuDriver, os.Waiting, std.sys.Clock } {
+    match a {
+        .Show(i) => {
+            let .Some(v) = s.seen[i] else { return false }
+            if v.asked.is_some() { return false }
+            if v.image {
+                es.compose(monitor(v.id), 0, Bunch.of(a_sheet(s.texture).items, 0))
+                es.want(monitor(v.id), 0, .Upright, core.Region.of(ALL))
+                v.asked = .Some(s.questions)
+                s.questions += 1
+                if bug == .Overtakes && s.truth.is_some() { es.jobs.insert(0, es.jobs[es.jobs.len() - 1]) ?? (); let _ = es.jobs.pop() ?? es.jobs[0] }
+            } else {
+                match try es.image(monitor(v.id), 0) {
+                    .Ok(_) => { v.image = true }
+                    .Err(e) => if e != .DeviceLost && e != .Busy { s.broken = .Some("answered wrong") }
+                }
+            }
+            s.seen[i] = .Some(v)
+        }
+        .Upload { whole } => {
+            if s.asked.is_some() || s.uploads == 3 { return false }
+            s.uploads += 1
+            s.ask(.Upload { version: s.uploads, whole })
+            es.upload(s.texture, core.Pixels { fd: core.FdRef { raw: NO_FD }, offset: 0, stride: WIDE * 4 + s.uploads, w: WIDE, h: 4, format: FORMATS[0] }, core.Region.of(if whole { SHEET } else { ROW }))
+        }
+        .Import => {
+            if s.asked.is_some() || s.truth.is_some() { return false }
+            s.ask(.Import)
+            es.ask(.Import { texture: s.texture, buffer: core.DmaBuf { fd: core.FdRef { raw: NO_FD }, format: FORMATS[0], modifier: LINEAR, w: 64, h: 4, stride: 256, offset: 0 } })
+        }
+        .Forget => {
+            if s.asked.is_some() || s.forgets == 1 { return false }
+            s.forgets += 1
+            s.ask(.Forget)
+            es.ask(.Forget { texture: s.texture })
+        }
+        .Step => return s.step(mut es, bench, bug)
+        .Finish(i) => {
+            let any = bench.with { mut b =>
+                let any = false
+                for k in 0..b.frames.len() { if b.frames[k].lane.to_u64() == i && b.frames[k].drawing { b.frames[k].drawing = false; any = true } }
+                any
+            }
+            if !any { return false }
+        }
+        .Lose => {
+            if es.open.len_linear() == 0 || s.losses == 1 { return false }
+            s.losses += 1
+            let device = es.open.view_linear()[0].device
+            bench.with { mut b => b.lost_ones.push(device); for f in mut b.frames { if f.gpu == device { f.drawing = false } } }
+        }
+        .Short | .Full => {
+            if s.faults == 1 { return false }
+            s.faults += 1
+            bench.with { mut b => if a == .Short { b.short = true } else { b.no_room = true } }
+        }
+        .Swap => {
+            if s.swaps == 2 { return false }
+            s.swaps += 1
+            let .Some(v) = s.seen[0] else { s.plug(mut es, 0); return true }
+            s.seen[0] = .None
+            es.disconnect(monitor(v.id))
+        }
+    }
+    true
+}
+
+/// Has the thread do one thing, and checks what it says. False if there was nothing to do.
+priv fn Shelf.step(mut s: Shelf, mut es: Easel, bench: view std.sync.Mutex<Bench>, bug: ShelfBug) -> bool needs { GpuDriver, os.Waiting, std.sys.Clock } {
+    if es.finish() is .Some(done) { s.told(done.0); return true }
+    if bug == .HidesALoss { es.emptied = false }
+    let lost = es.emptied
+    let done = es.step()
+    if bug == .LosesJobs && !lost && es.emptied { es.jobs.retain { j => j.task is .Paint { .. } } }
+    if bug == .SkipsRows { for j in mut es.jobs { if j.task is .Copy { texture, from, areas, part: 0, row: 2, fresh: true } { j.task = .Copy { texture, from, areas, part: 0, row: 3, fresh: true } } } }
+    if bug == .ForgetsReaders { for i in 0..es.images.len_linear() { es.images[i].reads.clear() } }
+    let .Some(d) = done else {
+        // Something is left to do only while a drawing is in the way, and it looks for that.
+        let watched = os.Watched.new()
+        es.watch(mut watched)
+        watched.sleep(0) ?? ()
+        if !es.jobs.is_empty() && es.nap(std.sys.Clock.now()).is_none() && !watched.any_ready() { s.broken = .Some("sleeps for good") }
+        return false
+    }
+    if d.took is .Some(took) && took.work is .Frame { output, drawn } { s.drawing(es, bench, output, drawn, d.event) }
+    if d.event is .Some(e) { s.told(e) }
+    true
+}
+
+/// The GPU was told to draw, or that failed. It has to show what everything before it led to.
+priv fn Shelf.drawing(mut s: Shelf, es: Easel, bench: view std.sync.Mutex<Bench>, output: core.OutputId, drawn: Option<bool>, said: Option<core.PaintEvent>) {
+    let .Some(i) = s.seen.find_index({ v => v is .Some(m) && monitor(m.id) == output }) else { s.broken = .Some("answered wrong"); return }
+    let v = s.seen[i] ?? Viewer { id: 0 }
+    let .Some(number) = v.asked else { s.broken = .Some("answered wrong"); return }
+    if said is .Some(.Failed { error, .. }) {
+        if error == .NoTexture && s.truth.is_some() && !es.emptied { s.broken = .Some("wrong about the texture") }
+        return
+    }
+    if s.asked is .Some(q) && q.number < number { s.broken = .Some("overtook what came before") }
+    let .Some(truth) = s.truth else { s.broken = .Some("wrong about the texture"); return }
+    let .Some(at) = es.find(output, 0) else { return }
+    let saw = bench.with { mut b => b.frames[es.images.view_linear()[at].frame.image].saw }
+    for y in 0..4u64 { if truth[y] != 0 && saw[y] != truth[y] { s.broken = .Some("shows the wrong picture") } }
+    if drawn.is_none() { v.draws = true; s.seen[i] = .Some(v) }
+}
+
+priv fn Shelf.told(mut s: Shelf, e: core.PaintEvent) {
+    match e {
+        .Drawn { output, .. } | .Failed { output, .. } => {
+            let .Some(i) = s.seen.find_index({ v => v is .Some(m) && monitor(m.id) == output }) else { s.broken = .Some("answered wrong"); return }
+            let v = s.seen[i] ?? Viewer { id: 0 }
+            if v.asked.is_none() { s.broken = .Some("answered twice") }
+            let lost = e is .Failed { error: .DeviceLost, .. }
+            s.seen[i] = .Some(Viewer { id: v.id, image: v.image && !lost, drawn: v.drawn + (if e is .Drawn { .. } { 1 } else { 0 }) })
+        }
+        .Emptied { .. } => { s.truth = .None }
+        .Taken { texture, .. } | .Refused { texture, .. } | .Freed { texture, .. } => {
+            let .Some(q) = s.asked else { s.broken = .Some("answered twice"); return }
+            if texture != s.texture || (e is .Freed { .. }) != (q.does == .Forget) { s.broken = .Some("answered wrong") }
+            s.asked = .None
+            let taken = e is .Taken { .. }
+            match q.does {
+                .Forget => { s.truth = .None; s.texture = core.TextureId { raw: s.texture.raw + 1 } }
+                .Import => if taken { s.truth = .Some([0; 4]) }
+                .Upload { version, whole } => {
+                    let now = s.truth ?? [0; 4]
+                    if s.truth.is_none() && !taken { return }
+                    for y in 0..4u64 { if whole || s.truth.is_none() || y == 3 { now[y] = if taken { WIDE * 4 + version } else { 0 } } }
+                    s.truth = .Some(now)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// From here on everything works. Every question is answered, both monitors draw, and only one texture is left.
+priv fn Shelf.settle(mut s: Shelf, mut es: Easel, bench: view std.sync.Mutex<Bench>, bug: ShelfBug) needs { GpuDriver, os.Waiting, std.sys.Clock, std.sys.Clock.TestControl } {
+    bench.with { mut b => { b.short = false; b.no_room = false } }
+    s.uploads = 0
+    let before: [u32; 2] = [0, 0]
+    for turn in 0..8u8 {
+        std.sys.Clock.TestControl.advance(std.time.millis(200))
+        if turn == 4 { for i in 0..2u64 { if s.seen[i] is .Some(v) { before[i] = v.drawn } } }
+        if s.truth.is_none() { let _ = s.take(mut es, bench, .Upload { whole: true }, bug) }
+        for i in 0..2u64 { let _ = s.take(mut es, bench, .Show(i), bug) }
+        for _ in 0..3u8 {
+            while s.step(mut es, bench, bug) {}
+            if bug != .NeverLooks { bench.with { mut b => for f in mut b.frames { f.drawing = false } } }
+        }
+        let _ = es.sweep()
+        s.uploads = 0
+    }
+    if s.broken.is_some() { return }
+    if s.asked.is_some() { s.broken = .Some("never answered"); return }
+    for i in 0..2u64 { if s.seen[i] is .Some(v) && v.drawn < before[i] + 3 { s.broken = .Some("stays dark") } }
+    let left = bench.with { mut b => b.textures.count { t => !t.gone } }
+    if left != 1 && s.broken.is_none() { s.broken = .Some("texture left") }
+}
+
+priv bundle ShelfMachine = { os.Memory, os.Waiting, std.Unsafe, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Process }
+
+priv struct Shelved { key: str, rule: Option<str> }
+
+/// Plays `script`, and then to the end if it `settles`. Nothing if its last step can't happen.
+priv fn shelf(script: [ShelfAct], settles: bool, intel: bool, bug: ShelfBug) -> Option<Shelved> needs { ShelfMachine } {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { BenchDriver(bench) } {
+        let es = easel_at(if intel { INTEL_AT } else { NVIDIA_AT })
+        let s = Shelf {}
+        for i in 0..2u64 { s.plug(mut es, i); let _ = s.take(mut es, bench, .Show(i), bug) }
+        let possible = true
+        for a in script { possible = s.take(mut es, bench, a, bug) }
+        let key = if settles { "" } else { s.key(es, bench) }
+        if settles && possible { s.settle(mut es, bench, bug) }
+        es.close()
+        let (wrong, broken) = bench.with { mut b => (b.wrong, b.broken.clone()) }
+        let rule: Option<str> = if broken.is_some() { broken } else if wrong > 0 { .Some("image in use") } else { s.broken.clone() }
+        if possible { .Some(Shelved { key, rule }) } else { .None }
+    }
+}
+
+/// Every place a texture can come to, and where each step leads.
+priv struct Shelves { acts: Vec<ShelfAct>, broken: Vec<Option<str>>, led: Vec<Vec<Option<u64>>> }
+
+priv fn shelves(acts: [ShelfAct], intel: bool, bug: ShelfBug) -> Shelves needs { ShelfMachine } {
+    let r = Shelves { acts: acts.to_vec(), broken: [.None], led: [] }
+    let scripts: Vec<Vec<ShelfAct>> = [[]]
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    if shelf([], false, intel, bug) is .Some(start) { seen.insert(start.key.clone(), 0) }
+    while r.led.len() < scripts.len() {
+        let from = r.led.len()
+        assert scripts.len() < 60000
+        let led: Vec<Option<u64>> = []
+        for a in r.acts {
+            let script = scripts[from].clone()
+            script.push(a)
+            let .Some(to) = shelf(script, false, intel, bug) else { led.push(.None); continue }
+            let known = seen.get_cloned(to.key)
+            led.push(.Some(known ?? scripts.len()))
+            if known.is_some() { continue }
+            seen.insert(to.key.clone(), scripts.len())
+            scripts.push(script.clone())
+            let rule = to.rule.clone()
+            if rule.is_none() && shelf(script, true, intel, bug) is .Some(end) { rule = end.rule.clone() }
+            r.broken.push(rule)
+        }
+        r.led.push(led)
+        // The proof stops at the first broken rule, so nothing after it is needed.
+        if r.broken.find_index({ b => b.is_some() }).is_some() { break }
+    }
+    while r.led.len() < scripts.len() { r.led.push([.None for _ in r.acts]) }
+    r
+}
+
+impl verify.Model<u64, u64> for Shelves {
+    fn init(_r: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(r: Self, _s: u64, mut out: Vec<u64>) { for a in 0..r.acts.len() { out.push(a) } }
+    fn step(r: Self, s: u64, a: u64) -> Option<u64> { r.led[s][a] }
+    fn check(r: Self, s: u64, mut broken: Vec<verify.FailureId>) { if r.broken[s] is .Some(rule) { broken.push(verify.FailureId.invariant("shelf", .Custom(rule.clone()))) } }
+}
+
+/// The steps go by their names in a counterexample.
+impl verify.Named<u64> for Shelves { fn action_name(r: Self, a: u64) -> str { "${r.acts[a]}" } }
+
+test "a texture is never written or freed while a drawing uses it, a picture shows exactly what was uploaded before it, and everything is answered once, also after a loss" {
+    provide { std.Unsafe } { provide { os.Memory, os.Waiting, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        let sizes: Vec<u64> = []
+        for (acts, intel) in [(SHELF_COPIES.to_vec(), false), (SHELF_COPIES.to_vec(), true), (SHELF_TROUBLE.to_vec(), false), (SHELF_SWAPS.to_vec(), false)] {
+            sizes.push(verify.spec<Shelves, u64, u64>(shelves(acts, intel, .None)).explore(.{ name: "shelf" }).states_len())
+        }
+        assert sizes == [3498, 4194, 4100, 1723]
+    } }
+}
+
+test "the proof about textures on a GPU catches a bug against each rule" {
+    provide { std.Unsafe } { provide { os.Memory, os.Waiting, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        for (acts, bug, rule) in [
+            (SHELF_COPIES.to_vec(), ShelfBug.ForgetsReaders, "written in use"), (SHELF_COPIES.to_vec(), .Overtakes, "overtook what came before"), (SHELF_TROUBLE.to_vec(), .LosesJobs, "never answered")
+            (SHELF_TROUBLE.to_vec(), .HidesALoss, "wrong about the texture"), (SHELF_COPIES.to_vec(), .SkipsRows, "drawn from what is not there"), (SHELF_COPIES.to_vec(), .NeverLooks, "stays dark")
+        ] {
+            let found = verify.spec<Shelves, u64, u64>(shelves(acts, false, bug)).try_explore(.{ name: "shelf" })
+            verify.breaks(rule, found.verdict, op: .Some("shelf"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+        }
+    } }
+}
