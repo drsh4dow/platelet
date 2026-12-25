@@ -72,7 +72,7 @@ remove() {
         if [ -d "$root/$folder" ]; then as_root find "$root/$folder" -depth -type d -empty -delete; fi
     done
     if [ -z "$root" ] && [ "$(id -u)" != 0 ]; then rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/platelet"; fi
-    say "Platelet is removed. Your settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/platelet, if you made any."
+    say "Platelet is removed. If you made settings, they stay in ~/.config/platelet."
 }
 
 case "$#${1:-}" in
