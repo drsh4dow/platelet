@@ -42,13 +42,21 @@ struct Sim {
     drawings: u64 = 0
     /// How many frames the cards still refuse.
     refusals: u64 = 0
-    /// The monitor whose card refuses the next frame for good, and the one that shows it a refresh late.
+    /// The monitor whose card refuses the next frame for good, the one that shows it a refresh late, and the one whose
+    /// card only tells of it late.
     rejects: Option<u32> = .None
     skips: Option<u32> = .None
+    delays: Option<u32> = .None
+    /// What the loop takes for the time, once its clock stands still.
+    frozen: Option<u64> = .None
     /// Which GPU draws for each monitor, the calls that this took, and what the threads for that allocated.
     painters: [u32; 3] = [0, 1, 2]
     calls: std.VecDeque<painter.Took>
     allocated: u64 = 0
+    /// The same for the threads that show frames.
+    shows_allocated: u64 = 0
+    /// Nobody tells who draws the next picture.
+    untold: bool = false
     // What a person would see, and what a test asks for.
     frames: Vec<(u32, u64)>
     /// The pauses that the loop answered, and those that nobody did within a second.
@@ -70,7 +78,7 @@ struct Sim {
 
 @derive(Copy, Eq, Show) enum Happening {
     Card(u32), Unplugged(u32), Press(u32), Release(u32), Leaves, Back, Signal
-    Connects(u32), Shows(u32), Took { output: u32, fb: u32 }, LetsGo { card: u32, pause: u64 }, Breaks(u32), Hangs(u32), Refuses(u64), Rejects(u32), Skips(u32), Allocates
+    Connects(u32), Shows(u32), Took { output: u32, fb: u32 }, LetsGo { card: u32, pause: u64 }, Breaks(u32), Hangs(u32), Refuses(u64), Rejects(u32), Skips(u32), Delays(u32), Allocates, ShowsAllocate, Untold, Freezes
     Made { output: u32, slot: u32 }, Drew { output: u32, slot: u32 }
 }
 
@@ -163,7 +171,11 @@ priv fn Sim.happens(mut m: Sim, what: Happening) {
         .Refuses(times) => { m.refusals = times }
         .Rejects(output) => { m.rejects = .Some(output) }
         .Skips(output) => { m.skips = .Some(output) }
+        .Delays(output) => { m.delays = .Some(output) }
         .Allocates => { m.allocated += 1 }
+        .ShowsAllocate => { m.shows_allocated += 1 }
+        .Untold => { m.untold = true }
+        .Freezes => { m.frozen = .Some(m.now) }
         .Made { output, slot } => m.tell(.Drawing, .Paint(.Made { output: core.OutputId { raw: output }, slot, buffer: core.DmaBuf { fd: events.Lent.made_up(0), format: 0, modifier: 0, w: 0, h: 0, stride: 0, offset: 0 } }))
         .Drew { output, slot } => m.tell(.Drawing, .Paint(.Drawn { output: core.OutputId { raw: output }, slot, ready: .None }))
     }
@@ -179,8 +191,10 @@ priv fn Sim.refusal(mut m: Sim, output: u32) -> Option<core.ScreenError> {
 priv fn Sim.shows(mut m: Sim, output: u32) {
     let late = m.skips == .Some(output)
     if late { m.skips = .None }
+    let told_late: u64 = if m.delays == .Some(output) { 13 * MS } else { 0 }
+    if told_late > 0 { m.delays = .None }
     m.sent += 1
-    m.at((m.now / REFRESH + (if late { 2 } else { 1 })) * REFRESH, .Shows(output))
+    m.at((m.now / REFRESH + (if late { 2 } else { 1 })) * REFRESH + told_late, .Shows(output))
 }
 
 /// What the kernel does while the loop sleeps. Returns which lines have something.
@@ -260,11 +274,20 @@ priv fn Sim.give_up(mut m: Sim) {
 }
 
 layer SimKernel(m: view std.sync.Mutex<Sim>): os.Polling {
-    fn now() -> u64 { m.with { mut s => s.now } }
+    fn now() -> u64 { m.with { mut s => s.frozen ?? s.now } }
     fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
         let waits = m.with { mut s => s.sleep(fds, limit_ns)? }
         for i in 0..fds.len() { fds[i].revents = if fds[i].fd >= LINES && waits[(fds[i].fd - LINES).to_u64()] { std.os.POLLIN } else { 0 } }
     }
+}
+
+/// Everything else that asks for the time hears the same as the loop.
+layer SimTime: os.Polling needs { os.Polling, std.sys.Clock.TestControl } {
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
+        os.Polling.poll(mut fds, limit_ns)?
+        std.sys.Clock.TestControl.advance(std.time.nanos(os.Polling.now() - std.sys.Clock.Test.reading()))
+    }
+    ..
 }
 
 /// `os.Poll` for a helper.
@@ -341,7 +364,7 @@ layer SimDrawing(m: view std.sync.Mutex<Sim>): core.Painter, os.Sources needs { 
     fn upload(texture: core.TextureId, pixels: [u8], damage: [core.Rect]) { let _ = texture; let _ = pixels; let _ = damage }
     fn paint(output: core.OutputId, slot: u32, scene: core.Scene) { let _ = scene; m.with { mut s => { s.drawings += 1
         if s.calls.len() == 16 { let _ = s.calls.pop_front() }
-        s.calls.push_back(painter.Took { gpu: gpu_id(s.painters[output.raw.to_u64()]), work: .Frame { output, drawn: .Some(true) }, from_ns: s.now, until_ns: s.now + 100_000 })
+        if !std.mem.replace(mut s.untold, false) { s.calls.push_back(painter.Took { gpu: gpu_id(s.painters[output.raw.to_u64()]), work: .Frame { output, drawn: .Some(true) }, from_ns: s.now, until_ns: s.now + 100_000 }) }
         s.soon(2 * MS, .Drew { output: output.raw, slot }) } } }
 }
 
@@ -357,9 +380,9 @@ layer SimPainters(m: view std.sync.Mutex<Sim>): painter.Reports {
     fn regained(gpu: core.GpuId) { let _ = gpu }
 }
 
-/// Those that show frames. They say nothing.
-layer SimDisplays: screens.Reports {
+/// Those that show frames. They say little.
+layer SimDisplays(m: view std.sync.Mutex<Sim>): screens.Reports {
     fn call() -> Option<screens.Took> { .None }
     fn started() -> Option<u64> { .None }
-    fn allocated() -> u64 { 0 }
+    fn allocated() -> u64 { m.with { mut s => s.shows_allocated } }
 }
