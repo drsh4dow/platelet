@@ -7,6 +7,8 @@ namespace painter
     CannotLoad { reason: str }
     MissingCall { name: str }
     NotListed
+    /// The driver would have to compile the shaders first, which takes long.
+    NotCompiled
     NoUsableLayout
     NoMemory
     Refused { call: str, code: i32 }
@@ -20,6 +22,7 @@ pub fn DriverError.explain(e: DriverError) -> str {
         .CannotLoad { reason } => "cannot load the Vulkan driver: $reason"
         .MissingCall { name } => "the driver does not offer $name"
         .NotListed => "the driver loaded but does not list this GPU"
+        .NotCompiled => "its shaders are not compiled yet"
         .NoUsableLayout => "the driver cannot draw into any of the allowed layouts"
         .NoMemory => "the system is out of memory"
         .Refused { call, code } => "$call failed with Vulkan error $code"
@@ -34,45 +37,78 @@ pub linear struct Gpu {
     priv scratch: os.Pinned
     priv device: u64
     priv family: u32
-    priv queue: u64
+    /// One for each monitor, so that slow work for one does not hold back the others. Monitors share if
+    /// the GPU has fewer.
+    priv queues: [u64; 4]
+    priv lanes: u32
     priv pool: u64
     priv set_layout: u64
     priv layout: u64
     priv pipeline: u64
+    /// How much of opening it went into waiting for its shaders to compile.
+    pub compiling_ns: u64
 }
 
-@derive(Copy) priv enum Shaders { FromCache, Compile }
+/// What to do about shaders that are not compiled for this driver yet: fail, wait until this program
+/// ran again as `compile-shaders ADDRESS`, or compile them here. Memory that a driver uses to compile
+/// is never given back.
+@derive(Copy, Eq, Show) pub enum Compiling { Never, Elsewhere, Here }
 
 const SCRATCH: u64 = 65536
+priv const LANES: u32 = 4
+/// Vulkan's errors that mean something of their own.
+const OUT_OF_HOST_MEMORY: i32 = -1
+const OUT_OF_DEVICE_MEMORY: i32 = -2
+const DEVICE_LOST: i32 = -4
+const NOT_READY: i32 = 1
 priv const COMPUTE_QUEUE: u32 = 2
 priv const PUSH_DESCRIPTORS: u32 = 1
-priv const RESETTABLE_COMMANDS: u32 = 2
 const STORAGE_IMAGE: u32 = 3
+const UNIFORM_BUFFER: u32 = 6
 const COMPUTE_STAGE: u32 = 32
 priv const WRITE_WITHOUT_FORMAT: u64 = 32
 
 /// Opens the driver for the GPU at a PCI address such as `0000:01:00.0`.
-/// Without a cache file it can use, it first waits for this program to run again as
-/// `compile-shaders ADDRESS`, because memory a driver uses to compile is never given back.
-/// The driver is closed meanwhile, because NVIDIA's reads its own cache only when opened.
-pub fn Gpu.open(address: str) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DriverError } {
-    let path = cache_path(address)
-    let found = connect(address)?
-    if saved(found.origin, path).is_some() { return start(move found, path, .FromCache)? }
-    found.close()
-    compile_elsewhere(address)
-    start(connect(address)?, path, .FromCache)?
+pub fn Gpu.open(address: str, compiling: Compiling) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { DriverError } {
+    let connection = connect(address)?
+    let compiling_ns: u64 = 0
+    if compiling != .Here && saved(connection.origin, connection.origin.path(address)).is_none() {
+        // NVIDIA's driver reads its own cache only when it is opened, and takes 11 MB more if that is
+        // empty. So it stays closed until the other process has filled it.
+        connection.close()
+        if compiling == .Never { fail .NotCompiled }
+        let from_ns = std.sys.Clock.now()
+        let _ = try std.sys.Process.run_status(compiler(address))
+        compiling_ns = std.sys.Clock.now() - from_ns
+        connection = connect(address)?
+    }
+    let gpu = prepared(move connection, LANES)?
+    errdefer gpu.close()
+    gpu.compiling_ns = compiling_ns
+    let ready = try loaded(gpu.calls, gpu.device, gpu.layout, gpu.connection.origin, gpu.connection.origin.path(address), mut gpu.scratch)
+    // If the other process failed, compiling here gives the driver's own reason.
+    gpu.pipeline = if ready is .Err(.NotCompiled) && compiling != .Never { create_pipeline(gpu.calls, gpu.device, gpu.layout, 0, 0, mut gpu.scratch)? } else { ready? }
+    gpu
 }
 
 /// Compiles the shaders for one GPU and saves them for `open`.
 pub fn compile_shaders(address: str) needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env } fails { DriverError } {
-    start(connect(address)?, cache_path(address), .Compile)?.close()
+    let gpu = prepared(connect(address)?, 1)?
+    defer gpu.close()
+    let origin = gpu.connection.origin.clone()
+    gpu.pipeline = compiled(gpu.calls, gpu.device, gpu.layout, origin, origin.path(address), mut gpu.scratch)?
 }
 
+/// Leaves a GPU that does not answer to the kernel, which cleans up when this program ends.
+pub fn Gpu.abandon(move gpu: Gpu) needs { os.Memory } {
+    let Gpu { connection, scratch, .. } = move gpu
+    let Connection { .. } = move connection
+    scratch.close()
+}
+
+/// The GPU must have finished, or be lost.
 pub fn Gpu.close(move gpu: Gpu) needs { Driver, os.Memory } {
-    let Gpu { connection, calls, scratch, device, family, queue, pool, set_layout, layout, pipeline } = move gpu
-    let _ = (family, queue)
-    let _ = Vk.wait_idle(calls.wait_device, device)
+    let Gpu { connection, calls, scratch, device, pool, set_layout, layout, pipeline, .. } = move gpu
     Vk.destroy_child(calls.destroy_pool, device, pool, 0)
     Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
     Vk.destroy_child(calls.destroy_layout, device, layout, 0)
@@ -82,11 +118,12 @@ pub fn Gpu.close(move gpu: Gpu) needs { Driver, os.Memory } {
     connection.close()
 }
 
-priv fn start(move connection: Connection, path: str, shaders: Shaders) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
+/// The GPU without its shaders. Every lane takes NVIDIA's driver about 20 ms.
+priv fn prepared(move connection: Connection, most_lanes: u32) -> Gpu needs { Driver, os.Memory, std.Unsafe } fails { DriverError } {
     errdefer connection.close()
     let scratch = map(SCRATCH)?
     errdefer scratch.close()
-    let (lookup, instance, physical, origin) = (connection.lookup, connection.instance, connection.physical, connection.origin.clone())
+    let (lookup, instance, physical) = (connection.lookup, connection.instance, connection.physical)
     let count: u32 = 16
     let families = Families { items: [Family {}; 16] }
     Vk.families(find(lookup, instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?, physical, mut count, mut families)
@@ -94,47 +131,48 @@ priv fn start(move connection: Connection, path: str, shaders: Shaders) -> Gpu n
     while family < count && families.items[family.to_u64()].flags & COMPUTE_QUEUE == 0 { family += 1 }
     if family == count { fail .MissingCall { name: "a compute queue" } }
 
-    let device = open_device(lookup, instance, physical, family, mut scratch)?
+    let lanes = std.num.min(families.items[family.to_u64()].queues, most_lanes)
+
+    let device = open_device(lookup, instance, physical, family, lanes, mut scratch)?
     let destroy_device = find(lookup, instance, c"vkDestroyDevice")?
     errdefer Vk.destroy(destroy_device, device, 0)
     let calls = Calls.load(lookup, instance, device)?
-    let queue: u64 = 0
-    Vk.queue(calls.queue, device, family, 0, mut queue)
+    let queues: [u64; 4] = [0; 4]
+    for i in 0..lanes {
+        let queue: u64 = 0
+        Vk.queue(calls.queue, device, family, i, mut queue)
+        queues[i.to_u64()] = queue
+    }
 
     scratch.clear()
-    let bindings = scratch.put(Binding { descriptor: STORAGE_IMAGE, stages: COMPUTE_STAGE })
+    let bindings = scratch.put_all([Binding { binding: 0, descriptor: STORAGE_IMAGE, stages: COMPUTE_STAGE }, Binding { binding: 1, descriptor: UNIFORM_BUFFER, stages: COMPUTE_STAGE }])
     let set_layout: u64 = 0
-    check("vkCreateDescriptorSetLayout", Vk.create_set_layout(calls.create_set_layout, device, SetLayoutInfo { flags: PUSH_DESCRIPTORS, bindings }, 0, mut set_layout))?
+    check("vkCreateDescriptorSetLayout", Vk.create_set_layout(calls.create_set_layout, device, SetLayoutInfo { flags: PUSH_DESCRIPTORS, count: 2, bindings }, 0, mut set_layout))?
     errdefer Vk.destroy_child(calls.destroy_set_layout, device, set_layout, 0)
     let set_layouts = scratch.put(set_layout)
     let layout: u64 = 0
     check("vkCreatePipelineLayout", Vk.create_layout(calls.create_layout, device, LayoutInfo { set_layouts }, 0, mut layout))?
     errdefer Vk.destroy_child(calls.destroy_layout, device, layout, 0)
-    let pipeline = match shaders {
-        .Compile => compiled(calls, device, layout, origin, path, mut scratch)?
-        .FromCache => loaded(calls, device, layout, origin, path, mut scratch)?
-    }
-    errdefer Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
     let pool: u64 = 0
-    check("vkCreateCommandPool", Vk.create_pool(calls.create_pool, device, PoolInfo { flags: RESETTABLE_COMMANDS, family }, 0, mut pool))?
-    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queue, pool, set_layout, layout, pipeline }
+    check("vkCreateCommandPool", Vk.create_pool(calls.create_pool, device, PoolInfo { family }, 0, mut pool))?
+    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queues, lanes, pool, set_layout, layout, pipeline: 0, compiling_ns: 0 }
 }
 
-priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, mut scratch: os.Pinned) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, lanes: u32, mut scratch: os.Pinned) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
     let extensions = [
         c"VK_KHR_external_memory_fd".as_ptr()
         c"VK_EXT_external_memory_dma_buf".as_ptr()
         c"VK_EXT_image_drm_format_modifier".as_ptr()
         c"VK_EXT_queue_family_foreign".as_ptr()
-        c"VK_KHR_external_semaphore_fd".as_ptr()
+        c"VK_KHR_external_fence_fd".as_ptr()
         c"VK_KHR_push_descriptor".as_ptr()
     ]
     let features: [u32; 55] = [0; 55]
     features[WRITE_WITHOUT_FORMAT] = 1
-    let priorities = scratch.put(1.0f32)
+    let priorities = scratch.put_all([1.0f32; 4])
     let info = DeviceInfo {
         next: scratch.put(Tail { kind: CACHE_CONTROL_FEATURE, value: 1 })
-        queue: scratch.put(QueueInfo { family, priorities })
+        queue: scratch.put(QueueInfo { family, count: lanes, priorities })
         extensions: extensions.len().to_u32()
         extension_names: scratch.put_all(extensions)
         features: scratch.put_all(features)
