@@ -40,6 +40,15 @@ _Avoid_: Window manager, display server
 A rectangle that an app draws into and changes all at once. A window has at least one, and so do menus and mouse cursors.
 _Avoid_: Window, buffer
 
+**Clipboard**:
+What someone copied or cut, available to paste while the app that offers it is still there.
+
+**Primary selection**:
+What someone selected in an app, ready to paste with the middle mouse button. It can differ from the **clipboard**.
+
+**Drag icon**:
+The picture an app puts beside the pointer to show what someone is dragging.
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
