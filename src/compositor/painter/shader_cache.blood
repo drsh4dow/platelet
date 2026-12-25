@@ -1,15 +1,23 @@
 namespace painter
 
-/// Whose compiled shaders a cache file holds. Any other driver or GPU has to compile its own, and so
-/// does NVIDIA's own driver in a program that has DISPLAY and in one that does not. Every build with
-/// the same shaders uses the same file. NVIDIA also keeps a cache of its own for each
+/// Whose compiled shaders a cache file holds. Any other driver or GPU has to compile its own. Every
+/// build with the same shaders uses the same file. NVIDIA also keeps a cache of its own for each
 /// program's path, and this process takes 15 MB more while that one is empty.
-@derive(Eq) struct Origin { driver: Vec<u8> }
+@derive(Eq) struct Origin { driver: Vec<u8>, version: str = "" }
 
+priv const KILL: i32 = 9
 priv const DRIVER_HEADER: u64 = 32
 priv const SEAL: u64 = 32
 const THIS_PROGRAM: str = "/proc/self/exe"
-priv const COMPILE_LIMIT_NS: u64 = 10_000_000_000
+const COMPILE_LIMIT_NS: u64 = 10_000_000_000
+/// How long the old screen may stay for it. On an overloaded machine it took up to 1.7 s.
+priv const AHEAD_LIMIT_NS: u64 = 3_000_000_000
+/// How many files each GPU keeps, for builds with other shaders that take turns.
+priv const KEPT: u64 = 4
+/// The drivers' own need 7 and 15 kB. Anything could lie at the path.
+priv const LARGEST_FILE: u64 = 4_194_304
+/// How long a process that was killed may take to end. NVIDIA's driver cleans up first.
+priv const ENDING_NS: u64 = 1_000_000_000
 priv const COMPILE_REQUIRED: i32 = 1000297000
 priv const FAIL_IF_COMPILING: u32 = 256
 
@@ -17,6 +25,7 @@ priv fn Origin.seal_of(origin: Origin, data: [u8]) -> [u8; 32] {
     let sealed = std.bytes.Bytes.new()
     sealed.push_bytes(origin.driver)
     sealed.push_bytes(shaders_mark())
+    sealed.push_str(origin.version)
     sealed.push_bytes(data)
     std.hash.blake3(sealed.view_of())
 }
@@ -40,12 +49,46 @@ fn Origin.unseal(origin: Origin, file: [u8]) -> Option<Vec<u8>> {
 fn compiler(address: str) -> std.sys.Command {
     let again = std.sys.command(THIS_PROGRAM)
     again.args = ["compile-shaders", address.clone()]
+    again.stdout = .Null
+    again.stderr = .Null
     again.timeout_ns = COMPILE_LIMIT_NS
     again
 }
 
 /// Nobody reads what a child says that runs beside the session, so it must not wait for that.
 fn unheard() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true } }
+
+/// Whether the shaders of the GPU at a PCI address are saved, without opening its driver. An update that
+/// the kernel does not tell of shows only once it is open.
+pub fn has_shaders(address: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Ok(vendor) = try vendor_of(address) else { return true }
+    let file = contents(cache_path(address))
+    if file.len() < SEAL + DRIVER_HEADER { return false }
+    (Origin { driver: file[SEAL..SEAL + DRIVER_HEADER].to_vec(), version: vendor.installed() }).unseal(file).is_some()
+}
+
+/// Compiles the shaders of a GPU in another process and waits for that, but not for long. If it fails,
+/// `Gpu.open` deals with it.
+pub fn compile_ahead(address: str) needs { std.sys.Process } { run_for(compiler(address), AHEAD_LIMIT_NS) }
+
+/// Runs `cmd`, and ends it with all that it started if it is not done after `limit_ns`.
+fn run_for(cmd: std.sys.Command, limit_ns: u64) needs { std.sys.Process } {
+    let .Ok(child) = try std.sys.spawn_io(cmd, unheard()) else { return }
+    let done = (try child.wait_within(limit_ns)) is .Ok(.Some(_))
+    if !done {
+        kill(child)
+        done = (try child.wait_within(ENDING_NS)) is .Ok(.Some(_))
+    }
+    if done { child.abort(); return }
+    // It hangs in a driver, and `abort` would wait for its end.
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; left.abort() }
+    }
+}
+
+/// Asks the kernel to end it, and does not wait until it has. That fails only if it has ended.
+fn kill(child: std.sys.IoChild) needs { std.sys.Process } { std.sys.Process.kill(child.pid().to_u64(), KILL) ?? () }
 
 /// Compiles in this process and saves the result.
 fn compiled(calls: Calls, device: u64, layout: u64, origin: Origin, path: str, mut scratch: os.Pinned) -> u64 needs { Vk, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
@@ -92,7 +135,24 @@ priv fn create_pipeline(calls: Calls, device: u64, layout: u64, cache: u64, flag
 }
 
 fn saved(origin: Origin, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    origin.unseal(std.sys.Fs.read(path) ?? [])
+    origin.unseal(contents(path))
+}
+
+/// Nothing if it is no plain file, or too large.
+priv fn contents(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, LARGEST_FILE)) is .Ok(file) { file.view_of().to_vec() } else { [] }
+}
+
+/// Removes all but the newest files of this GPU.
+fn remove_old(address: str) needs { std.sys.Fs, std.sys.Env } {
+    let folder = std.path.parent(cache_path(address)) ?? ""
+    let files: Vec<(i64, str)> = []
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${entry.name}"
+        if entry.name.starts_with("shaders-$address-") && (try std.sys.Fs.lstat(path)) is .Ok(file) { files.push((file.modified.ns, path)) }
+    }
+    files.sort_by { a, b => b.0.cmp(a.0) }
+    for i in KEPT..std.num.max(files.len(), KEPT) { let _ = std.sys.Fs.remove(files[i].1) ?? () }
 }
 
 priv fn save(calls: Calls, device: u64, cache: u64, origin: Origin, path: str) needs { Vk, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
@@ -109,12 +169,13 @@ priv fn save(calls: Calls, device: u64, cache: u64, origin: Origin, path: str) n
     } catch { _ => fail .CannotSave { path: path.clone() } }
 }
 
-/// Other shaders and other origins get other files, so that none throws away another's.
-fn Origin.path(origin: Origin, address: str) -> str needs { std.sys.Env } {
+/// Other shaders get another file, so that two builds do not throw away each other's. A new driver
+/// replaces what the old one saved.
+fn cache_path(address: str) -> str needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
     let caches = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
     let mark = std.text.Builder.new()
-    for byte in origin.seal_of([])[..8] { mark.push_hex(byte.to_u64(), 2, .Lower) }
+    for byte in shaders_mark()[..8] { mark.push_hex(byte.to_u64(), 2, .Lower) }
     "$caches/platelet/shaders-$address-${mark.to_str()}"
 }
 
