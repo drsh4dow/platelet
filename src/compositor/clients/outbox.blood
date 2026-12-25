@@ -1,7 +1,15 @@
 namespace clients
 
 /// Events that an app did not take yet, and the descriptors that go with them.
-linear struct Outbox { bytes: std.bytes.Bytes, at: u64 = 0, parcels: Vec<Parcel> }
+linear struct Outbox {
+    bytes: std.bytes.Bytes
+    at: u64 = 0
+    parcels: Vec<Parcel>
+    copies: Vec<Copies>
+    first: u64 = 0
+    sent: u64 = 0
+    last: Option<Copies> = .None
+}
 
 /// A descriptor, and where in `bytes` its event starts.
 linear struct Parcel { fd: std.os.Fd, at: u64 }
@@ -12,12 +20,55 @@ linear struct Parcel { fd: std.os.Fd, at: u64 }
 /// Apps make room for no more in one message, and the kernel drops the others.
 const PARCELS_PER_MESSAGE: u64 = 28
 
-priv const USUAL_ROOM: u64 = 4096
+/// Reserve on connection, before the first input. Keep ordinary events as a single write. When a
+/// socket fills, repeated events for several objects only need one body and each object's number.
+/// Up to 32 copies of at most 64 bytes fit in the scratch space in `write_copies`. If the index
+/// fills we keep queuing whole events, under the same byte limit.
+@derive(Copy) priv struct Copies { start: u64, size: u64, count: u64 = 1 }
 
-/// More than this is given back once an app that was slow has caught up.
-priv const ROOM_TO_KEEP: u64 = 65536
+fn Outbox.new(room: u64) -> Outbox {
+    Outbox { bytes: std.bytes.Bytes.with_capacity(room), parcels: Vec.new_linear<Parcel>(), copies: Vec.with_capacity<Copies>(std.num.min(room / 16, 2048)) }
+}
 
-fn Outbox.new() -> Outbox { Outbox { bytes: std.bytes.Bytes.with_capacity(USUAL_ROOM), parcels: Vec.new_linear<Parcel>() } }
+/// Only events without descriptors can share a body. Its first four bytes name the object.
+fn Outbox.append(mut b: Outbox, event: [u8], share: bool) {
+    if b.bytes.len() + event.len() > b.bytes.cap() { b.compact() }
+    let eligible = share && event.len() >= 16 && event.len() <= 64
+    if eligible && b.last is .Some(last) && last.size == event.len() && last.count < 32 &&
+        (last.count > 1 || b.copies.len() < b.copies.cap()) &&
+        b.bytes.view_of()[last.start + 4..last.start + last.size] == event[4..] {
+        let more = Copies { count: last.count + 1, ..last }
+        if last.count == 1 { b.copies.push(more) } else { b.copies[b.copies.len() - 1] = more }
+        b.last = .Some(more)
+        b.bytes.push_bytes(event[..4])
+        return
+    }
+    b.last = if eligible { .Some(Copies { start: b.bytes.len(), size: event.len() }) } else { .None }
+    b.bytes.push_bytes(event)
+}
+
+/// The entire group stays in place during partial writes. `sent` is the offset on the wire.
+priv fn Outbox.write_copies(mut b: Outbox, socket: std.os.Fd, group: Copies) -> Result<(), SocketError> needs { Sockets } {
+    let out: [u8; 2048] = [0; 2048]
+    for i in 0..group.count {
+        let id = if i == 0 { group.start } else { group.start + group.size + 4 * (i - 1) }
+        for j in 0..4u64 { out[i * group.size + j] = b.bytes.byte(id + j) }
+        for j in 4u64..group.size { out[i * group.size + j] = b.bytes.byte(group.start + j) }
+    }
+    let end = group.count * group.size
+    match try Sockets.send(socket, out[b.sent..end], []) {
+        .Ok(sent) => {
+            b.sent += sent
+            if b.sent == end {
+                b.sent = 0
+                b.first += 1
+                b.forget(group.size + 4 * (group.count - 1))
+            }
+            .Ok(())
+        }
+        .Err(e) => .Err(e)
+    }
+}
 
 fn Outbox.waiting(b: Outbox) -> u64 { b.bytes.len() - b.at }
 
@@ -25,6 +76,7 @@ fn Outbox.waiting(b: Outbox) -> u64 { b.bytes.len() - b.at }
 /// event whose descriptors don't all fit.
 fn Outbox.batch(b: Outbox) -> Batch {
     let end = std.num.min(b.bytes.len(), b.at + os.MAX_BYTES)
+    if b.first < b.copies.len() { end = std.num.min(end, b.copies[b.first].start) }
     let parcels = b.parcels.view_linear()
     let count: u64 = 0
     while count < parcels.len() && parcels[count].at < end {
@@ -39,6 +91,8 @@ fn Outbox.batch(b: Outbox) -> Batch {
 
 /// Writes one batch, or as much of it as there is room for.
 fn Outbox.write(mut b: Outbox, socket: std.os.Fd) -> Result<(), SocketError> needs { Sockets } {
+    b.last = .None
+    if b.first < b.copies.len() && b.copies[b.first].start == b.at { return b.write_copies(socket, b.copies[b.first]) }
     let batch = b.batch()
     let fds: [i32; 28] = [0; 28]
     for i in 0..batch.parcels { fds[i] = b.parcels.view_linear()[i].fd.borrow().raw_fd() }
@@ -55,6 +109,9 @@ fn Outbox.write(mut b: Outbox, socket: std.os.Fd) -> Result<(), SocketError> nee
 
 fn Outbox.clear(mut b: Outbox) needs { Sockets } {
     while (try b.parcels.pop_linear()).ok() is .Some(p) { p.close() }
+    b.sent = 0
+    b.first = b.copies.len()
+    b.last = .None
     b.forget(b.waiting())
 }
 
@@ -72,9 +129,16 @@ priv fn Parcel.close(move p: Parcel) needs { Sockets } {
 priv fn Outbox.forget(mut b: Outbox, count: u64) {
     b.at += count
     if b.at * 2 < b.bytes.len() { return }
+    b.compact()
+}
+
+priv fn Outbox.compact(mut b: Outbox) {
     let gone = b.at
     b.bytes.consume(gone)
     b.at = 0
     for i in 0..b.parcels.len_linear() { b.parcels[i].at -= gone }
-    if b.bytes.is_empty() && b.bytes.cap() > ROOM_TO_KEEP { b.bytes = std.bytes.Bytes.with_capacity(USUAL_ROOM) }
+    b.copies.retain { c => c.start >= gone }
+    for c in mut b.copies { c.start -= gone }
+    b.first = 0
+    if b.last is .Some(last) { b.last = .Some(Copies { start: last.start - gone, ..last }) }
 }

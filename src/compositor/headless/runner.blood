@@ -1,6 +1,7 @@
 namespace headless
 
-/// Goes through a script while Platelet runs on `machine`.
+/// Goes through a script while Platelet runs on `machine`. What a step does happens at once. A step that looks first
+/// waits until Platelet has answered everything before it, as `Pictures` says.
 pub struct Runner {
     pub machine: Machine
     /// Connections to apps, now and ever.
@@ -13,12 +14,20 @@ pub struct Runner {
     priv limit_ns: u64 = 30_000_000_000
     /// The program that this step waits for.
     priv program: Option<u64> = .None
+    /// Whether an app of the program connected that this step started, and the turn that heard of its end.
+    priv connected: bool = false
+    priv ended_in: Option<u64> = .None
+    priv gate: Gate = Gate {}
     /// Programs in the background, by the line that started them.
     priv started: Vec<(u64, u64)> = []
     /// The whole script first, then its stretches.
     priv stretches: Vec<Stretch>
-    /// Wakeups that only the script needed.
+    /// Wakeups that only the script needed, and whether this can still turn out to be one.
     priv own_wakeups: u64 = 0
+    priv unclaimed: bool = false
+    /// When Platelet took the first of what a person did and that it hasn't sent on yet.
+    priv input_ns: Option<u64> = .None
+    priv last: Option<core.ClientId> = .None
     /// When the script asked to be woken.
     priv alarm_ns: Option<u64> = .None
     priv problem: Option<Problem> = .None
@@ -28,7 +37,16 @@ pub struct Runner {
 /// Why a script failed. The line is missing if it was none of its steps.
 @derive(Eq, Show, std.Json) pub struct Problem { pub line: Option<u64>, pub step: str, pub why: str }
 
-priv struct Stretch { from: Mark = Mark {}, until: Mark = Mark {}, running: bool = false }
+/// A stretch owns its readings, even when an app drains its socket after `end`.
+/// At most one outstanding interval for each of the 256 possible connections.
+priv struct Stretch {
+    from: Mark = Mark {}
+    until: Mark = Mark {}
+    running: bool = false
+    slowest_input_ns: u64 = 0
+    waiting: Vec<(core.ClientId, u64)> = Vec.with_capacity<(core.ClientId, u64)>(256)
+    lost: u64 = 0
+}
 
 /// All counts at one time.
 priv struct Mark { at_ns: u64 = 0, cost: Cost = Cost {}, tallies: Vec<Tally> = [] }
@@ -38,7 +56,45 @@ priv enum Went { Done, Waits, Failed { why: str } }
 
 pub fn Runner.new(move script: Script) -> Runner {
     let sorts = [s.clone() for s in script.sorts]
-    Runner { machine: Machine.new(sorts), stretches: [Stretch {} for _ in 0..=script.stretches.len()], script: move script }
+    Runner { machine: Machine.new(sorts, script.backdrop == .Moving), stretches: [Stretch {} for _ in 0..=script.stretches.len()], script: move script }
+}
+
+/// Platelet hears of something that a person did.
+fn Runner.takes_input(mut r: Runner, now: u64) { if r.input_ns.is_none() { r.input_ns = .Some(now) } }
+
+/// Only include apps sent something between the first input and the flush before frame work.
+/// A shortcut with no recipient has no socket time.
+fn Runner.addressed(mut r: Runner, client: core.ClientId) {
+    let .Some(from) = r.input_ns else { return }
+    if r.last == .Some(client) { return }
+    r.last = .Some(client)
+    for s in mut r.stretches { s.addressed(client, from) }
+}
+
+priv fn Stretch.addressed(mut s: Stretch, client: core.ClientId, from: u64) {
+    if s.running && !s.waiting.any({ w => w.0 == client }) { s.waiting.push((client, from)) }
+}
+
+/// Time to the first flush that left each recipient's queue empty. This includes any time
+/// blocked in earlier turns. Count missing deliveries separately, even at the end of a script.
+fn Runner.flushed(mut r: Runner, now: u64) needs { Callers } {
+    r.input_ns = .None
+    r.last = .None
+    for s in mut r.stretches { s.flushed(now) }
+}
+
+priv fn Stretch.flushed(mut s: Stretch, now: u64) needs { Callers } {
+    let n = s.waiting.len()
+    while n > 0 {
+        n -= 1
+        let (client, from) = s.waiting[n]
+        match Callers.delivered(client) {
+            .Some(false) => continue
+            .Some(true) => { s.slowest_input_ns = std.num.max(s.slowest_input_ns, now - from) }
+            .None => { s.lost += 1 }
+        }
+        let _ = s.waiting.try_remove(n)
+    }
 }
 
 /// Whether all steps are done or one failed.
@@ -54,33 +110,70 @@ pub fn Runner.stop(mut r: Runner, why: str, now: u64) needs { Meter } {
 /// Someone left Platelet with the keyboard. A script can want that.
 pub fn Runner.left(mut r: Runner, now: u64) needs { Meter } {
     if r.over { return }
-    if r.script.steps[r.at].step == .Until(.Left) { r.finish(.None, now) } else { r.fail_step("Platelet was left with the keyboard", now) }
+    if r.at < r.script.steps.len() && r.script.steps[r.at].step == .Until(.Left) { r.finish(.None, now) } else { r.fail_step("Platelet was left with the keyboard", now) }
 }
 
 /// Does every step that can be done now. `idle` is whether nothing but the script needed this wakeup.
 fn Runner.go_on(mut r: Runner, now: u64, idle: bool) needs { Meter, Programs } {
     if r.over || !r.machine.is_ready() { return }
-    let woken = idle && r.alarm_ns is .Some(at) && at <= now
+    r.unclaimed = idle
+    if r.alarm_ns is .Some(at) && at <= now { r.claim() }
     if r.stretches[0].from.at_ns == 0 { r.stretches[0] = Stretch { from: r.mark(now), running: true } }
-    let before = r.at
+    r.count_from_first(now)
     while !r.over {
         if r.lost_program() is .Some(problem) { r.finish(.Some(problem), now); break }
-        if r.at == r.script.steps.len() { r.finish(.None, now); break }
         let since = r.since_ns ?? now
         r.since_ns = .Some(since)
-        let went = r.step(since, now)
+        let may = r.may_go_on()
+        let went = if !r.gate.passes(may) { Went.Waits } else if r.at == r.script.steps.len() { r.finish(.None, now); break } else { r.step(since, now) }
         match went {
             .Done => { r.at += 1; r.since_ns = .None }
-            .Waits => if now - since >= r.limit_ns && !(r.script.steps[r.at].step is .Wait { .. }) { r.fail_step("this did not happen within ${r.limit_ns / 1_000_000} ms", now) } else { break }
+            .Waits => if now - since >= r.limit_ns && !(r.at < r.script.steps.len() && r.script.steps[r.at].step is .Wait { .. }) { r.fail_step("${r.waits_for()} within ${r.limit_ns / 1_000_000} ms", now) } else { break }
             .Failed { why } => r.fail_step(why, now)
         }
     }
-    if woken || idle && r.at != before { r.own_wakeups += 1 }
+}
+
+/// This wakeup was for the script. That has to be known before a stretch begins or ends in it.
+priv fn Runner.claim(mut r: Runner) {
+    if r.unclaimed { r.own_wakeups += 1 }
+    r.unclaimed = false
+}
+
+priv fn Runner.ended(mut r: Runner, program: u64) -> Option<Ended> needs { Programs } {
+    let ended = Programs.ended(program)
+    if ended.is_some() { r.claim() }
+    ended
+}
+
+/// Whether the next step may be done, or the script may end.
+priv fn Runner.may_go_on(r: Runner) -> bool {
+    if r.program.is_some() { return true }
+    if r.at == r.script.steps.len() { return r.machine.answers(.None) }
+    !r.script.steps[r.at].step.looks() || r.machine.answers(r.script.steps[r.at].step.monitor())
+}
+
+priv fn Runner.waits_for(r: Runner) -> str {
+    if !r.may_go_on() { return "Platelet did not answer what was done before this" }
+    if r.script.steps[r.at].step is .Start { .. } { "no app of it connected" } else { "this did not happen" }
+}
+
+/// Refreshes before the first picture of a stretch are nobody's fault, unless the picture has to move all the time.
+priv fn Runner.count_from_first(mut r: Runner, now: u64) {
+    if r.script.backdrop == .Moving { return }
+    for i in 0..r.stretches.len() {
+        if !r.stretches[i].running { continue }
+        for m in 0..r.stretches[i].from.tallies.len() {
+            let t = r.machine.tally(m, now)
+            if t.frames == r.stretches[i].from.tallies[m].frames + 1 { r.stretches[i].from.tallies[m].missed = t.missed }
+        }
+    }
 }
 
 priv fn Runner.fail_step(mut r: Runner, why: str, now: u64) needs { Meter } {
-    let (number, text) = (r.script.steps[r.at].number, r.script.steps[r.at].text.clone())
-    r.finish(.Some(Problem { line: .Some(number), step: text, why: "$why. ${r.situation()}" }), now)
+    let at = std.num.min(r.at, r.script.steps.len() - 1)
+    let (number, text) = (r.script.steps[at].number, r.script.steps[at].text.clone())
+    r.finish(.Some(Problem { line: .Some(number), step: text, why: "$why. ${r.situation(now)}" }), now)
 }
 
 priv fn Runner.finish(mut r: Runner, problem: Option<Problem>, now: u64) needs { Meter } {
@@ -94,9 +187,12 @@ priv fn Runner.finish(mut r: Runner, problem: Option<Problem>, now: u64) needs {
 priv fn Runner.lost_program(mut r: Runner) -> Option<Problem> needs { Programs } {
     for i in 0..r.started.len() {
         let (program, line) = r.started[i]
-        let .Some(ended) = Programs.ended(program) else { continue }
+        let .Some(ended) = r.ended(program) else { continue }
         let _ = r.started.try_remove(i)
-        if ended.well { return r.lost_program() }
+        if ended.well {
+            if r.program == .Some(program) { r.ended_in = .Some(r.machine.turns()) }
+            return r.lost_program()
+        }
         let started = r.script.steps[line]
         return .Some(Problem { line: .Some(started.number), step: started.text.clone(), why: "${ended.how}, while the script was at line ${r.script.steps[std.num.min(r.at, r.script.steps.len() - 1)].number}" })
     }
@@ -110,8 +206,11 @@ priv fn Runner.step(mut r: Runner, since: u64, now: u64) -> Went needs { Meter, 
         .UnplugAt { sort, moment } => {
             if r.machine.is_plugged(sort) { r.machine.unplug_at(sort, moment); return .Waits }
         }
-        .Key { code, down } => r.machine.type_in(.Key { code, down, at_ns: now }, now)
+        .Key { code, down } => r.machine.type_in(if code >= 0x110 && code < 0x120 { .Button { code, down, at_ns: now } } else { .Key { code, down, at_ns: now } }, now)
         .Move { dx, dy } => r.machine.type_in(.Move { dx, dy, raw_dx: dx, raw_dy: dy, at_ns: now }, now)
+        .Scroll { x, y } => r.machine.type_in(.Wheel { x, y, at_ns: now }, now)
+        .Fingers { dx, dy } => r.machine.type_in(.Scroll { dx, dy, at_ns: now }, now)
+        .LiftFingers => r.machine.type_in(.ScrollEnd { at_ns: now }, now)
         .Pause => {
             if r.machine.is_away() { return .Failed { why: "another terminal is shown already" } }
             r.machine.pause(now)
@@ -124,11 +223,8 @@ priv fn Runner.step(mut r: Runner, since: u64, now: u64) -> Went needs { Meter, 
         .Limit { ns } => { r.limit_ns = ns }
         .Until(c) => return if r.holds(c, now) { .Done } else { .Waits }
         .Expect(c) => if !r.holds(c, now) { return .Failed { why: "this does not hold${r.instead(c, now)}" } }
-        .Start { command } => match try Programs.start(command) {
-            .Ok(program) => r.started.push((program, r.at))
-            .Err(e) => return .Failed { why: e.reason.clone() }
-        }
-        .Run { command } => return r.run(command)
+        .Start { command } => return r.start(command, now)
+        .Run { command } => return r.run(command, now)
         .Picture { sort, file } => return r.save(sort, file)
         .Late { sort, by_ns } => r.machine.make_late(sort, by_ns)
         .Direct { sort, allowed } => r.machine.allow_direct(sort, allowed)
@@ -139,17 +235,48 @@ priv fn Runner.step(mut r: Runner, since: u64, now: u64) -> Went needs { Meter, 
     .Done
 }
 
-priv fn Runner.run(mut r: Runner, command: str) -> Went needs { Programs } {
+/// An app connected from `process`.
+fn Runner.greet(mut r: Runner, process: i32) needs { Programs } {
+    r.apps += 1
+    r.joined += 1
+    let .Some(program) = r.program else { return }
+    if Programs.runs(program, process) { r.connected = true }
+}
+
+/// Goes on once an app of it connected, because nothing else tells that the program was found and runs.
+priv fn Runner.start(mut r: Runner, command: str, now: u64) -> Went needs { Programs } {
+    if r.program.is_none() {
+        let program = Programs.start(command) catch { NotStarted { reason } => return .Failed { why: reason.clone() } }
+        r.program = .Some(program)
+        r.started.push((program, r.at))
+        r.connected = false
+        r.ended_in = .None
+        return .Waits
+    }
+    if !r.connected {
+        // Platelet may hear of the connection only in the turn that also hears of the end.
+        if r.ended_in is .Some(turn) && r.machine.turns() > turn { return .Failed { why: "it ended before an app of it connected" } }
+        return .Waits
+    }
+    r.program = .None
+    r.machine.act(now)
+    .Done
+}
+
+priv fn Runner.run(mut r: Runner, command: str, now: u64) -> Went needs { Programs } {
     let .Some(program) = r.program else {
         match try Programs.start(command) { .Ok(started) => { r.program = .Some(started) }, .Err(e) => return .Failed { why: e.reason.clone() } }
         return .Waits
     }
-    let .Some(ended) = Programs.ended(program) else { return .Waits }
+    let .Some(ended) = r.ended(program) else { return .Waits }
     r.program = .None
-    if ended.well { .Done } else { .Failed { why: ended.how } }
+    if !ended.well { return .Failed { why: ended.how } }
+    // It may have done something to Platelet.
+    r.machine.act(now)
+    .Done
 }
 
-/// Waits for the first picture, and then until it is saved. The monitor keeps that picture meanwhile.
+/// Waits until the picture is saved. The monitor keeps that picture meanwhile.
 priv fn Runner.save(mut r: Runner, sort: u64, file: str) -> Went needs { Programs } {
     let .Some(program) = r.program else {
         if r.machine.is_away() { return .Failed { why: "the monitors show another terminal" } }
@@ -160,7 +287,7 @@ priv fn Runner.save(mut r: Runner, sort: u64, file: str) -> Went needs { Program
         r.machine.copying(sort)
         return .Waits
     }
-    let .Some(ended) = Programs.ended(program) else { return .Waits }
+    let .Some(ended) = r.ended(program) else { return .Waits }
     r.program = .None
     r.machine.copied(sort)
     if ended.well { .Done } else { .Failed { why: "the picture was not saved: ${ended.how}" } }
@@ -177,11 +304,19 @@ priv fn Runner.next_look(r: Runner, now: u64) -> Option<u64> {
     if r.over || !r.machine.is_ready() { return .None }
     let .Some(since) = r.since_ns else { return .Some(0) }
     let limit = since + r.limit_ns
+    let may = r.may_go_on()
+    if !may { return .Some(if r.machine.was_heard() { limit } else { 0 }) }
+    if r.gate.is_open(may) { return .Some(0) }
+    if r.at == r.script.steps.len() { return .Some(0) }
     match r.script.steps[r.at].step {
         .Wait { ns } => .Some(since + ns)
         .UnplugAt { sort, .. } => .Some(if r.machine.is_plugged(sort) { limit } else { 0 })
         .Until(.Still { ns }) => if r.machine.still_since() is .Some(from) { .Some(std.num.min(from + ns, limit)) } else { .Some(limit) }
-        .Until(.Compare { fact, how, to }) => .Some(if how.holds(r.count(fact), to) { 0 } else { limit })
+        .Until(.Compare { fact, how, to }) => {
+            if how.holds(r.count(fact, now), to) { return .Some(0) }
+            events.sooner(.Some(limit), if fact is .Monitor { sort, what: .Missed } { r.machine.next_unseen(sort, now) } else { .None })
+        }
+        .Start { .. } => .Some(if r.ended_in.is_some() || r.connected && r.program.is_some() { 0 } else { limit })
         _ => .Some(limit)
     }
 }
@@ -207,9 +342,9 @@ priv fn Runner.holds(r: Runner, c: Condition, now: u64) -> bool needs { Meter } 
 priv fn Runner.instead(r: Runner, c: Condition, now: u64) -> str needs { Meter } { if c is .Compare { fact, .. } { ": it is ${r.value(fact, now)}" } else { "" } }
 
 /// A fact that costs nothing to look at. Those of a stretch are read as 0.
-priv fn Runner.count(r: Runner, fact: Fact) -> f64 {
+priv fn Runner.count(r: Runner, fact: Fact, now: u64) -> f64 {
     match fact {
-        .Monitor { sort, what } => r.of_monitor(sort, what, r.machine.tally(sort)).to_f64()
+        .Monitor { sort, what } => r.of_monitor(sort, what, r.machine.tally(sort, now)).to_f64()
         .Apps(.Connected) => r.apps.to_f64()
         .Apps(.Joined) => r.joined.to_f64()
         .Stretch { .. } | .Both { .. } => 0.0
@@ -229,7 +364,7 @@ priv fn Runner.of_monitor(r: Runner, sort: u64, what: OfMonitor, t: Tally) -> u6
 
 priv fn Runner.value(r: Runner, fact: Fact, now: u64) -> f64 needs { Meter } {
     match fact {
-        .Monitor { .. } | .Apps(_) => r.count(fact)
+        .Monitor { .. } | .Apps(_) => r.count(fact, now)
         .Both { stretch, sort, what } => {
             let (from, until) = r.ends(stretch + 1, now)
             r.of_monitor(sort, what, until.tallies[sort].since(from.tallies[sort])).to_f64()
@@ -255,7 +390,9 @@ priv fn Runner.ends(r: Runner, i: u64, now: u64) -> (Mark, Mark) needs { Meter }
 
 priv fn Runner.mark(r: Runner, now: u64) -> Mark needs { Meter } {
     let cost = Meter.read()
-    Mark { at_ns: now, cost: Cost { wakeups: cost.wakeups.saturating_sub(r.own_wakeups), ..cost }, tallies: [r.machine.tally(i) for i in 0..r.script.sorts.len()] }
+    // With this one, which may be ours.
+    let wakeups = cost.wakeups + 1 - r.own_wakeups
+    Mark { at_ns: now, cost: Cost { wakeups, ..cost }, tallies: [r.machine.tally(i, now) for i in 0..r.script.sorts.len()] }
 }
 
 fn Tally.since(t: Tally, before: Tally) -> Tally { Tally { frames: t.frames - before.frames, direct: t.direct - before.direct, missed: t.missed - before.missed, refused: t.refused - before.refused } }
@@ -263,14 +400,14 @@ fn Tally.since(t: Tally, before: Tally) -> Tally { Tally { frames: t.frames - be
 fn ms(ns: u64) -> f64 { ns.to_f64() / 1e6 }
 
 /// Where everything stands, for whoever has to find out why a step failed.
-priv fn Runner.situation(r: Runner) -> str {
+priv fn Runner.situation(r: Runner, now: u64) -> str {
     let parts: Vec<str> = []
     if r.machine.is_away() { parts.push("another terminal is shown") }
     for i in 0..r.script.sorts.len() {
-        let t = r.machine.tally(i)
+        let t = r.machine.tally(i, now)
         parts.push("${r.script.sorts[i].name} ${if r.machine.is_plugged(i) { "is plugged in and" } else { "is unplugged and" }} showed ${t.frames} pictures, the last with ${r.machine.windows(i)} windows, missed ${t.missed} and refused ${t.refused}")
     }
-    parts.push(if r.machine.still_since().is_some() { "nothing moves" } else { "a picture is on its way" })
+    parts.push(if r.machine.still_since().is_some() { "nothing moves" } else { "a picture is on its way or still to come" })
     parts.push("${r.apps} apps are connected, of ${r.joined} that ever were")
     parts.push("${r.started.len()} programs run in the background")
     "Now: ${std.text.join(parts, "; ")}"
