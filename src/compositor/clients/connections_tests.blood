@@ -67,16 +67,17 @@ priv fn repeat(m: core.Message, mut into: std.bytes.Bytes) {
 }
 
 /// One turn of a small compositor. It hands descriptors back, and sends an app away with a last word.
-priv fn answer(mut m: core.Message, mut echo: std.bytes.Bytes, mut told: Vec<core.ClientEvent>) needs { core.Clients } {
+priv fn answer(mut m: core.Message, mut echo: std.bytes.Bytes, mut told: Vec<core.ClientEvent>) needs { core.Clients, std.os.Libc } {
     for _ in 0..PER_TURN {
         let .Some(e) = core.Clients.next(mut m) else { break }
         told.push(e)
         let .Request { client } = e else { continue }
         repeat(m, mut echo)
         match m.opcode {
-            HAND_BACK => while core.Clients.take(client) is .Some(fd) {
-                core.Clients.send(client, echo.view_of(), [fd])
-                core.Clients.close(client, fd)
+            HAND_BACK => while move core.Clients.take(client) is .Some(owned) {
+                let fd = owned.take()
+                core.Clients.send(client, echo.view_of(), [events.Lent.of(fd)])
+                std.os.close_quiet(move fd)
             }
             LEAVE => {
                 core.Clients.send(client, echo.view_of(), [])
@@ -94,13 +95,29 @@ priv fn Desk.turn(d: Desk, mut told: Vec<core.ClientEvent>) needs { Host } {
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn answer_from_memory(mut m: core.Message, mut echo: std.bytes.Bytes, mut told: Vec<core.ClientEvent>) needs { core.Clients } { answer(mut m, mut echo, mut told) }
+priv fn answer_from_memory(mut m: core.Message, mut echo: std.bytes.Bytes, mut told: Vec<core.ClientEvent>) needs { core.Clients, std.os.Libc } { answer(mut m, mut echo, mut told) }
 
 /// A turn in which nobody joins, so nothing may be allocated.
 priv fn Desk.usual_turn(d: Desk, mut told: Vec<core.ClientEvent>) needs { Host } {
     let (m, echo) = (blank(), std.bytes.Bytes.with_capacity(4096))
     provide { Sockets.Live(d.entrance), Live(d.connections) } { answer_from_memory(mut m, mut echo, mut told) }
 }
+
+/// Another source, that has something to do or not.
+priv layer Other(busy: bool): os.Sources {
+    fn list(mut into: os.Listing) { if busy { into.wake_at("another", 0, 0) } }
+    fn hear() {}
+}
+
+/// Whether the event loop would not sleep now.
+priv fn Desk.wakes(d: Desk, other: bool = false) -> bool needs { os.Polling, std.sys.Clock } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    provide { Other(other) } { provide { Source(d.entrance, d.connections) } { os.Sources.list(mut listing) } }
+    listing.has_news()?
+}
+
+/// Apps that have to go and did not hang up yet.
+priv fn Desk.leavers(d: Desk) -> u64 { d.entrance.with { mut e => e.leavers.sockets.len_linear() } }
 
 priv fn Desk.close(move d: Desk) needs { Host } {
     let Desk { entrance, connections } = move d
@@ -129,6 +146,41 @@ test "an app that connects by name is told of, asks, is answered and leaves" {
     }
 }
 
+test "the event loop wakes for an app that knocks, speaks, still has something to say or leaves, and sleeps otherwise" {
+    provide { std.sys.Host, Host, os.Waiting } { provide { os.Polling.Live } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits { requests: 2 })?
+        defer d.close()
+        assert !d.wakes()? && d.wakes(true)?
+        let app = App.connect(d.path())?
+        defer app.close()
+        let told = events()
+        assert d.wakes()?
+        d.turn(mut told)
+        assert told.len() == 1 && !d.wakes()?
+        // Half a message. There is nothing to do until the rest comes.
+        assert (try app.stream.send(message(1, 0, []).view_of()[..5], [])) == .Ok(5)
+        assert d.wakes()?
+        d.turn(mut told)
+        assert !d.wakes()?
+        assert (try app.stream.send(message(1, 0, []).view_of()[5..], [])) == .Ok(3)
+        for _ in 0..2u8 { app.ask(1, 0, [], []) }
+        // Three are read at once, and two are its share of a turn.
+        d.turn(mut told)
+        assert told.len() == 3 && d.wakes()?
+        d.turn(mut told)
+        assert told.len() == 4 && !d.wakes()?
+        let _ = std.os.Libc.shutdown(app.stream.fd().raw_fd(), 2)?
+        assert d.wakes()?
+        d.turn(mut told)
+        assert told.len() == 5 && !d.wakes()?
+        // Someone waits for a descriptor. That is looked at 10 ms from now, and not at once.
+        d.connections.with { mut cs => cs.door_minded = false }
+        assert !d.wakes()?
+    } }
+}
+
 test "an app that has to go hears why, and what it asks after that is not heard" {
     provide { std.sys.Host, Host } {
         let dir = runtime_dir()?
@@ -145,6 +197,64 @@ test "an app that has to go hears why, and what it asks after that is not heard"
         let client = core.ClientId { raw: 0 }
         assert told == [core.ClientEvent.Joined { client, link: .App }, .Request { client }, .Left { client, reason: .Dropped }]
         assert heard.bytes.view_of() == message(1, LEAVE, [5]).view_of() && heard.ended
+    }
+}
+
+test "an app that is turned out while it still says something can go on, reads why, and is gone once it hangs up" {
+    provide { std.sys.Host, Host, os.Waiting } { provide { os.Polling.Live } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let app = App.connect(d.path())?
+        defer app.close()
+        app.ask(1, LEAVE, [5], [])
+        app.flood()
+        let told = events()
+        d.turn(mut told)
+        // Wayland's own library reads no last word once it could not write.
+        let (near, far) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move near)
+        for _ in 0..3u8 { app.ask(9, 0, [], [far.borrow().raw_fd()]) }
+        std.os.close_quiet(move far)
+        assert d.wakes()?
+        d.turn(mut told)
+        assert !d.wakes()? && told.len() == 3
+        let heard = app.hear()
+        assert heard.bytes.view_of() == message(1, LEAVE, [5]).view_of() && heard.ended
+        // What came with requests that nobody hears is closed.
+        let rest: [u8; 1] = [0]
+        assert (try std.os.Libc.read(near.borrow().raw_fd(), mut rest)) == .Ok(0)
+        assert d.leavers() == 1
+        let _ = std.os.Libc.shutdown(app.stream.fd().raw_fd(), 2)?
+        d.turn(mut told)
+        assert d.leavers() == 0 && !d.wakes()?
+    } }
+}
+
+test "an app that has to go and talks on is cut off, and of those that never hang up only the last few stay" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits { per_process: CROWD })?
+        defer d.close()
+        let told = events()
+        let endless = App.connect(d.path())?
+        defer endless.close()
+        endless.ask(1, LEAVE, [], [])
+        let turns: u32 = 0
+        while (try endless.stream.send(message(9, 0, []), [])).is_ok() && turns < 1000 { d.turn(mut told); turns += 1 }
+        assert turns > 10 && turns < 1000 && d.leavers() == 0
+        let silent = Vec.new_linear<App>()
+        defer silent.drain_with { move a => a.close() }
+        for _ in 0..20u8 {
+            let app = App.connect(d.path())?
+            app.ask(1, LEAVE, [], [])
+            silent.push_linear(move app)
+            d.turn(mut told)
+        }
+        assert d.leavers() == 16
+        assert (try silent[3].stream.send(message(9, 0, []), [])).is_err() && (try silent[4].stream.send(message(9, 0, []), [])).is_ok()
     }
 }
 
@@ -285,8 +395,8 @@ test "125 apps are served in turn, whatever the stuck, flooding, dying and malic
         assert (try apps[TALKING_NONSENSE].stream.send(nonsense, [])) == .Ok(8)
         for round in 0..40u32 {
             apps[FLOODING].flood()
-            let hoarded = try apps[HOARDING].stream.send(half[..1], hoard)
-            assert hoarded.is_ok() == (round < 2)
+            // It may go on after it had to leave, but nobody hears it.
+            assert (try apps[HOARDING].stream.send(half[..1], hoard)).is_ok()
             if round == 1 { let _ = std.os.Libc.shutdown(apps[DYING].stream.fd().raw_fd(), 2)? }
             let stuck = core.ClientId { raw: STUCK.to_u32() }
             provide { Sockets.Live(d.entrance) } { d.connections.with { mut cs => for _ in 0..64u8 { cs.send(stuck, message(1, 0, [7u32; 250]).view_of(), []) } } }
