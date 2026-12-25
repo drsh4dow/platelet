@@ -4,6 +4,8 @@ namespace core.frame
 @derive(Copy, Eq) pub struct Output {
     pub id: core.OutputId
     pub gpu: core.GpuId = core.GpuId { raw: 0 }
+    /// Version of the picture submitted to the card, before the next one is drawn ahead.
+    pub submitted: Option<u64> = .None
     /// Which monitor it is. Unlike `id` that stays when it is plugged in again.
     pub monitor: MonitorId = MonitorId.FIRST
     /// Its place on the desktop, the way people see it.
@@ -14,7 +16,9 @@ namespace core.frame
     pub clock: Clock = Clock {}
     pub deadline: Option<Deadline> = .None
     pub started: u64 = 0
-    pub submitted: u64 = 0
+    /// A later drawing may finish while this submission is still waiting for its flip.
+    pub submitted_at: u64 = 0
+    pub flight: Option<Deadline> = .None
     /// Something on this monitor changed since its last commit.
     pub dirty: bool = true
     /// A commit is waiting for its refresh. At most one is in flight.
@@ -33,8 +37,15 @@ namespace core.frame
     pub borrowing: Option<core.Key> = .None
     /// An app's image could not be shown, so the next picture is drawn.
     retry_painted: bool = false
-    /// What `Pictures.version` was when its last frame was asked for. Nothing if that shows no windows.
-    pub picture: Option<u64> = .None
+    /// An app's own image comes next, and the card takes no other before it has shown the one on its way.
+    waits_for_card: bool = false
+    /// Where its pictures come from, and the route that was tried first.
+    pub route: core.Route = .Own
+    pub best: core.Route = .Own
+    /// The best route gets another try with the next frame.
+    pub hopes: bool = false
+    /// A picture was refused. The next route is taken once the card and the painter have answered everything.
+    pub turns: bool = false
     /// Frames in a row that did not make it to the screen.
     pub refusals: u32 = 0
     /// The monitor is left alone until then.
@@ -43,15 +54,17 @@ namespace core.frame
 
 /// What an answer of the painter is still good for. A picture from before the screen was locked shows
 /// windows, so it must not be seen afterwards.
-@derive(Copy, Eq, Hash, Show) pub struct Asked { pub locked: bool }
+@derive(Copy, Eq, Hash, Show) pub struct Asked { pub locked: bool, pub version: Option<u64> = .None }
 
 priv const SHORTEST_REST_NS: u64 = 10_000_000
 /// How often a rest can double, which makes the longest 10 s.
 priv const MOST_REFUSALS: u32 = 10
 
 /// When the monitor needs its next frame. `.None` if it needs none, or has to wait for its card or the
-/// painter.
-pub fn Output.due(o: Output) -> Option<u64> { if (o.dirty || o.notify) && !o.flipping && o.readers.available() && o.asked.is_none() && o.importing.is_none() && o.borrowing.is_none() && o.images.next().is_some() { .Some(std.num.max(o.rests_until, if o.deadline is .Some(d) { d.start } else { 0 })) } else { .None } }
+/// painter. The frame on its way does not matter if the next one is drawn ahead.
+pub fn Output.due(o: Output) -> Option<u64> { if (o.dirty || o.notify) && !o.turns && (!o.flipping || (o.dirty && !o.waits_for_card && o.draws_ahead())) && o.readers.available() && o.asked.is_none() && o.importing.is_none() && o.borrowing.is_none() && o.images.next().is_some() { .Some(std.num.max(o.rests_until, if o.deadline is .Some(d) { d.start } else { 0 })) } else { .None } }
+
+priv fn Output.draws_ahead(o: Output) -> bool { !o.hopes && o.images.ahead && !o.images.has_ready() && o.images.next() is .Some(slot) && o.images.at(slot).is_some() }
 
 /// Whether something here is still to be drawn, whatever that waits for.
 pub fn Output.wants_frame(o: Output) -> bool { o.dirty || o.notify || o.asked.is_some() || o.importing.is_some() || o.borrowing.is_some() }
@@ -68,15 +81,45 @@ pub fn Output.refused(mut o: Output, now: u64) {
     o.refusals = o.refusals.saturating_add(1)
 }
 
+/// Has the pictures take the next route if one was refused and nothing is open any more. After the last route
+/// it is `refused`. Returns whether the route changed. What is on screen stays there until the first picture
+/// from the new route.
+pub fn Output.turned_away(mut o: Output, now: u64) -> bool {
+    if !o.turns || o.flipping || o.asked.is_some() || o.importing.is_some() { return false }
+    o.turns = false
+    let .Some(route) = o.route.next() else { o.refused(now); return false }
+    o.take(route)
+    true
+}
+
+priv fn Output.take(mut o: Output, route: core.Route) {
+    o.deadline = .None
+    o.clock = Clock { period_ns: o.clock.period_ns }
+    o.route = route
+    o.images.lost()
+    o.images.ahead = route.ahead()
+}
+
 /// Starts over after another program had the display.
 pub fn Output.regained(mut o: Output) {
     o.dirty = true
-    if !o.flipping { o.deadline = .None }
+    o.deadline = .None
     o.clock = Clock { period_ns: o.clock.period_ns }
     o.refusals = 0
     o.rests_until = 0
     o.borrowed.forgive()
+    o.hopes = o.route != o.best
 }
+
+/// Goes back to the best route if that is due. Returns whether the route changed.
+pub fn Output.tries_again(mut o: Output) -> bool {
+    if !std.mem.replace(mut o.hopes, false) { return false }
+    o.take(o.best)
+    true
+}
+
+/// The GPU drawing the current route.
+pub fn Output.artist(o: Output) -> core.GpuId { match o.route { .Own => o.gpu, .Straight(gpu) | .Copied(gpu) => gpu } }
 
 /// Preserve the first target through unrelated events. Changing path may bring work forward.
 fn Output.ready(mut o: Output, path: Path, now: u64) -> bool {
@@ -84,17 +127,38 @@ fn Output.ready(mut o: Output, path: Path, now: u64) -> bool {
     if o.deadline is .Some(old) {
         if old.path == path { return at <= now }
         let next = o.clock.plan(path, now)
-        o.deadline = .Some(Deadline { start: std.num.min(next.start, old.start), target: old.target, ..next })
+        o.deadline = .Some(Deadline { start: std.num.min(next.start, old.start), target: old.target, begun: old.begun, ..next })
     } else {
         if at > now { return false }
-        o.deadline = .Some(o.clock.plan(path, now))
+        let plan = o.clock.plan(path, now)
+        if o.flipping && o.flight is .Some(current) {
+            // The remote GPU gets a refresh of overlap with the preceding submission.
+            plan.target = std.num.max(plan.target, current.target.saturating_add(o.clock.period_ns))
+            plan.start = now
+        }
+        o.deadline = .Some(plan)
     }
     o.due() is .Some(start) && start <= now
 }
 
+fn Output.sent(mut o: Output, version: Option<u64>, now: u64) {
+    o.flipping = true
+    o.submitted = version
+    o.submitted_at = now
+    o.flight = std.mem.replace(mut o.deadline, .None)
+}
+
+/// The loop is late at most once for each deadline. Later turns wait for images, which `Clock.imported` measures.
+fn Output.begins(mut o: Output, now: u64) {
+    let .Some(d) = o.deadline else { return }
+    if d.begun { return }
+    o.clock.started(d, now)
+    o.deadline = .Some(Deadline { begun: true, ..d })
+}
+
 fn Output.refreshed(mut o: Output, at_ns: u64, now: u64) {
-    let plan = std.mem.replace(mut o.deadline, .None)
-    if plan is .Some(d) { o.clock.flipped(d, o.submitted, at_ns, now) }
+    let plan = std.mem.replace(mut o.flight, .None)
+    if plan is .Some(d) { o.clock.flipped(d, o.submitted_at, at_ns, now) }
     o.flipping = false
     o.refusals = 0
     o.display.completed += 1
