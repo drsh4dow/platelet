@@ -49,8 +49,6 @@ pub linear struct Gpu {
     pub compiling_ns: u64
 }
 
-@derive(Copy) priv enum Shaders { FromCache, CompileUnsaved, Compile }
-
 /// What to do about shaders that are not compiled for this driver yet: fail, wait until this program
 /// ran again as `compile-shaders ADDRESS`, or compile them here. Memory that a driver uses to compile
 /// is never given back.
@@ -72,26 +70,33 @@ priv const WRITE_WITHOUT_FORMAT: u64 = 32
 
 /// Opens the driver for the GPU at a PCI address such as `0000:01:00.0`.
 pub fn Gpu.open(address: str, compiling: Compiling) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { DriverError } {
-    let path = cache_path(address)
-    let found = connect(address)?
-    if compiling == .Here { return start(move found, path, .CompileUnsaved)? }
-    match move (try start(move found, path, .FromCache)) {
-        .Err(.NotCompiled) if compiling == .Elsewhere => {}
-        done => return (move done)?
+    let connection = connect(address)?
+    let compiling_ns: u64 = 0
+    if compiling != .Here && saved(connection.origin, connection.origin.path(address)).is_none() {
+        // NVIDIA's driver reads its own cache only when it is opened, and takes 11 MB more if that is
+        // empty. So it stays closed until the other process has filled it.
+        connection.close()
+        if compiling == .Never { fail .NotCompiled }
+        let from_ns = std.sys.Clock.now()
+        let _ = try std.sys.Process.run_status(compiler(address))
+        compiling_ns = std.sys.Clock.now() - from_ns
+        connection = connect(address)?
     }
-    // The driver is closed now. NVIDIA's reads its own cache only when it is opened. If the other
-    // process fails, compiling here gives the driver's own reason.
-    let from_ns = std.sys.Clock.now()
-    let _ = std.sys.Process.run_status(compiler(address)) catch { _ => return start(connect(address)?, path, .CompileUnsaved)? }
-    let compiling_ns = std.sys.Clock.now() - from_ns
-    let gpu = start(connect(address)?, path, .CompileUnsaved)?
+    let gpu = prepared(move connection, LANES)?
+    errdefer gpu.close()
     gpu.compiling_ns = compiling_ns
+    let ready = try loaded(gpu.calls, gpu.device, gpu.layout, gpu.connection.origin, gpu.connection.origin.path(address), mut gpu.scratch)
+    // If the other process failed, compiling here gives the driver's own reason.
+    gpu.pipeline = if ready is .Err(.NotCompiled) && compiling != .Never { create_pipeline(gpu.calls, gpu.device, gpu.layout, 0, 0, mut gpu.scratch)? } else { ready? }
     gpu
 }
 
 /// Compiles the shaders for one GPU and saves them for `open`.
 pub fn compile_shaders(address: str) needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env } fails { DriverError } {
-    start(connect(address)?, cache_path(address), .Compile)?.close()
+    let gpu = prepared(connect(address)?, 1)?
+    defer gpu.close()
+    let origin = gpu.connection.origin.clone()
+    gpu.pipeline = compiled(gpu.calls, gpu.device, gpu.layout, origin, origin.path(address), mut gpu.scratch)?
 }
 
 /// Leaves a GPU that does not answer to the kernel, which cleans up when this program ends.
@@ -113,11 +118,12 @@ pub fn Gpu.close(move gpu: Gpu) needs { Driver, os.Memory } {
     connection.close()
 }
 
-priv fn start(move connection: Connection, path: str, shaders: Shaders) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
+/// The GPU without its shaders. Every lane takes NVIDIA's driver about 20 ms.
+priv fn prepared(move connection: Connection, most_lanes: u32) -> Gpu needs { Driver, os.Memory, std.Unsafe } fails { DriverError } {
     errdefer connection.close()
     let scratch = map(SCRATCH)?
     errdefer scratch.close()
-    let (lookup, instance, physical, origin) = (connection.lookup, connection.instance, connection.physical, connection.origin.clone())
+    let (lookup, instance, physical) = (connection.lookup, connection.instance, connection.physical)
     let count: u32 = 16
     let families = Families { items: [Family {}; 16] }
     Vk.families(find(lookup, instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?, physical, mut count, mut families)
@@ -125,7 +131,7 @@ priv fn start(move connection: Connection, path: str, shaders: Shaders) -> Gpu n
     while family < count && families.items[family.to_u64()].flags & COMPUTE_QUEUE == 0 { family += 1 }
     if family == count { fail .MissingCall { name: "a compute queue" } }
 
-    let lanes = std.num.min(families.items[family.to_u64()].queues, LANES)
+    let lanes = std.num.min(families.items[family.to_u64()].queues, most_lanes)
 
     let device = open_device(lookup, instance, physical, family, lanes, mut scratch)?
     let destroy_device = find(lookup, instance, c"vkDestroyDevice")?
@@ -147,18 +153,9 @@ priv fn start(move connection: Connection, path: str, shaders: Shaders) -> Gpu n
     let layout: u64 = 0
     check("vkCreatePipelineLayout", Vk.create_layout(calls.create_layout, device, LayoutInfo { set_layouts }, 0, mut layout))?
     errdefer Vk.destroy_child(calls.destroy_layout, device, layout, 0)
-    let pipeline = match shaders {
-        .Compile => compiled(calls, device, layout, origin, path, mut scratch)?
-        .FromCache => loaded(calls, device, layout, origin, path, mut scratch)?
-        .CompileUnsaved => {
-            let ready = try loaded(calls, device, layout, origin, path, mut scratch)
-            if ready is .Err(.NotCompiled) { create_pipeline(calls, device, layout, 0, 0, mut scratch)? } else { ready? }
-        }
-    }
-    errdefer Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
     let pool: u64 = 0
     check("vkCreateCommandPool", Vk.create_pool(calls.create_pool, device, PoolInfo { family }, 0, mut pool))?
-    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queues, lanes, pool, set_layout, layout, pipeline, compiling_ns: 0 }
+    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queues, lanes, pool, set_layout, layout, pipeline: 0, compiling_ns: 0 }
 }
 
 priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, lanes: u32, mut scratch: os.Pinned) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
