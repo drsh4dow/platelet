@@ -1,0 +1,168 @@
+namespace seat
+
+/// What the bus has to get, in order: our greeting, `BEGIN` and three calls. Three are enough for one
+/// that is half out, one that waits and one that is made only then. A long queue is only longer.
+@derive(Copy, Eq, Hash, Show) priv struct OutState {
+    /// How much is out: twice the pieces that are whole, and one more once a byte of the next is.
+    at: u64 = 0
+    calls: u64 = 0
+    greeted: bool = false
+    /// Whether the loop is told that something wants to go out.
+    waits: bool = true
+    /// Something else went out, or a call got the wrong serial.
+    astray: bool = false
+}
+
+/// The kernel takes any number of bytes, which the code only subtracts. Up to one byte into a piece and
+/// up to its end stand for all, and one send may go over several pieces.
+@derive(Copy, Eq, Hash, Show) priv enum OutAct { Call, LetIn, Send { to: u64 } }
+
+@derive(Copy, Eq) priv enum OutBug { None, SendsEarly, ForgetsHeld }
+
+@derive(Copy) priv struct OutModel { bug: OutBug = .None }
+
+priv const CALLS: u64 = 3
+
+priv fn OutState.all(s: OutState) -> u64 { 2 * (2 + s.calls) }
+
+/// How far things may go out. Nothing but the greeting may before the bus has let us in. That can come
+/// at any time here, even while the greeting is on its way, which is more than a real bus does.
+priv fn OutState.end(s: OutState) -> u64 { if s.greeted { s.all() } else { 2 } }
+
+impl verify.Model<OutState, OutAct> for OutModel {
+    fn init(_m: Self, mut out: Vec<OutState>) { out.push(OutState {}) }
+
+    fn actions(_m: Self, _s: OutState, mut out: Vec<OutAct>) {
+        out.push(.Call)
+        out.push(.LetIn)
+        for to in 1..=2 * (2 + CALLS) { out.push(.Send { to }) }
+    }
+
+    fn step(m: Self, s: OutState, a: OutAct) -> Option<OutState> {
+        let next = s
+        match a {
+            .Call => {
+                if s.calls == CALLS { return .None }
+                next.calls += 1
+            }
+            .LetIn => {
+                if s.greeted { return .None }
+                next.greeted = true
+            }
+            .Send { to } => {
+                if to <= s.at || to > (if m.bug == .SendsEarly { s.all() } else { s.end() }) { return .None }
+                next.at = to
+            }
+        }
+        next.waits = next.at < next.end() && !(m.bug == .ForgetsHeld && next.at == 2)
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: OutState, mut broken: Vec<verify.FailureId>) {
+        if !s.greeted && s.at > 2 { broken.push(verify.FailureId.invariant("outbox", .Custom("sent too early"))) }
+        if s.waits != (s.at < s.end()) { broken.push(verify.FailureId.invariant("outbox", .Custom("forgotten"))) }
+    }
+}
+
+impl verify.Named<OutAct> for OutModel { fn action_name(_m: Self, a: OutAct) -> str { match a { .Call => "call", .LetIn => "let in", .Send { .. } => "send" } } }
+
+@derive(Copy, Eq) priv enum OutWish { Unsent, AllSent }
+
+/// The bus lets us in, and the kernel takes a few bytes whenever the loop is told that some wait.
+@derive(Copy, Eq) priv enum OutTrust { Bus, Kernel }
+
+impl verify.Temporal<OutState, OutAct, OutWish, OutTrust> for OutModel {
+    fn holds(_m: Self, w: OutWish, s: OutState) -> bool { (s.at < s.all()) == (w == .Unsent) }
+    fn law(_m: Self, a: OutAct) -> Option<OutTrust> { match a { .LetIn => .Some(.Bus), .Send { .. } => .Some(.Kernel), .Call => .None } }
+    fn law_bit(_m: Self, t: OutTrust) -> u8 { match t { .Bus => 0, .Kernel => 1 } }
+}
+
+/// The real `Outbox` and what came out of it. All of it is compared and restored.
+priv struct OutCode { outbox: Outbox = Outbox.new(), out: Vec<u8> = [], pieces: Vec<Vec<u8>>, state: OutState = OutState {} }
+
+@derive(Eq) priv struct OutSaved { greeted: bool, ready: Vec<u8>, held: Vec<u8>, serial: u32, out: Vec<u8>, state: OutState }
+
+impl verify.Snapshot<OutSaved> for OutCode {
+    fn save(c: Self) -> OutSaved { OutSaved { greeted: c.outbox.greeted, ready: c.outbox.ready.view_of().to_vec(), held: c.outbox.held.view_of().to_vec(), serial: c.outbox.serial, out: c.out.clone(), state: c.state } }
+    fn restore(mut c: Self, move saved: OutSaved) {
+        let OutSaved { greeted, ready, held, serial, out, state } = move saved
+        c.outbox = Outbox { greeted, ready: std.bytes.Bytes.from_vec(move ready), held: std.bytes.Bytes.from_vec(move held), serial }
+        c.out = move out
+        c.state = state
+    }
+}
+
+priv fn numbered(i: u64) -> wire.dbus.Message { wire.dbus.Message { kind: .Call, serial: i.to_u32(), path: "/", member: "Call$i" } }
+
+/// How many bytes are out at `place`.
+priv fn OutCode.bytes(c: OutCode, place: u64) -> u64 {
+    let bytes = place % 2
+    for i in 0..place / 2 { bytes += c.pieces[i].len() }
+    bytes
+}
+
+impl verify.Sut<OutState, OutAct> for OutCode {
+    fn reset(mut c: Self) {
+        c.outbox = Outbox.new()
+        c.out.clear()
+        c.state = OutState {}
+    }
+
+    fn apply(mut c: Self, a: OutAct) fails { verify.Refused } {
+        match a {
+            .Call => {
+                if c.state.calls == CALLS { fail verify.Refused {} }
+                c.state.calls += 1
+                if c.outbox.call(numbered(c.state.calls)) != c.state.calls.to_u32() { c.state.astray = true }
+            }
+            .LetIn => {
+                if c.outbox.greeted() { fail verify.Refused {} }
+                c.outbox.let_in()
+            }
+            .Send { to } => {
+                let count = c.bytes(to).saturating_sub(c.out.len())
+                if count == 0 || count > c.outbox.waiting().len() { fail verify.Refused {} }
+                for byte in c.outbox.waiting()[0..count] { c.out.push(byte) }
+                c.outbox.sent(count)
+                c.state.at = to
+            }
+        }
+        let right: Vec<u8> = []
+        for piece in c.pieces { for byte in piece { right.push(byte) } }
+        if !right.view_of().starts_with(c.out) { c.state.astray = true }
+        c.state.greeted = c.outbox.greeted()
+        c.state.waits = !c.outbox.waiting().is_empty()
+    }
+
+    fn observe(c: Self) -> OutState { c.state }
+}
+
+priv fn all_sent(m: OutModel) -> verify.Proof<OutAct> {
+    let props: Vec<verify.Property<OutWish>> = [.LeadsTo { trigger: .Unsent, response: .AllSent }]
+    let fair: Vec<verify.Fairness<OutTrust>> = [.Weak { law: .Bus }, .Weak { law: .Kernel }]
+    let sp = verify.spec<OutModel, OutState, OutAct>(m)
+    sp.try_liveness_of(sp.try_explore(.{ name: "outbox" }).space, props, fair, .{ name: "outbox" })
+}
+
+test "calls go out whole, once and in order, and only after the bus has let us in, however little the kernel takes" {
+    let sp = verify.spec<OutModel, OutState, OutAct>(OutModel {})
+    let space = sp.explore(.{ name: "outbox" })
+    assert space.states_len() == 44
+    all_sent(OutModel {}).assert_proved()
+    let pieces: Vec<Vec<u8>> = [std.bytes.of_str(GREETING), std.bytes.of_str("BEGIN\r\n")]
+    for i in 1..=CALLS { pieces.push(numbered(i).encode().view_of().to_vec()) }
+    let code = OutCode { pieces }
+    sp.refine(space, mut code, .{ name: "outbox" }) { s: OutState => s }
+}
+
+test "the proof about calls catches a bug against each rule" {
+    for (bug, rule) in [(OutBug.SendsEarly, "sent too early"), (.ForgetsHeld, "forgotten")] {
+        let found = verify.spec<OutModel, OutState, OutAct>(OutModel { bug }).try_explore(.{ name: "outbox" })
+        verify.breaks(rule, found.verdict, op: .Some("outbox"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+    }
+}
+
+test "serials start over at 1, because 0 is not allowed" {
+    let o = Outbox { serial: std.u32.MAX - 1, ..Outbox.new() }
+    assert o.call(numbered(1)) == std.u32.MAX && o.call(numbered(2)) == 1
+}
