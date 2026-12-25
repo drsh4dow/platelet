@@ -2,7 +2,7 @@ Platelet is a Wayland desktop environment, built as a Blood workspace (`workspac
 Design in terms of our own services and layers: see "Services and layers" in `CODING_STANDARDS.md`.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk). Before you finish, also run `blood lint` and `blood run purity.main`.
-Run `blood run protogen.main` after you change a Wayland XML file in `tools/protogen/xml/` or a folder in `src/compositor/core/protocols/`. It writes `src/shared/wire/wayland/`, the dispatch and the notices in `licenses/`. Before you finish, run it with `-- --check`.
+Run `blood run protogen.main` in `tools/protogen/` after you change a Wayland XML file there, or add, rename or remove an `on_`, `bound_` or `gone_` function in `src/compositor/core/protocols/`. It writes `src/shared/wire/wayland/`, the dispatch and the notices in `licenses/`. Never repair `dispatch.blood` by hand: from that folder the tool runs even while the dispatch names a function that is gone. Before you finish, run it with `-- --check`.
 
 ## Agent skills
 
