@@ -14,6 +14,8 @@ Take the first match.
 
 Each of these folders in `core` holds one part of `Core` in a namespace of its own. A part changes only itself, learns about the others in `settle`, and refers to their things by `Key`.
 
+`Core.turn` orders decisions. Report which keys changed and what depends on them. Finish the affected work before the next request can observe it. Test a change that triggers another change, a no-op and reuse of a freed slot.
+
 Make a folder a package only when its permissions or outside dependencies differ.
 
 For data copied from another project, put its license and an `ORIGIN` file in `licenses/<project>/`, and name
@@ -24,11 +26,13 @@ Policy we expect to swap or extend goes in one of two places:
 - If people can change it while Platelet runs, such as the tiling layout, make it data: an enum with one function per choice.
 - If it is fixed at startup, put it behind a service with one layer per choice.
 
+The policy proposes a result. The owner checks it and keeps authority over input, locking and resource lifetimes. Exercise a second choice with the same tests.
+
 ## Services and layers
 
 - Add a service only to reach outside the program or to swap policy at startup. Otherwise, write a plain function.
 - Declare a service where it is used, in that package's own terms. No Vulkan, DRM or logind types in its operations.
-- Ask for the narrowest `needs`. A function that only sends keys needs `Clients`, not all four services.
+- Ask for the narrowest `needs`. A function that only sends keys needs `Clients` alone.
 - Call `provide` only in `main`, in the first function of another thread, and in tests. Everything else declares `needs`.
 - Name layers for what sets them apart: `Live` for the real machine, `Sim*` for tests, and the choice itself for policy.
 - Declare expected failures in `fails`, as cases the caller can act on. Translate system errors inside the layer.
@@ -46,16 +50,20 @@ Input, frames and client messages are the hot path.
 
 - Allocate nothing. Reuse buffers and prove it with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` in a test.
 - Never wait for an app, the shell, a GPU or the disk.
+- Keep input timestamps and event order. Flush ready input before frame work.
+- Choose each monitor's latest safe start from its own target refresh, measured costs and uncertainty. Keep other monitors independent.
 - Try direct display before building any drawing work.
-- Bound everything an app can grow, and decide what happens at the limit.
-- Wake only for an event or a deadline. Never poll.
+- Track damage per image. Count work avoided and compare changed pixels with a full redraw, including newly exposed areas.
+- Bound queues, caches and everything an app can grow. Test what happens at capacity and when the last reader lets go.
+- Wake only for an event or a deadline. Cancel a deadline when its reason goes away. Never poll.
 
 ## State machines
 
 Code whose next step depends on what happened before, such as locking, pausing or one monitor's frames, is a state machine.
 
 - Prove it with `pkg/verify`: write a small model, explore every state, and check the rules that must always hold. Use `liveness` for what must happen in the end, such as a frame after a resume.
-- Tie the model to the real code with `refine`, or `conform` if the code can't be restored to an earlier state. A proof about the model alone says nothing about Platelet.
+- Tie the model to the real code with `refine`, `refine_out` for per-step outputs, or `conform` if the code can't be restored to an earlier state.
+- A faster proof must check the same transitions, refusals, outputs and liveness. Test every restore, including a second visit with different hidden state.
 - Accept only `.Proved`. `.Bounded` and `.Sampled` are not proofs. If a counter or queue has no limit, shrink it in the model and say why that loses nothing.
 - Plant a bug for each rule and show with `verify.breaks` that the proof catches it.
 - Keep decisions in functions that need no services, so they can be proved. The layer around them stays thin.
@@ -69,6 +77,8 @@ Code whose next step depends on what happened before, such as locking, pausing o
 
 - Test compositor behavior through `Core.turn` with the simulated layers in `core/sim/`.
 - Test the whole program with `platelet --headless SCRIPT`, on virtual monitors and with real apps. Wait for a condition there, never for a time.
+- Replay recorded inputs and service replies through the real decisions. Compare the results at each turn. Keep fixtures synthetic and free of private data.
+- For a significant change, run the same workload before and after. Give the commits, commands, sample counts, spread and tail costs. Mark missing evidence explicitly.
 - Say what a person or an app would notice, not how the code does it.
 
 ## Documents
