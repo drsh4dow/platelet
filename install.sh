@@ -50,14 +50,17 @@ plain() { straight "$1" && [ -f "$root/$1" ] && [ ! -L "$root/$1" ]; }
 
 sum() { say "$(sha256sum < "$2/$1" | cut -d ' ' -f 1)  $1"; }
 
-ours() { plain "$1" && plain "$sums" && grep -qFx -- "$(sum "$1" "$root")" "$root/$sums"; }
+# The list is one that this installer wrote.
+listed() { plain "$sums" && grep -q "  usr/bin/platelet$" "$root/$sums" && ! grep -qvE "^[0-9a-f]{64}  " "$root/$sums"; }
+
+ours() { plain "$1" && listed && grep -qFx -- "$(sum "$1" "$root")" "$root/$sums"; }
 
 # Stops unless every name is free or ours.
 free() {
     for name in $names $sums; do
         straight "$name" || stop "a folder on the way to /$name is a link, which this installer does not follow. Nothing was installed."
     done
-    if there "$sums" && ! plain "$sums"; then stop "/$sums is not a file. Remove it first. Nothing was installed."; fi
+    if there "$sums" && ! listed; then stop "/$sums is there already, and is not what this installer put there. Move it away first. Nothing was installed."; fi
     for name in $names; do
         if there "$name" && ! ours "$name"; then
             stop "/$name is there already, and is not what this installer put there. Move it away first, or remove it with your package manager. Nothing was installed."
@@ -131,7 +134,7 @@ add() {
 }
 
 remove() {
-    if ! plain "$sums"; then say "Platelet is not installed."; return; fi
+    if ! listed; then say "Platelet is not installed."; return; fi
     if [ -z "$root" ]; then
         for running in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/session.slice/platelet.service; do
             if [ -e "$running" ]; then stop "Platelet is running. Log out of it first, then remove it. Nothing was removed."; fi
@@ -140,8 +143,7 @@ remove() {
     change delete
     if [ -z "$root" ] && [ "$(id -u)" != 0 ]; then
         cache=${XDG_CACHE_HOME:-$HOME/.cache}/platelet
-        rm -f "$cache"/shaders-*
-        rmdir "$cache" 2> /dev/null || true
+        if [ ! -L "$cache" ]; then rm -f "$cache"/shaders-*; rmdir "$cache" 2> /dev/null || true; fi
     fi
     say "Platelet is removed. If you made settings, they stay in ~/.config/platelet."
 }

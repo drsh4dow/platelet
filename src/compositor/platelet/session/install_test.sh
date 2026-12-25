@@ -108,6 +108,15 @@ ln -s nowhere.desktop "$root/usr/share/wayland-sessions/platelet.desktop"
 run
 check "a link to nowhere is someone else's too" [ "$(all)" = ./usr/share/wayland-sessions/platelet.desktop ]
 
+for folder in install remove; do
+    root=$work/foreign-list-$folder
+    mkdir -p "$root/usr/lib/platelet"
+    echo "someone else's" > "$root/usr/lib/platelet/sums"
+    if [ "$folder" = remove ]; then run remove; else run; check "a list of someone else's stops it" ended 1; fi
+    check "$folder leaves a list of someone else's alone" grep -q "someone else's" "$root/usr/lib/platelet/sums"
+    check "$folder changes nothing beside it" [ "$(all)" = ./usr/lib/platelet/sums ]
+done
+
 new link
 echo theirs > "$root/usr/share/wayland-sessions/other.desktop"
 ln -sf other.desktop "$root/usr/share/wayland-sessions/platelet.desktop"
