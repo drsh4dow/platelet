@@ -1,0 +1,144 @@
+namespace seat
+
+priv const EVENT_LEN: u64 = 24
+
+/// The kernel's types of events.
+priv const PACKET_END: u32 = 0
+priv const KEY: u32 = 1
+priv const MOVED: u32 = 2
+priv const LIGHT: u32 = 17
+priv const RELEASED: u32 = 0
+priv const PRESSED: u32 = 1
+/// The type and code of the kernel's note that it had no room for some events, as one number.
+priv const DROPPED: u32 = 3 * 65536
+
+/// The keys from here up to `OK` are buttons.
+priv const FIRST_BUTTON: u32 = 0x100
+priv const LEFT_BUTTON: u32 = 0x110
+priv const OK: u32 = 0x160
+
+/// More than there are.
+const KEYS: u32 = 768
+
+/// What the core has yet to hear. A key that is down on two keyboards is one key to everybody else, so it
+/// is told once, when the first goes down, and again when the last is let go.
+struct Untold { events: std.VecDeque<core.SeatEvent>, down_on: [u8; 768] = [0; 768] }
+
+/// What one read of one device can bring at most: something for each of its 256 events, and a change to every
+/// key after the kernel lost some.
+priv const ROOM: u64 = 256 + 768
+
+/// Room for one more read when `is_full` just did not say so, and then for letting go of every key.
+fn Untold.new() -> Untold { Untold { events: std.VecDeque.with_capacity<core.SeatEvent>(3 * ROOM) } }
+
+/// Whether the rest is better left with the kernel until the core has heard this.
+fn Untold.is_full(t: Untold) -> bool { t.events.len() > ROOM }
+
+/// `code` changed on one device.
+priv fn Untold.key(mut t: Untold, code: u32, down: bool, at_ns: u64) {
+    let i = code.to_u64()
+    if down { t.down_on[i] += 1 } else { t.down_on[i] -= 1 }
+    if t.down_on[i] != (if down { 1 } else { 0 }) { return }
+    t.events.push_back(if is_button(code) { .Button { code, down, at_ns } } else { .Key { code, down, at_ns } })
+}
+
+priv fn is_button(code: u32) -> bool { code >= FIRST_BUTTON && code < OK }
+
+/// A bit for each key that is down on a device.
+@derive(Copy, Eq) struct Down { words: [u64; 12] = [0; 12] }
+
+fn Down.has(d: Down, code: u32) -> bool { d.words[(code / 64).to_u64()] >> (code % 64) & 1 != 0 }
+
+fn Down.put(mut d: Down, code: u32, down: bool) {
+    let (word, bit) = ((code / 64).to_u64(), 1u64 << (code % 64))
+    d.words[word] = if down { d.words[word] | bit } else { d.words[word] & ~bit }
+}
+
+/// Makes the core's events of what one device says. Only what changes something is told: a key can be let
+/// go here that was pressed on another terminal, and no app may hear of that.
+struct Reader {
+    down: Down = Down {}
+    mouse: Mouse
+    /// Buttons of the packet that is being read. They are told after the movement in it.
+    clicks: [Click; 8] = [Click { code: 0, down: false }; 8]
+    clicked: u64 = 0
+    /// When the device last said something about a key.
+    at_ns: u64 = 0
+}
+
+@derive(Copy) struct Click { code: u32, down: bool }
+
+/// Hears a run of `struct input_event`. True when the kernel had no room for some events and dropped
+/// them. What is left of `read` is then worth nothing: ask the kernel which keys are down, and
+/// `catch_up` with it.
+fn Reader.hear(mut r: Reader, read: [u8], mut untold: Untold) -> bool {
+    for i in 0..read.len() / EVENT_LEN {
+        let event = read[i * EVENT_LEN..(i + 1) * EVENT_LEN]
+        let (what, value) = (std.bytes.load_u32_le(event, 16), std.bytes.load_u32_le(event, 20))
+        let at_ns = std.bytes.load_u64_le(event, 0) * 1_000_000_000 + std.bytes.load_u64_le(event, 8) * 1000
+        let code = what / 65536
+        match what % 65536 {
+            _ if what == DROPPED => {
+                r.at_ns = at_ns
+                return true
+            }
+            // Repeats are left out.
+            KEY if value == PRESSED || value == RELEASED => {
+                if is_button(code) {
+                    if r.clicked == r.clicks.len() { r.click(at_ns, mut untold) }
+                    r.clicks[r.clicked] = Click { code, down: value == PRESSED }
+                    r.clicked += 1
+                } else { r.key(code, value == PRESSED, at_ns, mut untold) }
+            }
+            MOVED => r.mouse.hear(code, value.cast_signed(), at_ns)
+            PACKET_END => {
+                let (moved, scrolled) = r.mouse.report(at_ns)
+                if moved is .Some(e) { untold.events.push_back(e) }
+                if scrolled is .Some(e) { untold.events.push_back(e) }
+                r.click(at_ns, mut untold)
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Reported first when several keys turn out to be down, because they decide what the others mean:
+/// Ctrl, Shift, Alt and Super, left and right.
+priv const MODIFIERS: [u32; 8] = [29, 97, 42, 54, 56, 100, 125, 126]
+
+/// Forgets a packet that has not ended, and tells every key that is not the way it was last told. `now` are those
+/// that are down.
+fn Reader.catch_up(mut r: Reader, now: Down, mut untold: Untold) {
+    r.clicked = 0
+    r.mouse.drop()
+    let at_ns = r.at_ns
+    for code in 0..KEYS { if !now.has(code) { r.key(code, false, at_ns, mut untold) } }
+    for code in MODIFIERS { if now.has(code) { r.key(code, true, at_ns, mut untold) } }
+    for code in 0..KEYS { if now.has(code) { r.key(code, true, at_ns, mut untold) } }
+}
+
+/// Tells the buttons that waited, in order.
+priv fn Reader.click(mut r: Reader, at_ns: u64, mut untold: Untold) {
+    for i in 0..r.clicked { r.key(r.clicks[i].code, r.clicks[i].down, at_ns, mut untold) }
+    r.clicked = 0
+}
+
+priv fn Reader.key(mut r: Reader, code: u32, down: bool, at_ns: u64, mut untold: Untold) {
+    if code >= KEYS || r.down.has(code) == down { return }
+    r.down.put(code, down)
+    r.at_ns = at_ns
+    untold.key(code, down, at_ns)
+}
+
+/// The three lights of a keyboard as events for the kernel to pass on to it.
+fn lit(locks: core.Locks) -> [u8; 96] {
+    let events: [u8; 96] = [0; 96]
+    // The kernel's order. The last event ends the packet.
+    for (code, on) in [(0u32, locks.num), (1, locks.caps), (2, locks.scroll)] {
+        let at = code.to_u64() * EVENT_LEN
+        std.bytes.store_u32_le_slice(mut events, at + 16, code * 65536 + LIGHT)
+        std.bytes.store_u32_le_slice(mut events, at + 20, if on { 1 } else { 0 })
+    }
+    events
+}
