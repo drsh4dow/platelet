@@ -1,56 +1,138 @@
 namespace platelet
 
-/// Counts a monitor's refreshes from the times of its flips, for a card whose driver counts none.
-/// NVIDIA's reports each flip with the number 0 and the time it heard of it. A frame sent in time is
-/// reported at a refresh. One sent late is reported at once, anywhere between two refreshes. There is
-/// always a refresh between two reports.
-@derive(Copy, Eq) struct Ticks {
+/// Counts the refreshes a monitor left out from the times of its flips, for a card whose driver counts
+/// none. NVIDIA's reports each flip with the number 0 and the time it heard of it: at a refresh for a
+/// frame sent in time, and at once for a late one, anywhere between two refreshes.
+///
+/// So the times do not say when refreshes are. This follows every answer that still fits, and what
+/// each means for the count. It takes for granted that
+/// - there is a refresh between two reports,
+/// - refreshes come as often as the mode says, give or take one in `DRIFT`,
+/// - a late frame is reported within `AT_ONCE_NS` of being sent. One that took longer waited for a
+///   refresh, and is reported less than half a refresh after it.
+@derive(Eq, Hash) struct Ticks {
     period_ns: u64
-    /// The refresh that the last flip was counted at. Missing until two flips have told: the first one
-    /// after a mode was set is reported at once, not at a refresh.
-    refresh_ns: Option<u64> = .None
-    /// The last flip was reported just before that refresh.
-    early: bool = false
-    seen: u64 = 0
-    count: u32 = 0
+    last_ns: u64 = 0
+    /// In order, without overlap, and never empty once a flip was reported.
+    guesses: Vec<Guess>
+    priv scratch: Vec<Guess>
 }
+
+/// What was left out if the last refresh before the last report was between `from` and `until`
+/// nanoseconds before it.
+@derive(Copy, Eq, Hash, Show) struct Guess { from: u64, until: u64, left_out: Left = Left {} }
+
+/// Refreshes without a new frame. `most` of them are missed, and at least `least`. `all` also has the
+/// ones that are held up.
+@derive(Copy, Eq, Hash, Show) struct Left { least: u64 = 0, most: u64 = 0, all: u64 = 0 }
+
+/// More than a crystal's error and the rounding of the mode together. Measured: one in 30,000.
+priv const DRIFT: u64 = 10_000
+
+/// Measured: 0.1 ms.
+priv const AT_ONCE_NS: u64 = 1_000_000
+
+priv const MOST_GUESSES: u64 = 16
+priv const MOST_PARTS: u64 = 48
 
 /// For a monitor that refreshes `millihertz` times in 1000 seconds.
 fn Ticks.new(millihertz: u32) -> Ticks {
     let rate = std.num.max(millihertz, 1).to_u64()
-    Ticks { period_ns: (1_000_000_000_000 + rate / 2) / rate }
+    Ticks { period_ns: (1_000_000_000_000 + rate / 2) / rate, guesses: Vec.with_capacity<Guess>(MOST_GUESSES), scratch: Vec.with_capacity<Guess>(MOST_PARTS) }
 }
 
-/// Reports within this part of a refresh around one are taken to be at it, and the refreshes follow
-/// them by the same part of the difference, because clocks drift apart.
-priv const NEAR: u64 = 10
+/// Whether a frame sent by `sent_ns` and reported at `at_ns` waited for a refresh.
+fn waited(sent_ns: Option<u64>, at_ns: u64) -> bool { sent_ns is .Some(sent) && at_ns.saturating_sub(sent) > AT_ONCE_NS }
 
-/// The number of the refresh that a flip reported at `at_ns` is counted at. It is the same number
-/// again where the last flip was sent late, just before a refresh, and counted at that refresh.
-fn Ticks.at(mut t: Ticks, at_ns: u64) -> u32 {
-    t.seen += 1
-    let .Some(last) = t.refresh_ns else {
-        if t.seen > 1 { t.refresh_ns = .Some(at_ns) }
-        t.count = t.count.wrapping_add(1)
-        return t.count
-    }
-    let near = t.period_ns / NEAR
-    let step = (at_ns.saturating_sub(last) + near) / t.period_ns
-    let refresh = last + step * t.period_ns
-    if step == 0 && !t.early {
-        // There was a refresh since the last flip, so refreshes are earlier than they seemed.
-        step = 1
-        refresh = at_ns
-    }
-    t.early = at_ns < refresh
-    t.refresh_ns = .Some(if t.early { refresh - (refresh - at_ns) / NEAR } else if at_ns - refresh <= near { refresh + (at_ns - refresh) / NEAR } else { refresh })
-    t.count = t.count.wrapping_add((step % 4294967296).to_u32())
-    t.count
+/// A flip at `at_ns` that says nothing about the refreshes before it. What was counted stays.
+fn Ticks.begin(mut t: Ticks, at_ns: u64, waited: bool) { t.start(at_ns, waited, t.left_out()) }
+
+priv fn Ticks.start(mut t: Ticks, at_ns: u64, waited: bool, left_out: Left) {
+    t.guesses.clear()
+    t.guesses.push(Guess { from: 0, until: t.latest(waited), left_out })
+    t.last_ns = at_ns
 }
 
-/// Forgets when refreshes were, because the mode is set again.
-fn Ticks.restart(mut t: Ticks) {
-    t.refresh_ns = .None
-    t.early = false
-    t.seen = 0
+/// The next flip, after calls that held it up for `blocked_ns`.
+fn Ticks.next(mut t: Ticks, at_ns: u64, waited: bool, blocked_ns: u64) {
+    let lasted = at_ns.saturating_sub(t.last_ns)
+    if !t.follow(lasted, waited, blocked_ns) {
+        // Nothing fits, so a report came later than we take for granted. Start over, one less certain.
+        let left = t.left_out()
+        t.start(t.last_ns, false, Left { most: left.most + 1, all: left.all + 1, ..left })
+        let _ = t.follow(lasted, waited, blocked_ns)
+    }
+    t.last_ns = at_ns
+}
+
+/// How long before a report the last refresh was, at most.
+priv fn Ticks.latest(t: Ticks, waited: bool) -> u64 { if waited { t.period_ns / 2 } else { t.period_ns - 1 } }
+
+/// What was left out so far, as far as the times tell.
+fn Ticks.left_out(t: Ticks) -> Left {
+    if t.guesses.is_empty() { return Left {} }
+    let left = t.guesses[0].left_out
+    for g in t.guesses { left = left.or(g.left_out) }
+    left
+}
+
+/// Moves every guess on by `lasted` nanoseconds. False if none fits a refresh in that time.
+priv fn Ticks.follow(mut t: Ticks, lasted: u64, waited: bool, blocked: u64) -> bool {
+    let period = t.period_ns
+    let latest = t.latest(waited)
+    let slack = lasted / DRIFT + 1
+    t.scratch.clear()
+    for g in t.guesses {
+        let from = std.num.max((g.from + lasted).saturating_sub(slack), period)
+        let until = g.until + lasted + slack
+        while from <= until {
+            let passed = from / period
+            let end = std.num.min(until, passed * period + period - 1)
+            let missed = missed_of(passed - 1, lasted, blocked, period)
+            if from % period <= latest { put(mut t.scratch, MOST_PARTS, Guess { from: from % period, until: std.num.min(end % period, latest), left_out: Left { least: g.left_out.least + missed, most: g.left_out.most + missed, all: g.left_out.all + passed - 1 } }) }
+            from = end + 1
+        }
+    }
+    if t.scratch.is_empty() { return false }
+    t.guesses.clear()
+    let at: u64 = 0
+    while at < period {
+        // The next stretch in which the same parts apply.
+        let start = period
+        for g in t.scratch { if g.until >= at { start = std.num.min(start, std.num.max(g.from, at)) } }
+        if start == period { break }
+        let end = period - 1
+        let left_out: Option<Left> = .None
+        for g in t.scratch {
+            if g.from > start { end = std.num.min(end, g.from - 1) } else if g.until >= start {
+                end = std.num.min(end, g.until)
+                left_out = .Some(if left_out is .Some(l) { l.or(g.left_out) } else { g.left_out })
+            }
+        }
+        put(mut t.guesses, MOST_GUESSES, Guess { from: start, until: end, left_out: left_out ?? Left {} })
+        at = end + 1
+    }
+    true
+}
+
+/// How many of `count` refreshes left out in `lasted` nanoseconds were missed. The others would not have
+/// fit without calls that took `blocked`. Calls shorter than half a refresh explain none.
+fn missed_of(count: u64, lasted: u64, blocked: u64, period: u64) -> u64 {
+    if blocked < period / 2 { return count }
+    std.num.min(count, ((lasted.saturating_sub(blocked) + period / 10) / period).saturating_sub(1))
+}
+
+/// Either could be true.
+priv fn Left.or(a: Left, b: Left) -> Left { Left { least: std.num.min(a.least, b.least), most: std.num.max(a.most, b.most), all: std.num.max(a.all, b.all) } }
+
+/// Adds `g`. Without room for it, the last guess gets wider, which only makes the count less certain.
+priv fn put(mut list: Vec<Guess>, room: u64, g: Guess) {
+    if list.len() > 0 {
+        let last = list[list.len() - 1]
+        if list.len() == room || (last.until + 1 == g.from && last.left_out == g.left_out) {
+            list[list.len() - 1] = Guess { from: std.num.min(last.from, g.from), until: std.num.max(last.until, g.until), left_out: last.left_out.or(g.left_out) }
+            return
+        }
+    }
+    list.push(g)
 }
