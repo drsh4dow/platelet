@@ -299,62 +299,123 @@ priv fn Rack.settle(mut s: Rack, mut es: Easel, bench: view std.sync.Mutex<Bench
     if es.compiling.len_linear() > 0 && s.broken.is_none() { s.broken = .Some("compiler left") }
 }
 
-priv struct Racked { key: str, rule: Option<str> }
+/// The rack, its easel and the driver as a value, so that each step goes on from the one before.
+priv struct Moment {
+    key: str = ""
+    rack: Rack
+    bench: Bench
+    now: u64
+    /// The number of the GPU that is open.
+    open: Option<u64>
+    monitors: Vec<Monitor>
+    images: Vec<Pictured>
+    /// Since when another process compiles, and since when it is killed.
+    compiling: Option<(u64, Option<u64>)>
+    said: Vec<Said>
+    losses: u32
+    rests_until: u64
+    draws_since: Option<u64>
+}
+
+/// An `Image`. Of a frame the driver here knows only the number, and whether it has a fence.
+priv struct Pictured { output: core.OutputId, slot: u32, began_ns: u64, buffer: core.DmaBuf, fenced: bool, gone: bool }
+
+priv fn Moment.of(rack: Rack, move bench: Bench, es: Easel) -> Moment needs { std.sys.Clock } {
+    let images: Vec<Pictured> = []
+    for i in es.images.view_linear() { images.push(Pictured { output: i.output, slot: i.slot, began_ns: i.began_ns, buffer: i.frame.buffer, fenced: i.frame.fence.is_some(), gone: i.gone }) }
+    Moment {
+        rack: rack.clone(), bench, now: std.sys.Clock.now(), open: if es.open.len_linear() > 0 { .Some(es.open.view_linear()[0].device) } else { .None }, monitors: es.monitors.clone(), images
+        compiling: if es.compiling.len_linear() > 0 { .Some((es.compiling.view_linear()[0].from_ns, es.compiling.view_linear()[0].killed_ns)) } else { .None }
+        said: es.said.clone(), losses: es.losses, rests_until: es.rests_until, draws_since: es.draws_since
+    }
+}
+
+/// Sets the clock too.
+priv fn Moment.easel(m: Moment) -> Easel needs { RackMachine } fails { DriverError } {
+    std.sys.Clock.TestControl.reset()
+    std.sys.Clock.TestControl.advance(std.time.nanos(m.now))
+    let address = if m.rack.gpu.intel { INTEL_AT } else { NVIDIA_AT }
+    let open: Option<Gpu> = if m.open is .Some(number) { .Some(bench_gpu(address, number, 0, false)?) } else { .None }
+    let es = easel_at(address)
+    es.monitors = m.monitors.clone()
+    // Its room was made at the start, and it must need no more.
+    es.said.append_cloned(m.said)
+    es.losses = m.losses
+    es.rests_until = m.rests_until
+    es.draws_since = m.draws_since
+    for i in m.images { es.images.push_linear(Image { output: i.output, slot: i.slot, began_ns: i.began_ns, gone: i.gone, frame: bench_frame(i.buffer, if i.fenced { .Some(std.os.from_raw(NO_FD)) } else { .None }) }) }
+    if m.compiling is .Some((from_ns, killed_ns)) { es.compiling.push_linear(Compile { compiler: Compiler { child: Vec.new_linear<std.sys.IoChild>() }, from_ns, killed_ns }) }
+    if move open is .Some(gpu) { es.open.push_linear(move gpu) }
+    es
+}
 
 priv bundle RackMachine = { os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Process }
 
-/// Plays `script`, and then to the end if it `settles`. Nothing if its last step can't happen.
-priv fn rack(script: [RackAct], settles: bool, gpu: RackGpu, bug: RackBug) -> Option<Racked> needs { RackMachine } {
-    let bench = std.sync.Mutex.new(Bench { compiled: gpu.compiled, lies: bug == .SaysDoneEarly, deaf: bug == .CannotKill, ..Bench.new() })
+/// Takes step `a` from `from`, or plays from there to the end without one. Nothing if the step can't happen.
+/// The rack that comes back says which rule broke.
+priv fn rack(from: Moment, a: Option<RackAct>, bug: RackBug) -> Option<Moment> needs { RackMachine } fails { DriverError } {
+    let bench = std.sync.Mutex.new(from.bench.clone())
     defer { let _ = std.sync.Mutex.into_inner(move bench) }
     provide { BenchDriver(bench) } {
-        let es = easel_at(if gpu.intel { INTEL_AT } else { NVIDIA_AT })
-        let s = Rack { gpu }
-        for i in 0..2u64 { s.plug(mut es, i) }
+        let es = from.easel()?
+        let s = from.rack.clone()
         let possible = true
-        for a in script { possible = s.take(mut es, bench, a, bug) }
-        let key = if settles { "" } else { s.key(es, bench) }
-        if settles && possible { s.settle(mut es, bench, bug) }
+        if a is .Some(step) { possible = s.take(mut es, bench, step, bug) } else { s.settle(mut es, bench, bug) }
+        let to = Moment.of(s, bench.with { mut b => b.clone() }, es)
+        to.key = s.key(es, bench)
         es.close()
         let (wrong, broken) = bench.with { mut b => (b.wrong, b.broken.clone()) }
-        let rule: Option<str> = if broken.is_some() { broken } else if wrong > 0 { .Some("image in use") } else { s.broken.clone() }
-        if possible { .Some(Racked { key, rule }) } else { .None }
+        if broken.is_some() { to.rack.broken = broken } else if wrong > 0 { to.rack.broken = .Some("image in use") }
+        if possible { .Some(to) } else { .None }
     }
 }
 
 /// Every place the GPU can come to, and where each step leads.
 priv struct Racks { acts: Vec<RackAct>, broken: Vec<Option<str>>, led: Vec<Vec<Option<u64>>> }
 
-priv fn racks(acts: [RackAct], gpu: RackGpu, bug: RackBug) -> Racks needs { RackMachine } {
+priv fn racks(acts: [RackAct], gpu: RackGpu, bug: RackBug) -> Racks needs { RackMachine } fails { DriverError } {
     let r = Racks { acts: acts.to_vec(), broken: [.None], led: [] }
-    let scripts: Vec<Vec<RackAct>> = [[]]
+    let moments: Vec<Moment> = [start_rack(gpu, bug)]
     let seen: Map<str, u64> = Map.new<str, u64>()
-    if rack([], false, gpu, bug) is .Some(start) { seen.insert(start.key.clone(), 0) }
-    while r.led.len() < scripts.len() {
+    seen.insert(moments[0].key.clone(), 0)
+    let broke = false
+    // The proof stops at the first broken rule, so nothing after it is needed.
+    while r.led.len() < moments.len() && !broke {
         let from = r.led.len()
-        assert scripts.len() < 60000
+        assert moments.len() < 60000
         let led: Vec<Option<u64>> = []
         for a in r.acts {
-            let script = scripts[from].clone()
-            script.push(a)
-            let .Some(to) = rack(script, false, gpu, bug) else { led.push(.None); continue }
+            let .Some(to) = rack(moments[from], .Some(a), bug)? else { led.push(.None); continue }
             let known = seen.get_cloned(to.key)
-            led.push(.Some(known ?? scripts.len()))
+            led.push(.Some(known ?? moments.len()))
             if known.is_some() { continue }
-            seen.insert(to.key.clone(), scripts.len())
-            scripts.push(script.clone())
-            let rule = to.rule.clone()
-            if rule.is_none() && rack(script, true, gpu, bug) is .Some(end) { rule = end.rule.clone() }
+            seen.insert(to.key.clone(), moments.len())
+            let rule = to.rack.broken.clone()
+            if rule.is_none() && rack(to, .None, bug)? is .Some(end) { rule = end.rack.broken.clone() }
+            broke = broke || rule.is_some()
             r.broken.push(rule)
+            moments.push(move to)
         }
         r.led.push(led)
-        // The proof stops at the first broken rule, so nothing after it is needed.
-        if r.broken.find_index({ b => b.is_some() }).is_some() { break }
     }
-    while r.led.len() < scripts.len() { r.led.push([.None for _ in r.acts]) }
+    while r.led.len() < moments.len() { r.led.push([.None for _ in r.acts]) }
     r
 }
 
+/// Both monitors are plugged in, and the GPU is closed.
+priv fn start_rack(gpu: RackGpu, bug: RackBug) -> Moment needs { RackMachine } {
+    let bench = std.sync.Mutex.new(Bench { compiled: gpu.compiled, lies: bug == .SaysDoneEarly, deaf: bug == .CannotKill, ..Bench.new() })
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { BenchDriver(bench) } {
+        let es = easel_at(if gpu.intel { INTEL_AT } else { NVIDIA_AT })
+        let s = Rack { gpu }
+        for i in 0..2u64 { s.plug(mut es, i) }
+        let start = Moment.of(s, bench.with { mut b => b.clone() }, es)
+        start.key = s.key(es, bench)
+        es.close()
+        start
+    }
+}
 impl verify.Model<u64, u64> for Racks {
     fn init(_r: Self, mut out: Vec<u64>) { out.push(0) }
     fn actions(r: Self, _s: u64, mut out: Vec<u64>) { for a in 0..r.acts.len() { out.push(a) } }
@@ -366,7 +427,7 @@ test "a GPU's images go once and never in use, every monitor hears of a loss, an
     provide { std.Unsafe } { provide { os.Memory, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
         let sizes: Vec<u64> = []
         for (acts, gpu) in [(RACK_WORKING.to_vec(), RackGpu { intel: true }), (RACK_WAITING.to_vec(), RackGpu { intel: false }), (RACK_OPENING.to_vec(), RackGpu { intel: false, compiled: false })] {
-            sizes.push(verify.spec<Racks, u64, u64>(racks(acts, gpu, .None)).explore(.{ name: "rack" }).states_len())
+            sizes.push(verify.spec<Racks, u64, u64>(racks(acts, gpu, .None)?).explore(.{ name: "rack" }).states_len())
         }
         assert sizes == [9702, 890, 5631]
     } }
@@ -375,11 +436,11 @@ test "a GPU's images go once and never in use, every monitor hears of a loss, an
 test "the proof about a GPU catches a bug against each rule" {
     provide { std.Unsafe } { provide { os.Memory, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
         for (bug, rule) in [(RackBug.FinishesNothing, "stays dark"), (.ForgetsToTell, "answered wrong"), (.OpensEarly, "opened during its rest"), (.SaysDoneEarly, "shown unfinished"), (.NeverLooks, "stays dark")] {
-            let found = verify.spec<Racks, u64, u64>(racks(RACK_WAITING, RackGpu { intel: false }, bug)).try_explore(.{ name: "rack" })
+            let found = verify.spec<Racks, u64, u64>(racks(RACK_WAITING, RackGpu { intel: false }, bug)?).try_explore(.{ name: "rack" })
             verify.breaks(rule, found.verdict, op: .Some("rack"), kind: .Some(.Custom(rule.clone()))).assert_caught()
         }
         for (bug, rule) in [(RackBug.KeepsQuiet, "not told once"), (.CannotKill, "stays dark")] {
-            let found = verify.spec<Racks, u64, u64>(racks(RACK_OPENING, RackGpu { intel: false, compiled: false }, bug)).try_explore(.{ name: "rack" })
+            let found = verify.spec<Racks, u64, u64>(racks(RACK_OPENING, RackGpu { intel: false, compiled: false }, bug)?).try_explore(.{ name: "rack" })
             verify.breaks(rule, found.verdict, op: .Some("rack"), kind: .Some(.Custom(rule.clone()))).assert_caught()
         }
     } }
