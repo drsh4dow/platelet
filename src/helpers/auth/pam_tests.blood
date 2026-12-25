@@ -1,0 +1,248 @@
+namespace auth
+
+/// What the caller saw. PAM is the real one, with rules of our own in a folder of their own, and
+/// people who do not exist.
+@derive(Eq, Show) priv struct Seen { news: Vec<wire.auth.News>, outcome: wire.auth.Outcome }
+
+priv const ADA: str = "ada-nobody"
+
+/// Asks for a password through the caller and lets a script judge it.
+priv const ASKS: str = "auth required pam_exec.so quiet quiet_log expose_authtok /bin/sh FOLDER/check\naccount required pam_permit.so\n"
+
+priv const DENIES: str = "auth required pam_debug.so auth=maxtries\naccount required pam_permit.so\n"
+
+priv const FINE: str = "auth required pam_permit.so\naccount required pam_permit.so\n"
+
+/// Runs one check. The caller has written `answers` before the questions come, so it has to read one
+/// byte at a time, or it would hear the outcome together with the question.
+priv fn run_as(me: str, rules: [(str, str)], request: wire.auth.Request, answers: Vec<Vec<u8>>) -> Seen needs { std.Unsafe, Pam, C, std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.os.Errno, std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("platelet-auth")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    for (service, text) in rules { std.sys.write_text(folder.join(service)?, text.replace("FOLDER", folder.path()))? }
+    let script = folder.join("check")?
+    std.sys.write_text(script, "IFS= read -r typed\n[ \"$$typed\" = \"correct horse\" ]\n")?
+    let (ours, theirs) = std.os.unix_pair()?
+    defer std.os.close_quiet(move ours)
+    defer std.os.close_quiet(move theirs)
+    if request.encode(7) is .Some(bytes) { std.os.write_all(ours, bytes)? }
+    for a in answers { std.os.write_all(ours, a)? }
+    std.os.shutdown_write(ours)?
+    let raw = theirs.borrow().raw_fd()
+    let status = serve(Talk { from: raw, to: raw, patience_s: 0 }, me, .Some(folder.path()))
+    std.os.shutdown_write(theirs)?
+    let attempt = wire.auth.Attempt.new(7, 0)
+    let answered = wire.auth.Typed.new()
+    defer answered.wipe()
+    let news: Vec<wire.auth.News> = []
+    let piece: [u8; 1] = [0]
+    let n = std.os.read(ours, mut piece)?
+    while n > 0 {
+        for one in attempt.hear(piece) {
+            news.push(one.clone())
+            if one is .Question { .. } { let _ = attempt.answer(answered, 0) }
+        }
+        n = std.os.read(ours, mut piece)?
+    }
+    Seen { news, outcome: attempt.end(.Exited { status }) }
+}
+
+priv fn run(rules: str, request: wire.auth.Request, answers: Vec<Vec<u8>>) -> Seen needs { std.Unsafe, Pam, C, std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.os.Errno, std.sys.IoError } {
+    run_as(ADA, [("login", rules.clone())], request, answers)?
+}
+
+priv fn typed(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x06, 0, text.len().to_u8(), 0]
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+priv fn yes(user: str) -> wire.auth.Outcome { .Yes { attempt: 7, user: user.clone() } }
+
+test "the right password is a yes, a wrong one is a no" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let question: Vec<wire.auth.News> = [.Question { text: "Password: ", hidden: true }]
+        for request in [wire.auth.Request.Unlock, .LogIn { user: ADA }] {
+            assert run(ASKS, request, [typed("correct horse")])? == Seen { news: question.clone(), outcome: yes(ADA) }
+            for wrong in ["", "correct", "correct horse ", "Correct horse"] {
+                let seen = run(ASKS, request, [typed(wrong)])?
+                assert seen.news == question && !(seen.outcome is .Yes { .. })
+            }
+        }
+    }
+}
+
+/// What `pam_debug` makes of its rules: PAM's code for each of its three calls.
+priv fn answering(auth: str, account: str, change: str) -> str {
+    "auth required pam_debug.so auth=$auth\naccount required pam_debug.so acct=$account\npassword required pam_debug.so prechauthtok=success chauthtok=$change\n"
+}
+
+test "a password that expired still unlocks, but has to be changed before logging in" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let expired = answering("success", "new_authtok_reqd", "success")
+        assert run(expired, .Unlock, [])?.outcome == yes(ADA)
+        assert run(expired, .LogIn { user: "bob-nobody" }, [])?.outcome == yes("bob-nobody")
+        for refusal in ["authtok_err", "try_again"] {
+            assert run(answering("success", "new_authtok_reqd", refusal), .LogIn { user: ADA }, [])?.outcome == .No { why: .PasswordExpired }
+        }
+    }
+}
+
+test "the person learns why they may not come in, although the password was right" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        for (auth, account, why) in [("success", "acct_expired", wire.auth.Refusal.AccountExpired), ("success", "perm_denied", .NotAllowed), ("maxtries", "success", .TooManyTries), ("user_unknown", "success", .WrongPassword)] {
+            assert run(answering(auth, account, "success"), .Unlock, [])?.outcome == .No { why }
+        }
+    }
+}
+
+test "rules that are missing, broken or empty never let anyone in" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        for rules in ["", "nonsense", "account required pam_permit.so\n", "auth required pam_permit.so\n", "auth required pam_nothere.so\naccount required pam_permit.so\n", "auth optional pam_nothere.so\naccount required pam_permit.so\n", answering("authinfo_unavail", "success", "success"), answering("ignore", "success", "success"), answering("success", "ignore", "success")] {
+            for request in [wire.auth.Request.Unlock, .LogIn { user: ADA }] {
+                assert !(run(rules, request, [])?.outcome is .Yes { .. })
+            }
+        }
+        assert run("auth required pam_nothere.so\n", .Unlock, [])?.outcome == cannot_tell(28)
+    }
+}
+
+test "what PAM's modules say reaches the caller, and so does the reason for a failure" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let seen = run("auth required pam_echo.so Hello %u\nauth required pam_exec.so quiet_log /bin/false\n", .Unlock, [])?
+        assert seen.news == [.Message { text: "Hello $ADA", is_error: false }, .Message { text: "/bin/false failed: exit code 1", is_error: true }]
+        assert !(seen.outcome is .Yes { .. })
+    }
+}
+
+test "without a proper answer it is never a yes, even if PAM then says yes" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let careless = "auth optional pam_exec.so quiet quiet_log expose_authtok /bin/true\nauth required pam_permit.so\naccount required pam_permit.so\n"
+        let whole = typed("correct horse")
+        assert run(careless, .Unlock, [whole.clone()])?.outcome == yes(ADA)
+        let long = whole.clone()
+        long[2] = 0xff
+        long[3] = 0xff
+        for answer in [whole.slice(0, 0), whole.slice(0, 3), whole.slice(0, 16), typed("correct\0horse"), long, wire.auth.Request.Unlock.encode(7) ?? []] {
+            assert run(careless, .Unlock, [answer.clone()])?.outcome == cannot_tell(CONV_ERR)
+            assert run(ASKS, .Unlock, [answer.clone()])?.outcome == cannot_tell(CONV_ERR)
+        }
+    }
+}
+
+test "unlocking goes by the first rules that exist, and logging in always by the ones for that" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: Vec<(Vec<(str, str)>, bool, bool)> = [
+            ([("login", FINE), ("system-auth", DENIES), ("platelet", DENIES)], false, true),
+            ([("login", DENIES), ("system-auth", DENIES), ("platelet", FINE)], true, false),
+            ([("login", DENIES), ("system-auth", FINE)], true, false),
+            ([("login", FINE), ("system-auth", DENIES)], false, true),
+            ([("login", FINE)], true, true),
+        ]
+        for (rules, unlocks, logs_in) in cases {
+            for (request, good) in [(wire.auth.Request.Unlock, unlocks), (.LogIn { user: ADA }, logs_in)] {
+                assert run_as(ADA, rules, request, [])?.outcome == if good { yes(ADA) } else { .No { why: .TooManyTries } }
+            }
+        }
+    }
+}
+
+test "somebody without a name has no session to unlock" {
+    provide { std.Unsafe, Pam, C, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert run_as("", [("login", ASKS)], .Unlock, [typed("correct horse")])? == Seen { news: [], outcome: cannot_tell(USER_UNKNOWN) }
+    }
+}
+
+/// What a module gets when it sends all of `messages`, a style and a text each, in one call: PAM's code,
+/// what the caller heard, and the answers.
+priv fn converse_all(messages: [(i32, str)], answers: [str]) -> (i32, Vec<wire.auth.News>, Vec<str>) needs { std.Unsafe, C, std.os.Libc } fails { std.os.Errno } {
+    let (ours, theirs) = std.os.unix_pair()?
+    defer std.os.close_quiet(move ours)
+    defer std.os.close_quiet(move theirs)
+    for a in answers { std.os.write_all(ours, typed(a))? }
+    std.os.shutdown_write(ours)?
+    let raw = theirs.borrow().raw_fd()
+    let kept: std.ffi.MutPtr<Talk> = std.ffi.MutPtr.from_raw(allocate(std.mem.size_of<Talk>()))
+    kept.write(Talk { from: raw, to: raw, patience_s: 0 })
+    let list = std.ffi.MutPtr.from_raw<u64>(allocate(8 * messages.len()))
+    for i in 0..messages.len() {
+        let words = allocate(ANSWER)
+        for j in 0..messages[i].1.len() { std.ffi.MutPtr.from_raw<u8>(words + j).write(messages[i].1.byte(j)) }
+        let one = allocate(std.mem.size_of<Message>())
+        std.ffi.MutPtr.from_raw<Message>(one).write(Message { style: messages[i].0, text: words })
+        list.write_at(i, one)
+    }
+    let got = std.ffi.MutPtr.from_raw<u64>(allocate(8))
+    let code = converse_with(messages.len().to_i32(), std.ffi.Ptr.from_raw<u64>(list.raw()), got, kept)
+    let said: Vec<str> = []
+    if code == SUCCESS { for i in 0..messages.len() { said.push(text(std.ffi.Ptr.from_raw<u64>(got.read() + 16 * i).read())) } }
+    std.os.shutdown_write(theirs)?
+    let caller = wire.auth.Attempt.new(7, 0)
+    let news: Vec<wire.auth.News> = []
+    let piece: [u8; 1] = [0]
+    let answered = wire.auth.Typed.new()
+    defer answered.wipe()
+    while std.os.read(ours, mut piece)? > 0 {
+        for one in caller.hear(piece) {
+            news.push(one.clone())
+            let _ = caller.answer(answered, 0)
+        }
+    }
+    (code, move news, move said)
+}
+
+test "a module that asks for several things at once gets each answer in its place" {
+    provide { std.Unsafe, C, std.os.Libc } {
+        let (code, news, said) = converse_all([(1, "PIN: "), (3, "Careful"), (2, "Token: "), (4, "Thanks")], ["1234", "abc"])?
+        assert code == SUCCESS && said == ["1234", "", "abc", ""]
+        assert news == [.Question { text: "PIN: ", hidden: true }, .Message { text: "Careful", is_error: true }, .Question { text: "Token: ", hidden: false }, .Message { text: "Thanks", is_error: false }]
+        assert converse_all([(1, "PIN: "), (7, "?")], ["1234"])?.0 == CONV_ERR
+        assert converse_all([(1, "PIN: "), (1, "Token: ")], ["1234"])?.0 == CONV_ERR
+        assert converse_all([], [])?.0 == CONV_ERR
+        let many: Vec<(i32, str)> = [(4, "!") for _ in 0..33]
+        assert converse_all(many, [])?.0 == CONV_ERR
+    }
+}
+
+priv extern service Look { fn length(@ptr text: [u8]) -> std.ffi.CSize = "strlen"; }
+
+test "a module that hands over nothing at all gets an error, not a crash" {
+    provide { std.Unsafe, C, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move ours)
+        defer std.os.close_quiet(move theirs)
+        let raw = theirs.borrow().raw_fd()
+        let kept: std.ffi.MutPtr<Talk> = std.ffi.MutPtr.from_raw(allocate(std.mem.size_of<Talk>()))
+        let message = allocate(std.mem.size_of<Message>())
+        std.ffi.MutPtr.from_raw<Message>(message).write(Message { style: 4, text: 0 })
+        let list = std.ffi.MutPtr.from_raw<u64>(allocate(16))
+        list.write(message)
+        let (one, none) = (std.ffi.Ptr.from_raw<u64>(list.raw()), std.ffi.Ptr.from_raw<u64>(list.raw() + 8))
+        let answers = std.ffi.MutPtr.from_raw<u64>(allocate(8))
+        for (given, place, talk, code) in [
+            (one, answers, kept, SUCCESS),
+            (none, answers, kept, CONV_ERR),
+            (std.ffi.Ptr.from_raw<u64>(0), answers, kept, CONV_ERR),
+            (one, std.ffi.MutPtr.from_raw<u64>(0), kept, CONV_ERR),
+            (one, answers, std.ffi.MutPtr.from_raw<Talk>(0), CONV_ERR),
+        ] {
+            kept.write(Talk { from: raw, to: raw, patience_s: 0 })
+            assert converse_with(1, given, place, talk) == code
+            assert talk.is_null() || kept.read().lost == (code != SUCCESS)
+        }
+    }
+}
+
+test "what the person erases is gone from memory too" {
+    provide { Look } {
+        let password = wire.auth.Typed.new()
+        defer password.wipe()
+        for (keep, erase) in [("abc", "def"), ("x", "yz")] {
+            password.clear()
+            assert password.push(keep) && password.push(erase)
+            for _ in 0..erase.len() { password.erase() }
+            let caller = wire.auth.Attempt.new(7, 0)
+            let _ = caller.hear(wire.auth.News.Question { text: "?", hidden: true }.encode())
+            assert Look.length(caller.answer(password, 0)[wire.auth.HEADER..]).to_u64() == keep.len()
+        }
+    }
+}
