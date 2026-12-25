@@ -76,6 +76,10 @@ _Avoid_: Command, dispatcher
 A rule for choosing among allowed outcomes, such as where to place a new window or which **action** a swipe requests.
 _Avoid_: Plugin, script
 
+**Policy**:
+One way for the desktop to behave out of several that people can choose from, such as a **layout** or what gets the keyboard. It only proposes. The part of the **compositor** that owns the windows, keys or screens decides, so no choice can break them.
+_Avoid_: Plugin, extension, mode
+
 **Chord**:
 A key or mouse button together with the modifiers held for it, such as Super+Shift+Q.
 _Avoid_: Shortcut, hotkey, combo
