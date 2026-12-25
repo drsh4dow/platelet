@@ -40,6 +40,22 @@ _Avoid_: Window manager, display server
 A rectangle that an app draws into and changes all at once. A window has at least one, and so do menus and mouse cursors.
 _Avoid_: Window, buffer
 
+**Scene graph**:
+The relationships between the **surfaces**, decorations and effects on a monitor across successive pictures. They tell the **compositor** what a change can affect, even through a translucent window.
+_Avoid_: Frame, window list
+
+**Damage**:
+The regions of an image that may need redrawing. Two images used in turn on a monitor can have different damage because they last showed different pictures.
+_Avoid_: Changed pixels, window size
+
+**Target refresh**:
+The refresh of a particular monitor at which a new picture is intended to appear.
+_Avoid_: Refresh rate, frame rate
+
+**Latest safe start**:
+The latest time the **compositor** estimates it can begin the remaining work and still meet the **target refresh**, allowing for uncertainty.
+_Avoid_: Presentation time
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
@@ -55,6 +71,10 @@ _Avoid_: Special workspace, dropdown
 **Action**:
 Something a person can do with the desktop, such as focusing a window. Keys, the `platelet` command and the **shell** all name the same actions.
 _Avoid_: Command, dispatcher
+
+**Desktop policy**:
+A rule for choosing among allowed outcomes, such as where to place a new window or which **action** a swipe requests.
+_Avoid_: Plugin, script
 
 **Chord**:
 A key or mouse button together with the modifiers held for it, such as Super+Shift+Q.
@@ -79,6 +99,14 @@ _Avoid_: Port, interface, daemon
 **Layer**:
 One way to carry out a **service**, including its setup and cleanup. A service can have several, such as a live one and a simulated one.
 _Avoid_: Adapter, implementation, handler, backend
+
+**Session trace**:
+An ordered account of what the desktop observed and decided, with the timing of each event. It can describe why a picture was late without containing the picture.
+_Avoid_: Screen recording, video
+
+**Replay**:
+Running the desktop decisions again from the observations in a **session trace** and comparing the results with the original decisions.
+_Avoid_: Video playback
 
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
