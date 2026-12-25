@@ -1,0 +1,342 @@
+namespace clients
+
+/// Every app that is connected. Nothing an app does makes a call wait, and what it may take of a turn,
+/// of our memory and of our descriptors is bounded by `Limits`.
+pub linear struct Connections {
+    priv limits: Limits
+    /// A place keeps its buffers when its app leaves, for the next one.
+    priv places: Vec<Place>
+    /// The places that `next` has something to do for, in turn.
+    priv ring: std.VecDeque<u64>
+    /// Those that had their share of this turn.
+    priv resting: Vec<u64>
+    /// Those that `flush` has something to do for.
+    priv outgoing: Vec<u64>
+    priv news: Vec<os.Ready>
+    priv looked: bool
+    /// False while an app waits at the door that the kernel has no room for. It is asked again in every turn.
+    priv door_minded: bool
+    priv moves: u64
+}
+
+/// The defaults keep us below the 1024 descriptors a process usually may have, whatever apps do: a place
+/// for each app, what all have waiting, one more message full, and a rest for screens, input and what
+/// `take` handed over. Whoever keeps some of those has to limit them.
+@derive(Copy) struct Limits {
+    apps: u64 = 192
+    /// Those of one process. This catches a program that leaks connections, but not one that starts others to
+    /// connect for it. All that the kernel knows no process of count as one.
+    per_process: u64 = 32
+    /// One app's requests in one turn. More wait for the next.
+    requests: u32 = 32
+    /// Bytes in one message. Wayland's own library sends no more.
+    message: u64 = 4096
+    /// Descriptors one app may have waiting here and leave unread, each, and all apps together. Beyond the
+    /// second, an app of the process with the most has to go. Otherwise one could push out others by
+    /// spreading its own over many connections.
+    descriptors: u64 = 128
+    all_descriptors: u64 = 384
+    /// Bytes one app may leave unread.
+    unread: u64 = 1048576
+}
+
+/// An id is a place and its round.
+priv const PLACES: u64 = 256
+priv const ROUNDS: u32 = 1 << 24
+
+/// Apps let in within one turn.
+priv const ADMITTED_PER_TURN: u8 = 16
+
+/// Between two tries to let an app in that there was no room for.
+priv const RETRY_NS: u64 = 10_000_000
+
+pub fn Connections.new() -> Connections { Connections.within(Limits {}) }
+
+fn Connections.within(limits: Limits) -> Connections {
+    Connections {
+        limits, places: Vec.new_linear<Place>(), ring: std.VecDeque.with_capacity<u64>(PLACES), resting: Vec.with_capacity<u64>(PLACES)
+        outgoing: Vec.with_capacity<u64>(PLACES), news: Vec.with_capacity<os.Ready>(PLACES), looked: false, door_minded: true, moves: 0
+    }
+}
+
+pub fn Connections.close(move cs: Connections) needs { Sockets } {
+    let Connections { places, .. } = move cs
+    places.drain_with { move p => p.close() }
+}
+
+/// Lets an app in over a socket that is already connected. That is how the shell comes: Platelet starts it
+/// with the other end. Closes the socket and returns false if there is no room.
+pub fn Connections.adopt(mut cs: Connections, move socket: std.os.Fd, link: core.Link) -> bool needs { Sockets } { cs.seat(move socket, link, 0) }
+
+priv fn Connections.seat(mut cs: Connections, move socket: std.os.Fd, link: core.Link, pid: i32) -> bool needs { Sockets } {
+    let i: u64 = 0
+    while i < cs.places.len_linear() && cs.places[i].stage != .Free { i += 1 }
+    let round = if i < cs.places.len_linear() { (cs.places[i].round + 1) % ROUNDS } else { 0 }
+    if i == PLACES || (try Sockets.watch(socket, key(i, round))).is_err() {
+        Sockets.close(move socket)
+        return false
+    }
+    if i == cs.places.len_linear() { cs.places.push_linear(Place.new(cs.limits.message)) }
+    cs.places[i].sit(move socket, link, pid, round)
+    cs.queue(i)
+    true
+}
+
+/// When a turn has something to do if nothing happens before: `now_ns` for at once, and a little later
+/// while an app waits for room. So `now_ns` has to be the time: after a made-up one, later is over already.
+pub fn Connections.wake(cs: Connections, now_ns: u64) -> Option<u64> {
+    if !cs.ring.is_empty() { return .Some(now_ns) }
+    if cs.door_minded { .None } else { .Some(now_ns + RETRY_NS) }
+}
+
+/// Counts up with everything read, written, let in or told of. If it stands still while the kernel has
+/// news, nobody takes them.
+pub fn Connections.moved(cs: Connections) -> u64 { cs.moves }
+
+pub fn Connections.next(mut cs: Connections, mut message: core.Message) -> Option<core.ClientEvent> needs { Sockets } {
+    if !cs.looked { cs.look() }
+    while cs.ring.pop_front() is .Some(i) {
+        cs.places[i].queued = false
+        let client = cs.id(i)
+        match cs.places[i].stage {
+            .New => {
+                cs.places[i].stage = .Open
+                cs.queue(i)
+                cs.moves += 1
+                return .Some(.Joined { client, link: cs.places[i].link })
+            }
+            .Ending(reason) => {
+                cs.places[i].stage = .Told
+                cs.mark(i)
+                cs.moves += 1
+                return .Some(.Left { client, reason })
+            }
+            .Open => if cs.serve(i, mut message) { return .Some(.Request { client }) }
+            .Free | .Told => {}
+        }
+    }
+    .None
+}
+
+/// Has the next request of app `i` put into `message`, if it has one and may still ask in this turn.
+priv fn Connections.serve(mut cs: Connections, i: u64, mut message: core.Message) -> bool needs { Sockets } {
+    if cs.places[i].served == cs.limits.requests {
+        cs.places[i].queued = true
+        cs.resting.push(i)
+        return false
+    }
+    if cs.places[i].readable && cs.places[i].inbox.peek(cs.limits.message) == .Part { cs.receive(i) }
+    if cs.places[i].stage != .Open { return false }
+    match cs.places[i].inbox.peek(cs.limits.message) {
+        .Whole(h) => {
+            cs.places[i].inbox.take(h, mut message)
+            message.descriptors = cs.places[i].arrived.len_linear()
+            cs.places[i].served += 1
+            cs.moves += 1
+            if cs.places[i].readable || cs.places[i].inbox.peek(cs.limits.message) != .Part { cs.queue(i) }
+            true
+        }
+        .Part => {
+            if cs.places[i].readable { cs.queue(i) }
+            false
+        }
+        .Garbage => {
+            cs.end(i, .BadMessage)
+            false
+        }
+    }
+}
+
+pub fn Connections.take(mut cs: Connections, client: core.ClientId) -> Option<events.Owned> {
+    let .Some(i) = cs.find(client) else { return .None }
+    let .Some(fd) = cs.places[i].arrived.try_remove(0) else { return .None }
+    .Some(events.Owned.of(move fd))
+}
+
+pub fn Connections.send(mut cs: Connections, client: core.ClientId, event: [u8], fds: [events.Lent]) needs { Sockets } {
+    let .Some(i) = cs.find(client) else { return }
+    if cs.places[i].socket.is_none() || event.len() < HEADER { return }
+    let over = cs.places[i].outbox.waiting() + event.len() > cs.limits.unread || cs.places[i].outbox.parcels.len_linear() + fds.len() > cs.limits.descriptors
+    if over || fds.len() > PARCELS_PER_MESSAGE {
+        cs.cut_off(i, .TooMuchUnread)
+        return
+    }
+    if !fds.is_empty() {
+        while cs.greediest(i, fds.len()) is .Some(g) {
+            cs.turn_out(g)
+            if g == i { return }
+        }
+    }
+    if (try cs.places[i].pack(fds)).is_err() {
+        cs.cut_off(i, .LostDescriptors)
+        return
+    }
+    cs.places[i].outbox.bytes.push_bytes(event)
+    cs.mark(i)
+}
+
+pub fn Connections.flush(mut cs: Connections) needs { Sockets } {
+    let left = false
+    while (try cs.outgoing.pop()).ok() is .Some(i) {
+        cs.places[i].marked = false
+        // The last word is worth a try even if there was no room before.
+        if cs.places[i].stage == .Told { cs.places[i].full = false }
+        if !cs.places[i].full { cs.moves += cs.places[i].write(key(i, cs.places[i].round)) }
+        if cs.places[i].stage == .Told {
+            cs.places[i].leave()
+            left = true
+        }
+        // It reads no more. If it were heard to its end, it could go on without one.
+        if cs.places[i].socket.is_none() { cs.end(i, .Closed) }
+    }
+    // Now there is room, so the kernel may tell who waits.
+    if left && !cs.door_minded { cs.door_minded = (try Sockets.mind_door(true)).is_ok() }
+    while (try cs.resting.pop()).ok() is .Some(i) { cs.ring.push_back(i) }
+    for i in 0..cs.places.len_linear() { cs.places[i].served = 0 }
+    cs.looked = false
+}
+
+pub fn Connections.drop(mut cs: Connections, client: core.ClientId) needs { Sockets } { if cs.find(client) is .Some(i) { cs.end(i, .Dropped) } }
+
+/// Asks the kernel once a turn who has something to say, and lets in who is at the door.
+priv fn Connections.look(mut cs: Connections) needs { Sockets } {
+    cs.looked = true
+    if !cs.door_minded { cs.door_minded = (try Sockets.mind_door(true)).is_ok() }
+    cs.ask()
+    let knocking = false
+    for n in 0..cs.news.len() {
+        let news = cs.news[n]
+        if news.key == DOOR { knocking = true; continue }
+        let .Some(i) = cs.find(core.ClientId { raw: news.key.to_u32() }) else { continue }
+        if news.writable && cs.places[i].full {
+            cs.places[i].full = false
+            cs.mark(i)
+        }
+        if news.readable && !cs.places[i].readable {
+            cs.places[i].readable = true
+            cs.queue(i)
+        }
+    }
+    if knocking { cs.admit() }
+}
+
+/// An event loop notices if this keeps failing, because then nothing moves.
+priv fn Connections.ask(mut cs: Connections) needs { Sockets } { if (try Sockets.look(mut cs.news)).is_err() { cs.news.clear() } }
+
+priv fn Connections.admit(mut cs: Connections) needs { Sockets } {
+    for _ in 0..ADMITTED_PER_TURN {
+        match move (try Sockets.accept()) {
+            .Ok(.Some(caller)) => {
+                cs.moves += 1
+                let Caller { socket, pid } = move caller
+                if cs.has_place_for(pid) { let _ = cs.seat(move socket, .App, pid) } else { Sockets.close(move socket) }
+            }
+            .Ok(.None) => return
+            .Err(_) => {
+                // The kernel asks for room before it looks at the door, so maybe nobody waits.
+                cs.ask()
+                if cs.news.find_index({ n => n.key == DOOR }).is_some() { cs.door_minded = (try Sockets.mind_door(false)).is_err() }
+                return
+            }
+        }
+    }
+}
+
+/// Reads once from app `i`.
+priv fn Connections.receive(mut cs: Connections, i: u64) needs { Sockets } {
+    let most = cs.limits.message
+    let before = cs.places[i].arrived.len_linear()
+    match try cs.places[i].receive(most) {
+        .Ok(count) => {
+            cs.moves += 1
+            // Less than there was room for: what comes later is told by the next `look`.
+            cs.places[i].readable = count == most
+            if count == 0 { cs.end(i, .Closed) }
+        }
+        .Err(e) => {
+            cs.places[i].readable = false
+            match e {
+                .NotNow => {}
+                .NoRoom => cs.end(i, .LostDescriptors)
+                .Gone => cs.end(i, .Closed)
+            }
+        }
+    }
+    if cs.places[i].arrived.len_linear() == before { return }
+    if cs.places[i].arrived.len_linear() > cs.limits.descriptors { cs.end(i, .TooManyDescriptors) }
+    while cs.greediest(i, 0) is .Some(g) { cs.turn_out(g) }
+}
+
+/// The app with the most descriptors in the process with the most, if all have too many together once `i`
+/// has `more`. Those that the kernel knows no process of count as one, and what we start ourselves as another.
+priv fn Connections.greediest(cs: Connections, i: u64, more: u64) -> Option<u64> {
+    let all = more
+    for j in 0..cs.places.len_linear() { all += cs.places[j].descriptors() }
+    if all <= cs.limits.all_descriptors { return .None }
+    let (most, own, who): (u64, u64, u64) = (0, 0, 0)
+    for j in 0..cs.places.len_linear() {
+        let its = cs.places[j].descriptors() + if j == i { more } else { 0 }
+        let together: u64 = 0
+        for o in 0..cs.places.len_linear() {
+            if cs.places[o].link != cs.places[j].link || cs.places[o].pid != cs.places[j].pid { continue }
+            together += cs.places[o].descriptors() + if o == i { more } else { 0 }
+        }
+        if together > most || together == most && its > own { most = together; own = its; who = j }
+    }
+    .Some(who)
+}
+
+/// Takes back all descriptors that count for app `i`. One that left some unread won't read why it has to go.
+priv fn Connections.turn_out(mut cs: Connections, i: u64) needs { Sockets } {
+    if cs.places[i].outbox.parcels.len_linear() > 0 { cs.cut_off(i, .TooManyDescriptors) } else { cs.end(i, .TooManyDescriptors) }
+}
+
+/// Neither hears app `i` nor speaks to it any more.
+priv fn Connections.cut_off(mut cs: Connections, i: u64, reason: core.LeaveReason) needs { Sockets } {
+    cs.places[i].hang_up()
+    cs.end(i, reason)
+}
+
+/// Hears no more from app `i`. What is queued for it stays.
+priv fn Connections.end(mut cs: Connections, i: u64, reason: core.LeaveReason) needs { Sockets } {
+    if cs.places[i].stage != .Open { return }
+    cs.places[i].stage = .Ending(reason)
+    cs.places[i].readable = false
+    close_all(mut cs.places[i].arrived)
+    if cs.places[i].queued { return }
+    // It goes before the others, which is only once.
+    cs.places[i].queued = true
+    cs.ring.push_front(i)
+}
+
+/// Whether another app of this process may come in.
+priv fn Connections.has_place_for(cs: Connections, pid: i32) -> bool {
+    let (all, its): (u64, u64) = (0, 0)
+    for i in 0..cs.places.len_linear() {
+        if cs.places[i].stage == .Free || cs.places[i].link != .App { continue }
+        all += 1
+        if cs.places[i].pid == pid { its += 1 }
+    }
+    all < cs.limits.apps && its < cs.limits.per_process
+}
+
+priv fn Connections.queue(mut cs: Connections, i: u64) {
+    if cs.places[i].queued { return }
+    cs.places[i].queued = true
+    cs.ring.push_back(i)
+}
+
+priv fn Connections.mark(mut cs: Connections, i: u64) {
+    if cs.places[i].marked { return }
+    cs.places[i].marked = true
+    cs.outgoing.push(i)
+}
+
+fn Connections.find(cs: Connections, client: core.ClientId) -> Option<u64> {
+    let i = client.raw.to_u64() % PLACES
+    if i < cs.places.len_linear() && cs.places[i].stage != .Free && cs.id(i) == client { .Some(i) } else { .None }
+}
+
+priv fn Connections.id(cs: Connections, i: u64) -> core.ClientId { core.ClientId { raw: key(i, cs.places[i].round).to_u32() } }
+
+priv fn key(i: u64, round: u32) -> u64 { round.to_u64() * PLACES + i }

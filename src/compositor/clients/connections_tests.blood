@@ -1,0 +1,372 @@
+namespace clients
+
+/// The compositor's end, with real sockets in a folder of its own.
+priv linear struct Desk { entrance: std.sync.Mutex<Entrance>, connections: std.sync.Mutex<Connections> }
+
+priv fn Desk.open(dir: str, limits: Limits) -> Desk needs { Host } fails { DoorError } {
+    Desk { entrance: std.sync.Mutex.new(Entrance.open(dir)?), connections: std.sync.Mutex.new(Connections.within(limits)) }
+}
+
+priv fn Desk.path(d: Desk) -> str { d.entrance.with { mut e => e.door.path.clone() } }
+
+priv fn events() -> Vec<core.ClientEvent> { Vec.with_capacity(4096) }
+
+priv fn blank() -> core.Message { core.Message { object: 0, opcode: 0, body: std.bytes.Bytes.with_capacity(4096) } }
+
+/// An app of the test. It speaks through a socket of its own.
+priv linear struct App { stream: os.UnixStream }
+
+priv fn App.connect(path: str) -> App needs { Host } fails { std.os.Errno } { App { stream: os.UnixStream.over(std.os.unix_connect_nonblocking(path)?)? } }
+
+priv fn App.close(move a: App) needs { Host } {
+    let App { stream } = move a
+    stream.close()
+}
+
+priv fn App.ask(mut a: App, object: u32, opcode: u16, words: [u32], fds: [i32]) needs { Host } {
+    let bytes = message(object, opcode, words)
+    assert (try a.stream.send(bytes, fds)) == .Ok(bytes.len())
+}
+
+priv fn message(object: u32, opcode: u16, words: [u32]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for word in wire.Header.encode(wire.Header { object, opcode, size: (8 + words.len() * 4).to_u16() }) { bytes.push_u32_le(word) }
+    for word in words { bytes.push_u32_le(word) }
+    bytes
+}
+
+/// What the app can read now. `ended` once the other side has closed.
+priv struct Heard { bytes: std.bytes.Bytes, descriptors: u64 = 0, ended: bool = false }
+
+priv fn App.hear(mut a: App) -> Heard needs { Host } {
+    let heard = Heard { bytes: std.bytes.Bytes.new() }
+    let fds = Vec.new_linear<std.os.Fd>()
+    while true {
+        match try a.stream.recv(os.MAX_BYTES, mut heard.bytes, mut fds) {
+            .Ok(count) => if count == 0 { heard.ended = true; break }
+            .Err(e) => { heard.ended = e.code != std.os.EAGAIN; break }
+        }
+    }
+    heard.descriptors = fds.len_linear()
+    fds.drain_with { move fd => std.os.close_quiet(move fd) }
+    heard
+}
+
+/// As many events as `Core` handles in one turn.
+priv const PER_TURN: u8 = 64
+
+/// Opcodes that `answer` knows. It answers any other with the same message.
+priv const LEAVE: u16 = 100
+priv const HAND_BACK: u16 = 101
+
+/// The message as it came, in `into`.
+priv fn repeat(m: core.Message, mut into: std.bytes.Bytes) {
+    into.clear()
+    for word in wire.Header.encode(wire.Header { object: m.object, opcode: m.opcode, size: (8 + m.body.len()).to_u16() }) { into.push_u32_le(word) }
+    into.push_bytes(m.body.view_of())
+}
+
+/// One turn of a small compositor. It hands descriptors back, and sends an app away with a last word.
+priv fn answer(mut m: core.Message, mut echo: std.bytes.Bytes, mut told: Vec<core.ClientEvent>) needs { core.Clients, std.os.Libc } {
+    for _ in 0..PER_TURN {
+        let .Some(e) = core.Clients.next(mut m) else { break }
+        told.push(e)
+        let .Request { client } = e else { continue }
+        repeat(m, mut echo)
+        match m.opcode {
+            HAND_BACK => while move core.Clients.take(client) is .Some(owned) {
+                let fd = owned.take()
+                core.Clients.send(client, echo.view_of(), [events.Lent.of(fd)])
+                std.os.close_quiet(move fd)
+            }
+            LEAVE => {
+                core.Clients.send(client, echo.view_of(), [])
+                core.Clients.drop(client)
+            }
+            _ => core.Clients.send(client, echo.view_of(), [])
+        }
+    }
+    core.Clients.flush()
+}
+
+priv fn Desk.turn(d: Desk, mut told: Vec<core.ClientEvent>) needs { Host } {
+    let (m, echo) = (blank(), std.bytes.Bytes.with_capacity(4096))
+    provide { Sockets.Live(d.entrance), Live(d.connections) } { answer(mut m, mut echo, mut told) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn answer_from_memory(mut m: core.Message, mut echo: std.bytes.Bytes, mut told: Vec<core.ClientEvent>) needs { core.Clients, std.os.Libc } { answer(mut m, mut echo, mut told) }
+
+/// A turn in which nobody joins, so nothing may be allocated.
+priv fn Desk.usual_turn(d: Desk, mut told: Vec<core.ClientEvent>) needs { Host } {
+    let (m, echo) = (blank(), std.bytes.Bytes.with_capacity(4096))
+    provide { Sockets.Live(d.entrance), Live(d.connections) } { answer_from_memory(mut m, mut echo, mut told) }
+}
+
+/// Another source, that has something to do or not.
+priv layer Other(busy: bool): os.Sources {
+    fn list(mut into: os.Listing) { if busy { into.wake_at("another", 0, 0) } }
+    fn hear() {}
+}
+
+/// Whether the event loop would not sleep now.
+priv fn Desk.wakes(d: Desk, other: bool = false) -> bool needs { os.Polling, std.sys.Clock } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    provide { Other(other) } { provide { Source(d.entrance, d.connections) } { os.Sources.list(mut listing) } }
+    listing.has_news()?
+}
+
+priv fn Desk.close(move d: Desk) needs { Host } {
+    let Desk { entrance, connections } = move d
+    provide { Sockets.Live(entrance) } { std.sync.Mutex.into_inner(move connections).close() }
+    std.sync.Mutex.into_inner(move entrance).close()
+}
+
+priv fn runtime_dir() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { std.r#test.TempDir.with_prefix("pl")? }
+
+test "an app that connects by name is told of, asks, is answered and leaves" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let app = App.connect(d.path())?
+        app.ask(3, 7, [11, 12], [])
+        let told = events()
+        d.turn(mut told)
+        let heard = app.hear()
+        app.close()
+        d.turn(mut told)
+        let client = core.ClientId { raw: 0 }
+        assert told == [core.ClientEvent.Joined { client, link: .App }, .Request { client }, .Left { client, reason: .Closed }]
+        assert heard.bytes.view_of() == message(3, 7, [11, 12]).view_of()
+    }
+}
+
+test "the event loop wakes for an app that knocks, speaks, still has something to say or leaves, and sleeps otherwise" {
+    provide { std.sys.Host, Host, os.Waiting } { provide { os.Polling.Live } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits { requests: 2 })?
+        defer d.close()
+        assert !d.wakes()? && d.wakes(true)?
+        let app = App.connect(d.path())?
+        defer app.close()
+        let told = events()
+        assert d.wakes()?
+        d.turn(mut told)
+        assert told.len() == 1 && !d.wakes()?
+        // Half a message. There is nothing to do until the rest comes.
+        assert (try app.stream.send(message(1, 0, []).view_of()[..5], [])) == .Ok(5)
+        assert d.wakes()?
+        d.turn(mut told)
+        assert !d.wakes()?
+        assert (try app.stream.send(message(1, 0, []).view_of()[5..], [])) == .Ok(3)
+        for _ in 0..2u8 { app.ask(1, 0, [], []) }
+        // Three are read at once, and two are its share of a turn.
+        d.turn(mut told)
+        assert told.len() == 3 && d.wakes()?
+        d.turn(mut told)
+        assert told.len() == 4 && !d.wakes()?
+        let _ = std.os.Libc.shutdown(app.stream.fd().raw_fd(), 2)?
+        assert d.wakes()?
+        d.turn(mut told)
+        assert told.len() == 5 && !d.wakes()?
+        // Someone waits for a descriptor. That is looked at 10 ms from now, and not at once.
+        d.connections.with { mut cs => cs.door_minded = false }
+        assert !d.wakes()?
+    } }
+}
+
+test "an app that has to go hears why, and what it asks after that is not heard" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let app = App.connect(d.path())?
+        defer app.close()
+        app.ask(1, LEAVE, [5], [])
+        app.ask(1, 0, [], [])
+        let told = events()
+        d.turn(mut told)
+        let heard = app.hear()
+        let client = core.ClientId { raw: 0 }
+        assert told == [core.ClientEvent.Joined { client, link: .App }, .Request { client }, .Left { client, reason: .Dropped }]
+        assert heard.bytes.view_of() == message(1, LEAVE, [5]).view_of() && heard.ended
+    }
+}
+
+test "a descriptor comes with its request, and goes back with an event" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let app = App.connect(d.path())?
+        defer app.close()
+        let own = app.stream.fd().raw_fd()
+        app.ask(1, HAND_BACK, [], [own, own])
+        let told = events()
+        d.turn(mut told)
+        assert app.hear().descriptors == 2
+    }
+}
+
+test "the name of a crashed compositor is used again, and that of a running one is not" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        std.os.close_quiet(std.os.unix_listen(dir.join("wayland-1")?, 1)?)
+        let first = Desk.open(dir.path(), Limits {})?
+        defer first.close()
+        let second = Desk.open(dir.path(), Limits {})?
+        assert first.entrance.with { mut e => e.name() } == "wayland-1"
+        assert second.entrance.with { mut e => e.name() } == "wayland-2"
+        second.close()
+        let app = App.connect(first.path())?
+        defer app.close()
+        let told = events()
+        first.turn(mut told)
+        assert told.len() == 1
+        let gone = dir.join("wayland-2")?
+        assert !std.sys.Fs.exists(gone)?
+    }
+}
+
+priv fn refusal(dir: str) -> Option<DoorError> needs { Host } {
+    match move (try Door.open(dir)) {
+        .Ok(d) => { d.close(); .None }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "without a folder for sockets there is no door, and with every name taken neither" {
+    provide { std.sys.Host, Host } {
+        for nowhere in ["", "run"] { assert refusal(nowhere) == .Some(.NoFolder) }
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let doors = Vec.new_linear<Door>()
+        defer doors.drain_with { move d => d.close() }
+        for _ in 0..32u8 { doors.push_linear(Door.open(dir.path())?) }
+        assert refusal(dir.path()) == .Some(.AllTaken)
+    }
+}
+
+test "the shell comes in over the socket it was handed, also when there is no room for apps" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits { apps: 1 })?
+        defer d.close()
+        let apps = Vec.new_linear<App>()
+        defer apps.drain_with { move a => a.close() }
+        for _ in 0..2u8 { apps.push_linear(App.connect(d.path())?) }
+        let told = events()
+        d.turn(mut told)
+        let (ours, theirs) = std.os.unix_pair_nonblocking()?
+        let raw = std.os.into_raw(move ours)
+        provide { Sockets.Live(d.entrance) } { assert d.connections.with { mut cs => cs.adopt(std.os.from_raw(raw), .Shell) } }
+        apps.push_linear(App { stream: os.UnixStream.over(move theirs)? })
+        apps[2].ask(1, 0, [], [])
+        d.turn(mut told)
+        let (first, shell) = (core.ClientId { raw: 0 }, core.ClientId { raw: 1 })
+        assert told == [core.ClientEvent.Joined { client: first, link: .App }, .Joined { client: shell, link: .Shell }, .Request { client: shell }]
+        assert !apps[0].hear().ended && apps[1].hear().ended && !apps[2].hear().bytes.is_empty()
+    }
+}
+
+test "the kernel says which process connected" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits { per_process: 1 })?
+        defer d.close()
+        let (first, second) = (App.connect(d.path())?, App.connect(d.path())?)
+        defer first.close()
+        defer second.close()
+        let told = events()
+        d.turn(mut told)
+        assert told.len() == 1 && second.hear().ended
+        let own = std.sys.Fs.read_text("/proc/self/stat")?.split(" ")[0]
+        let known = d.connections.with { mut cs => cs.places[0].pid }
+        assert "$known" == own
+    }
+}
+
+/// What each of the apps in the crowd does, besides those that ask and wait for the answer.
+priv const STUCK: u64 = 0
+priv const FLOODING: u64 = 1
+priv const DYING: u64 = 2
+priv const TALKING_NONSENSE: u64 = 3
+priv const HOARDING: u64 = 4
+priv const FIRST_POLITE: u64 = 5
+priv const CROWD: u64 = 125
+
+/// Asks as much as the socket takes, and reads nothing.
+priv fn App.flood(mut a: App) needs { Host } {
+    let many = std.bytes.Bytes.new()
+    for _ in 0..512u32 { many.push_bytes(message(9, 0, [])) }
+    while (try a.stream.send(many, [])).is_ok() {}
+}
+
+test "125 apps are served in turn, whatever the stuck, flooding, dying and malicious ones among them do" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        // This test connects them all.
+        let d = Desk.open(dir.path(), Limits { per_process: CROWD })?
+        defer d.close()
+        let apps = Vec.new_linear<App>()
+        defer apps.drain_with { move a => a.close() }
+        let told = events()
+        while apps.len_linear() < CROWD {
+            apps.push_linear(App.connect(d.path())?)
+            d.turn(mut told)
+        }
+        assert told.len() == CROWD
+
+        let own = apps[HOARDING].stream.fd().raw_fd()
+        let hoard: Vec<i32> = Vec.filled(100, own)
+        let half: [u8; 6] = [1, 0, 0, 0, 0, 0]
+        assert (try apps[DYING].stream.send(half, [own])) == .Ok(6)
+        let nonsense: [u8; 8] = [1, 0, 0, 0, 0, 0, 3, 0]
+        assert (try apps[TALKING_NONSENSE].stream.send(nonsense, [])) == .Ok(8)
+        for round in 0..40u32 {
+            apps[FLOODING].flood()
+            let hoarded = try apps[HOARDING].stream.send(half[..1], hoard)
+            assert hoarded.is_ok() == (round < 2)
+            if round == 1 { let _ = std.os.Libc.shutdown(apps[DYING].stream.fd().raw_fd(), 2)? }
+            let stuck = core.ClientId { raw: STUCK.to_u32() }
+            provide { Sockets.Live(d.entrance) } { d.connections.with { mut cs => for _ in 0..64u8 { cs.send(stuck, message(1, 0, [7u32; 250]).view_of(), []) } } }
+            for i in FIRST_POLITE..CROWD { apps[i].ask(i.to_u32(), 1, [round], []) }
+            // The polite ones and the flooding one take 64 events a turn.
+            for _ in 0..3u8 { d.turn(mut told) }
+            for i in FIRST_POLITE..CROWD { assert apps[i].hear().bytes.view_of() == message(i.to_u32(), 1, [round]).view_of() }
+            told.retain { e => e is .Left { .. } }
+        }
+        let reasons: Vec<(u64, core.LeaveReason)> = []
+        for e in told { if e is .Left { client, reason } { reasons.push((client.raw.to_u64(), reason)) } }
+        reasons.sort_by { a, b => a.0.cmp(b.0) }
+        assert reasons == [(STUCK, core.LeaveReason.TooMuchUnread), (DYING, .Closed), (TALKING_NONSENSE, .BadMessage), (HOARDING, .TooManyDescriptors)]
+    }
+}
+
+test "requests, descriptors and events allocate nothing once an app has used them" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let app = App.connect(d.path())?
+        defer app.close()
+        let own = app.stream.fd().raw_fd()
+        let told = events()
+        for round in 0..20u32 {
+            app.ask(1, 0, [round, 2, 3], [])
+            app.ask(1, HAND_BACK, [], [own, own])
+            if round < 2 { d.turn(mut told) } else { d.usual_turn(mut told) }
+            assert app.hear().descriptors == 2
+        }
+    }
+}
