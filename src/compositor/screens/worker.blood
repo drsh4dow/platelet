@@ -28,20 +28,42 @@ namespace screens
     Done
 }
 
-/// A call to a card's driver that took long, or longer than any before, and what it was for.
+/// A call to a card's driver and what it was for.
 @derive(Copy, Eq, Show) pub struct Took { pub card: os.Device, pub work: Work, pub from_ns: u64, pub until_ns: u64 }
 
-@derive(Copy, Eq, Show, bind.Pack) pub enum Work { Cards, Monitors, News, Image(core.OutputId), Lighting(core.OutputId), Frame(core.OutputId) }
+@derive(Copy, Eq, Show, bind.Pack) pub enum Work { Missing, Cards, Monitors, News, Image(core.OutputId), Lighting(core.OutputId), Frame(core.OutputId) }
 
 /// The shortest call that always counts as long.
-const LONG_NS: u64 = 1_000_000
+priv const LONG_NS: u64 = 1_000_000
+/// How many calls wait for another word to go along with, at most, and how many one order can make.
+priv const MOST_HELD: u64 = 64
+priv const HELD_ROOM: u64 = 128
+
+priv struct Timing { work: Work, from_ns: u64, until_ns: u64 }
+
+/// Every call to the driver while an order is carried out. Those from `before_reads` on read news.
+struct Calls {
+    spans: std.VecDeque<(u64, u64)> = std.VecDeque.with_capacity<(u64, u64)>(MOST_HELD)
+    overflow: bool = false
+    before_reads: u64 = std.u64.MAX
+}
+
+fn Calls.timed<T>(mut calls: Calls, from_ns: u64, move answer: Result<T, Refusal>) -> Result<T, Refusal> needs { std.sys.Clock } {
+    let until_ns = std.sys.Clock.now()
+    if until_ns > from_ns {
+        if calls.spans.len() < MOST_HELD { calls.spans.push_back((from_ns, until_ns)) } else { calls.overflow = true }
+    }
+    move answer
+}
 
 /// A card's thread. It decides nothing: it carries out orders and tells what happened.
 linear struct Worker {
     cards: Cards
     helper: os.Helper
     watched: os.Watched
-    longest_ns: u64 = 0
+    /// Calls that the main thread hears of with the next word, because a short one is not worth waking it for.
+    priv held: std.VecDeque<Timing> = std.VecDeque.with_capacity<Timing>(HELD_ROOM)
+    priv longest_ns: u64 = 0
     priv read: u64 = 0
     /// It said nothing since it read the last order.
     priv owes: bool = false
@@ -62,12 +84,12 @@ fn Worker.close(move w: Worker) needs { Hardware } {
 
 /// Carries out every order that waits, then reads what the cards report and takes one step to find
 /// monitors. It waits only for a driver, and for room to answer.
-fn Worker.turn(mut w: Worker) needs { Hotplug, Hardware, os.Waiting, std.sys.Clock } {
+fn Worker.turn(mut w: Worker) needs { Hotplug, Hardware, os.Waiting } {
     while w.obey_next() {}
     let start = std.sys.Clock.now()
     if w.cards.notice(start) { w.looks() }
-    let asked = w.cards.listen(start)
-    w.took(if asked { .Monitors } else { .News }, start)
+    let _ = w.cards.listen(start)
+    w.report(.Monitors)
     w.answer()
     // The report of a frame that is on its way will do.
     if w.owes && !w.cards.reports_soon() { w.tell(.Done) }
@@ -87,7 +109,7 @@ fn Worker.obey_next(mut w: Worker) -> bool needs { Hardware, os.Waiting } {
     w.owes = true
     let start = std.sys.Clock.now()
     let work = w.obey(o, start)
-    w.took(work, start)
+    w.report(work)
     w.answer()
     true
 }
@@ -134,15 +156,33 @@ fn Worker.answer(mut w: Worker) needs { os.Waiting, std.os.Libc } {
 }
 
 fn Worker.tell(mut w: Worker, move word: Word) needs { os.Waiting, std.os.Libc } {
+    w.tell_held()
+    w.say(move word)
+}
+
+priv fn Worker.say(mut w: Worker, move word: Word) needs { os.Waiting, std.os.Libc } {
     w.helper.tell(Said { read: w.read, word })
     w.owes = false
 }
 
-fn Worker.took(mut w: Worker, work: Work, from_ns: u64) needs { os.Waiting, std.os.Libc, std.sys.Clock } {
-    let until_ns = std.sys.Clock.now()
-    let took = until_ns.saturating_sub(from_ns)
-    if took >= LONG_NS || took > w.longest_ns { w.tell(.Took { work, from_ns, until_ns }) }
-    w.longest_ns = std.num.max(w.longest_ns, took)
+/// Notes the calls that `work` took. The main thread hears at once of a long one and of one that took longer than any
+/// before.
+fn Worker.report(mut w: Worker, work: Work) needs { os.Waiting, std.os.Libc } {
+    let before_reads = std.mem.replace(mut w.cards.calls.before_reads, std.u64.MAX)
+    let due = false
+    for i in 0..w.cards.calls.spans.len() {
+        let .Some((from_ns, until_ns)) = w.cards.calls.spans.pop_front() else { break }
+        let took = until_ns - from_ns
+        if took >= LONG_NS || took > w.longest_ns { due = true }
+        w.longest_ns = std.num.max(w.longest_ns, took)
+        w.held.push_back(Timing { work: if i >= before_reads { .News } else { work }, from_ns, until_ns })
+    }
+    if due || w.held.len() >= MOST_HELD { w.tell_held() }
+    if std.mem.replace(mut w.cards.calls.overflow, false) { w.tell(.Took { work: .Missing, from_ns: 0, until_ns: 0 }) }
+}
+
+priv fn Worker.tell_held(mut w: Worker) needs { os.Waiting, std.os.Libc } {
+    while w.held.pop_front() is .Some(t) { w.say(.Took { work: t.work, from_ns: t.from_ns, until_ns: t.until_ns }) }
 }
 
 /// The thread itself. `given` names the lines to and from the main thread.
@@ -163,7 +203,7 @@ pub fn card_thread(given: u64) -> u64 {
 }
 
 /// Runs until the process ends, or nobody can give it orders any more. `news` is where word of monitors comes from.
-priv fn serve(given: u64, news: i32) needs { Hotplug, Hardware, os.Threads, os.Waiting, std.sys.Clock } fails { std.os.Errno } {
+priv fn serve(given: u64, news: i32) needs { Hotplug, Hardware, os.Threads, os.Waiting } fails { std.os.Errno } {
     let w = Worker.open(os.Helper.received(given))?
     defer w.close()
     w.helper.begin()
