@@ -21,8 +21,16 @@ Room shared by two sides, next to each other or on top of each other. Each side 
 _Avoid_: Container, node
 
 **Workspace**:
-A set of windows shown together on one monitor. Each workspace is tiling or floating, which decides how new windows open in it; any window can still be switched individually.
+A set of windows shown together on one monitor. Every monitor has its own ten, which stay its own while it is unplugged. Each workspace is tiling or floating, which decides how new windows open in it; any window can still be switched individually.
 _Avoid_: Virtual desktop, desktop
+
+**Guest**:
+A **workspace** of an unplugged monitor that another monitor shows in the meantime, under the number it has at home.
+_Avoid_: Orphan, moved workspace
+
+**Monitor in use**:
+The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard.
+_Avoid_: Active output, focused monitor
 
 **Compositor**:
 The part of Platelet that owns the screen, input and windows. The session lasts as long as it does.
@@ -76,6 +84,14 @@ _Avoid_: Adapter, implementation, handler, backend
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
 
+**Virtual monitor**:
+A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `platelet --headless` runs on it.
+_Avoid_: Headless output, fake monitor
+
+**Stretch**:
+A part of a `platelet --headless` script that is measured on its own.
+_Avoid_: Phase, section, span
+
 **Speaker**:
 Anything that plays the computer's sound, such as built-in speakers, headphones or a monitor.
 _Avoid_: Output, sink
@@ -91,3 +107,11 @@ _Avoid_: Keyboard layout, key table
 **Modifier**:
 Something like Shift or Caps Lock that changes what other keys mean. It is held while its key is down, and locked if it stays on afterwards.
 _Avoid_: Modifier key, for what the key turns on
+
+**Swipe**:
+Three or more fingers that move together over the touchpad. Two fingers scroll.
+_Avoid_: Gesture
+
+**Palm**:
+A touch that does nothing until it is lifted, such as the side of a hand or a thumb that rests on the touchpad.
+_Avoid_: Accidental touch

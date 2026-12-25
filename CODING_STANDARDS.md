@@ -68,6 +68,7 @@ Code whose next step depends on what happened before, such as locking, pausing o
 ## Tests
 
 - Test compositor behavior through `Core.turn` with the simulated layers in `core/sim/`.
+- Test the whole program with `platelet --headless SCRIPT`, on virtual monitors and with real apps. Wait for a condition there, never for a time.
 - Say what a person or an app would notice, not how the code does it.
 
 ## Documents
