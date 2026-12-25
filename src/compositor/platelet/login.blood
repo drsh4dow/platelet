@@ -23,7 +23,14 @@ fn login(arguments: [str]) -> u8 needs { os.Datagrams, os.Programs, std.os.Libc,
         return 2
     }
     let problem: str = try {
-        hand_over()?
+        let folder = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+        let session = std.sys.Env.var_non_empty("XDG_SESSION_ID")
+        if folder.is_empty() || session.is_none() {
+            fail Broken { reason: "this is not a login session. Pick Platelet in your login manager, or run `platelet login` on a text terminal" }
+        }
+        let turn = take_turn(folder)?
+        defer std.os.close_quiet(move turn)
+        hand_over(folder)?
         let _ = os.Programs.become(c"systemctl", c"systemctl", c"--user", c"start", c"--wait", c"platelet.service", 0)?
         ""
     } catch {
@@ -36,14 +43,24 @@ fn login(arguments: [str]) -> u8 needs { os.Datagrams, os.Programs, std.os.Libc,
     1
 }
 
-/// Checks that the desktop can start here, and leaves it what this session's programs should know.
-fn hand_over() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Broken } {
-    let folder = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
-    if folder.is_empty() || std.sys.Env.var_non_empty("XDG_SESSION_ID").is_none() {
-        fail Broken { reason: "this is not a login session. Pick Platelet in your login manager, or run `platelet login` on a text terminal" }
+/// Keeps every other login of this person out for as long as the descriptor is open, also in the program that
+/// this process goes on as. The kernel ends that with the process, and a lock on a folder leaves no file.
+fn take_turn(folder: str) -> std.os.Fd needs { std.os.Libc } fails { Broken } {
+    // `std.os.open` would close it when the program changes.
+    let opened = try std.os.Libc.open(folder, std.os.O_RDONLY, 0)
+    let turn = match opened { .Ok(raw) => std.os.from_raw(raw), .Err(e) => fail Broken { reason: "$folder: ${e.message()}" } }
+    if (try std.os.flock(turn, .ExclusiveNonBlocking)) is .Err(e) {
+        std.os.close_quiet(move turn)
+        fail Broken { reason: if e.code == std.os.EAGAIN { "Platelet is still running or starting for you. Log out of it first" } else { "$folder: ${e.message()}" } }
     }
+    turn
+}
+
+/// Checks that the desktop can start, clears away the last one, and leaves in `folder` what ours should know
+/// of this login.
+fn hand_over(folder: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Broken } {
     // One user has one graphical session: both would share the portal and the variables of new apps.
-    match last_session(systemctl(["show", "--property=ActiveState,Job", TARGET.clone(), UNIT.clone()])?) {
+    match last_session(systemctl(["show", "--property=LoadState,ActiveState,Job", TARGET.clone(), UNIT.clone()])?) {
         .Over => {}
         .Ending => {
             std.sys.Stdio.eprintln("platelet: waiting for the apps of your last session to end")
@@ -51,7 +68,9 @@ fn hand_over() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
             let _ = systemctl(["stop", TARGET.clone(), UNIT.clone()])?
         }
         .Running => fail Broken { reason: "another desktop of yours is still running. Log out of it first. If there is none, run `systemctl --user stop $TARGET`" }
+        .Unknown => fail Broken { reason: "systemd cannot start $UNIT and $TARGET. `systemctl --user status $UNIT $TARGET` says why" }
     }
+    forget_desktops()?
     let path = std.path.join(std.path.join(folder, FOLDER), LOGIN_FILE)
     try {
         std.sys.Fs.make_dir_all(std.path.join(folder, FOLDER))?
@@ -76,28 +95,60 @@ priv fn systemctl(arguments: [str]) -> str needs { std.sys.Process } fails { Bro
     }
 }
 
-@derive(Copy, Eq, Show) priv enum LastSession { Over, Ending, Running }
+@derive(Copy, Eq, Show) priv enum LastSession { Over, Ending, Running, Unknown }
 
-/// Reads what `systemctl show` said about `TARGET` and `UNIT`. A unit that is up only has a job while systemd
-/// is stopping it.
+/// Reads what `systemctl show` said about `TARGET` and `UNIT`. While a unit has a job, systemd is starting it
+/// if it is down, and stopping it if it is up.
 priv fn last_session(units: str) -> LastSession {
     let out = LastSession.Over
     for unit in units.split("\n\n") {
         let lines = unit.trim().split("\n")
-        if lines.contains("ActiveState=inactive") || lines.contains("ActiveState=failed") { continue }
-        let stopping = lines.contains("ActiveState=deactivating") || lines.contains("ActiveState=active") && lines.find_index({ l => l.starts_with("Job=") && l != "Job=" }).is_some()
-        if !stopping { return .Running }
+        if !lines.contains("LoadState=loaded") { return .Unknown }
+        let busy = lines.find_index({ l => l.starts_with("Job=") && l != "Job=" }).is_some()
+        let down = lines.contains("ActiveState=inactive") || lines.contains("ActiveState=failed")
+        if down && !busy { continue }
+        if down || !lines.contains("ActiveState=deactivating") && !(lines.contains("ActiveState=active") && busy) { return .Running }
         out = .Ending
     }
     out
 }
 
-/// Variables about one process, one terminal, or a desktop other than ours.
-priv const NOT_OURS: [str; 26] = [
-    "_", "SHLVL", "PWD", "OLDPWD", "TERM", "COLORTERM", "GREETD_SOCK"
-    "NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID", "INVOCATION_ID", "JOURNAL_STREAM", "MANAGERPID", "MANAGERPIDFDID", "SYSTEMD_EXEC_PID"
-    "LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PID", "LISTEN_PIDFDID", "RUNTIME_DIRECTORY", "CREDENTIALS_DIRECTORY"
-    "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"
+/// What tells apps which desktop and which login they are in. A desktop that ended may have left these with
+/// systemd, which lives on, and apps would look for it.
+const DESKTOP_MARKS: [str; 28] = [
+    "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"
+    "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "XDG_MENU_PREFIX", "XDG_BACKEND"
+    "XDG_SESSION_TYPE", "XDG_SESSION_CLASS", "XDG_SESSION_ID", "XDG_SESSION_PATH", "XDG_SEAT", "XDG_SEAT_PATH", "XDG_VTNR"
+    "HYPRLAND_INSTANCE_SIGNATURE", "HYPRLAND_CMD", "HYPRLAND_CONFIG", "UWSM_FINALIZE_VARNAMES", "UWSM_WAIT_VARNAMES"
+    "SWAYSOCK", "I3SOCK", "NIRI_SOCKET"
+    "GNOME_SETUP_DISPLAY", "KDE_FULL_SESSION", "KDE_SESSION_VERSION", "KDE_SESSION_UID"
+]
+
+/// Takes `DESKTOP_MARKS` from what new apps get. dbus-broker starts them with what systemd has. dbus-daemon has
+/// variables of its own, which can be emptied but not taken away, and it hands what it is told on to systemd.
+priv fn forget_desktops() needs { std.sys.Process, std.sys.Stdio } fails { Broken } {
+    // A bus that nobody has used yet does not run, but its unit has the name of the program.
+    if !systemctl(["show", "--property=Id", "dbus.service"])?.contains("broker") {
+        let empty = std.sys.command("dbus-update-activation-environment")
+        empty.args = ["$name=" for name in DESKTOP_MARKS]
+        // Takes the same way as what dbus-daemon hands on, so when it is answered that has arrived.
+        let arrived = std.sys.command("busctl")
+        arrived.args = ["--user", "--quiet", "call", "org.freedesktop.systemd1", "/", "org.freedesktop.DBus.Peer", "Ping"]
+        for step in [empty, arrived] {
+            let done: Option<std.sys.Output> = try std.sys.Process.run(step)
+            if done.is_none() { std.sys.Stdio.eprintln("platelet: D-Bus may keep variables of your last desktop, because ${step.program} failed") }
+        }
+    }
+    let forget: Vec<str> = ["unset-environment"]
+    for name in DESKTOP_MARKS { forget.push(name.clone()) }
+    let _ = systemctl(forget)?
+}
+
+/// What the desktop takes over from the login, beside `LC_*`: where programs and files are, the language, and
+/// which login it is. Other variables stay behind, because some hold secrets.
+priv const CARRIED: [str; 11] = [
+    "XDG_SESSION_ID", "PATH", "LANG", "LANGUAGE", "TZ"
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"
 ]
 
 /// `variables` as systemd reads them from a file. It would write one that it can't take to the journal, with
@@ -105,22 +156,25 @@ priv const NOT_OURS: [str; 26] = [
 fn login_variables(variables: [(str, str)]) -> str {
     let out = ""
     for (name, value) in variables {
-        if NOT_OURS[..].find_index({ n => n == name }).is_some() || !is_name(name) || !is_value(value) { continue }
+        if !is_carried(name) || !is_value(value) { continue }
         out.push("$name=\"")
-        out.push(value.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("`", "\\`"))
+        out.push(value.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$").replace("`", "\\`"))
         out.push("\"\n")
     }
     out
 }
 
-priv fn is_name(name: str) -> bool {
-    if name.is_empty() || name.byte(0) >= '0' && name.byte(0) <= '9' { return false }
-    for b in std.bytes.of_str(name) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { return false } }
+priv fn is_carried(name: str) -> bool {
+    if !name.starts_with("LC_") { return CARRIED[..].find_index({ n => n == name }).is_some() }
+    for b in std.bytes.of_str(name) { if !(b >= 'A' && b <= 'Z' || b == '_') { return false } }
     true
 }
 
+/// Neither control characters, nor code points that are no characters, nor one that stands for broken text.
 priv fn is_value(value: str) -> bool {
-    for b in std.bytes.of_str(value) { if b < 32 && b != '\t' && b != '\n' || b == 127 { return false } }
+    for c in value.chars() {
+        if c < 32 && c != '\t' && c != '\n' || c >= 127 && c < 160 || c >= 0xfdd0 && c <= 0xfdef || c & 0xfffe == 0xfffe || c == 0xfffd { return false }
+    }
     true
 }
 
