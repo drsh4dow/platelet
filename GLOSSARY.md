@@ -107,3 +107,11 @@ _Avoid_: Keyboard layout, key table
 **Modifier**:
 Something like Shift or Caps Lock that changes what other keys mean. It is held while its key is down, and locked if it stays on afterwards.
 _Avoid_: Modifier key, for what the key turns on
+
+**Swipe**:
+Three or more fingers that move together over the touchpad. Two fingers scroll.
+_Avoid_: Gesture
+
+**Palm**:
+A touch that does nothing until it is lifted, such as the side of a hand or a thumb that rests on the touchpad.
+_Avoid_: Accidental touch
