@@ -84,6 +84,14 @@ _Avoid_: Adapter, implementation, handler, backend
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
 
+**Virtual monitor**:
+A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `platelet --headless` runs on it.
+_Avoid_: Headless output, fake monitor
+
+**Stretch**:
+A part of a `platelet --headless` script that is measured on its own.
+_Avoid_: Phase, section, span
+
 **Speaker**:
 Anything that plays the computer's sound, such as built-in speakers, headphones or a monitor.
 _Avoid_: Output, sink
