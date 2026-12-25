@@ -1,0 +1,282 @@
+namespace platelet
+
+/// A machine without hardware, for the real event loop to run on: `core.Session.run` over `os.Listing`. Its
+/// clock only moves while the loop sleeps. It plays `script`, and answers what the loop asks for after
+/// about as long as a real one takes.
+///
+/// Whatever happens is told on one of four lines, and like the kernel it wakes the loop only for a line
+/// that is listed. Each line has a source of its own, which hears it.
+struct Sim {
+    now: u64 = 0
+    /// What will happen, in order.
+    script: Vec<(u64, Happening)>
+    lines: [std.VecDeque<News>; 4]
+    moved: [u64; 4] = [0; 4]
+    /// The source of this line forgets to list it.
+    forgets: Option<Line> = .None
+    // What the sources heard and the loop did not ask for yet.
+    loans: std.VecDeque<SimLoan>
+    typed: std.VecDeque<core.SeatEvent>
+    screens: std.VecDeque<core.ScreenEvent>
+    news: std.VecDeque<core.CardNews>
+    paints: std.VecDeque<core.PaintEvent>
+    asked: bool = false
+    /// The login session has no screen.
+    remote: bool = false
+    /// The cards the session has now, and those whose thread does not answer.
+    ours: [bool; 2] = [false, false]
+    hangs: [bool; 2] = [false, false]
+    /// Another terminal is shown, or waits for these pauses until then.
+    away: bool = false
+    pauses: u64 = 0
+    owed: [Option<Owed>; 2] = [.None, .None]
+    /// Frames that wait for their card.
+    held: [bool; 2] = [false, false]
+    fbs: u32 = 0
+    /// How many frames the cards still refuse.
+    refusals: u64 = 0
+    // What a person would see, and what a test asks for.
+    frames: Vec<(u32, u64)>
+    /// The pauses that the loop answered, and those that nobody did within a second.
+    let_go: Vec<(u32, u64)>
+    late: Vec<(u32, u64)>
+    notices: Vec<core.Notice>
+    /// Every sleep, those that only the clock ended, and those that took no time.
+    sleeps: u64 = 0
+    alarms: u64 = 0
+    spins: u64 = 0
+}
+
+@derive(Copy, Eq) struct Owed { pause: u64, until_ns: u64 }
+
+@derive(Copy, Eq, Show) enum Happening {
+    Card(u32), Unplugged(u32), Press(u32), Release(u32), Leaves, Back, Signal
+    Connects(u32), Shows(u32), Took { output: u32, fb: u32 }, LetsGo { card: u32, pause: u64 }, Breaks(u32), Hangs(u32), Refuses(u64)
+    Made { output: u32, slot: u32 }, Drew { output: u32, slot: u32 }
+}
+
+@derive(Copy, Eq, Show) enum Line { Login, Cards, Drawing, Signals }
+
+@derive(Copy) enum SimLoan { Given(u32), Stopped { card: u32, pause: u64 }, Returned(u32), Lost(u32) }
+
+enum News { Loan(SimLoan), Seat(core.SeatEvent), Screen(core.ScreenEvent), Card(core.CardNews), Paint(core.PaintEvent), Signal }
+
+const REFRESH: u64 = 16 * MS
+
+/// The descriptors of the lines count up from here.
+priv const LINES: i32 = 1000
+
+/// `EDEADLK`: nothing is going to happen any more.
+const FOREVER: i32 = 35
+
+fn Sim.new(script: [(u64, Happening)]) -> Sim {
+    let m = Sim {
+        script: Vec.with_capacity<(u64, Happening)>(64)
+        lines: [std.VecDeque.with_capacity<News>(16), std.VecDeque.with_capacity<News>(16), std.VecDeque.with_capacity<News>(16), std.VecDeque.with_capacity<News>(16)]
+        loans: std.VecDeque.with_capacity<SimLoan>(8), typed: std.VecDeque.with_capacity<core.SeatEvent>(8), screens: std.VecDeque.with_capacity<core.ScreenEvent>(16)
+        news: std.VecDeque.with_capacity<core.CardNews>(8), paints: std.VecDeque.with_capacity<core.PaintEvent>(8)
+        frames: Vec.with_capacity<(u32, u64)>(4096), let_go: [], late: [], notices: []
+    }
+    for (at, what) in script { m.at(at, what) }
+    m
+}
+
+/// Has `what` happen at `at`, after everything else that does.
+priv fn Sim.at(mut m: Sim, at: u64, what: Happening) {
+    let i = m.script.len()
+    m.script.push((at, what))
+    while i > 0 && m.script[i - 1].0 > at {
+        m.script.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn Sim.soon(mut m: Sim, after: u64, what: Happening) { m.at(m.now + after, what) }
+
+priv fn Sim.tell(mut m: Sim, on: Line, move news: News) { m.lines[on.place()].push_back(move news) }
+
+priv fn Line.place(l: Line) -> u64 { match l { .Login => 0, .Cards => 1, .Drawing => 2, .Signals => 3 } }
+
+fn gpu_id(card: u32) -> core.GpuId { core.GpuId { raw: card } }
+
+priv fn Sim.happens(mut m: Sim, what: Happening) {
+    match what {
+        .Card(c) => { m.ours[c.to_u64()] = true; m.tell(.Login, .Loan(.Given(c))) }
+        .Unplugged(c) => { m.ours[c.to_u64()] = false; m.owed[c.to_u64()] = .None; m.tell(.Login, .Loan(.Lost(c))) }
+        .Press(code) => m.tell(.Login, .Seat(.Key { code, down: true, at_ns: m.now }))
+        .Release(code) => m.tell(.Login, .Seat(.Key { code, down: false, at_ns: m.now }))
+        .Leaves => {
+            if m.away { return }
+            m.away = true
+            for c in 0..2u32 {
+                if !m.ours[c.to_u64()] { continue }
+                m.pauses += 1
+                m.owed[c.to_u64()] = .Some(Owed { pause: m.pauses, until_ns: m.now + SECOND })
+                m.tell(.Login, .Loan(.Stopped { card: c, pause: m.pauses }))
+            }
+            m.tell(.Login, .Seat(.Paused))
+        }
+        .Back => {
+            if !m.away { return }
+            m.away = false
+            for c in 0..2u32 { if m.ours[c.to_u64()] { m.owed[c.to_u64()] = .None; m.tell(.Login, .Loan(.Returned(c))) } }
+            m.tell(.Login, .Seat(.Resumed))
+        }
+        .Signal => m.tell(.Signals, .Signal)
+        .Connects(c) => m.tell(.Cards, .Screen(.Connected { output: core.OutputId { raw: c }, connector: "DP-$c", gpu: gpu_id(c), w: 1920, h: 1080, millihertz: 62500, layouts: [0], images: 2 }))
+        .Shows(output) => {
+            if !m.ours[output.to_u64()] { return }
+            // A card that another terminal has shows nothing of ours.
+            if m.away { m.held[output.to_u64()] = true; return }
+            m.frames.push((output, m.now))
+            m.tell(.Cards, .Screen(.Flipped { output: core.OutputId { raw: output }, sequence: .None, at_ns: m.now }))
+            m.tell(.Cards, .Screen(.Cleared { output: core.OutputId { raw: output } }))
+        }
+        .Took { output, fb } => m.tell(.Cards, .Screen(.Imported { output: core.OutputId { raw: output }, fb: core.FbId { raw: fb } }))
+        .LetsGo { card, pause } => m.tell(.Cards, .Card(.LetGo { card: gpu_id(card), pause }))
+        .Breaks(c) => {
+            m.ours[c.to_u64()] = false
+            m.tell(.Cards, .Screen(.Gone { output: core.OutputId { raw: c } }))
+            m.tell(.Cards, .Card(.Broken { card: gpu_id(c), reason: "its driver failed" }))
+        }
+        .Hangs(c) => { m.hangs[c.to_u64()] = true }
+        .Refuses(times) => { m.refusals = times }
+        .Made { output, slot } => m.tell(.Drawing, .Paint(.Made { output: core.OutputId { raw: output }, slot, buffer: core.DmaBuf { fd: events.Lent.made_up(0), format: 0, modifier: 0, w: 0, h: 0, stride: 0, offset: 0 } }))
+        .Drew { output, slot } => m.tell(.Drawing, .Paint(.Drawn { output: core.OutputId { raw: output }, slot, ready: .None }))
+    }
+}
+
+/// What the kernel does while the loop sleeps. Returns which lines have something.
+priv fn Sim.sleep(mut m: Sim, fds: [std.os.PollFd], limit_ns: Option<u64>) -> [bool; 4] fails { std.os.Errno } {
+    m.sleeps += 1
+    let start = m.now
+    let end: Option<u64> = if limit_ns is .Some(ns) { .Some(start + ns) } else { .None }
+    let waits = [false; 4]
+    while true {
+        while !m.script.is_empty() && m.script[0].0 <= m.now {
+            let what = m.script[0].1
+            let _ = m.script.try_remove(0)
+            m.happens(what)
+        }
+        for fd in fds { waits[(fd.fd - LINES).to_u64()] = !m.lines[(fd.fd - LINES).to_u64()].is_empty() }
+        let ready = waits != [false; 4]
+        if ready || end is .Some(at) && m.now >= at {
+            if !ready && m.now > start { m.alarms += 1 }
+            if m.now == start { m.spins += 1 }
+            break
+        }
+        let next: Option<u64> = if m.script.is_empty() { .None } else { .Some(m.script[0].0) }
+        let .Some(at) = events.sooner(next, end) else { fail std.os.Errno { code: FOREVER } }
+        m.now = at
+    }
+    waits
+}
+
+priv fn Sim.list(m: Sim, line: Line, mut into: os.Listing) { if m.forgets != .Some(line) { into.add(LINES + line.place().to_i32(), m.moved[line.place()]) } }
+
+priv fn Sim.hear(mut m: Sim, line: Line) {
+    while m.lines[line.place()].pop_front() is .Some(news) {
+        m.moved[line.place()] += 1
+        match move news {
+            .Loan(l) => m.loans.push_back(l)
+            .Seat(e) => m.typed.push_back(e)
+            .Screen(e) => m.screens.push_back(move e)
+            .Card(n) => m.news.push_back(move n)
+            .Paint(e) => m.paints.push_back(e)
+            .Signal => { m.asked = true }
+        }
+    }
+}
+
+/// logind does not wait longer than a second.
+priv fn Sim.give_up(mut m: Sim) {
+    for c in 0..2u64 {
+        if m.owed[c] is .Some(o) && o.until_ns <= m.now { m.owed[c] = .None; m.late.push((c.to_u32(), o.pause)) }
+    }
+}
+
+layer SimKernel(m: view std.sync.Mutex<Sim>): os.Polling {
+    fn now() -> u64 { m.with { mut s => s.now } }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
+        let waits = m.with { mut s => s.sleep(fds, limit_ns)? }
+        for i in 0..fds.len() { fds[i].revents = if waits[(fds[i].fd - LINES).to_u64()] { std.os.POLLIN } else { 0 } }
+    }
+}
+
+/// `os.Poll` for a helper.
+layer SimRest(listing: view std.sync.Mutex<os.Listing>): events.Rest needs { os.Interrupts, os.Polling, os.Sources } {
+    fn now() -> u64 { os.Polling.now() }
+    fn sleep(until: Option<u64>) -> events.Woke fails { events.Sleepless } { listing.with { mut l => l.sleep(until)? } }
+}
+
+layer SimSignals(m: view std.sync.Mutex<Sim>): os.Interrupts, os.Sources {
+    fn asked() -> bool { m.with { mut s => s.asked } }
+    fn list(mut into: os.Listing) { m.with { mut s => s.list(.Signals, mut into) } }
+    fn hear() { m.with { mut s => s.hear(.Signals) } }
+}
+
+layer SimLogin(m: view std.sync.Mutex<Sim>): core.Loans, core.Seat, os.Sources needs { os.Sources } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        m.with { mut s => {
+            s.list(.Login, mut into)
+            for o in s.owed { if o is .Some(waits) { into.wake_at(waits.until_ns) } }
+        } }
+    }
+    fn hear() { os.Sources.hear(); m.with { mut s => s.hear(.Login) } }
+    fn change() -> Option<core.Loan> fails { core.SessionError } {
+        if m.with({ mut s => s.remote }) { fail .NoScreen }
+        match m.with({ mut s => { s.give_up(); s.loans.pop_front() } }) {
+            .Some(.Given(c)) => .Some(.Given { card: gpu_id(c), fd: events.Owned.made_up(), paused: false })
+            .Some(.Stopped { card, pause }) => .Some(.Stopped { card: gpu_id(card), pause })
+            .Some(.Returned(c)) => .Some(.Returned { card: gpu_id(c) })
+            .Some(.Lost(c)) => .Some(.Lost { card: gpu_id(c), reason: "it was removed" })
+            .None => .None
+        }
+    }
+    fn let_go(card: core.GpuId, pause: u64) {
+        m.with { mut s =>
+            if s.owed[card.raw.to_u64()] is .Some(o) && o.pause == pause { s.owed[card.raw.to_u64()] = .None; s.let_go.push((card.raw, pause)) }
+        }
+    }
+    fn forget(card: core.GpuId) { m.with { mut s => { s.ours[card.raw.to_u64()] = false } } }
+    fn next() -> Option<core.SeatEvent> { m.with { mut s => s.typed.pop_front() } }
+    fn switch_vt(vt: u32) { let _ = vt; m.with { mut s => s.soon(MS, .Leaves) } }
+}
+
+layer SimCards(m: view std.sync.Mutex<Sim>): core.Cards, core.Screens, os.Sources needs { os.Sources } {
+    fn list(mut into: os.Listing) { os.Sources.list(mut into); m.with { mut s => s.list(.Cards, mut into) } }
+    fn hear() { os.Sources.hear(); m.with { mut s => s.hear(.Cards) } }
+    fn lend(card: core.GpuId, move fd: events.Owned) { fd.unmake(); m.with { mut s => s.soon(5 * MS, .Connects(card.raw)) } }
+    fn pause(card: core.GpuId, pause: u64) { m.with { mut s => if !s.hangs[card.raw.to_u64()] { s.soon(MS, .LetsGo { card: card.raw, pause }) } } }
+    fn regain(card: core.GpuId) { m.with { mut s => if std.mem.replace(mut s.held[card.raw.to_u64()], false) { s.soon(REFRESH, .Shows(card.raw)) } } }
+    fn remove(card: core.GpuId) { m.with { mut s => s.tell(.Cards, .Screen(.Gone { output: core.OutputId { raw: card.raw } })) } }
+    fn news() -> Option<core.CardNews> { m.with { mut s => s.news.pop_front() } }
+    fn next() -> Option<core.ScreenEvent> { m.with { mut s => s.screens.pop_front() } }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) { let _ = buffer; m.with { mut s => { s.fbs += 1; s.soon(MS, .Took { output: output.raw, fb: s.fbs }) } } }
+    fn release(output: core.OutputId, fb: core.FbId) { let _ = output; let _ = fb }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { let _ = output; let _ = plan; false }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        let _ = plan
+        let refused = m.with { mut s => {
+            let refuses = s.refusals > 0
+            if refuses { s.refusals -= 1 } else { s.at((s.now / REFRESH + 1) * REFRESH, .Shows(output.raw)) }
+            refuses
+        } }
+        if refused { fail .Busy }
+    }
+}
+
+layer SimDrawing(m: view std.sync.Mutex<Sim>): core.Painter, os.Sources needs { os.Sources } {
+    fn list(mut into: os.Listing) { os.Sources.list(mut into); m.with { mut s => s.list(.Drawing, mut into) } }
+    fn hear() { os.Sources.hear(); m.with { mut s => s.hear(.Drawing) } }
+    fn next() -> Option<core.PaintEvent> { m.with { mut s => s.paints.pop_front() } }
+    fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) { let _ = output; let _ = connector; let _ = gpu; let _ = w; let _ = h; let _ = layouts }
+    fn disconnect(output: core.OutputId) { let _ = output }
+    fn image(output: core.OutputId, slot: u32) { m.with { mut s => s.soon(3 * MS, .Made { output: output.raw, slot }) } }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) -> core.TextureId { let _ = output; let _ = buffer; core.TextureId { raw: 1 } }
+    fn upload(texture: core.TextureId, pixels: [u8], damage: [core.Rect]) { let _ = texture; let _ = pixels; let _ = damage }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene) { let _ = scene; m.with { mut s => s.soon(2 * MS, .Drew { output: output.raw, slot }) } }
+}
+
+layer SimNotices(m: view std.sync.Mutex<Sim>): core.Notices { fn tell(notice: core.Notice) { m.with { mut s => s.notices.push(notice.clone()) } } }
