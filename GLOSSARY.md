@@ -28,6 +28,10 @@ _Avoid_: Virtual desktop, desktop
 The part of Platelet that owns the screen, input and windows. The session lasts as long as it does.
 _Avoid_: Window manager, display server
 
+**Surface**:
+A rectangle that an app draws into and changes all at once. A window has at least one, and so do menus and mouse cursors.
+_Avoid_: Window, buffer
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
@@ -55,6 +59,10 @@ _Avoid_: Seat, user session
 **Login screen**:
 What people see before a session starts. It exits once the session is running. The **shell**'s lock screen is something else: it guards a session that is already running.
 _Avoid_: Greeter, display manager
+
+**Attempt**:
+One password check, from starting the program that asks PAM to its one outcome. Attempts are numbered, and only a yes to the newest one unlocks the session.
+_Avoid_: Try, authentication
 
 **Service**:
 A named set of operations that Platelet's code can require without knowing who carries them out. The **compositor** reaches monitors, input and apps only through services.

@@ -5,11 +5,14 @@
 Take the first match.
 
 1. A Wayland or X11 interface: `src/compositor/core/protocols/<name>/`.
-2. A rule about windows, focus, layout or locking: `src/compositor/core/desk/`.
+2. A rule about windows, focus or layout: `src/compositor/core/desk/`. About locking: `src/compositor/core/lock/`.
 3. When a monitor draws, and how: `src/compositor/core/frame/`.
-4. Something people see around their windows: `src/shell/widgets/features/<name>/`.
-5. A call to the kernel, a driver or a daemon: the package that already owns that device.
-6. A message format two programs share: `src/shared/wire/`.
+4. Which app has which object: `src/compositor/core/apps/`. What it drew: `src/compositor/core/surfaces/`. Who gets a key: `src/compositor/core/input/`.
+5. Something people see around their windows: `src/shell/widgets/features/<name>/`.
+6. A call to the kernel, a driver or a daemon: the package that already owns that device.
+7. A message format two programs share: `src/shared/wire/`.
+
+Each of these folders in `core` holds one part of `Core` in a namespace of its own. A part changes only itself, learns about the others in `settle`, and refers to their things by `Key`.
 
 Make a folder a package only when its permissions or outside dependencies differ.
 

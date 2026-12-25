@@ -5,7 +5,8 @@ namespace screens
 /// late or never.
 @derive(Eq, Hash) priv struct Hand {
     ledger: os.Ledger
-    /// The line was full, and the other thread has not caught up. That happens `fell` times.
+    briefing: Briefing = Briefing { grant: Grant { loan: .Held } }
+    /// The line is full, and the other thread has not caught up. That happens `fell` times.
     behind: bool = false
     fell: u8 = 0
     orders: Vec<HandOrder> = []
@@ -28,21 +29,22 @@ namespace screens
     broken: Option<HandRule> = .None
 }
 
-@derive(Copy, Eq, Hash, Show) priv enum HandOrder { Pause, Regain, Forget, Show { output: core.OutputId, fence: i32 } }
-@derive(Copy, Eq, Hash, Show) priv enum HandWord { Connected(core.OutputId), Gone(core.OutputId), Flipped(core.OutputId), Failed(core.OutputId) }
-@derive(Copy, Eq, Hash, Show) priv enum HandRule { Twice, Strange, ClosedTwice }
+@derive(Copy, Eq, Hash, Show) priv enum HandOrder { Follow(Grant), Show { output: core.OutputId, fence: i32 } }
+@derive(Copy, Eq, Hash, Show) priv enum HandWord { Follows(Option<u64>), Connected(core.OutputId), Gone(core.OutputId), Flipped(core.OutputId), Failed(core.OutputId) }
+@derive(Copy, Eq, Hash, Show) priv enum HandRule { Twice, Strange, ClosedTwice, RefusedForGood }
 
 /// The main thread shows a frame, passes on what logind says, or hears a word. The other one obeys an
 /// order, and its card shows or refuses a frame or has a monitor come and go. `Take` and `Return` are
 /// the kernel's, before anybody hears of them.
-@derive(Copy, Eq, Show) priv enum HandAct { Show, Take, Return, Tell, Hear, Obey { refuse: bool }, Report, Plug, Unplug, CatchUp, Nothing }
+@derive(Copy, Eq, Show) priv enum HandAct { Show, Take, Return, Tell, Hear, Obey { refuse: bool }, Report, Plug, Unplug, Fill, CatchUp, Nothing }
 
-@derive(Copy, Eq) priv enum HandBug { None, ForgetsPause, DropsWaiting, LeavesFences, HearsWhileBehind, AsksTwice, AnswersTwice, KeepsMonitors, KeepsOldOnes, ForgetsRegain, ForgetsToSettle, NeverCatchesUp }
+@derive(Copy, Eq) priv enum HandBug { None, ForgetsPause, DropsWaiting, LeavesFences, AsksTwice, AnswersTwice, KeepsAsking, SendsTwo, ForgetsRegain, ForgetsToSettle, NeverCatchesUp }
 
 @derive(Copy) priv struct HandModel { bug: HandBug = .None }
 
-/// The real lines hold more than a hundred. How long they are decides only when the other thread is
-/// behind, and the main thread can fill these too.
+/// More than these never wait: one about the card, one for the monitor, and one for the monitor that was there
+/// before. So the real line, which holds more than a hundred, only fills up if the kernel has no memory for it.
+/// `Fill` is that.
 priv const ORDERS: u64 = 3
 priv const WORDS: u64 = 3
 
@@ -50,7 +52,7 @@ impl verify.Model<Hand, HandAct> for HandModel {
     fn init(_m: Self, mut out: Vec<Hand>) { out.push(Hand { ledger: os.Ledger.new() }) }
 
     fn actions(_m: Self, _s: Hand, mut out: Vec<HandAct>) {
-        for a in [HandAct.Show, .Take, .Return, .Tell, .Hear, .Obey { refuse: false }, .Obey { refuse: true }, .Report, .Plug, .Unplug, .CatchUp, .Nothing] { out.push(a) }
+        for a in [HandAct.Show, .Take, .Return, .Tell, .Hear, .Obey { refuse: false }, .Obey { refuse: true }, .Report, .Plug, .Unplug, .Fill, .CatchUp, .Nothing] { out.push(a) }
     }
 
     fn step(m: Self, s: Hand, a: HandAct) -> Option<Hand> {
@@ -62,11 +64,15 @@ impl verify.Model<Hand, HandAct> for HandModel {
                 let .Some(output) = s.lit else { return .None }
                 if s.out && m.bug != .AsksTwice { return .None }
                 let allowed = try ask(mut next.ledger, output)
-                if allowed.is_err() { if m.bug != .AsksTwice { return .None } }
+                if allowed.is_err() && m.bug != .AsksTwice { next.broken = .Some(.RefusedForGood); return .Some(next) }
                 let .Some(fence) = s.new_fence() else { return .None }
+                if s.behind {
+                    if m.bug != .KeepsAsking { next.ledger.answered(output.raw) }
+                    return .Some(next)
+                }
                 next.out = true
                 next.fences[fence] = true
-                if !next.order(m, .Show { output, fence: fence.to_i32() }) { next.close(.Some(fence.to_i32())) }
+                next.orders.push(.Show { output, fence: fence.to_i32() })
             }
             .Take => {
                 if !s.ours || !s.told || s.taken == 2 { return .None }
@@ -82,23 +88,27 @@ impl verify.Model<Hand, HandAct> for HandModel {
             .Tell => {
                 if s.told { return .None }
                 next.told = true
-                let _ = next.order(m, if s.ours { .Regain } else { .Pause })
+                next.briefing.change(Grant { loan: .Held, access: if s.ours { .Ours } else { .Leaving(s.taken.to_u64()) } })
+                next.send_waiting(m)
             }
             .Hear => {
                 let .Some(word) = next.words.try_remove(0) else { return .None }
+                if word is .Follows(left) { next.briefing.followed(left); next.send_waiting(m); return .Some(next) }
                 let e = word.event()
-                if note(mut next.ledger, s.behind && m.bug != .HearsWhileBehind, e) { next.core_hears(e) }
+                note(mut next.ledger, e)
+                next.core_hears(e)
             }
             .Obey { refuse } => {
                 if s.orders.is_empty() || !room { return .None }
                 let .Some(order) = next.orders.try_remove(0) else { return .None }
                 match order {
-                    .Pause => { next.open = m.bug == .ForgetsPause }
-                    .Forget => if s.head is .Some(output) { next.lose_head(m, output) }
-                    .Regain => { next.open = s.open || m.bug != .ForgetsRegain }
+                    .Follow(grant) => {
+                        next.open = if grant.access == .Ours { s.open || m.bug != .ForgetsRegain } else { m.bug == .ForgetsPause }
+                        next.words.push(.Follows(grant.leaves()))
+                    }
                     .Show { output, fence } => if s.head != .Some(output) || !next.flight.take(Frame { fb: core.FbId { raw: 1 }, fence: .Some(fence) }) { next.close(.Some(fence)) }
                 }
-                if m.bug != .ForgetsToSettle || !(order is .Regain) { next.send(m, refuse) }
+                if m.bug != .ForgetsToSettle || !(order is .Follow(_)) { next.send(m, refuse) }
             }
             .Report => {
                 let .Some(output) = s.head else { return .None }
@@ -120,13 +130,15 @@ impl verify.Model<Hand, HandAct> for HandModel {
                 if !room { return .None }
                 next.lose_head(m, output)
             }
-            // `Displays.start_over`, once the line is empty again.
+            .Fill => {
+                if s.behind || s.fell == 2 { return .None }
+                next.behind = true
+                next.fell += 1
+            }
             .CatchUp => {
-                if !s.behind || !s.orders.is_empty() || s.fell == 2 { return .None }
+                if !s.behind || !s.orders.is_empty() { return .None }
                 next.behind = false
-                for o in (Grant { lent: true, away: s.told != s.ours }).orders(NVIDIA) {
-                    let _ = match o { .Pause { .. } => next.order(m, .Pause), .Regain(_) => next.order(m, .Regain), _ => m.bug == .KeepsOldOnes || next.order(m, .Forget) }
-                }
+                next.send_waiting(m)
             }
         }
         .Some(next)
@@ -135,10 +147,10 @@ impl verify.Model<Hand, HandAct> for HandModel {
     fn check(_m: Self, s: Hand, mut broken: Vec<verify.FailureId>) {
         if s.broken is .Some(rule) { broken.push(verify.FailureId.invariant("hand", .Custom("$rule"))) }
         if s.out && !s.answer_is_due() { broken.push(verify.FailureId.invariant("hand", .Custom("never answered"))) }
-        // A card that comes back is always told of, and then the frame goes out. One that is forgotten need not.
-        if !s.behind && s.flight.next(s.open).is_some() && s.told && !s.orders.contains(.Pause) && !s.orders.contains(.Forget) { broken.push(verify.FailureId.invariant("hand", .Custom("stuck"))) }
-        if s.behind && s.lit.is_some() { broken.push(verify.FailureId.invariant("hand", .Custom("monitor kept"))) }
-        if !s.behind && s.orders.is_empty() && s.words.is_empty() && s.lit != s.head { broken.push(verify.FailureId.invariant("hand", .Custom("monitor lost"))) }
+        // A card that comes back is always told of, and then the frame goes out.
+        if s.flight.next(s.open).is_some() && s.told && !s.briefing.changed && s.briefing.out.is_none() { broken.push(verify.FailureId.invariant("hand", .Custom("stuck"))) }
+        if s.orders.len() > ORDERS { broken.push(verify.FailureId.invariant("hand", .Custom("too many orders"))) }
+        if s.orders.is_empty() && s.words.is_empty() && s.lit != s.head { broken.push(verify.FailureId.invariant("hand", .Custom("monitor lost"))) }
         for i in 0..3u64 {
             let places: u64 = if s.flight.fence() == .Some(i.to_i32()) { 1 } else { 0 }
             for o in s.orders { if o is .Show { fence, .. } && fence == i.to_i32() { places += 1 } }
@@ -147,14 +159,10 @@ impl verify.Model<Hand, HandAct> for HandModel {
     }
 }
 
-/// `Displays.order`: core loses the monitors of a thread that does not keep up.
-priv fn Hand.order(mut s: Hand, m: HandModel, o: HandOrder) -> bool {
-    if s.behind { return false }
-    if s.orders.len() < ORDERS { s.orders.push(o); return true }
-    s.behind = true
-    s.fell += 1
-    while s.ledger.take() is .Some(raw) { if m.bug != .KeepsMonitors { s.core_hears(.Gone { output: core.OutputId { raw } }) } }
-    false
+/// `Displays.send_waiting`.
+priv fn Hand.send_waiting(mut s: Hand, m: HandModel) {
+    let waits = if m.bug == .SendsTwo && s.briefing.changed { Option<Grant>.Some(s.briefing.grant) } else { s.briefing.next() }
+    if !s.behind && waits is .Some(grant) { s.orders.push(.Follow(grant)); s.briefing.sent() }
 }
 
 priv fn Hand.new_fence(s: Hand) -> Option<u64> {
@@ -213,6 +221,7 @@ priv fn Hand.answer_is_due(s: Hand) -> bool {
 
 priv fn HandWord.event(w: HandWord) -> core.ScreenEvent {
     match w {
+        .Follows(_) => .Cleared { output: core.OutputId { raw: 0 } }
         .Connected(output) => .Connected { output, connector: "", gpu: core.GpuId { raw: 0 }, layouts: [], w: 1, h: 1, millihertz: 1, reads_on: false }
         .Gone(output) => .Gone { output }
         .Flipped(output) => .Flipped { output, sequence: .None, at_ns: 0 }
@@ -224,14 +233,14 @@ impl verify.Named<HandAct> for HandModel {
     fn action_name(_m: Self, a: HandAct) -> str { "$a" }
 }
 
-@derive(Copy, Eq) priv enum HandWish { Waits, Answered, Behind, CaughtUp }
+@derive(Copy, Eq) priv enum HandWish { Waits, Answered, Behind, CaughtUp, Leaves, Left }
 
 /// Each part does its next step at some time, if it can. The kernel gives the card back, and the card
 /// reports what it took.
 @derive(Copy, Eq) priv enum HandTrust { Kernel, Logind, Main, Other, Card, Loop }
 
 impl verify.Temporal<Hand, HandAct, HandWish, HandTrust> for HandModel {
-    fn holds(_m: Self, w: HandWish, s: Hand) -> bool { match w { .Waits => s.out, .Answered => !s.out, .Behind => s.behind && s.fell == 1, .CaughtUp => !s.behind } }
+    fn holds(_m: Self, w: HandWish, s: Hand) -> bool { match w { .Waits => s.out, .Answered => !s.out, .Behind => s.behind, .CaughtUp => !s.behind, .Leaves => s.briefing.grant.leaves().is_some(), .Left => s.briefing.grant.leaves().is_none() } }
     fn law(m: Self, a: HandAct) -> Option<HandTrust> {
         match a { .Return => .Some(.Kernel), .Tell => .Some(.Logind), .Hear => .Some(.Main), .CatchUp => if m.bug == .NeverCatchesUp { .None } else { .Some(.Loop) }, .Obey { .. } => .Some(.Other), .Report => .Some(.Card), _ => .None }
     }
@@ -239,25 +248,25 @@ impl verify.Temporal<Hand, HandAct, HandWish, HandTrust> for HandModel {
 }
 
 priv fn answered(m: HandModel) -> verify.Proof<HandAct> {
-    let props: Vec<verify.Property<HandWish>> = [.LeadsTo { trigger: .Waits, response: .Answered }, .LeadsTo { trigger: .Behind, response: .CaughtUp }]
+    let props: Vec<verify.Property<HandWish>> = [.LeadsTo { trigger: .Waits, response: .Answered }, .LeadsTo { trigger: .Behind, response: .CaughtUp }, .LeadsTo { trigger: .Leaves, response: .Left }]
     let fair: Vec<verify.Fairness<HandTrust>> = [.Weak { law: .Kernel }, .Weak { law: .Logind }, .Weak { law: .Main }, .Weak { law: .Other }, .Weak { law: .Card }, .Weak { law: .Loop }]
     let sp = verify.spec<HandModel, Hand, HandAct>(m)
     sp.try_liveness_of(sp.try_explore(.{ name: "hand" }).space, props, fair, .{ name: "hand" })
 }
 
-test "every frame gets its answer in the end, also after another terminal had the card, and a thread that was behind catches up" {
+test "every frame and every pause gets its answer in the end, also after another terminal had the card, and a line that was full works again" {
     answered(HandModel {}).assert_proved()
 }
 
-test "every frame is answered once and every fence closed once, however late the other thread is, or if it falls behind or never answers" {
+test "every frame is answered once and every fence closed once, however late the other thread is, or if the line fills up or it never answers" {
     let space = verify.spec<HandModel, Hand, HandAct>(HandModel {}).explore(.{ name: "hand" })
-    assert space.states_len() == 3131
+    assert space.states_len() == 17573
 }
 
 test "the proof about the hand-off catches a bug against each rule" {
     for (bug, rule) in [
-        (HandBug.ForgetsPause, "stuck"), (.DropsWaiting, "never answered"), (.LeavesFences, "fence left open"), (.HearsWhileBehind, "monitor kept"), (.KeepsOldOnes, "monitor lost")
-        (.AsksTwice, "HandRule.Twice"), (.AnswersTwice, "HandRule.Twice"), (.KeepsMonitors, "never answered"), (.ForgetsToSettle, "stuck")
+        (HandBug.ForgetsPause, "stuck"), (.DropsWaiting, "never answered"), (.LeavesFences, "fence left open"), (.KeepsAsking, "HandRule.RefusedForGood")
+        (.AsksTwice, "too many orders"), (.AnswersTwice, "HandRule.Twice"), (.SendsTwo, "too many orders"), (.ForgetsToSettle, "stuck")
     ] {
         let found = verify.spec<HandModel, Hand, HandAct>(HandModel { bug }).try_explore(.{ name: "hand" })
         verify.breaks(rule, found.verdict, op: .Some("hand"), kind: .Some(.Custom(rule.clone()))).assert_caught()
