@@ -8,6 +8,12 @@ pub linear struct Control {
     priv cards: Vec<os.Device>
     /// The cards another terminal has now.
     priv away: Vec<os.Device>
+    /// The cards logind asked back and waits for, at most one entry each.
+    priv owed: Vec<Owed>
+    /// The cards a restarted logind counts as ours again, which `main` has yet to hear.
+    priv back: Vec<os.Device>
+    /// How many pauses of cards there were.
+    priv pauses: u64
     priv keyboards: Vec<Keyboard>
     priv events: std.VecDeque<core.SeatEvent>
 }
@@ -15,10 +21,14 @@ pub linear struct Control {
 /// `fd` is missing while another terminal has the keyboard.
 priv struct Keyboard { device: os.Device, fd: Option<i32>, down: Down = Down {} }
 
+@derive(Copy) priv struct Owed { card: os.Device, pause: u64, until_ns: u64 }
+
 /// What happened to one of the display cards. `main` passes it on to their owner.
 pub enum Change {
-    /// `Control.received` has the card's descriptor.
-    Lent { card: os.Device }
+    /// `Control.received` has the card's descriptor. A `paused` card is only ours once it is `Returned`.
+    Lent { card: os.Device, paused: bool }
+    /// Another terminal gets the card. `Control.let_go` says when we no longer use it.
+    Stopped { card: os.Device, pause: u64 }
     Returned { card: os.Device }
     /// The session goes on with the cards that are left.
     Lost { card: os.Device, reason: str }
@@ -54,12 +64,19 @@ priv const KEYS_DOWN: u64 = 0x80604518
 /// `ENODEV`, which the standard library does not name.
 priv const UNPLUGGED: i32 = 19
 
+/// How long logind waits at most until we let go of a card. Without an answer nobody could leave this
+/// terminal, and once logind has the card back the kernel refuses what we still try to show.
+priv const PATIENCE_NS: u64 = 1_000_000_000
+
 /// Asks logind for `cards` and `keyboards`. `next` tells what comes of it.
 pub fn Control.over(move logind: Logind, cards: [os.Device], keyboards: [os.Device]) -> Control {
     let c = Control {
         logind: move logind
         cards: cards.to_vec()
         away: []
+        owed: []
+        back: []
+        pauses: 0
         keyboards: [Keyboard { device: d, fd: .None } for d in keyboards]
         events: std.VecDeque.with_capacity<core.SeatEvent>(64)
     }
@@ -93,9 +110,28 @@ pub fn Control.switch_terminal(mut c: Control, vt: u32) { c.logind.switch_termin
 /// What people typed and whether we have the displays, in order.
 pub fn Control.event(mut c: Control) -> Option<core.SeatEvent> { c.events.pop_front() }
 
+/// When `next` is due again although nothing happened.
+pub fn Control.wake(c: Control) -> Option<u64> {
+    let first: Option<u64> = .None
+    for o in c.owed { if first.is_none() || first is .Some(at) && o.until_ns < at { first = .Some(o.until_ns) } }
+    first
+}
+
+/// Nothing uses `card` any more since it was `Stopped`. Only the number of its last pause counts.
+pub fn Control.let_go(mut c: Control, card: os.Device, pause: u64) {
+    let .Some(i) = c.owed.find_index({ o => o.card == card && o.pause == pause }) else { return }
+    let _ = c.owed.try_remove(i)
+    c.logind.confirm_pause(card)
+}
+
 /// Handles what logind says, up to the next change to a card. Nothing once it would have to wait.
-pub fn Control.next(mut c: Control) -> Option<Change> needs { Host } fails { ControlError } {
+pub fn Control.next(mut c: Control, now_ns: u64) -> Option<Change> needs { Host } fails { ControlError } {
+    while c.owed.find_index({ o => o.until_ns <= now_ns }) is .Some(i) { c.let_go(c.owed[i].card, c.owed[i].pause) }
     while true {
+        if c.back.try_remove(0) is .Some(card) {
+            c.settle(card)
+            return .Some(.Returned { card })
+        }
         let event = try { c.logind.next()? } catch { e => fail .Bus(e) }
         let .Some(e) = move event else { return .None }
         match e {
@@ -110,12 +146,24 @@ pub fn Control.next(mut c: Control) -> Option<Change> needs { Host } fails { Con
             .Taken { device, paused } => {
                 if c.cards.contains(device) {
                     if paused { c.lose(device) }
-                    return .Some(.Lent { card: device })
+                    return .Some(.Lent { card: device, paused })
                 }
                 if !paused { c.hear(device) }
             }
-            .Paused { device } => if c.cards.contains(device) { c.lose(device) } else { c.silence_device(device) }
+            .Paused { device, asks } => {
+                let before = c.answered(device)
+                if c.cards.contains(device) {
+                    c.lose(device)
+                    c.pauses += 1
+                    if asks { c.owed.push(Owed { card: device, pause: c.pauses, until_ns: if before is .Some(o) { o.until_ns } else { now_ns + PATIENCE_NS } }) }
+                    return .Some(.Stopped { card: device, pause: c.pauses })
+                }
+                c.silence_device(device)
+                // A card we gave up can still be in use.
+                if asks { if before is .Some(o) { c.owed.push(o) } else { c.logind.confirm_pause(device) } }
+            }
             .Resumed { device } => {
+                let _ = c.answered(device)
                 if c.cards.contains(device) {
                     c.settle(device)
                     return .Some(.Returned { card: device })
@@ -123,6 +171,7 @@ pub fn Control.next(mut c: Control) -> Option<Change> needs { Host } fails { Con
                 c.hear(device)
             }
             .Lost { device } => {
+                let _ = c.answered(device)
                 if c.cards.contains(device) {
                     c.forget(device)
                     if c.cards.is_empty() { fail .TakenOver }
@@ -140,6 +189,11 @@ pub fn Control.next(mut c: Control) -> Option<Change> needs { Host } fails { Con
                 }
                 .SwitchTerminal | .ConfirmPause => {}
                 _ => fail .Declined { message: message.clone(), name: name.clone() }
+            }
+            // The new logind waits for no answer, and one would take a card that works.
+            .Restarted => {
+                c.back = [card for card in c.cards if c.owed.find_index({ o => o.card == card }).is_some()]
+                c.owed.clear()
             }
             .Inhibited | .LocksChanged | .Locks(_) => {}
         }
@@ -175,6 +229,7 @@ priv fn Control.ask_again(mut c: Control, i: u64, fd: i32) needs { Host } {
 /// Goes on without `card`. The displays are ours again if it was the last one away.
 pub fn Control.forget(mut c: Control, card: os.Device) {
     c.cards.retain { d => d != card }
+    c.back.retain { d => d != card }
     c.settle(card)
 }
 
@@ -183,6 +238,11 @@ priv fn Control.settle(mut c: Control, card: os.Device) {
     let was_away = !c.away.is_empty()
     c.away.retain { d => d != card }
     if was_away && c.away.is_empty() { c.events.push_back(.Resumed) }
+}
+
+/// Nobody waits for `device` any more. Returns what was owed.
+priv fn Control.answered(mut c: Control, device: os.Device) -> Option<Owed> {
+    if c.owed.find_index({ o => o.card == device }) is .Some(i) { c.owed.try_remove(i) } else { .None }
 }
 
 priv fn Control.lose(mut c: Control, card: os.Device) {
