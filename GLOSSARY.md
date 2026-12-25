@@ -28,6 +28,10 @@ _Avoid_: Virtual desktop, desktop
 The part of Platelet that owns the screen, input and windows. The session lasts as long as it does.
 _Avoid_: Window manager, display server
 
+**Surface**:
+A rectangle that an app draws into and changes all at once. A window has at least one, and so do menus and mouse cursors.
+_Avoid_: Window, buffer
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
