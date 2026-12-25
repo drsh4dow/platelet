@@ -6,6 +6,8 @@ struct Bench {
     frames: Vec<BenchFrame>
     opened: u64 = 0
     closed: u64 = 0
+    /// How many of them were lost. The others were let go because nobody needed them.
+    closed_lost: u64 = 0
     /// The same for NVIDIA's GPU and for Intel's.
     closes: [u64; 2] = [0, 0]
     abandoned: u64 = 0
@@ -37,6 +39,8 @@ struct Bench {
     rests: [BenchRest; 2] = [BenchRest {}, BenchRest {}]
     /// Every texture that was made, and what fails next.
     textures: Vec<BenchTexture> = []
+    /// Every copy for another GPU: the GPU that makes it, and whether it is at it and still has the rows.
+    carriers: Vec<BenchCarrier> = []
     no_room: bool = false
     short: bool = false
     /// The first rule that was broken.
@@ -51,6 +55,8 @@ struct Bench {
 /// A texture of four rows. `rows` tells which were copied in, and `picture` is the stride that the last copy
 /// came with, which stands for what the app drew.
 @derive(Copy, Eq) struct BenchTexture { gpu: u64, gone: bool = false, rows: [bool; 4] = [false; 4], picture: [u32; 4] = [0; 4] }
+
+@derive(Copy) struct BenchCarrier { gpu: u64, copies: bool = false, gone: bool = false }
 
 @derive(Copy) struct BenchRest { until: u64 = 0, count: u32 = 0 }
 
@@ -132,8 +138,9 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
         let now = std.sys.Clock.now()
         bench.with { mut b =>
             b.closed += 1
+            if b.lost(gpu.device) { b.closed_lost += 1 }
             b.closes[gpu.connection.physical] += 1
-            if b.lost(gpu.device) { b.fails(if gpu.connection.physical == 0 { NVIDIA_AT } else { INTEL_AT }, now) } else { b.broken = .Some("closed a GPU that works") }
+            if b.lost(gpu.device) { b.fails(if gpu.connection.physical == 0 { NVIDIA_AT } else { INTEL_AT }, now) } else if b.textures.any({ t => t.gpu == gpu.device && !t.gone }) || b.carriers.any({ c => c.gpu == gpu.device && !c.gone }) { b.broken = .Some("closed a GPU that works") }
             for f in b.frames { if f.gpu == gpu.device && (!f.gone || (f.drawing && !b.lost(gpu.device))) { b.wrong += 1 } }
         }
         gpu.abandon()
@@ -161,7 +168,7 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
             b.frames[frame.canvas.image].submitted = !fenced
             fenced || !gpu.connection.fenced
         }
-        if !fenced && frame.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        if !fenced && frame.ending.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
         if gpu.connection.fenced && fenced { give_out(mut frame) }
         if !fenced { fail .Refused { call: "vkGetFenceFdKHR", code: OUT_OF_HOST_MEMORY } }
     }
@@ -211,6 +218,32 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
         }
         texture.abandon()
     }
+    fn carrier(mut gpu: Gpu, id: core.TextureId, from: core.DmaBuf) -> Carrier fails { DriverError } {
+        if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkCreateImage", code: DEVICE_LOST } }
+        if bench.with({ mut b => std.mem.replace(mut b.no_room, false) }) { fail .Refused { call: "vkAllocateMemory", code: OUT_OF_DEVICE_MEMORY } }
+        let image = bench.with { mut b => b.carriers.push(BenchCarrier { gpu: gpu.device }); b.carriers.len() - 1 }
+        Carrier { id, image, memory: 0, rows: 0, held: 0, commands: 0, ending: Ending { done: 0, fenced: gpu.connection.fenced }, fd: std.os.from_raw(-1), buffer: core.DmaBuf { fd: events.Lent.over(2), modifier: LINEAR, offset: image.to_u32(), ..from } }
+    }
+    fn carry(mut gpu: Gpu, mut c: Carrier) fails { DriverError } {
+        if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkQueueSubmit", code: DEVICE_LOST } }
+        bench.with { mut b =>
+            if b.carriers[c.image].copies || b.carriers[c.image].gone { b.broken = .Some("copied twice at once") }
+            b.carriers[c.image].copies = true
+        }
+        c.ending.submitted = true
+    }
+    fn carried(gpu: Gpu, mut c: Carrier) -> bool fails { DriverError } {
+        if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkGetFenceStatus", code: DEVICE_LOST } }
+        c.ending.submitted = bench.with { mut b => b.carriers[c.image].copies }
+        !c.ending.submitted
+    }
+    fn dismiss(gpu: Gpu, move c: Carrier) {
+        bench.with { mut b =>
+            if b.carriers[c.image].gone || b.carriers[c.image].copies && !b.lost(gpu.device) { b.broken = .Some("rows freed in use") }
+            b.carriers[c.image].gone = true
+        }
+        c.abandon()
+    }
     fn compile(address: str) -> Compiler {
         bench.with { mut b =>
             if b.compiled || b.compiling || address != NVIDIA_AT { b.broken = .Some("compiled for nothing") }
@@ -239,12 +272,12 @@ fn bench_gpu(address: str, number: u64, compiling_ns: u64, compiled_here: bool) 
 
 /// Its number is in the place in `buffer`, above the mark of its route.
 fn bench_frame(buffer: core.DmaBuf, move fence: Option<std.os.Fd>) -> Frame {
-    Frame { canvas: Canvas { image: (buffer.offset / 4).to_u64() }, commands: [0, 0], filled: false, descriptors: 0, set: 0, bound: [0; 256], queue: 0, picture: Shared { buffer: 0, memory: 0, at: 0 }, fenced: true, done: 0, submitted: false, fence: move fence, fd: std.os.from_raw(-1), buffer }
+    Frame { canvas: Canvas { image: (buffer.offset / 4).to_u64() }, commands: [0, 0], filled: false, descriptors: 0, set: 0, bound: [0; 256], queue: 0, picture: Shared { buffer: 0, memory: 0, at: 0 }, ending: Ending { done: 0, fenced: true, fence: move fence }, fd: std.os.from_raw(-1), buffer }
 }
 
 /// Gives the frame a fence, unless it still has one that a test put there.
 priv fn give_out(mut frame: Frame) needs { std.sys.Fs } {
-    if frame.ready().is_none() && std.mem.replace(mut frame.fence, .Some(std.os.from_raw(NO_FD))) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+    if frame.ready().is_none() && std.mem.replace(mut frame.ending.fence, .Some(std.os.from_raw(NO_FD))) is .Some(old) { std.sys.Fs.close_quiet(move old) }
 }
 
 /// Every look at the clock is a second later than the last, so that no rest is in the way here.
@@ -552,6 +585,17 @@ priv layer DeskSeat(): core.Seat, core.Notices, core.Programs {
     fn switch_vt(vt: u32) { let _ = vt }
     fn light(locks: core.Locks) { let _ = locks }
 }
+priv layer DeskSharing(): core.Sharing {
+    fn next() -> Option<core.SharingEvent> { .None }
+    fn size(fd: events.Lent) -> Option<u64> { let _ = fd; .None }
+    fn open(move fd: events.Owned) -> Option<core.TimelineId> { fd.unmake(); .None }
+    fn close(timeline: core.TimelineId) { let _ = timeline }
+    fn wait(wait: core.WaitId, timeline: core.TimelineId, point: u64) -> bool fails { core.NoFence } { let _ = (wait, timeline, point); true }
+    fn wait_for(wait: core.WaitId, fd: events.Lent) -> bool fails { core.NoFence } { let _ = (wait, fd); true }
+    fn forget(wait: core.WaitId) { let _ = wait }
+    fn signal(timeline: core.TimelineId, point: u64) { let _ = (timeline, point) }
+}
+
 priv layer DeskApps(): core.Clients {
     fn next(mut message: core.Message) -> Option<core.ClientEvent> { let _ = message.object; .None }
     fn take(client: core.ClientId) -> Option<events.Owned> { let _ = client; .None }
@@ -559,7 +603,7 @@ priv layer DeskApps(): core.Clients {
     fn keep(move fd: events.Owned) -> events.Lent { let lent = fd.lend(); fd.unmake(); lent }
     fn let_go(fd: events.Lent) { let _ = fd }
     fn send(client: core.ClientId, event: [u8], fds: [events.Lent]) { let _ = client; let _ = event; let _ = fds }
-    fn publish(text: str) -> Option<events.Lent> { let _ = text; .Some(events.Lent.made_up(99)) }
+    fn publish(bytes: [u8]) -> Option<events.Lent> { let _ = bytes; .Some(events.Lent.made_up(99)) }
     fn is_behind(client: core.ClientId) -> bool { let _ = client; false }
     fn flush() {}
     fn drop(client: core.ClientId) { let _ = client }
@@ -619,7 +663,7 @@ test "a monitor that is plugged in does not cut short the rest of a lost GPU" {
         let p = Painting.new(Slow {})
         p.sides.push(move side)
         let painting = std.sync.Mutex.new(move p)
-        provide { LentPainting(painting), DeskScreens(desk), DeskSeat(), DeskApps() } {
+        provide { LentPainting(painting), DeskScreens(desk), DeskSeat(), DeskApps(), DeskSharing() } {
             let c = core.Core.new(settings.Settings {}, .Still)
             c.turn(0)
             answer(painting, mut w)
@@ -679,6 +723,8 @@ priv layer LentPainting(painting: view std.sync.Mutex<Painting>): core.Painter n
     fn image(output: core.OutputId, slot: u32) { painting.with { mut p => p.image(output, slot) } }
     fn upload(gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region) { painting.with { mut p => p.upload(gpu, texture, from, areas) } }
     fn import(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf) { painting.with { mut p => p.import(gpu, texture, buffer) } }
+    fn carry(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf) { let _ = (gpu, texture, buffer) }
+    fn finish(gpu: core.GpuId, texture: core.TextureId) { let _ = (gpu, texture) }
     fn forget(gpu: core.GpuId, texture: core.TextureId) { painting.with { mut p => p.forget(gpu, texture) } }
     fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) { painting.with { mut p => p.paint(output, slot, scene, areas) } }
 }
