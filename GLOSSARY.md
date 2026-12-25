@@ -115,3 +115,11 @@ _Avoid_: Gesture
 **Palm**:
 A touch that does nothing until it is lifted, such as the side of a hand or a thumb that rests on the touchpad.
 _Avoid_: Accidental touch
+
+**Route**:
+How a picture gets from the GPU that draws it to the graphics card that its monitor is plugged into. It is drawn straight where the card reads it, drawn and then copied there, or drawn by the monitor's own GPU. When one is refused, the next one takes over.
+_Avoid_: Path, PRIME, offload
+
+**Drawing ahead**:
+Drawing a monitor's next picture while the one before it is still on its way to the screen. It gives a slow GPU a second refresh of time, and shows every picture one refresh later.
+_Avoid_: Triple buffering, prerendering
