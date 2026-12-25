@@ -1,0 +1,224 @@
+namespace core
+
+/// The other ends of all connections, by the rules of `Clients`: every app that joined leaves once, and is
+/// not heard of after.
+priv struct Street {
+    waiting: Vec<Arrival> = []
+    /// What apps were sent, in order.
+    heard: Vec<str> = []
+    last: Vec<u8> = []
+    /// The connection of this app breaks as soon as it is sent something.
+    fragile: u32 = 0
+    /// Those that are told to go or whose connection broke, and that have not left yet.
+    leaving: Vec<u32> = []
+}
+
+priv struct Arrival { client: u32, what: What, bytes: std.bytes.Bytes }
+
+@derive(Copy, Eq) priv enum What { Joins, Asks, Leaves }
+
+priv fn Street.adds(mut s: Street, client: u32, what: What) { s.waiting.push(Arrival { client, what, bytes: std.bytes.Bytes.new() }) }
+
+/// Nothing more is heard of the app than that it left.
+priv fn Street.loses(mut s: Street, client: u32) {
+    if s.leaving.contains(client) { return }
+    s.leaving.push(client)
+    s.waiting.retain { a => a.client != client }
+    s.adds(client, .Leaves)
+}
+
+priv layer StreetClients(street: view std.sync.Mutex<Street>): Clients {
+    fn next(mut message: Message) -> Option<ClientEvent> {
+        let first = street.with { mut s => s.waiting.try_remove(0) }
+        let .Some(a) = first else { return .None }
+        let client = ClientId { raw: a.client }
+        match a.what {
+            .Joins => .Some(.Joined { client, link: .App })
+            .Leaves => .Some(.Left { client, reason: .Closed })
+            .Asks => {
+                message.object = a.bytes.view_of().load_u32_le(0)
+                message.opcode = (a.bytes.view_of().load_u32_le(4) & 0xffff).to_u16()
+                message.body.clear()
+                message.body.push_bytes(a.bytes.view_range(8, a.bytes.len()))
+                .Some(.Request { client })
+            }
+        }
+    }
+    fn take(client: ClientId) -> Option<FdRef> { let _ = client; .None }
+    fn close(client: ClientId, fd: FdRef) { let _ = client; let _ = fd }
+    fn send(client: ClientId, event: [u8], fds: [FdRef]) {
+        let _ = fds
+        let (object, opcode) = (event.load_u32_le(0), event.load_u32_le(4) & 0xffff)
+        let said = if object != 1 { "$object.$opcode" } else if opcode == 0 { "error ${event.load_u32_le(8)} ${event.load_u32_le(12)}" } else { "free ${event.load_u32_le(8)}" }
+        let bytes = event.to_vec()
+        street.with { mut s =>
+            s.heard.push("${client.raw}: $said")
+            s.last = bytes.clone()
+            if s.fragile == client.raw { s.loses(client.raw) }
+        }
+    }
+    fn flush() {}
+    fn drop(client: ClientId) { street.with { mut s => s.loses(client.raw) } }
+}
+
+priv fn asks<M: wire.wl.Message>(street: view std.sync.Mutex<Street>, client: u32, request: wire.wl.Addressed<M>) {
+    let bytes = std.bytes.Bytes.new()
+    let _ = try wire.wl.encode(request, mut bytes)
+    street.with { mut s => s.waiting.push(Arrival { client, what: .Asks, bytes: bytes.clone() }) }
+}
+
+priv fn joined(street: view std.sync.Mutex<Street>, clients: [u32]) -> Core {
+    for c in clients { street.with { mut s => s.adds(c, .Joins) } }
+    Core.new(settings.Settings {}, .Still)
+}
+
+/// Handles all that waits, in as many turns as it takes.
+priv fn serve(mut c: Core, street: view std.sync.Mutex<Street>) needs { std.test.Asserts } {
+    while street.with({ mut s => !s.waiting.is_empty() }) {
+        provide { StreetClients(street) } { c.hear_apps() }
+        c.is_calm()
+    }
+}
+
+priv fn heard(street: view std.sync.Mutex<Street>) -> Vec<str> { street.with { mut s => std.mem.replace(mut s.heard, []) } }
+
+priv const DISPLAY: wire.wl_display.Id = wire.wl_display.Id { raw: 1 }
+priv const REGISTRY: wire.wl_registry.Id = wire.wl_registry.Id { raw: 2 }
+
+priv fn sync(raw: u32) -> wire.wl.Addressed<wire.wl_display.Request> { DISPLAY.request(.Sync { callback: wire.wl_callback.New { raw } }) }
+
+priv fn list_into(raw: u32) -> wire.wl.Addressed<wire.wl_display.Request> { DISPLAY.request(.GetRegistry { registry: wire.wl_registry.New { raw } }) }
+
+test "an app finds its way from the registry to a global, and hears what came of a request before sync answers" {
+    let street = std.sync.Mutex.new(Street {})
+    let c = joined(street, [1])
+    asks(street, 1, list_into(2))
+    serve(mut c, street)
+    assert heard(street) == ["1: 2.0" for _ in GLOBALS]
+    let listed = street.with { mut s => s.last.clone() }
+    let last = GLOBALS[GLOBALS.len() - 1]
+    let told = try wire.wl_registry.Event.decode(wire.wl.Raw { opcode: 0, body: listed[8..], descriptors: 0 }, 1) { _, _ => true }
+    assert told is .Ok(.Global { name, interface, version }) && name.to_u64() == GLOBALS.len() && interface.bytes() == std.bytes.of_str(last.name()) && version == last.version()
+    asks(street, 1, sync(3))
+    let fixes = GLOBALS.find_index({ g => g == .WlFixes }) ?? 99
+    let bind = wire.wl.Bind { interface: wire.wl.Text.new("wl_fixes"), version: 1, raw: 4 }
+    asks(street, 1, REGISTRY.request(.Bind { name: fixes.to_u32() + 1, id: bind }))
+    asks(street, 1, wire.wl_fixes.Id { raw: 4 }.request(.DestroyRegistry { registry: REGISTRY }))
+    asks(street, 1, wire.wl_fixes.Id { raw: 4 }.request(.Destroy))
+    asks(street, 1, sync(2))
+    serve(mut c, street)
+    assert heard(street) == ["1: 3.0", "1: free 3", "1: free 2", "1: free 4", "1: 2.0", "1: free 2"]
+    assert c.apps.object(ClientId { raw: 1 }, 2).is_none()
+    let _ = std.sync.Mutex.into_inner(move street)
+}
+
+test "whatever an app gets wrong, only that app goes" {
+    let fixes = wire.wl_fixes.Id { raw: 3 }
+    let name = (GLOBALS.find_index({ g => g == .WlFixes }) ?? 99).to_u32() + 1
+    for (wrong, error) in [
+        ("no such object", "error 1 0"), ("a dead object", "error 1 0"), ("no such request", "error 1 1"), ("a request that is cut off", "error 1 1")
+        ("a number that is taken", "error 1 1"), ("a number out of turn", "error 1 1"), ("a global that isn't there", "error 2 0"), ("another interface", "error 2 0")
+        ("version 0", "error 2 0"), ("a version we don't have", "error 2 0"), ("a request newer than its object", "error 1 1"), ("an object of another kind", "error 1 0"), ("a removal that never was", "error 4 0")
+    ] {
+        let street = std.sync.Mutex.new(Street {})
+        let c = joined(street, [1, 2])
+        for i in [1u32, 2] {
+            asks(street, i, list_into(2))
+            asks(street, i, REGISTRY.request(.Bind { name, id: wire.wl.Bind { interface: wire.wl.Text.new("wl_fixes"), version: 1, raw: 3 } }))
+            asks(street, i, REGISTRY.request(.Bind { name, id: wire.wl.Bind { interface: wire.wl.Text.new("wl_fixes"), version: 2, raw: 4 } }))
+        }
+        serve(mut c, street)
+        let _ = heard(street)
+        match wrong {
+            "no such object" => asks(street, 1, wire.wl_fixes.Id { raw: 9 }.request(.Destroy))
+            "a dead object" => { asks(street, 1, fixes.request(.Destroy)); asks(street, 1, fixes.request(.Destroy)) }
+            "no such request" => asks(street, 1, wire.wl.Addressed { to: REGISTRY.object(), message: wire.wl_surface.Request.Commit })
+            "a request that is cut off" => asks(street, 1, wire.wl.Addressed { to: DISPLAY.object(), message: wire.wl_surface.Request.Destroy })
+            "a number that is taken" => asks(street, 1, sync(2))
+            "a number out of turn" => asks(street, 1, sync(6))
+            "a global that isn't there" => asks(street, 1, REGISTRY.request(.Bind { name: 99, id: wire.wl.Bind { interface: wire.wl.Text.new("wl_fixes"), version: 1, raw: 5 } }))
+            "another interface" => asks(street, 1, REGISTRY.request(.Bind { name, id: wire.wl.Bind { interface: wire.wl.Text.new("wl_seat"), version: 1, raw: 5 } }))
+            "version 0" => asks(street, 1, REGISTRY.request(.Bind { name, id: wire.wl.Bind { interface: wire.wl.Text.new("wl_fixes"), version: 0, raw: 5 } }))
+            "a version we don't have" => asks(street, 1, REGISTRY.request(.Bind { name, id: wire.wl.Bind { interface: wire.wl.Text.new("wl_fixes"), version: 3, raw: 5 } }))
+            "a request newer than its object" => asks(street, 1, fixes.request(.AckGlobalRemove { registry: REGISTRY, name }))
+            "an object of another kind" => asks(street, 1, fixes.request(.DestroyRegistry { registry: wire.wl_registry.Id { raw: 4 } }))
+            _ => asks(street, 1, wire.wl_fixes.Id { raw: 4 }.request(.AckGlobalRemove { registry: REGISTRY, name }))
+        }
+        asks(street, 1, sync(5))
+        asks(street, 2, sync(5))
+        serve(mut c, street)
+        let told = heard(street)
+        if wrong == "a dead object" { assert told[0] == "1: free 3"; let _ = told.try_remove(0) }
+        assert told == ["1: $error", "2: 5.0", "2: free 5"]
+        assert c.apps.object(ClientId { raw: 1 }, 1).is_none() && c.apps.object(ClientId { raw: 2 }, 4).is_some()
+        let _ = std.sync.Mutex.into_inner(move street)
+    }
+}
+
+test "an app that is gone while its own request is handled leaves nothing and hears nothing" {
+    for last in 0..3u32 {
+        let street = std.sync.Mutex.new(Street {})
+        let c = joined(street, [1])
+        asks(street, 1, list_into(2))
+        serve(mut c, street)
+        let _ = heard(street)
+        street.with { mut s => s.fragile = 1 }
+        match last {
+            0 => asks(street, 1, sync(3))
+            1 => asks(street, 1, list_into(3))
+            _ => asks(street, 1, sync(9))
+        }
+        asks(street, 1, sync(4))
+        serve(mut c, street)
+        assert !heard(street).any({ h => h.contains("4.0") }) && c.apps.object(ClientId { raw: 1 }, 1).is_none()
+        let _ = std.sync.Mutex.into_inner(move street)
+    }
+}
+
+test "a stream of sync is answered in its order, and neither table nor turn grows with it" {
+    let street = std.sync.Mutex.new(Street {})
+    let c = joined(street, [1, 2])
+    for raw in 2..1002u32 { asks(street, 1, sync(raw)) }
+    asks(street, 2, sync(2))
+    provide { StreetClients(street) } { c.hear_apps() }
+    assert street.with({ mut s => s.waiting.len() }) == 1003 - MESSAGES_PER_TURN
+    serve(mut c, street)
+    let told = heard(street)
+    for i in 0..1000u64 { assert told[2 * i] == "1: ${i + 2}.0" && told[2 * i + 1] == "1: free ${i + 2}" }
+    assert told[2000] == "2: 2.0" && c.apps.object(ClientId { raw: 1 }, 1).is_some() && c.apps.object(ClientId { raw: 1 }, 500).is_none()
+    let _ = std.sync.Mutex.into_inner(move street)
+}
+
+/// One app that asks for one callback after the other for ever, always with a new number.
+priv struct Hasty { next: u32 = 2, told: u64 = 0 }
+
+priv layer HastyClients(app: view std.sync.Mutex<Hasty>): Clients {
+    fn next(mut message: Message) -> Option<ClientEvent> {
+        let raw = app.with { mut h =>
+            h.next += 1
+            h.next - 1
+        }
+        message.object = 1
+        message.opcode = 0
+        message.body.clear()
+        message.body.push_u32_le(raw)
+        .Some(.Request { client: ClientId { raw: 1 } })
+    }
+    fn take(client: ClientId) -> Option<FdRef> { let _ = client; .None }
+    fn close(client: ClientId, fd: FdRef) { let _ = client; let _ = fd }
+    fn send(client: ClientId, event: [u8], fds: [FdRef]) { let _ = client; let _ = event; let _ = fds; app.with { mut h => h.told += 1 } }
+    fn flush() {}
+    fn drop(client: ClientId) { let _ = client; app.with { mut h => h.told = 0 } }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn busy_turns(mut c: Core, app: view std.sync.Mutex<Hasty>, turns: u64) { for _ in 0..turns { provide { HastyClients(app) } { c.hear_apps() } } }
+
+test "turns full of requests allocate nothing" {
+    let app = std.sync.Mutex.new(Hasty {})
+    let c = Core.new(settings.Settings {}, .Still)
+    c.apps.join(ClientId { raw: 1 }, .App)
+    busy_turns(mut c, app, 1000)
+    // A `done` and a `delete_id` for each.
+    assert std.sync.Mutex.into_inner(move app).told == 2000 * MESSAGES_PER_TURN
+}
