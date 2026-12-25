@@ -40,6 +40,19 @@ _Avoid_: Window manager, display server
 A rectangle that an app draws into and changes all at once. A window has at least one, and so do menus and mouse cursors.
 _Avoid_: Window, buffer
 
+**Clipboard**:
+What someone copied or cut, available to paste while the app that offers it is still there.
+
+**Primary selection**:
+What someone selected in an app, ready to paste with the middle mouse button. It can differ from the **clipboard**.
+
+**Grab**:
+The mouse's hold on a window, from pressing a button until letting go. The window's place follows from where the pointer is.
+_Avoid_: Drag, for a window. Dragging is what people do with what is in an app, and that has a **drag icon**.
+
+**Drag icon**:
+The picture an app puts beside the pointer to show what someone is dragging.
+
 **Scene graph**:
 The relationships between the **surfaces**, decorations and effects on a monitor across successive pictures. They tell the **compositor** what a change can affect, even through a translucent window.
 _Avoid_: Frame, window list
