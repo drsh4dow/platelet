@@ -1,0 +1,196 @@
+namespace painter
+
+/// Every GPU that draws, as the main thread sees them. The ones whose driver takes long are behind
+/// another thread, and nothing here ever waits for that one.
+pub linear struct Painting {
+    priv own: Gpus
+    /// The GPUs behind the other thread, and its monitors.
+    priv far: Vec<core.GpuId>
+    priv ledger: os.Ledger
+    priv helper: os.Caller
+    priv answers: std.VecDeque<Answer>
+    /// The descriptor in the last answer that `next` returned, if it is ours to close.
+    priv lent: Option<i32>
+    priv calls: std.VecDeque<Took>
+    priv troubles: std.VecDeque<str>
+    priv thread: Option<u64>
+    priv slow: Slow
+}
+
+/// `handed` over by the other thread, so its descriptor is ours to close.
+@derive(Copy) struct Answer { event: core.PaintEvent, handed: bool }
+
+/// A monitor whose frames are drawn many times over, to test that a slow GPU holds back no other.
+@derive(Eq, Show) pub struct Slow { pub connector: str = "", pub times: u32 = 1 }
+
+/// The thread's own function, by its name in C.
+pub extern service DrawingThread {
+    @c_symbol("platelet_drawing_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Starts a thread for the GPUs that `add` puts there. Every signal that the program handles itself has
+/// to be blocked by now, because the thread inherits that.
+pub fn Painting.open(slow: Slow) -> Painting needs { os.SocketPairs, os.Threads, DrawingThread, GpuDriver, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let p = Painting.over(slow)?
+    errdefer p.close()
+    p.helper.start(DrawingThread.body())?
+    p
+}
+
+/// Without a thread, for a test to be the other side.
+fn Painting.over(slow: Slow) -> Painting needs { os.SocketPairs, std.os.Libc } fails { std.os.Errno } {
+    Painting {
+        helper: os.Caller.open()?, own: Gpus.new(), far: [], ledger: os.Ledger.new()
+        answers: std.VecDeque.with_capacity<Answer>(16), lent: .None, calls: std.VecDeque.with_capacity<Took>(64)
+        troubles: std.VecDeque.with_capacity<str>(4), thread: .None, slow: slow.clone()
+    }
+}
+
+/// For the end of the program. The other thread is left alone, because its driver may never answer: the
+/// process has to end right after this.
+pub fn Painting.close(move p: Painting) needs { GpuDriver, std.os.Libc, std.sys.Fs } {
+    p.give_back()
+    while p.answers.pop_front() is .Some(a) { a.shut() }
+    let Painting { own, .. } = move p
+    own.close()
+}
+
+/// There is this GPU, and `far` if its driver takes long.
+pub fn Painting.add(mut p: Painting, gpu: core.GpuId, address: str, far: bool) needs { std.os.Libc } {
+    if !far { p.own.add(gpu, address); return }
+    p.far.push(gpu)
+    let _ = p.order(.Add { gpu, address: address.clone() })
+}
+
+/// Opens a GPU before its monitors need it. On this thread that takes as long as it takes.
+pub fn Painting.warm(mut p: Painting, gpu: core.GpuId) needs { GpuDriver, std.os.Libc } {
+    if p.far.contains(gpu) { let _ = p.order(.Warm(gpu)) } else if p.own.warmed(gpu) is .Some(reason) { p.troubles.push_back(reason) }
+}
+
+/// Another program had the monitors of this GPU, and the GPU may work again.
+pub fn Painting.regained(mut p: Painting, gpu: core.GpuId) needs { std.os.Libc } {
+    if p.far.contains(gpu) { let _ = p.order(.Regained(gpu)) } else { p.own.regained(gpu) }
+}
+
+/// Brings in what the other thread said, and lets go of images that no monitor needs.
+pub fn Painting.listen(mut p: Painting) needs { GpuDriver, std.os.Libc, std.sys.Clock } {
+    while true {
+        let heard: Option<os.Heard<Word>> = p.helper.hear()
+        match move heard {
+            .Some(.Started { thread }) => { p.thread = .Some(thread) }
+            .Some(.Stopped { reason }) => p.clean_up(reason)
+            .Some(.Word(w)) => p.hear(move w)
+            .None => break
+        }
+    }
+    if p.helper.has_given_up() { p.shut_unheard() }
+    if p.own.swept(false) is .Some(took) { p.calls.push_back(took) }
+}
+
+/// Lists everything that can have something for `listen`.
+pub fn Painting.watch(p: Painting, mut watched: os.Watched) {
+    p.helper.watch(mut watched)
+    p.own.watch(mut watched)
+}
+
+/// Every call to a driver since the last time, one after the other.
+pub fn Painting.call(mut p: Painting) -> Option<Took> { p.calls.pop_front() }
+
+/// What went wrong since the last call, one at a time.
+pub fn Painting.trouble(mut p: Painting) -> Option<str> { p.troubles.pop_front() }
+
+/// The kernel's number for the other thread, once, as soon as it runs.
+pub fn Painting.started(mut p: Painting) -> Option<u64> { std.mem.replace(mut p.thread, .None) }
+
+fn Painting.connect(mut p: Painting, output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) needs { std.os.Libc } {
+    let times: u32 = if connector == p.slow.connector { p.slow.times } else { 1 }
+    if !p.far.contains(gpu) { p.own.connect(output, connector, gpu, w, h, layouts, times); return }
+    p.ledger.add(output.raw)
+    let _ = p.order(.Connect { output, connector: connector.clone(), gpu, w, h, layouts: layouts.to_vec(), times })
+}
+
+fn Painting.disconnect(mut p: Painting, output: core.OutputId) needs { GpuDriver, std.os.Libc, std.sys.Clock } {
+    for i in 0..p.answers.len() {
+        if p.answers.pop_front() is .Some(a) { if about(a.event) == output { a.shut() } else { p.answers.push_back(a) } }
+    }
+    if !p.ledger.knows(output.raw) { p.own.disconnect(output); return }
+    p.ledger.drop(output.raw)
+    let _ = p.order(.Disconnect(output))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Painting.next(mut p: Painting) -> Option<core.PaintEvent> needs { std.os.Libc } {
+    p.give_back()
+    let a = p.answers.pop_front()?
+    if a.handed { p.lent = descriptor(a.event) }
+    .Some(a.event)
+}
+
+fn Painting.image(mut p: Painting, output: core.OutputId, slot: u32) needs { GpuDriver, std.os.Libc, std.sys.Clock } {
+    if p.ledger.knows(output.raw) { p.ask(output, .Image { output, slot }); return }
+    let (event, took) = p.own.make(output, slot, false)
+    p.answers.push_back(Answer { event, handed: false })
+    p.calls.push_back(took)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Painting.paint(mut p: Painting, output: core.OutputId, slot: u32, scene: core.Scene) needs { GpuDriver, std.os.Libc, std.sys.Clock } {
+    if scene.quads.len() > 0 { p.fail_with(output, .Unsupported); return }
+    if p.ledger.knows(output.raw) { p.ask(output, .Paint { output, slot, turn: scene.turn, step: scene.step }); return }
+    let (event, took) = p.own.draw(output, slot, scene.turn, scene.step, false)
+    p.answers.push_back(Answer { event, handed: false })
+    p.calls.push_back(took)
+}
+
+priv fn Painting.ask(mut p: Painting, output: core.OutputId, o: Order) needs { std.os.Libc } {
+    if (try p.ledger.ask(output.raw)).is_err() { return }
+    // A thread that was given up answers nothing, so its monitors are asked for less and less.
+    if p.helper.has_given_up() { p.ledger.answered(output.raw); p.fail_with(output, .Unsupported) } else { let _ = p.order(o) }
+}
+
+priv fn Painting.fail_with(mut p: Painting, output: core.OutputId, error: core.PaintError) { p.answers.push_back(Answer { event: .Failed { output, error }, handed: false }) }
+
+/// Hands `o` to the other thread. False if that is given up.
+priv fn Painting.order(mut p: Painting, o: Order) -> bool needs { std.os.Libc } {
+    if p.helper.has_given_up() { return false }
+    let sent = p.helper.order(o)
+    if !sent { p.clean_up("its driver does not answer") }
+    sent
+}
+
+priv fn Painting.hear(mut p: Painting, move w: Word) needs { std.os.Libc } {
+    match move w {
+        .Answer { event, took } => {
+            p.calls.push_back(took)
+            let a = Answer { event, handed: true }
+            // The monitor went away before it heard that.
+            if !p.ledger.knows(about(event).raw) { a.shut(); return }
+            p.ledger.answered(about(event).raw)
+            p.answers.push_back(a)
+        }
+        .Swept(took) => p.calls.push_back(took)
+        .Trouble { reason } => p.troubles.push_back(reason)
+    }
+}
+
+/// Goes on without the other thread. Its monitors keep the picture they have.
+priv fn Painting.clean_up(mut p: Painting, reason: str) needs { std.os.Libc } {
+    p.troubles.push_back("no more frames for the monitors on NVIDIA's GPU: $reason")
+    while p.ledger.waiting() is .Some(who) {
+        p.ledger.answered(who)
+        p.fail_with(core.OutputId { raw: who }, .Unsupported)
+    }
+    p.shut_unheard()
+}
+
+/// Closes what comes from a thread that was given up. It may still be at work.
+priv fn Painting.shut_unheard(mut p: Painting) needs { std.os.Libc } {
+    while true {
+        let word: Option<Word> = p.helper.unheard()
+        match move word { .Some(.Answer { event, .. }) => (Answer { event, handed: true }).shut(), .Some(_) => {}, .None => break }
+    }
+}
+
+priv fn Painting.give_back(mut p: Painting) needs { std.os.Libc } { if std.mem.replace(mut p.lent, .None) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+fn Answer.shut(a: Answer) needs { std.os.Libc } { if a.handed && descriptor(a.event) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) } }
