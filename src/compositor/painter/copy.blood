@@ -2,8 +2,7 @@ namespace painter
 
 /// An image that someone else drew on the same GPU, and memory to copy it into. For tests and tools.
 pub linear struct Original {
-    priv image: u64
-    priv memory: u64
+    priv source: Imported
     priv copied: Shared
     priv commands: u64
     priv w: u32
@@ -11,38 +10,61 @@ pub linear struct Original {
 }
 
 priv const READABLE: Room = .Shared(14)
-priv const COPY_READ: u32 = 2048
+const COPY_SOURCE: u32 = 1
+const COPY_READ: u32 = 2048
 const COPY_WRITE: u32 = 4096
 priv const HOST_READ: u32 = 8192
 priv const HOST: u32 = 16384
 
-/// Takes in an image in `FORMAT`.
-pub fn Gpu.original(mut gpu: Gpu, from: core.DmaBuf) -> Original needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
-    if from.format != FORMAT { fail .NoUsableLayout }
+/// Someone else's image and its memory, only to copy from.
+linear struct Imported { image: u64, memory: u64 }
+
+/// Whether an image can lie in memory in the way that `b` says. A driver would believe anything.
+priv fn plausible(b: core.DmaBuf) -> bool {
+    let rows = b.modifier != LINEAR || b.stride / 4 >= b.w && b.stride % 4 == 0 && b.offset % 4 == 0
+    b.format == FORMAT && b.w > 0 && b.h > 0 && rows
+}
+
+/// Takes in an image in `FORMAT`. Its descriptor stays the caller's.
+fn Gpu.receive(mut gpu: Gpu, from: core.DmaBuf) -> Imported needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
+    if !plausible(from) { fail .NoUsableLayout }
     let device = gpu.device
     gpu.scratch.clear()
     let plane = gpu.scratch.put(PlaneLayout { offset: from.offset.to_u64(), stride: from.stride.to_u64() })
     let layout = gpu.scratch.put(ModifierGiven { next: 0, modifier: from.modifier, plane })
     let external = gpu.scratch.put(Tail { kind: EXTERNAL_IMAGE, next: layout, value: DMA_BUF.to_u64() })
     let image: u64 = 0
-    check("vkCreateImage", Vk.create_image(gpu.calls.create_image, device, ImageInfo { next: external, format: BGRA, w: from.w, h: from.h, tiling: BY_MODIFIER, usage: STORAGE_AND_COPY }, 0, mut image))?
+    check("vkCreateImage", Vk.create_image(gpu.calls.create_image, device, ImageInfo { next: external, format: BGRA, w: from.w, h: from.h, tiling: BY_MODIFIER, usage: COPY_SOURCE }, 0, mut image))?
     errdefer Vk.destroy_child(gpu.calls.destroy_image, device, image, 0)
     let memory = gpu.taken_in(image, from.fd)?
     errdefer Vk.destroy_child(gpu.calls.free, device, memory, 0)
     check("vkBindImageMemory", Vk.bind(gpu.calls.bind_image, device, image, memory, 0))?
+    Imported { image, memory }
+}
 
+fn Gpu.release(gpu: Gpu, move source: Imported) needs { Vk } {
+    let Imported { image, memory } = move source
+    Vk.destroy_child(gpu.calls.destroy_image, gpu.device, image, 0)
+    Vk.destroy_child(gpu.calls.free, gpu.device, memory, 0)
+}
+
+/// Takes in an image in `FORMAT`.
+pub fn Gpu.original(mut gpu: Gpu, from: core.DmaBuf) -> Original needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
+    let source = gpu.receive(from)?
+    errdefer gpu.release(move source)
+    let device = gpu.device
     let size = from.w.to_u64() * from.h.to_u64() * 4
     let copied = gpu.shared(size, COPY_TARGET, READABLE)?
     errdefer gpu.unshare(move copied)
     let commands = gpu.commands(gpu.pool)?
     errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: commands })
     check("vkBeginCommandBuffer", Vk.begin(gpu.calls.begin, commands, BeginInfo {}))?
-    let take_over = Barrier { from_access: 0, to_access: COPY_READ, from_layout: GENERAL, to_layout: GENERAL, from_family: FOREIGN, to_family: gpu.family, image }
-    Vk.barrier(gpu.calls.barrier, commands, EVERYTHING, COPY, 0, 0, 0, 0, 0, 1, take_over)
-    Vk.copy_out(gpu.calls.copy_out, commands, image, GENERAL, copied.buffer, 1, Part { w: from.w, h: from.h })
+    gpu.acquire(commands, source.image, COPY_READ, GENERAL)
+    Vk.copy_out(gpu.calls.copy_out, commands, source.image, GENERAL, copied.buffer, 1, Part { w: from.w, h: from.h })
+    gpu.return_image(commands, source.image, COPY_READ)
     Vk.memory_barrier(gpu.calls.barrier, commands, COPY, HOST, 0, 1, MemoryBarrier { from_access: COPY_WRITE, to_access: HOST_READ }, 0, 0, 0, 0)
     check("vkEndCommandBuffer", Vk.end(gpu.calls.end, commands))?
-    Original { image, memory, copied: move copied, commands, w: from.w, h: from.h }
+    Original { source: move source, copied: move copied, commands, w: from.w, h: from.h }
 }
 
 /// The memory behind `fd`, which stays the caller's.
@@ -75,9 +97,21 @@ pub fn Original.pixels(o: Original) -> Vec<u32> needs { std.Unsafe } {
 }
 
 pub fn Gpu.forget(gpu: Gpu, move o: Original) needs { Driver } {
-    let Original { image, memory, copied, commands, .. } = move o
+    let Original { source, copied, commands, .. } = move o
     Vk.free_commands(gpu.calls.free_commands, gpu.device, gpu.pool, 1, One { value: commands })
     gpu.unshare(move copied)
-    Vk.destroy_child(gpu.calls.destroy_image, gpu.device, image, 0)
-    Vk.destroy_child(gpu.calls.free, gpu.device, memory, 0)
+    gpu.release(move source)
 }
+
+/// Takes an image over from whoever had it, for copying. `layout` 0 forgets what is in it.
+fn Gpu.acquire(gpu: Gpu, commands: u64, image: u64, access: u32, layout: u32) needs { Vk } {
+    let take = Barrier { from_access: 0, to_access: access, from_layout: layout, to_layout: GENERAL, from_family: FOREIGN, to_family: gpu.family, image }
+    Vk.barrier(gpu.calls.barrier, commands, EVERYTHING, COPY, 0, 0, 0, 0, 0, 1, take)
+}
+
+/// Gives an image to whoever reads or writes it next, with all that was copied into it.
+fn Gpu.return_image(gpu: Gpu, commands: u64, image: u64, access: u32) needs { Vk } {
+    let give = Barrier { from_access: access, to_access: 0, from_layout: GENERAL, to_layout: GENERAL, from_family: gpu.family, to_family: FOREIGN, image }
+    Vk.barrier(gpu.calls.barrier, commands, COPY, EVERYTHING, 0, 0, 0, 0, 0, 1, give)
+}
+
