@@ -1,0 +1,150 @@
+namespace platelet
+
+const USAGE_HEADLESS: str = "usage: platelet --headless SCRIPT [--gpu GPU] [--test-slow CONNECTOR=TIMES]
+       platelet --headless help
+  --gpu          intel, nvidia, none or a PCI address, for monitors that name none. It is the first card
+                 without this. With none, nobody draws and no GPU is opened
+  --test-slow    draw every picture of one monitor TIMES times over
+
+Runs Platelet on virtual monitors, with pretended input. It opens no graphics card's display, no keyboard and no
+login session. The report is JSON on standard output. Everything else goes to standard error.
+Exit status: 0 if the script came to its end, 1 if a step failed, 2 for a mistake in the script.
+
+A script has one step on each line. Lines that begin with # are comments."
+
+/// What to do, and with which GPUs.
+struct Rehearsal { script: headless.Script, slow: painter.Slow }
+
+/// Reads the command line and the script that it names. Without a rehearsal there is only the exit status, and
+/// people were told why.
+fn rehearsal(args: [str]) -> Result<Rehearsal, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    if args == ["help"] { std.sys.Stdio.write_out("$USAGE_HEADLESS\n\n${headless.VERBS}\n") ?? (); return .Err(0) }
+    let (slow, gpu) = (painter.Slow {}, "")
+    for i in 1..args.len() {
+        if i % 2 == 0 { continue }
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        let known = match args[i] { "--gpu" => { gpu = value; !gpu.is_empty() }, "--test-slow" => { slow = slow_drawing(value) ?? slow; !slow.connector.is_empty() }, _ => false }
+        if !known { std.sys.Stdio.eprintln(USAGE_HEADLESS); return .Err(2) }
+    }
+    if args.is_empty() { std.sys.Stdio.eprintln(USAGE_HEADLESS); return .Err(2) }
+    let text = std.sys.Fs.read_text(args[0]) catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("platelet: $path: ${kind.message()}"); return .Err(2) }
+        std.Malformed { at } => { std.sys.Stdio.eprintln("platelet: ${args[0]}: byte $at is no text"); return .Err(2) }
+    }
+    let script = headless.read(text, graphics(), gpu) catch { headless.Mistake { line, problem } => { std.sys.Stdio.eprintln(if line == 0 { "platelet: $problem" } else { "${args[0]}:$line: $problem" }); return .Err(2) } }
+    .Ok(Rehearsal { script: move script, slow: move slow })
+}
+
+/// The machine's graphics cards, found without opening one.
+priv fn graphics() -> Vec<headless.Card> needs { std.sys.Fs } {
+    [headless.Card { gpu: c.gpu, address: c.pci.clone(), vendor: vendor(c.pci) } for c in cards() ?? []]
+}
+
+priv fn vendor(pci: str) -> headless.Vendor needs { std.sys.Fs } {
+    match (std.sys.Fs.read_text("/sys/bus/pci/devices/$pci/vendor") ?? "").trim() { "0x8086" => .Intel, "0x10de" => .Nvidia, _ => .Other }
+}
+
+/// The cards that the script's monitors are plugged into.
+fn Rehearsal.cards(r: Rehearsal) -> Vec<Card> {
+    let used: Vec<Card> = []
+    for s in r.script.sorts { if s.card is .Some(c) && used.find_index({ u => u.gpu == c.gpu }).is_none() { used.push(Card { gpu: c.gpu, pci: c.address.clone() }) } }
+    used
+}
+
+/// Counts what Platelet spends, as `Record` does it on real monitors.
+layer Metered(record: view std.sync.Mutex<Record>): headless.Meter needs { headless.CpuClocks } {
+    fn read() -> headless.Cost {
+        let (cpu_ns, main_cpu_ns) = headless.cpu_ns()
+        record.with { mut r => headless.Cost { wakeups: r.wakeups, allocating_turns: r.allocating, cpu_ns, main_cpu_ns } }
+    }
+    fn stop() { record.with { mut r => r.allocates(.Rest) } }
+    fn go_on() { record.with { mut r => r.forgives() } }
+}
+
+/// Which process an app is, as the kernel wrote it down when that connected.
+layer Connected(connections: view std.sync.Mutex<clients.Connections>): headless.Callers { fn process(client: core.ClientId) -> i32 { connections.with { mut cs => cs.process(client) } } }
+
+/// The event loop. After each turn it says which monitors still want a picture.
+priv fn play(mut session: core.Session, runner: view std.sync.Mutex<headless.Runner>) -> core.Ending needs { core.Outside } fails { core.SessionError, events.Sleepless } {
+    while true {
+        if session.next()? is .Some(e) { return e }
+        runner.with { mut r => for o in session.monitors() { r.machine.wants(o.id, o.wants_frame()) } }
+    }
+    .Asked
+}
+
+/// Runs the script, and returns the exit status.
+fn rehearse(move chosen: settings.Settings, backdrop: core.frame.Backdrop, runner: view std.sync.Mutex<headless.Runner>) -> u8 needs { core.Outside, headless.Meter, headless.Programs, std.sys.Stdio } {
+    let gpus = runner.with { mut r => r.machine.gpus() }
+    let session = core.Session.new(core.Core.new(move chosen, backdrop), gpus)
+    let ended = try { Option<core.Ending>.Some(play(mut session, runner)?) } catch {
+        events.Sleepless { reason } => { runner.with { mut r => r.stop(reason, events.Rest.now()) }; .None }
+        core.SessionError.Refused { reason } => { runner.with { mut r => r.stop(reason, events.Rest.now()) }; .None }
+        core.SessionError.NoScreen | core.SessionError.TakenOver | core.SessionError.NoCardLeft => { runner.with { mut r => r.stop("Platelet lost its last graphics card", events.Rest.now()) }; .None }
+    }
+    let now = events.Rest.now()
+    if ended == .Some(.Left) { runner.with { mut r => r.left(now) } }
+    headless.Programs.end_all()
+    let report = runner.with { mut r => { r.stop("the session ended", now); r.report() } }
+    if report.problem is .Some(p) { std.sys.Stdio.eprintln(if p.line is .Some(line) { "platelet: line $line: ${p.step}: ${p.why}" } else { "platelet: ${p.why}" }) }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n") ?? ()
+    if report.passed { 0 } else { 1 }
+}
+
+/// `platelet save-picture`, which only `--headless` calls: writes a PNG of what a monitor shows.
+fn save_picture(args: [str]) -> u8 needs { painter.Driver, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(p) = headless.Picture.parse(args) else { std.sys.Stdio.eprintln("platelet: save-picture is for --headless"); return 2 }
+    let problem = try {
+        let picture = seen(p)?
+        let png = image.png_encode(picture) catch { _ => { std.sys.Stdio.eprintln("platelet: ${p.file}: this size does not fit into a PNG"); return 1 } }
+        std.sys.Fs.write(p.file, png)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message()
+        e => e.explain()
+    }
+    if problem.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("platelet: ${p.file}: $problem")
+    1
+}
+
+/// The monitor's image the way people see it.
+priv fn seen(p: headless.Picture) -> image.Image needs { painter.Driver, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { painter.DriverError } {
+    let gpu = painter.Gpu.open(p.address, .Elsewhere)?
+    defer gpu.close()
+    let original = gpu.original(p.buffer)?
+    defer gpu.forget(move original)
+    gpu.take_copy(original)?
+    let held = original.pixels()
+    let (w, h) = if p.turn.sideways() { (p.buffer.h, p.buffer.w) } else { (p.buffer.w, p.buffer.h) }
+    let pixels = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h { for x in 0..w {
+        let (at_x, at_y) = headless.place(p.turn, x, y, p.buffer.w, p.buffer.h)
+        let color = held[at_y.to_u64() * p.buffer.w.to_u64() + at_x.to_u64()]
+        for byte in [color >> 16, color >> 8, color, 0xFF] { pixels.push((byte & 0xFF).to_u8()) }
+    } }
+    image.Image { w, h, pixels }
+}
+
+/// An empty folder of our own. Another process removes it when this one ends, however that happens, so that no run has
+/// to guess what others left behind.
+linear struct Folder { path: str, priv remover: std.sys.IoChild }
+
+/// Makes one in `base`.
+fn Folder.open(base: str) -> Folder needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$base/platelet-headless-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    let c = std.sys.command("/bin/sh")
+    // It stands in the folder and reads until our end of the pipe closes. Then the path may lead to another folder. A
+    // program that is just ending may still write, so there is a second try.
+    c.args = ["-c", "gone() { [ . -ef \"$$0\" ] && rm -rf --one-file-system -- \"$$0\"; }; read -r _; gone || { sleep 1; gone; }", path.clone()]
+    c.cwd = path.clone()
+    let remover = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) catch { e => { std.sys.Fs.remove_tree(path) ?? (); fail e } }
+    Folder { path, remover: move remover }
+}
+
+/// Ends our end of the pipe, and returns once the folder is gone.
+fn Folder.close(move f: Folder) needs { std.sys.Process } {
+    let Folder { remover, .. } = move f
+    let _ = try remover.close()
+}
