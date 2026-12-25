@@ -1,15 +1,14 @@
 namespace painter
 
 /// The GPUs that draw, and the images of the monitors plugged into them. A GPU is opened when its
-/// first monitor needs an image, and again after it was lost.
+/// first monitor needs an image. One that was lost rests before it is opened again.
 pub linear struct Gpus {
-    /// The PCI address of every GPU there is.
-    priv places: Vec<(core.GpuId, str)>
+    priv places: Vec<Place>
     priv open: Vec<Open>
     priv monitors: Vec<Monitor>
     priv images: Vec<Image>
-    /// This program again, compiling the shaders of a GPU.
-    priv compiling: Vec<Compiler>
+    /// The GPUs whose shaders are being compiled.
+    priv compiling: Vec<Compile>
     priv slow: Slow
 }
 
@@ -18,8 +17,16 @@ pub linear struct Gpus {
 
 priv const NOWHERE: core.OutputId = core.OutputId { raw: 0xffff_ffff }
 
+/// A GPU there is, by its PCI address. It rests longer after each loss, because opening it holds up the
+/// monitors of the others.
+priv struct Place { id: core.GpuId, address: str, losses: u32 = 0, rests_until: u64 = 0 }
+
+priv const SHORTEST_REST_NS: u64 = 10_000_000
+/// How often a rest can double, which makes the longest 11 minutes.
+priv const MOST_LOSSES: u32 = 16
+
 priv linear struct Open { id: core.GpuId, gpu: Gpu }
-priv linear struct Compiler { id: core.GpuId, child: std.sys.IoChild }
+priv linear struct Compile { id: core.GpuId, compiler: Compiler }
 /// `lost` until the core heard that this monitor's images went with their GPU.
 priv struct Monitor { output: core.OutputId, gpu: core.GpuId, lane: u32, name: [u8; 12], w: u32, h: u32, layouts: Vec<u64>, times: u32, lost: bool = false }
 
@@ -27,12 +34,13 @@ priv struct Monitor { output: core.OutputId, gpu: core.GpuId, lane: u32, name: [
 priv linear struct Image { output: core.OutputId, slot: u32, gpu: core.GpuId, frame: Frame }
 
 pub fn Gpus.new(move places: Vec<(core.GpuId, str)>, move slow: Slow) -> Gpus {
-    Gpus { places, open: Vec.new_linear<Open>(), monitors: [], images: Vec.new_linear<Image>(), compiling: Vec.new_linear<Compiler>(), slow }
+    Gpus { places: [Place { id, address: address.clone() } for (id, address) in places], open: Vec.new_linear<Open>(), monitors: [], images: Vec.new_linear<Image>(), compiling: Vec.new_linear<Compile>(), slow }
 }
 
 /// Opens a GPU before anything is on screen, when it may take as long as it needs.
 pub fn Gpus.warm(mut gs: Gpus, id: core.GpuId) needs { GpuDriver } fails { DriverError } {
-    gs.open.push_linear(Open { id, gpu: GpuDriver.open(gs.address(id)?, .Elsewhere)? })
+    let .Some(p) = gs.place(id) else { fail .NoGpu }
+    gs.open.push_linear(Open { id, gpu: GpuDriver.open(gs.places[p].address, .Elsewhere)? })
     // The first drawing takes a driver milliseconds. No monitor has this image, so it is let go later.
     let g = gs.open.len_linear() - 1
     gs.images.push_linear(Image { output: NOWHERE, slot: 0, gpu: id, frame: GpuDriver.frame(mut gs.open[g].gpu, 0, 64, 64, [LINEAR], 1)? })
@@ -42,11 +50,16 @@ pub fn Gpus.warm(mut gs: Gpus, id: core.GpuId) needs { GpuDriver } fails { Drive
 
 /// For the end of the program. It leaves the GPUs to the kernel, because one that does not answer would
 /// keep us waiting.
-pub fn Gpus.close(move gs: Gpus) needs { GpuDriver, std.sys.Fs, std.sys.Process } {
+pub fn Gpus.close(move gs: Gpus) needs { GpuDriver, std.sys.Fs } {
     let Gpus { open, images, compiling, .. } = move gs
     images.drain_with { move i => let Image { frame, .. } = move i; frame.abandon() }
     open.drain_with { move o => let Open { gpu, .. } = move o; GpuDriver.abandon(move gpu) }
-    compiling.drain_with { move c => let Compiler { child, .. } = move c; child.abort() }
+    compiling.drain_with { move c => let Compile { compiler, .. } = move c; GpuDriver.stop(move compiler) }
+}
+
+/// Another program had the monitors of this GPU, and the GPU may work again. It needs no more rest.
+pub fn Gpus.regained(mut gs: Gpus, id: core.GpuId) {
+    for p in mut gs.places { if p.id == id { p.losses = 0; p.rests_until = 0 } }
 }
 
 pub fn Gpus.connect(mut gs: Gpus, output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) {
@@ -55,14 +68,14 @@ pub fn Gpus.connect(mut gs: Gpus, output: core.OutputId, connector: str, gpu: co
     gs.monitors.push(Monitor { output, gpu, lane, name: short(connector), w, h, layouts: layouts.to_vec(), times: if connector == gs.slow.connector { gs.slow.times } else { 1 } })
 }
 
-pub fn Gpus.disconnect(mut gs: Gpus, output: core.OutputId) needs { GpuDriver } {
+pub fn Gpus.disconnect(mut gs: Gpus, output: core.OutputId) needs { GpuDriver, std.sys.Clock } {
     gs.monitors.retain { m => m.output != output }
     let _ = gs.sweep()
 }
 
 /// Lets go of the images that no monitor needs, as far as their GPUs have finished with them. Returns
 /// whether there were any.
-pub fn Gpus.sweep(mut gs: Gpus) -> bool needs { GpuDriver } {
+pub fn Gpus.sweep(mut gs: Gpus) -> bool needs { GpuDriver, std.sys.Clock } {
     let (i, any): (u64, bool) = (0, false)
     while i < gs.images.len_linear() {
         if gs.needed(i) { i += 1; continue }
@@ -92,7 +105,7 @@ priv fn Gpus.drop(mut gs: Gpus, image: u64, gpu: u64) needs { GpuDriver } {
     }
 }
 
-pub fn Gpus.image(mut gs: Gpus, output: core.OutputId, slot: u32) -> core.DmaBuf needs { GpuDriver, std.sys.Process } fails { core.PaintError } {
+pub fn Gpus.image(mut gs: Gpus, output: core.OutputId, slot: u32) -> core.DmaBuf needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
     let _ = gs.sweep()
     let .Some(m) = gs.monitors.find_index({ m => m.output == output }) else { fail .Unsupported }
     if gs.tell(m) { fail .DeviceLost }
@@ -110,7 +123,7 @@ pub fn Gpus.image(mut gs: Gpus, output: core.OutputId, slot: u32) -> core.DmaBuf
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-pub fn Gpus.paint(mut gs: Gpus, output: core.OutputId, slot: u32, scene: core.Scene) -> Option<core.FdRef> needs { GpuDriver } fails { core.PaintError } {
+pub fn Gpus.paint(mut gs: Gpus, output: core.OutputId, slot: u32, scene: core.Scene) -> Option<core.FdRef> needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
     if scene.quads.len() > 0 { fail .Unsupported }
     let .Some(m) = gs.monitors.find_index({ m => m.output == output }) else { fail .Unsupported }
     if gs.tell(m) { fail .DeviceLost }
@@ -131,7 +144,7 @@ pub fn Gpus.paint(mut gs: Gpus, output: core.OutputId, slot: u32, scene: core.Sc
 priv fn Gpus.tell(mut gs: Gpus, monitor: u64) -> bool { std.mem.replace(mut gs.monitors[monitor].lost, false) }
 
 /// Lets go of a GPU that was lost, with everything it drew.
-priv fn Gpus.let_go(mut gs: Gpus, gpu: u64) needs { GpuDriver } {
+priv fn Gpus.let_go(mut gs: Gpus, gpu: u64) needs { GpuDriver, std.sys.Clock } {
     let id = gs.open.view_linear()[gpu].id
     for m in mut gs.monitors { if m.gpu == id { m.lost = true } }
     let i: u64 = 0
@@ -143,17 +156,18 @@ priv fn Gpus.let_go(mut gs: Gpus, gpu: u64) needs { GpuDriver } {
         let Open { gpu: lost, .. } = move gone
         GpuDriver.close(move lost)
     }
+    gs.rest(id)
 }
 
 /// `trouble` for a monitor that hears of it right now, and not again later.
-priv fn Gpus.trouble_of(mut gs: Gpus, monitor: u64, gpu: u64, e: DriverError) -> core.PaintError needs { GpuDriver } {
+priv fn Gpus.trouble_of(mut gs: Gpus, monitor: u64, gpu: u64, e: DriverError) -> core.PaintError needs { GpuDriver, std.sys.Clock } {
     let means = gs.trouble(gpu, e)
     let _ = gs.tell(monitor)
     means
 }
 
 /// What an error means to the core.
-priv fn Gpus.trouble(mut gs: Gpus, gpu: u64, e: DriverError) -> core.PaintError needs { GpuDriver } {
+priv fn Gpus.trouble(mut gs: Gpus, gpu: u64, e: DriverError) -> core.PaintError needs { GpuDriver, std.sys.Clock } {
     match e {
         .Refused { code, .. } if code == DEVICE_LOST => {
             gs.let_go(gpu)
@@ -165,42 +179,50 @@ priv fn Gpus.trouble(mut gs: Gpus, gpu: u64, e: DriverError) -> core.PaintError 
     }
 }
 
-/// The place of a GPU in `open`. Opens it first if need be, but never waits for shaders to compile.
-priv fn Gpus.opened(mut gs: Gpus, id: core.GpuId) -> u64 needs { GpuDriver, std.sys.Process } fails { core.PaintError } {
+/// Opening a GPU that was lost, or failed to open, has to wait.
+priv fn Gpus.rest(mut gs: Gpus, id: core.GpuId) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for p in mut gs.places {
+        if p.id != id { continue }
+        p.rests_until = now + (SHORTEST_REST_NS << std.num.min(p.losses, MOST_LOSSES).to_u64())
+        p.losses = p.losses.saturating_add(1)
+    }
+}
+
+/// The place of a GPU in `open`. Opens it first if need be, but not while it rests, and never waits for
+/// shaders to compile.
+priv fn Gpus.opened(mut gs: Gpus, id: core.GpuId) -> u64 needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
     if gs.at(id) is .Some(g) { return g }
-    let address = gs.address(id) catch { _ => fail .Unsupported }
-    if gs.compiles(id) { fail .Busy }
-    match move (try GpuDriver.open(address, .Never)) {
+    let .Some(p) = gs.place(id) else { fail .Unsupported }
+    if std.sys.Clock.now() < gs.places[p].rests_until || gs.compiles(id) { fail .Busy }
+    match move (try GpuDriver.open(gs.places[p].address, .Never)) {
         .Ok(gpu) => {
             gs.open.push_linear(Open { id, gpu })
             gs.open.len_linear() - 1
         }
         .Err(.NotCompiled) => {
-            if (try std.sys.spawn_io(compiler(address), unheard())) is .Ok(child) { gs.compiling.push_linear(Compiler { id, child }) }
+            gs.compiling.push_linear(Compile { id, compiler: GpuDriver.compile(gs.places[p].address) })
             fail .Busy
         }
-        .Err(_) => fail .DeviceLost
+        .Err(_) => {
+            gs.rest(id)
+            fail .DeviceLost
+        }
     }
 }
 
 /// Whether the shaders of a GPU are being compiled right now.
-priv fn Gpus.compiles(mut gs: Gpus, id: core.GpuId) -> bool needs { std.sys.Process } {
-    for i in 0..gs.compiling.len_linear() {
-        if gs.compiling[i].id != id { continue }
-        if (try gs.compiling[i].child.try_wait()) is .Ok(.None) { return true }
-        if gs.compiling.try_remove(i) is .Some(done) {
-            let Compiler { child, .. } = move done
-            child.abort()
-        }
-        return false
+priv fn Gpus.compiles(mut gs: Gpus, id: core.GpuId) -> bool needs { GpuDriver } {
+    let .Some(i) = gs.compiling.view_linear().find_index { c => c.id == id } else { return false }
+    if GpuDriver.compiles(mut gs.compiling[i].compiler) { return true }
+    if gs.compiling.try_remove(i) is .Some(done) {
+        let Compile { compiler, .. } = move done
+        GpuDriver.stop(move compiler)
     }
     false
 }
 
-priv fn Gpus.address(gs: Gpus, id: core.GpuId) -> str fails { DriverError } {
-    for (gpu, address) in gs.places { if gpu == id { return address.clone() } }
-    fail .NoGpu
-}
+priv fn Gpus.place(gs: Gpus, id: core.GpuId) -> Option<u64> { gs.places.find_index { p => p.id == id } }
 
 priv fn Gpus.at(gs: Gpus, id: core.GpuId) -> Option<u64> { gs.open.view_linear().find_index { o => o.id == id } }
 
