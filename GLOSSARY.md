@@ -59,3 +59,11 @@ _Avoid_: Output, sink
 **Microphone**:
 Anything that records sound for the computer.
 _Avoid_: Input, source
+
+**Keymap**:
+The text that tells apps what every key means. Platelet has one, made ahead of time.
+_Avoid_: Keyboard layout, key table
+
+**Modifier**:
+Something like Shift or Caps Lock that changes what other keys mean. It is held while its key is down, and locked if it stays on afterwards.
+_Avoid_: Modifier key, for what the key turns on
