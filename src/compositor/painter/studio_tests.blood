@@ -1,0 +1,344 @@
+namespace painter
+
+/// The main thread and the drawing thread with everything between them: the real `Painting` and
+/// `Worker` on real lines. NVIDIA's GPU has two monitors. One comes and goes, and the GPU can be lost.
+/// Intel's draws on the main thread, whatever the other one does. What happens inside a GPU is proved
+/// with `Gpus`.
+///
+/// That orders and words arrive once and in order is proved with `os.Helper`. So here a whole turn of
+/// either side is one step.
+priv struct Studio {
+    lit: [Option<Seen>; 2] = [.None, .None]
+    /// The next monitor gets this number.
+    next: u32 = 0
+    swaps: u8 = 0
+    losses: u8 = 0
+    /// Orders since the drawing thread last ran.
+    unread: u8 = 0
+    broken: Option<str> = .None
+}
+
+/// What core knows of a monitor. `drawn` counts its frames.
+@derive(Copy) priv struct Seen { output: core.OutputId, asked: Option<bool> = .None, image: bool = false, drawn: u8 = 0 }
+
+@derive(Copy, Eq, Show) priv enum StudioAct {
+    /// Core asks for what this monitor needs next, an image or a frame.
+    Ask(u64)
+    /// The monitor that comes and goes does so.
+    Swap
+    Lose
+    /// NVIDIA's GPU finishes its drawings, and then the drawing thread does all it can.
+    Turn
+    /// The main thread reads all that it said.
+    Listen
+    /// Core hears all of it.
+    Hear
+}
+
+/// How it goes on from a place in the end.
+@derive(Copy, Eq, Show) priv enum StudioEnd {
+    Settle
+    /// The drawing thread stands still until its line is full.
+    Overrun
+    /// The drawing thread can't go on, and says so.
+    Stop
+}
+
+@derive(Copy, Eq) priv enum StudioBug { None, AnswersTwice, LosesAnAnswer, KeepsLostImages, HearsOfGoneMonitors, LeavesOpen }
+
+/// More orders than this change nothing: the drawing thread reads them one after the other.
+priv const STUDIO_UNREAD: u8 = 2
+/// Enough for one monitor to go, another to come and that one to go.
+priv const STUDIO_SWAPS: u8 = 3
+priv const STUDIO_LOSSES: u8 = 1
+
+priv bundle Room = { GpuDriver, os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Fs }
+
+/// Calls each monitor by the order in which it is first asked for, because their numbers count up.
+priv struct Callings { ids: Vec<u32> = [] }
+
+priv fn Callings.of(mut c: Callings, output: core.OutputId) -> u64 {
+    if c.ids.find_index({ id => id == output.raw }) is .Some(i) { return i }
+    c.ids.push(output.raw)
+    c.ids.len() - 1
+}
+
+priv fn Callings.told(mut c: Callings, e: core.PaintEvent) -> str {
+    let n = c.of(about(e))
+    match e { .Made { .. } => "made $n", .Drawn { .. } => "drawn $n", .Failed { error, .. } => "$n $error" }
+}
+
+/// Everything that can make a difference later, in words. Reading the lines empties them.
+priv fn Studio.key(s: Studio, mut p: Painting, w: Vec<Worker>, bench: view std.sync.Mutex<Bench>) -> str needs { std.os.Libc } {
+    let c = Callings {}
+    let all: Vec<str> = ["${s.swaps} ${s.losses} ${s.unread}"]
+    for lit in s.lit {
+        all.push(if lit is .Some(m) { "lit ${c.of(m.output)} ${m.asked} ${m.image}" } else { "dark" })
+    }
+    for i in 0..w.len_linear() {
+        for m in w.view_linear()[i].gpus.monitors { all.push("has ${c.of(m.output)} ${m.lane} ${m.lost}") }
+        for k in 0..w.view_linear()[i].gpus.images.len_linear() {
+            let (output, image) = (w.view_linear()[i].gpus.images.view_linear()[k].output, w.view_linear()[i].gpus.images.view_linear()[k].frame.image)
+            let (drawing, lost) = bench.with { mut b => (b.frames[image].drawing, b.lost(b.frames[image].gpu)) }
+            all.push("image ${c.of(output)} $drawing $lost")
+        }
+        all.push("open ${w.view_linear()[i].gpus.open.len_linear()}")
+    }
+    for _ in 0..p.answers.len() { if p.answers.pop_front() is .Some(a) { all.push(c.told(a.event)); p.answers.push_back(a) } }
+    let there = os.Helper.of(p.helper)
+    while true {
+        let o: Option<Order> = there.next()
+        all.push(match o {
+            .Some(.Add { .. }) => "add"
+            .Some(.Connect { output, .. }) => "connect ${c.of(output)}"
+            .Some(.Disconnect(output)) => "disconnect ${c.of(output)}"
+            .Some(.Warm(_) | .Regained(_)) => "wake"
+            .Some(.Image { output, .. }) => "image ${c.of(output)}"
+            .Some(.Paint { output, .. }) => "paint ${c.of(output)}"
+            .None => break
+        })
+    }
+    while true {
+        let heard: Option<os.Heard<Word>> = p.helper.hear()
+        all.push(match heard {
+            .Some(.Word(.Answer { event, .. })) => { (Answer { event, handed: true }).shut(); "says ${c.told(event)}" }
+            // What the calls took is for the report only.
+            .Some(_) => continue
+            .None => break
+        })
+    }
+    std.text.join(all, ";")
+}
+
+/// What core does with what it hears. Every rule about answers is checked here.
+priv fn Studio.hear(mut s: Studio, mut p: Painting, bug: StudioBug) needs { std.os.Libc } {
+    while p.next() is .Some(e) {
+        if bug == .LosesAnAnswer && e is .Failed { .. } { continue }
+        s.told(e)
+        if bug == .AnswersTwice { s.told(e) }
+        if bug == .LeavesOpen && e is .Drawn { .. } { p.lent = .None }
+        if descriptor(e) is .Some(fd) && (try std.os.Libc.fcntl(fd, 1, 0)).is_err() { s.broken = .Some("closed too early") }
+    }
+}
+
+priv fn Studio.told(mut s: Studio, e: core.PaintEvent) {
+    let .Some(i) = s.on(about(e)) else { s.broken = .Some("answered for a monitor that is gone"); return }
+    let m = s.lit[i] ?? Seen { output: about(e) }
+    let .Some(for_image) = m.asked else { s.broken = .Some("answered twice"); return }
+    m.asked = .None
+    match e {
+        .Made { .. } => { if !for_image { s.broken = .Some("answered something else") }; m.image = true }
+        .Drawn { ready, .. } => {
+            if for_image { s.broken = .Some("answered something else") }
+            if ready.is_none() { s.broken = .Some("no fence") }
+            m.drawn += 1
+        }
+        .Failed { error, .. } => if error == .DeviceLost { m.image = false }
+    }
+    s.lit[i] = .Some(m)
+}
+
+priv fn Studio.on(s: Studio, output: core.OutputId) -> Option<u64> {
+    for i in 0..2u64 { if s.lit[i] is .Some(m) && m.output == output { return .Some(i) } }
+    .None
+}
+
+priv fn Studio.plug(mut s: Studio, mut p: Painting, i: u64) needs { std.os.Libc } {
+    let output = monitor(s.next)
+    s.next += 1
+    s.lit[i] = .Some(Seen { output })
+    p.connect(output, "DP-1", NVIDIA, 64, 64, [LINEAR])
+}
+
+/// False if core would not ask now.
+priv fn Studio.ask(mut s: Studio, mut p: Painting, i: u64) -> bool needs { GpuDriver, std.os.Libc, std.sys.Clock } {
+    let .Some(m) = s.lit[i] else { return false }
+    if m.asked.is_some() { return false }
+    if m.image { p.paint(m.output, 0, STILL) } else { p.image(m.output, 0) }
+    s.lit[i] = .Some(Seen { asked: .Some(!m.image), ..m })
+    true
+}
+
+/// Has the drawing thread do all it can. Every image gets a fence of its own.
+priv fn work(mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>) needs { Room } {
+    if w.len_linear() == 0 { return }
+    while bench.with({ mut b => b.fences.len() }) < 4 {
+        let fence = (try os.keep(2)).ok()
+        if move fence is .Some(fd) { let raw = std.os.into_raw(move fd); bench.with { mut b => b.fences.push(raw) } }
+    }
+    w.items[0].turn()
+}
+
+priv fn finish_drawings(bench: view std.sync.Mutex<Bench>) { bench.with { mut b => for f in mut b.frames { f.drawing = false } } }
+
+/// Takes step `a`. False if it can't happen.
+priv fn Studio.take(mut s: Studio, mut p: Painting, mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>, a: StudioAct, bug: StudioBug) -> bool needs { Room } {
+    let orders = a == .Swap || a is .Ask(_)
+    if orders && s.unread == STUDIO_UNREAD { return false }
+    match a {
+        .Ask(i) => if !s.ask(mut p, i) { return false }
+        .Swap => {
+            if s.swaps == STUDIO_SWAPS { return false }
+            s.swaps += 1
+            if s.lit[0] is .Some(m) {
+                if bug != .HearsOfGoneMonitors { p.disconnect(m.output) }
+                s.lit[0] = .None
+            } else { s.plug(mut p, 0) }
+        }
+        .Lose => {
+            if s.losses == STUDIO_LOSSES { return false }
+            s.losses += 1
+            bench.with { mut b => { b.lost_below = b.opened } }
+        }
+        .Turn => { finish_drawings(bench); work(mut w, bench); s.unread = 0 }
+        .Listen => p.listen()
+        .Hear => s.hear(mut p, bug)
+    }
+    if orders { s.unread += 1 }
+    if bug == .KeepsLostImages { for i in 0..2u64 { if s.lit[i] is .Some(m) && m.drawn > 0 { s.lit[i] = .Some(Seen { image: true, ..m }) } } }
+    true
+}
+
+/// Lets both sides go on to `end`, and returns what is wrong then.
+priv fn Studio.finish(mut s: Studio, mut p: Painting, mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>, end: StudioEnd, bug: StudioBug) -> Option<str> needs { Room } {
+    if end == .Overrun { while !p.helper.has_given_up() { p.regained(NVIDIA) } }
+    if end == .Stop && w.try_remove(0) is .Some(ended) {
+        ended.close()
+        let helper = os.Helper.of(p.helper)
+        helper.stop("it is over")
+    }
+    // Intel's monitor is answered right away, whatever the drawing thread does.
+    let own = monitor(100)
+    p.connect(own, "eDP-2", INTEL, 64, 64, [LINEAR])
+    s.hear(mut p, bug)
+    p.image(own, 0)
+    if p.next() is .Some(.Made { output, .. }) && output == own {} else { return .Some("held up the other GPU") }
+    let before: [u8; 2] = [0, 0]
+    for turn in 0..6u8 {
+        finish_drawings(bench)
+        for i in 0..2u64 {
+            let _ = s.ask(mut p, i)
+            if turn == 4 && s.lit[i] is .Some(m) { before[i] = m.drawn }
+        }
+        work(mut w, bench)
+        p.listen()
+        s.hear(mut p, bug)
+        if bug == .KeepsLostImages { for i in 0..2u64 { if s.lit[i] is .Some(m) && m.drawn > 0 { s.lit[i] = .Some(Seen { image: true, ..m }) } } }
+    }
+    if s.broken is .Some(rule) { return .Some(rule.clone()) }
+    if bench.with({ mut b => b.wrong }) > 0 { return .Some("image in use") }
+    for i in 0..2u64 {
+        let .Some(m) = s.lit[i] else { continue }
+        if m.asked.is_some() { return .Some("never answered") }
+        if end == .Settle && m.drawn != before[i] + 2 { return .Some("stays dark") }
+    }
+    let troubles: u64 = 0
+    while p.trouble().is_some() { troubles += 1 }
+    if troubles != (if end == .Settle { 0 } else { 1 }) { return .Some("kept quiet") }
+    if end != .Settle { return .None }
+    let monitors: u64 = if s.lit[0].is_some() { 2 } else { 1 }
+    if w.items[0].gpus.images.len_linear() != monitors { return .Some("image left") }
+    .None
+}
+
+/// Where a script led. `rule` is the first one it broke.
+priv struct Stood { key: str, rule: Option<str> }
+
+/// Plays `script`, and then to `end` if there is one. Nothing if its last step can't happen.
+priv fn play(script: [StudioAct], end: Option<StudioEnd>, bug: StudioBug) -> Option<Stood> needs { os.Memory, os.Pairs, os.Waiting, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.os.Errno } {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { BenchDriver(bench) } { play_on(script, end, bench, bug)? }
+}
+
+priv fn play_on(script: [StudioAct], end: Option<StudioEnd>, bench: view std.sync.Mutex<Bench>, bug: StudioBug) -> Option<Stood> needs { Room } fails { std.os.Errno } {
+    let before = open_now()
+    let p = Painting.over(Slow {})?
+    let w = Vec.new_linear<Worker>()
+    w.push_linear(Worker.new(os.Helper.of(p.helper)))
+    p.add(NVIDIA, "0000:01:00.0", true)
+    p.add(INTEL, "0000:00:02.0", false)
+    let s = Studio {}
+    for i in 0..2u64 { s.plug(mut p, i) }
+    work(mut w, bench)
+    let possible = true
+    for a in script { possible = s.take(mut p, mut w, bench, a, bug) }
+    let (key, rule): (str, Option<str>) = ("", .None)
+    if end is .Some(e) { rule = s.finish(mut p, mut w, bench, e, bug) } else { key = s.key(mut p, w, bench) }
+    p.listen()
+    let helper = p.helper.clone()
+    w.drain_with { move ended => ended.close() }
+    p.close()
+    helper.close()
+    while bench.with({ mut b => (try b.fences.pop()).ok() }) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) }
+    if open_now() != before && rule.is_none() { rule = .Some("descriptor left open") }
+    if possible { .Some(Stood { key, rule }) } else { .None }
+}
+
+/// In one run a monitor comes and goes, and in the other both ask. Every end has both ask.
+priv const COMES_AND_GOES: [StudioAct; 6] = [.Ask(0), .Swap, .Lose, .Turn, .Listen, .Hear]
+priv const BOTH_ASK: [StudioAct; 6] = [.Ask(0), .Ask(1), .Lose, .Turn, .Listen, .Hear]
+
+/// Every place the two sides can come to, and where each step leads.
+priv struct Studios { acts: Vec<StudioAct>, broken: Vec<Option<str>>, led: Vec<Vec<Option<u64>>> }
+
+priv fn studios(acts: [StudioAct], bug: StudioBug) -> Studios needs { os.Memory, os.Pairs, os.Waiting, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.os.Errno } {
+    let r = Studios { acts: acts.to_vec(), broken: [.None], led: [] }
+    let scripts: Vec<Vec<StudioAct>> = [[]]
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    if play([], .None, bug)? is .Some(start) { seen.insert(start.key.clone(), 0) }
+    while r.led.len() < scripts.len() {
+        let from = r.led.len()
+        assert scripts.len() < 20000
+        let led: Vec<Option<u64>> = []
+        for a in r.acts {
+            let script = scripts[from].clone()
+            script.push(a)
+            let .Some(to) = play(script, .None, bug)? else { led.push(.None); continue }
+            let known = seen.get_cloned(to.key)
+            led.push(.Some(known ?? scripts.len()))
+            if known.is_some() { continue }
+            seen.insert(to.key.clone(), scripts.len())
+            scripts.push(script.clone())
+            let rule: Option<str> = .None
+            for end in [StudioEnd.Settle, .Overrun, .Stop] {
+                if rule.is_none() && play(script, .Some(end), bug)? is .Some(at) { rule = at.rule.clone() }
+            }
+            r.broken.push(rule)
+        }
+        r.led.push(led)
+        // The proof stops at the first broken rule, so nothing after it is needed.
+        if r.broken.find_index({ b => b.is_some() }).is_some() { break }
+    }
+    while r.led.len() < scripts.len() { r.led.push([.None for _ in r.acts]) }
+    r
+}
+
+impl verify.Model<u64, u64> for Studios {
+    fn init(_r: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(r: Self, _s: u64, mut out: Vec<u64>) { for a in 0..r.acts.len() { out.push(a) } }
+    fn step(r: Self, s: u64, a: u64) -> Option<u64> { r.led[s][a] }
+    fn check(r: Self, s: u64, mut broken: Vec<verify.FailureId>) { if r.broken[s] is .Some(rule) { broken.push(verify.FailureId.invariant("studio", .Custom(rule.clone()))) } }
+}
+
+test "every question to the drawing thread is answered once, also after an unplug or a lost GPU, and both sides can end at any time" {
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Waiting, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.set_step(std.time.seconds(1))
+        let gone = verify.spec<Studios, u64, u64>(studios(COMES_AND_GOES, .None)?).explore(.{ name: "studio" }).states_len()
+        let both = verify.spec<Studios, u64, u64>(studios(BOTH_ASK, .None)?).explore(.{ name: "studio" }).states_len()
+        assert (gone, both) == (365, 836)
+    } }
+}
+
+test "the proof about the drawing thread catches a bug against each rule" {
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Waiting, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.set_step(std.time.seconds(1))
+        for (bug, rule) in [
+            (StudioBug.AnswersTwice, "answered twice"), (.LosesAnAnswer, "never answered"), (.KeepsLostImages, "stays dark")
+            (.HearsOfGoneMonitors, "answered for a monitor that is gone"), (.LeavesOpen, "descriptor left open")
+        ] {
+            let found = verify.spec<Studios, u64, u64>(studios(COMES_AND_GOES, bug)?).try_explore(.{ name: "studio" })
+            verify.breaks(rule, found.verdict, op: .Some("studio"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+        }
+    } }
+}
