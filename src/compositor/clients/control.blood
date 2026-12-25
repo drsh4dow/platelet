@@ -1,0 +1,161 @@
+namespace clients
+
+/// Where the `platelet` command connects, beside the socket for apps. The kernel lets only this account in. Each line
+/// is one JSON text, and the next one is read once the last is answered. Whoever hangs up wants no answer any more.
+pub linear struct Control {
+    priv path: str
+    priv listener: std.os.Fd
+    priv ready: os.ReadySet
+    priv askers: Vec<Asker>
+    priv last: u32 = 0
+    /// Counts what came, so that the event loop sees that someone listens.
+    priv moved: u64 = 0
+    priv events: std.VecDeque<core.RequestEvent>
+    priv news: Vec<os.Ready>
+}
+
+linear struct Asker { id: core.AskerId, socket: std.os.Fd, heard: std.bytes.Bytes, unsent: std.bytes.Bytes, waits: bool = false, gone: bool = false }
+
+/// Others wait in the kernel until one of these is done.
+priv const MOST_ASKERS: u64 = 32
+/// The longest request, and how much of its answers someone may leave unread.
+priv const LONGEST_REQUEST: u64 = 65536
+priv const MOST_UNREAD: u64 = 1 << 20
+
+pub fn Control.open(path: str) -> Control needs { Host } fails { std.os.Errno } {
+    let listener = std.os.unix_listen_with_mode(path, WAITING, ONLY_OURS)?
+    errdefer std.os.close_quiet(move listener)
+    std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)?
+    let ready = os.ReadySet.open()?
+    errdefer ready.close()
+    ready.add(listener.borrow(), DOOR)?
+    Control { path: path.clone(), listener, ready, askers: Vec.new_linear<Asker>(), events: std.VecDeque.with_capacity<core.RequestEvent>(8), news: Vec.with_capacity<os.Ready>(8) }
+}
+
+pub fn Control.close(move c: Control) needs { Host } {
+    let Control { path, listener, ready, askers, .. } = move c
+    askers.drain_with { move a => a.close() }
+    ready.close()
+    std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+    std.os.close_quiet(move listener)
+}
+
+priv fn Asker.close(move a: Asker) needs { std.os.Libc } {
+    let Asker { socket, .. } = move a
+    std.os.close_quiet(move socket)
+}
+
+priv fn Control.next(mut c: Control) -> Option<core.RequestEvent> needs { Host } {
+    if c.events.is_empty() { c.look() }
+    c.events.pop_front()
+}
+
+/// Takes in what waits in the kernel.
+priv fn Control.look(mut c: Control) needs { Host } {
+    let news = std.mem.take(mut c.news)
+    if (try c.ready.look(mut news)).is_ok() {
+        for n in news {
+            c.moved += 1
+            if n.key == DOOR { c.accept(); continue }
+            let .Some(i) = c.place(core.AskerId { raw: n.key.to_u32() }) else { continue }
+            if n.writable { c.write(i) }
+            if n.readable { c.read(i) }
+        }
+    }
+    c.news = move news
+    c.drop_gone()
+}
+
+priv fn Control.place(c: Control, id: core.AskerId) -> Option<u64> {
+    for i in 0..c.askers.len_linear() { if c.askers.view_linear()[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Control.accept(mut c: Control) needs { Host } {
+    while c.askers.len_linear() < MOST_ASKERS {
+        match move (try std.os.unix_accept(c.listener)) {
+            .Ok(socket) => {
+                c.last += 1
+                let watched = try { std.os.fcntl_nonblocking(socket.borrow().raw_fd(), true)?; c.ready.add(socket.borrow(), c.last.to_u64())? }
+                if watched.is_err() { std.os.close_quiet(move socket); continue }
+                c.askers.push_linear(Asker { id: core.AskerId { raw: c.last }, socket: move socket, heard: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new() })
+            }
+            .Err(e) => { if e.code != std.os.ECONNABORTED { return } }
+        }
+    }
+    let _ = try c.ready.remove(c.listener.borrow())
+}
+
+priv fn Control.read(mut c: Control, i: u64) needs { Host } {
+    let into: [u8; 4096] = [0; 4096]
+    while !c.askers.items[i].gone {
+        match try std.os.recv(c.askers.items[i].socket, mut into) {
+            .Ok(0) => { c.askers.items[i].gone = true }
+            .Ok(count) => {
+                c.askers.items[i].heard.push_bytes(into[..count])
+                if c.askers.items[i].heard.len() > LONGEST_REQUEST { c.askers.items[i].gone = true }
+            }
+            .Err(e) => { if e.code == std.os.EAGAIN { break }; c.askers.items[i].gone = true }
+        }
+    }
+    c.hand_on(i)
+}
+
+/// The next whole line, unless the last one is not answered.
+priv fn Control.hand_on(mut c: Control, i: u64) {
+    if c.askers.items[i].waits || c.askers.items[i].gone { return }
+    let .Some(end) = c.askers.items[i].heard.view_of().find_index({ b => b == '\n' }) else { return }
+    let asker = c.askers.items[i].id
+    c.events.push_back(try { core.RequestEvent.Asked { asker, request: wire.control.Request.read(c.askers.items[i].heard.view_of()[..end])? } } catch { wire.control.Unreadable { problem } => .Garbled { asker, problem: problem.clone() } })
+    c.askers.items[i].heard.consume(end + 1)
+    c.askers.items[i].waits = true
+}
+
+priv fn Control.answer(mut c: Control, asker: core.AskerId, line: str) needs { Host } {
+    let .Some(i) = c.place(asker) else { return }
+    c.askers.items[i].unsent.push_str(line)
+    c.askers.items[i].unsent.push_byte('\n')
+    c.askers.items[i].waits = false
+    c.write(i)
+    c.hand_on(i)
+    c.drop_gone()
+}
+
+/// Writes what there is room for. The kernel tells when there is more.
+priv fn Control.write(mut c: Control, i: u64) needs { Host } {
+    while !c.askers.items[i].unsent.is_empty() {
+        match try std.os.send(c.askers.items[i].socket, c.askers.items[i].unsent.view_of()) {
+            .Ok(count) => c.askers.items[i].unsent.consume(count)
+            .Err(e) => { if e.code == std.os.EAGAIN { break }; c.askers.items[i].gone = true; return }
+        }
+    }
+    let left = c.askers.items[i].unsent.len()
+    if left > MOST_UNREAD || (try c.ready.change(c.askers.items[i].socket.borrow(), c.askers.items[i].id.raw.to_u64(), left > 0)).is_err() { c.askers.items[i].gone = true }
+}
+
+priv fn Control.drop_gone(mut c: Control) needs { Host } {
+    let was_full = c.askers.len_linear() == MOST_ASKERS
+    let i: u64 = 0
+    while i < c.askers.len_linear() {
+        if !c.askers.view_linear()[i].gone { i += 1; continue }
+        if c.askers.try_remove(i) is .Some(a) {
+            c.events.push_back(.Left { asker: a.id })
+            a.close()
+        }
+    }
+    if was_full && c.askers.len_linear() < MOST_ASKERS { let _ = try c.ready.add(c.listener.borrow(), DOOR) }
+}
+
+/// Wakes the event loop for whoever asks.
+pub layer Control.Live(control: view std.sync.Mutex<Control>): core.Requests, os.Sources needs { Host, os.Sources } {
+    fn next() -> Option<core.RequestEvent> { control.with { mut c => c.next() } }
+    fn answer(asker: core.AskerId, line: str) { control.with { mut c => c.answer(asker, line) } }
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        control.with { mut c =>
+            into.add("the platelet command", c.ready.fd().raw_fd(), c.moved)
+            if !c.events.is_empty() { into.wake_at("the platelet command", 0, c.moved) }
+        }
+    }
+    fn hear() { os.Sources.hear() }
+}
