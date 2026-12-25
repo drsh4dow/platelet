@@ -13,6 +13,9 @@ Take the first match.
 
 Make a folder a package only when its permissions or outside dependencies differ.
 
+For data copied from another project, put its license and an `ORIGIN` file in `licenses/<project>/`, and name
+that folder beside the data. A package of Platelet ships the whole `licenses/` folder.
+
 Policy we expect to swap or extend goes in one of two places:
 
 - If people can change it while Platelet runs, such as the tiling layout, make it data: an enum with one function per choice.
