@@ -15,6 +15,8 @@ namespace painter
     CannotSave { path: str }
     /// An image cannot be handed to the main thread.
     TooManyFiles
+    /// An app's memory is smaller than it said, or no plain shared memory.
+    BadMemory
 }
 
 pub fn DriverError.explain(e: DriverError) -> str {
@@ -30,6 +32,7 @@ pub fn DriverError.explain(e: DriverError) -> str {
         .Refused { call, code } => "$call failed with Vulkan error $code"
         .CannotSave { path } => "cannot write $path"
         .TooManyFiles => "too many files are open"
+        .BadMemory => "an app's memory is not what the app said"
     }
 }
 
@@ -44,6 +47,10 @@ pub linear struct Gpu {
     /// the GPU has fewer.
     priv queues: [u64; 4]
     priv lanes: u32
+    /// Where rows of an app's memory lie on their way into a texture.
+    priv rows: os.Pinned
+    /// How many textures it made.
+    priv textures: u64 = 0
     priv pool: u64
     priv set_layout: u64
     priv layout: u64
@@ -67,11 +74,18 @@ const OUT_OF_DEVICE_MEMORY: i32 = -2
 const DEVICE_LOST: i32 = -4
 const NOT_READY: i32 = 1
 priv const COMPUTE_QUEUE: u32 = 2
-priv const PUSH_DESCRIPTORS: u32 = 1
+/// Descriptors can change after they went into commands, and those that no item uses can be missing.
+const UPDATE_LATER: u32 = 2
+priv const UPDATED_LATER: u32 = 1
+priv const CAN_BE_MISSING: u32 = 4
+const SAMPLED_IMAGE: u32 = 2
 const STORAGE_IMAGE: u32 = 3
-const UNIFORM_BUFFER: u32 = 6
+const STORAGE_BUFFER: u32 = 7
 const COMPUTE_STAGE: u32 = 32
 priv const WRITE_WITHOUT_FORMAT: u64 = 32
+priv const INDEXED_TEXTURES: u64 = 34
+priv const TEXTURES_UPDATED_LATER: u64 = 11
+priv const TEXTURES_CAN_BE_MISSING: u64 = 17
 
 /// Opens the driver for the GPU at a PCI address such as `0000:01:00.0`.
 pub fn Gpu.open(address: str, compiling: Compiling) -> Gpu needs { Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { DriverError } {
@@ -109,20 +123,22 @@ pub fn compile_shaders(address: str) needs { Driver, os.Memory, std.Unsafe, std.
 
 /// Leaves a GPU that does not answer to the kernel, which cleans up when this program ends.
 pub fn Gpu.abandon(move gpu: Gpu) needs { os.Memory } {
-    let Gpu { connection, scratch, .. } = move gpu
+    let Gpu { connection, scratch, rows, .. } = move gpu
     let Connection { .. } = move connection
     scratch.close()
+    rows.close()
 }
 
 /// The GPU must have finished, or be lost.
 pub fn Gpu.close(move gpu: Gpu) needs { Driver, os.Memory } {
-    let Gpu { connection, calls, scratch, device, pool, set_layout, layout, pipeline, .. } = move gpu
+    let Gpu { connection, calls, scratch, rows, device, pool, set_layout, layout, pipeline, .. } = move gpu
     Vk.destroy_child(calls.destroy_pool, device, pool, 0)
     Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
     Vk.destroy_child(calls.destroy_layout, device, layout, 0)
     Vk.destroy_child(calls.destroy_set_layout, device, set_layout, 0)
     Vk.destroy(calls.destroy_device, device, 0)
     scratch.close()
+    rows.close()
     connection.close()
 }
 
@@ -131,6 +147,8 @@ priv fn prepared(move connection: Connection, most_lanes: u32) -> Gpu needs { Dr
     errdefer connection.close()
     let scratch = map(SCRATCH)?
     errdefer scratch.close()
+    let rows = map(MOST_AT_ONCE)?
+    errdefer rows.close()
     let (lookup, instance, physical) = (connection.lookup, connection.instance, connection.physical)
     let count: u32 = 16
     let families = Families { items: [Family {}; 16] }
@@ -153,17 +171,23 @@ priv fn prepared(move connection: Connection, most_lanes: u32) -> Gpu needs { Dr
     }
 
     scratch.clear()
-    let bindings = scratch.put_all([Binding { binding: 0, descriptor: STORAGE_IMAGE, stages: COMPUTE_STAGE }, Binding { binding: 1, descriptor: UNIFORM_BUFFER, stages: COMPUTE_STAGE }])
+    let bindings = scratch.put_all([
+        Binding { binding: 0, descriptor: STORAGE_IMAGE, stages: COMPUTE_STAGE }
+        Binding { binding: 1, descriptor: STORAGE_BUFFER, stages: COMPUTE_STAGE }
+        Binding { binding: TEXTURES, descriptor: SAMPLED_IMAGE, count: core.MOST_ITEMS.to_u32(), stages: COMPUTE_STAGE }
+    ])
+    let flags = scratch.put_all([0u32, 0, UPDATED_LATER | CAN_BE_MISSING])
+    let late = scratch.put(BindingFlags { count: 3, flags })
     let set_layout: u64 = 0
-    check("vkCreateDescriptorSetLayout", Vk.create_set_layout(calls.create_set_layout, device, SetLayoutInfo { flags: PUSH_DESCRIPTORS, count: 2, bindings }, 0, mut set_layout))?
+    check("vkCreateDescriptorSetLayout", Vk.create_set_layout(calls.create_set_layout, device, SetLayoutInfo { next: late, flags: UPDATE_LATER, count: 3, bindings }, 0, mut set_layout))?
     errdefer Vk.destroy_child(calls.destroy_set_layout, device, set_layout, 0)
     let set_layouts = scratch.put(set_layout)
     let layout: u64 = 0
-    check("vkCreatePipelineLayout", Vk.create_layout(calls.create_layout, device, LayoutInfo { set_layouts }, 0, mut layout))?
+    check("vkCreatePipelineLayout", Vk.create_layout(calls.create_layout, device, LayoutInfo { set_layouts, range: scratch.put(PushRange { stages: COMPUTE_STAGE, size: 4 }) }, 0, mut layout))?
     errdefer Vk.destroy_child(calls.destroy_layout, device, layout, 0)
     let pool: u64 = 0
     check("vkCreateCommandPool", Vk.create_pool(calls.create_pool, device, PoolInfo { family }, 0, mut pool))?
-    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queues, lanes, pool, set_layout, layout, pipeline: 0, compiling_ns: 0, compiled_here: false }
+    Gpu { connection: move connection, calls, scratch: move scratch, rows: move rows, device, family, queues, lanes, pool, set_layout, layout, pipeline: 0, compiling_ns: 0, compiled_here: false }
 }
 
 priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, lanes: u32, mut scratch: os.Pinned) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
@@ -173,13 +197,18 @@ priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, lane
         c"VK_EXT_image_drm_format_modifier".as_ptr()
         c"VK_EXT_queue_family_foreign".as_ptr()
         c"VK_KHR_external_fence_fd".as_ptr()
-        c"VK_KHR_push_descriptor".as_ptr()
+        c"VK_EXT_host_image_copy".as_ptr()
     ]
     let features: [u32; 55] = [0; 55]
     features[WRITE_WITHOUT_FORMAT] = 1
+    features[INDEXED_TEXTURES] = 1
+    let wanted: [u32; 20] = [0; 20]
+    wanted[TEXTURES_UPDATED_LATER] = 1
+    wanted[TEXTURES_CAN_BE_MISSING] = 1
+    let indexing = scratch.put(IndexingFeatures { next: scratch.put(Tail { kind: HOST_COPY_FEATURE, value: 1 }), wanted })
     let priorities = scratch.put_all([1.0f32; 4])
     let info = DeviceInfo {
-        next: scratch.put(Tail { kind: CACHE_CONTROL_FEATURE, value: 1 })
+        next: scratch.put(Tail { kind: CACHE_CONTROL_FEATURE, next: indexing, value: 1 })
         queue: scratch.put(QueueInfo { family, count: lanes, priorities })
         extensions: extensions.len().to_u32()
         extension_names: scratch.put_all(extensions)
