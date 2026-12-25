@@ -68,6 +68,14 @@ _Avoid_: Adapter, implementation, handler, backend
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
 
+**Speaker**:
+Anything that plays the computer's sound, such as built-in speakers, headphones or a monitor.
+_Avoid_: Output, sink
+
+**Microphone**:
+Anything that records sound for the computer.
+_Avoid_: Input, source
+
 **Keymap**:
 The text that tells apps what every key means. Platelet has one, made ahead of time.
 _Avoid_: Keyboard layout, key table
