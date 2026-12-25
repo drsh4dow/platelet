@@ -1,0 +1,171 @@
+namespace judge
+
+/// The probes that say where in a driver time goes. NVIDIA's does everything under one lock: `Call` and
+/// `Flip` begin to wait for it, "holds" has it, and `Work` is what the driver does by itself.
+@derive(Copy, Eq) enum Probe { Ask, Call, Flip, Work }
+
+priv const PROBES: [(Probe, str, str); 4] = [(.Ask, "ask", "asked"), (.Call, "call", "called"), (.Flip, "flip", "flipped"), (.Work, "work", "worked")]
+
+/// From NVIDIA's nvkms-api.h, version 620.85.02.
+priv const COMMANDS: [(i64, str); 7] = [
+    (6, "looking what is on a connector"), (7, "checking one of a monitor's modes"), (9, "setting a mode or turning a monitor off"), (14, "showing a frame")
+    (16, "taking a framebuffer"), (17, "giving a framebuffer back"), (31, "reading its own news")
+]
+priv const SHOW_FRAME: i64 = 14
+
+/// `detail` is a connector's number for `Ask` and a command for the others. `quick` is an `Ask` that
+/// only reads what is known. `taken` is when it had the lock.
+struct Work { probe: Probe, detail: i64, quick: bool, begin: Event, taken: Option<i64>, to: i64 }
+
+/// Every call the probes saw, by when it began. A program makes one at a time, but asking about a
+/// connector contains calls into NVIDIA's driver.
+priv fn work(t: Trace) -> Vec<Work> {
+    let (open, done): (Vec<Work>, Vec<Work>) = ([], [])
+    for e in t.events {
+        let holds = t.is(e, "holds")
+        if holds {
+            for w in mut open { if w.begin.tid == e.tid && w.probe is .Call | .Flip { w.taken = .Some(e.at) } }
+            continue
+        }
+        for (probe, begins, ends) in PROBES {
+            if t.is(e, begins) {
+                let rest = t.rest(e)
+                let detail = number(rest, " id=") ?? number(rest, " cmd=") ?? 0
+                open.retain { w => w.begin.tid != e.tid || w.probe != probe }
+                open.push(Work { probe, detail, quick: (number(rest, " modes=") ?? 0) != 0, begin: e, taken: .None, to: 0 })
+            } else if t.is(e, ends) && open.find_index({ w => w.begin.tid == e.tid && w.probe == probe }) is .Some(i) {
+                done.push(Work { to: e.at, ..open[i].clone() })
+                open.retain { w => w.begin.tid != e.tid || w.probe != probe }
+            }
+        }
+    }
+    done.sort_by { a, b => a.begin.at.cmp(b.begin.at) }
+    done
+}
+
+/// How long each connector took to answer, and what else took a driver over 2 ms.
+fn driver_notes(run: Run, t: Trace) -> Vec<Finding> {
+    let (asked, long): (Map<str, Vec<str>>, Vec<Finding>) = (Map.new(), [])
+    let (frames, late, latest): (u64, u64, i64) = (0, 0, 0)
+    for w in work(t) {
+        let from = w.begin.at
+        let took = w.to - from
+        let who = t.words(w.begin.comm)
+        if w.probe == .Ask {
+            let name = connector(run, w.detail)
+            if !w.quick {
+                asked.push_entry("asking $name, for $who", "${ms(took)} ms at ${seconds(from, 4)}")
+            } else if took > 2_000_000 {
+                long.push(note("${seconds(from, 4)} reading what is known of $name took ${ms(took)} ms, for $who"))
+            }
+            continue
+        }
+        let waited = if w.taken is .Some(at) { at - from } else { 0 }
+        if w.probe != .Work && w.detail == SHOW_FRAME {
+            frames += 1
+            if waited > 1_000_000 { late += 1 }
+            latest = std.num.max(latest, waited)
+        }
+        if took > 2_000_000 {
+            let waiting = if waited > 100_000 { ", ${ms(waited)} of them waiting for another call" } else { "" }
+            long.push(note("${seconds(from, 4)} ${command(w)} took ${ms(took)} ms$waiting, for $who"))
+        }
+    }
+    let all: Vec<Finding> = []
+    asked.for_each { what, times => all.push(note("$what: ${std.text.join(times, ", ")}")) }
+    all.append_move(move long)
+    if frames > 0 { all.push(note("$late of $frames calls that show a frame waited over 1 ms for another call into the driver, at most ${ms(latest)} ms")) }
+    all
+}
+
+priv fn connector(run: Run, id: i64) -> str {
+    for c in run.connectors { if c.id.to_i64() == id { return c.name.clone() } }
+    "connector $id"
+}
+
+priv fn command(w: Work) -> str {
+    if w.probe == .Work { return "the driver's own work" }
+    for (number, what) in COMMANDS { if number == w.detail { return what.clone() } }
+    "call ${w.detail}"
+}
+
+/// Platelet's thread. The trace holds only the wakeups and switches of that one.
+priv fn thread(t: Trace) -> Option<i64> {
+    for e in t.events { if t.is(e, "sched_wakeup") { return number(t.rest(e), " pid=") } }
+    .None
+}
+
+/// From when Platelet last woke up from waiting for news to when its thread ended. It turns the monitors
+/// off in that time and shows no more frames. Missing if the trace doesn't tell.
+fn shutdown(t: Trace) -> Option<Span> {
+    let .Some(own) = thread(t) else { return .None }
+    let (awake, slept): (i64, bool) = (0, false)
+    for e in t.events {
+        if !t.is(e, "sched_switch") { continue }
+        let rest = t.rest(e)
+        if number(rest, " next_pid=") == .Some(own) && slept {
+            awake = e.at
+            slept = false
+        }
+        if number(rest, " prev_pid=") != .Some(own) { continue }
+        let state = between(rest, "prev_state=", " ") ?? ""
+        if state.starts_with("S") { slept = true }
+        if state.starts_with("Z") || state.starts_with("X") { return .Some(Span { from: awake, to: e.at }) }
+    }
+    .None
+}
+
+/// When Platelet's thread could run but had no CPU, and which program had it.
+struct Wait { from: i64, to: i64, who: str }
+
+fn cpu_waits(t: Trace) -> Vec<Wait> {
+    let all: Vec<Wait> = []
+    let .Some(own) = thread(t) else { return all }
+    let ready: Option<i64> = .None
+    for e in t.events {
+        let rest = t.rest(e)
+        if t.is(e, "sched_wakeup") {
+            if ready is .None { ready = .Some(e.at) }
+        } else if t.is(e, "sched_switch") {
+            if number(rest, " next_pid=") == .Some(own) {
+                if ready is .Some(from) {
+                    let idle = number(rest, " prev_pid=") == .Some(0)
+                    all.push(Wait { from, to: e.at, who: if idle { "nobody" } else { between(rest, "prev_comm=", " prev_pid=") ?? "" } })
+                }
+                ready = .None
+            } else if number(rest, " prev_pid=") == .Some(own) {
+                ready = if (between(rest, "prev_state=", " ") ?? "").starts_with("R") { .Some(e.at) } else { .None }
+            }
+        }
+    }
+    all
+}
+
+/// Whether Platelet's thread had to wait for a CPU, in all and wherever a monitor missed a refresh.
+fn cpu_notes(waits: [Wait], shown: [Shown]) -> Vec<Finding> {
+    if waits.is_empty() { return [note("no record of when platelet's thread ran")] }
+    let (long, most): (u64, u64) = (0, 0)
+    for i in 0..waits.len() {
+        let took = waits[i].to - waits[i].from
+        if took > 1_000_000 { long += 1 }
+        if took > waits[most].to - waits[most].from { most = i }
+    }
+    let worst = waits[most].to - waits[most].from
+    let all = [note("platelet's thread was woken or put aside ${waits.len()} times, and waited over 1 ms for a CPU $long times, at most ${ms(worst)} ms at ${seconds(waits[most].from, 4)}, when ${waits[most].who} had it")]
+    for s in shown {
+        for g in s.gaps {
+            if g.excused == g.count { continue }
+            let (sum, longest, who): (i64, i64, str) = (0, 0, "nobody")
+            for w in waits {
+                let inside = std.num.max(0, std.num.min(w.to, g.to) - std.num.max(w.from, g.from))
+                sum += inside
+                if inside > longest {
+                    longest = inside
+                    who = w.who.clone()
+                }
+            }
+            all.push(note("${s.monitor}: ${g.count - g.excused} refreshes missed from ${seconds(g.from, 4)} to ${seconds(g.to, 4)}, in which platelet's thread waited ${ms(sum)} ms for a CPU, mostly while $who had it"))
+        }
+    }
+    all
+}
