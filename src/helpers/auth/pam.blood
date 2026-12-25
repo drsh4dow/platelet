@@ -1,0 +1,201 @@
+namespace auth
+
+extern service Pam {
+    fn start(service: std.ffi.CStr, user: std.ffi.CStr, conversation: Conversation, folder: Option<std.ffi.CStr>, mut transaction: Slot) -> i32 = "pam_start_confdir";
+    fn authenticate(transaction: u64, flags: i32) -> i32 = "pam_authenticate";
+    fn acct_mgmt(transaction: u64, flags: i32) -> i32 = "pam_acct_mgmt";
+    fn chauthtok(transaction: u64, flags: i32) -> i32 = "pam_chauthtok";
+    fn get_item(transaction: u64, item: i32, mut value: Slot) -> i32 = "pam_get_item";
+    fn end(transaction: u64, status: i32) -> i32 = "pam_end";
+    @c_symbol("platelet_auth_converse")
+    fn converse() -> std.ffi.CFn<fn(i32, std.ffi.Ptr<u64>, std.ffi.MutPtr<u64>, std.ffi.MutPtr<Talk>) -> i32>;
+}
+
+/// Memory by its address. PAM frees the answers it gets, and a pipe is read straight into them, so
+/// that this program makes no other copy of a password.
+extern service C {
+    fn calloc(count: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    fn explicit_bzero(at: u64, len: std.ffi.CSize) = "explicit_bzero";
+    fn strlen(at: u64) -> std.ffi.CSize = "strlen";
+    fn read(fd: i32, at: u64, len: std.ffi.CSize) -> i64 fails { std.os.Errno } = "read";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+}
+
+@repr(C) @derive(Copy) struct Slot { at: u64 = 0 }
+
+/// `struct pam_conv`.
+@repr(C) @derive(Copy) struct Conversation { converse: std.ffi.CFn<fn(i32, std.ffi.Ptr<u64>, std.ffi.MutPtr<u64>, std.ffi.MutPtr<Talk>) -> i32>, talk: std.ffi.MutPtr<Talk> }
+
+/// `struct pam_message`.
+@repr(C) @derive(Copy) struct Message { style: i32, pad: i32 = 0, text: u64 }
+
+/// The pipes to the caller. `patience_s` is how long PAM may work without asking anything before the
+/// kernel ends this program, so that it never outlives a caller that forgot it. 0 is forever.
+@repr(C) @derive(Copy) struct Talk { from: i32, to: i32, patience_s: u32, lost: bool = false }
+
+/// PAM's rules for logging in on this machine. Every system has them.
+priv const SERVICE: str = "login"
+
+priv const ITEM_USER: i32 = 2
+priv const CHANGE_EXPIRED: i32 = 0x20
+priv const MOST_MESSAGES: i32 = 32
+
+/// The size of `struct pam_response`: the address of the answer, and a number nobody uses.
+priv const RESPONSE: u64 = 16
+
+/// Every answer gets this much memory. A request fits in too.
+priv const ANSWER: u64 = wire.auth.MAX_ANSWER + 1
+
+/// Answers the caller's request, and returns this program's exit status. `me` is who runs it, and
+/// `folder` is where PAM's rules are, if not in the usual place.
+fn serve(talk: Talk, me: Option<str>, folder: Option<str>) -> u8 needs { Pam, C, std.os.Libc, std.Unsafe } {
+    let outcome = match talk.request() {
+        .Some((attempt, .Unlock)) => if me is .Some(owner) { check(talk, attempt, owner, true, folder) } else { cannot_tell(USER_UNKNOWN) }
+        .Some((attempt, .LogIn { user })) => check(talk, attempt, user, false, folder)
+        .None => cannot_tell(CONV_ERR)
+    }
+    if talk.say(outcome.encode()) { outcome.status() } else { cannot_tell(CONV_ERR).status() }
+}
+
+priv fn check(talk: Talk, attempt: u64, user: str, unlocking: bool, folder: Option<str>) -> wire.auth.Outcome needs { Pam, C, std.os.Libc, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let kept = std.ffi.MutPtr.from_raw<Talk>(allocate(std.mem.size_of<Talk>()))
+        if kept.is_null() { return cannot_tell(BUF_ERR) }
+        defer C.free(kept.raw())
+        kept.write(talk)
+        let transaction = Slot {}
+        let started = try {
+            let place: Option<std.ffi.CStr> = if folder is .Some(f) { .Some(std.ffi.CStr.from_str(f)?) } else { .None }
+            Pam.start(std.ffi.CStr.from_str(SERVICE)?, std.ffi.CStr.from_str(user)?, Conversation { converse: Pam.converse(), talk: kept }, place, mut transaction)
+        } catch { std.Malformed { .. } => USER_UNKNOWN }
+        if started != SUCCESS { return cannot_tell(started) }
+        talk.hurry()
+        let code = SUCCESS
+        let step = Step.Next(.Authenticate)
+        while step is .Next(call) {
+            code = match call {
+                .Authenticate => Pam.authenticate(transaction.at, 0)
+                .Account => Pam.acct_mgmt(transaction.at, 0)
+                .Change => Pam.chauthtok(transaction.at, CHANGE_EXPIRED)
+            }
+            step = call.returned(code, unlocking, kept.read())
+        }
+        let item = Slot {}
+        let who = if Pam.get_item(transaction.at, ITEM_USER, mut item) == SUCCESS { text(item.at) } else { "" }
+        let _ = Pam.end(transaction.at, code)
+        step.outcome(attempt, user, who, unlocking)
+    }
+}
+
+/// PAM's modules call this to show something and to ask for something.
+@c_fn("platelet_auth_converse")
+pub fn converse(count: i32, messages: std.ffi.Ptr<u64>, answers: std.ffi.MutPtr<u64>, talk: std.ffi.MutPtr<Talk>) -> i32 {
+    provide { std.Unsafe, C, std.os.Libc } { converse_with(count, messages, answers, talk) }
+}
+
+fn converse_with(count: i32, messages: std.ffi.Ptr<u64>, answers: std.ffi.MutPtr<u64>, talk: std.ffi.MutPtr<Talk>) -> i32 needs { std.Unsafe, C, std.os.Libc } {
+    let t = talk.read()
+    let all = if !t.lost && count > 0 && count <= MOST_MESSAGES { t.converse(count.to_u64(), messages) } else { 0 }
+    if all == 0 {
+        t.lost = true
+        talk.write(t)
+        return CONV_ERR
+    }
+    answers.write(all)
+    SUCCESS
+}
+
+/// The address of the answers to all messages, or 0 if a message or an answer got lost.
+priv fn Talk.converse(t: Talk, count: u64, messages: std.ffi.Ptr<u64>) -> u64 needs { C, std.os.Libc, std.Unsafe } {
+    let all = allocate(count * RESPONSE)
+    if all == 0 { return 0 }
+    for i in 0..count {
+        let m = std.ffi.Ptr.from_raw<Message>(messages.read_at(i)).read()
+        let words = text(m.text)
+        let answer: u64 = 0
+        let understood = match m.style {
+            1 | 2 => {
+                answer = t.ask(.Question { text: words, hidden: m.style == 1 })
+                answer != 0
+            }
+            3 | 4 => t.say(wire.auth.News.Message { text: words, is_error: m.style == 3 }.encode())
+            _ => false
+        }
+        if !understood {
+            for j in 0..i { discard(std.ffi.Ptr.from_raw<u64>(all + j * RESPONSE).read()) }
+            C.free(all)
+            return 0
+        }
+        std.ffi.MutPtr.from_raw<u64>(all + i * RESPONSE).write(answer)
+    }
+    all
+}
+
+/// The address of the answer, or 0 if there is none. Whoever asked wipes and frees it. A person may
+/// take as long as they like.
+priv fn Talk.ask(t: Talk, question: wire.auth.News) -> u64 needs { C, std.os.Libc, std.Unsafe } {
+    if !t.say(question.encode()) { return 0 }
+    let _ = C.alarm(0)
+    let answer = allocate(ANSWER)
+    let came = t.receive(answer) { header => wire.auth.answer_length(header) }
+    t.hurry()
+    if came is .Some((_, len)) && C.strlen(answer).to_u64() == len { return answer }
+    discard(answer)
+    0
+}
+
+priv fn Talk.request(t: Talk) -> Option<(u64, wire.auth.Request)> needs { C, std.Unsafe } {
+    let at = allocate(ANSWER)
+    defer discard(at)
+    let .Some((header, len)) = t.receive(at) { header => wire.auth.Request.length(header) } else { return .None }
+    wire.auth.Request.decode(header, bytes(at, len))
+}
+
+/// Reads one message to `at`. Returns its header and how long the rest is, which `length` tells.
+priv fn Talk.receive(t: Talk, at: u64, length: |[u8]| -> Option<u64>) -> Option<(Vec<u8>, u64)> needs { C, std.Unsafe } {
+    if at == 0 || !t.fill(at, wire.auth.HEADER) { return .None }
+    let header = bytes(at, wire.auth.HEADER)
+    C.explicit_bzero(at, std.ffi.CSize.from_u64(wire.auth.HEADER))
+    let .Some(len) = length(header) else { return .None }
+    if t.fill(at, len) { .Some((header, len)) } else { .None }
+}
+
+priv fn Talk.fill(t: Talk, at: u64, len: u64) -> bool needs { C } {
+    let done: u64 = 0
+    while done < len {
+        match try C.read(t.from, at + done, std.ffi.CSize.from_u64(len - done)) {
+            .Ok(n) if n > 0 => { done += n.to_u64() }
+            .Err(e) if e.code == std.os.EINTR => {}
+            _ => { return false }
+        }
+    }
+    true
+}
+
+priv fn Talk.say(t: Talk, message: [u8]) -> bool needs { std.os.Libc } { (try std.os.write_raw_all(t.to, message)).is_ok() }
+
+/// Gives PAM its time to work, from now.
+priv fn Talk.hurry(t: Talk) needs { C } { let _ = C.alarm(t.patience_s) }
+
+priv fn allocate(len: u64) -> u64 needs { C } { C.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(len)) }
+
+priv fn discard(answer: u64) needs { C } {
+    if answer == 0 { return }
+    C.explicit_bzero(answer, std.ffi.CSize.from_u64(ANSWER))
+    C.free(answer)
+}
+
+priv fn bytes(at: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let from = std.ffi.Ptr.from_raw<u8>(at)
+    [from.read_at(i) for i in 0..len]
+}
+
+/// The text at `at`, with a question mark for every byte that makes no sense.
+fn text(at: u64) -> str needs { C, std.Unsafe } {
+    if at == 0 { return "" }
+    let raw = bytes(at, C.strlen(at).to_u64())
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => std.text.from_utf8([if b < 128 { b } else { '?' } for b in raw]) ?? ""
+    }
+}
