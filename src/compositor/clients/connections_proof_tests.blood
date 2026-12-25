@@ -1,0 +1,591 @@
+namespace clients
+
+/// Apps, a compositor and the real `Connections` between them, on a simulated kernel. `Connections` can't
+/// be copied, so each step plays everything since the start again. Two plays count as one when `notes`
+/// says the same of both. It leaves out the numbers of descriptors, which the kernel picks and nobody
+/// compares, and what is in buffers beyond their end.
+///
+/// The limits are small, because the code only compares what there is with them. A tag stands for a message
+/// or an event and what it carries. They start over after 3, which tells neighbors apart. What gets lost
+/// is missed at the end.
+priv struct Play {
+    part: PlayPart
+    bug: PlayBug
+    apps: Vec<Actor> = []
+    /// What broke first.
+    broken: Option<str> = .None
+    heard: core.Message
+}
+
+/// One app, and what the compositor knows of it.
+priv struct Actor {
+    /// Messages on their way to the compositor, whether each carries a descriptor, and the next tag.
+    said: Vec<(u32, bool)> = []
+    tag: u32 = 0
+    /// A message of which only the first bytes were written.
+    begun: Option<(u32, bool)> = .None
+    /// Events on their way to the app, and the next tag.
+    owed: Vec<(u32, bool)> = []
+    event: u32 = 0
+    /// What the app got and could not read yet.
+    unread: Vec<u8> = []
+    unread_fds: Vec<u32> = []
+    garbage: bool = false
+    hoarded: bool = false
+    dropped: bool = false
+    /// The kernel had no room when it had to have some.
+    unlucky: bool = false
+    /// It left too much unread, so it gets no more.
+    cut_short: bool = false
+    client: Option<core.ClientId> = .None
+    joined: bool = false
+    left: bool = false
+    /// The descriptors that the compositor took and still has.
+    holds: Vec<i32> = []
+    /// How many requests of others were heard while it was waiting for its turn.
+    passed_over: u8 = 0
+}
+
+@derive(Copy, Eq, Show) priv enum PlayAct {
+    Connect
+    /// An app writes a message, or its first bytes, or the rest. A descriptor goes with the first byte.
+    Say { app: u64, carrying: bool, whole: bool }
+    Finish(u64)
+    /// Two messages in one write. Both descriptors come with the first.
+    SayTwo(u64)
+    Garble(u64)
+    Hoard(u64)
+    HangUp(u64)
+    /// The app reads everything and has room again.
+    Read(u64)
+    /// The kernel has no room for descriptors, or has some again.
+    Jam
+    Next
+    Flush
+    Send { app: u64, carrying: bool }
+    Drop(u64)
+    Close(u64)
+}
+
+/// Each part leaves out what another tries, because all at once would be too many plays.
+@derive(Copy, Eq) priv enum PlayPart {
+    /// One app writes in every way there is.
+    Reading
+    /// One app reads now and then.
+    Writing
+    /// The kernel runs out of descriptors now and then.
+    Trouble
+    /// Three apps for two places.
+    Company
+}
+
+@derive(Copy, Eq) priv enum PlayBug {
+    None, SwapsDescriptors, LosesPlace, LeavesTwice, IgnoresDrop, LeaksDescriptor, ForgetsRoom, GarblesRest, FavorsFirst, ForgetsWord, KeepsHoard
+    ClosesTwice, UsesClosed, SendsNothing, JoinsAgain, JoinsAnew, ChangesNumber, EndsForNothing, HearsDropped, HearsTwice, MixesBytes, HoldsBack, NeverWrites
+    GoesSilently, WatchesOther, StopsWatching, ShutsDoor
+}
+
+/// Messages an app may have on their way. Beside others one is enough: it can say the next in the same turn.
+priv fn PlayPart.most_on_the_way(p: PlayPart) -> u64 { if p == .Company { 1 } else { 2 } }
+
+/// Room in an app's socket. It fits no whole number of events.
+priv const APP_ROOM: u64 = 10
+
+priv fn PlayPart.limits(p: PlayPart) -> Limits {
+    match p {
+        .Reading => Limits { apps: 1, requests: 2, message: 12, descriptors: 3, all_descriptors: 3, unread: 16 }
+        .Writing | .Trouble => Limits { apps: 1, requests: 2, message: 12, descriptors: 3, all_descriptors: 6, unread: 16 }
+        .Company => Limits { apps: 2, requests: 1, message: 12, descriptors: 2, all_descriptors: 2, unread: 16 }
+    }
+}
+
+priv fn PlayPart.acts(p: PlayPart) -> Vec<PlayAct> {
+    match p {
+        .Reading => [
+            .Connect, .Next, .Flush, .Say { app: 0, carrying: false, whole: true }, .Say { app: 0, carrying: true, whole: true }, .Say { app: 0, carrying: false, whole: false }
+            .Say { app: 0, carrying: true, whole: false }, .Finish(0), .SayTwo(0), .Garble(0), .Hoard(0), .HangUp(0), .Close(0)
+        ]
+        .Writing => [.Connect, .Next, .Flush, .Send { app: 0, carrying: false }, .Send { app: 0, carrying: true }, .Read(0), .Drop(0), .HangUp(0)]
+        .Trouble => [.Connect, .Next, .Flush, .Say { app: 0, carrying: true, whole: true }, .Send { app: 0, carrying: true }, .Jam]
+        .Company => [.Connect, .Next, .Flush, .Say { app: 0, carrying: true, whole: true }, .Say { app: 1, carrying: true, whole: true }, .HangUp(0), .Drop(1)]
+    }
+}
+
+priv fn Actor.next_tag(mut a: Actor) -> u32 {
+    let tag = a.tag
+    a.tag = (tag + 1) % 3
+    tag
+}
+
+/// A message without a descriptor is as short as can be. One with a descriptor has a word more.
+priv fn written(tag: u32, carrying: bool) -> Vec<u8> {
+    let word = [tag]
+    message(tag, 0, word[..flag(carrying)]).into_vec()
+}
+
+priv fn Play.write(mut p: Play, k: view std.sync.Mutex<SimKernel>, app: u64, move bytes: Vec<u8>, move fds: Vec<u32>) {
+    let s = Segment { bytes, fds }
+    k.with { mut k => k.lines[app].toward.push(s.clone()) }
+}
+
+priv fn Play.breaks(mut p: Play, rule: str) { if p.broken.is_none() { p.broken = .Some(rule.clone()) } }
+
+/// Takes one step. False if it can't be taken now.
+priv fn Play.act(mut p: Play, k: view std.sync.Mutex<SimKernel>, mut cs: Connections, a: PlayAct) -> bool needs { Sockets } {
+    match a {
+        .Connect => {
+            if p.apps.len() == (if p.part == .Company { 3u64 } else { 1 }) { return false }
+            let line = p.apps.len()
+            k.with { mut k => k.lines.push(Line { room: APP_ROOM }); k.door.push(line) }
+            p.apps.push(Actor {})
+        }
+        .Jam => {
+            k.with { mut k => k.jammed = !k.jammed }
+            for a in mut p.apps { a.unlucky = true }
+        }
+        .Next => p.next(k, mut cs)
+        .Flush => {
+            cs.flush()
+            p.after_flush(k, cs)
+        }
+        .Say { app, .. } | .Finish(app) | .SayTwo(app) | .Garble(app) | .Hoard(app) | .HangUp(app) | .Read(app) => if !p.app_acts(k, app, a) { return false }
+        .Send { app, .. } | .Drop(app) | .Close(app) => {
+            if app >= p.apps.len() { return false }
+            // The compositor may do so from when it heard that the app joined until the `flush` after it left.
+            let .Some(client) = p.apps[app].client else { return false }
+            match a {
+                .Send { carrying, .. } => {
+                    let tag = p.apps[app].event
+                    let own: Option<i32> = if carrying { .Some(k.with { mut k => std.os.into_raw(k.lend(tag)) }) } else { .None }
+                    let fd = [core.FdRef { raw: own ?? -1 }]
+                    cs.send(client, written(tag, carrying), fd[..flag(carrying)])
+                    if own is .Some(raw) { k.with { mut k => k.close(std.os.from_raw(raw)) } }
+                    p.apps[app].event = (tag + 1) % 3
+                    let i = cs.find(client)
+                    if i is .Some(i) { if cs.places[i].deaf { p.apps[app].cut_short = true } else { p.apps[app].owed.push((tag, carrying)) } }
+                }
+                .Drop(_) => {
+                    if p.apps[app].dropped { return false }
+                    p.apps[app].dropped = true
+                    cs.drop(client)
+                }
+                _ => {
+                    let .Some(raw) = p.apps[app].holds.try_remove(0) else { return false }
+                    cs.close_one(client, core.FdRef { raw })
+                }
+            }
+        }
+    }
+    p.plant(k, mut cs, a)
+    true
+}
+
+priv fn Play.app_acts(mut p: Play, k: view std.sync.Mutex<SimKernel>, app: u64, a: PlayAct) -> bool {
+    if app >= p.apps.len() || k.with({ mut k => k.lines[app].ended }) { return false }
+    if a == .HangUp(app) { k.with { mut k => k.lines[app].ended = true }; return true }
+    if a == .Read(app) { return p.read(k, app) }
+    // An app that wrote nonsense has nothing sensible to add.
+    if p.apps[app].garbage || p.apps[app].hoarded { return false }
+    if a == .Finish(app) {
+        let .Some(m) = p.apps[app].begun else { return false }
+        p.apps[app].begun = .None
+        p.apps[app].said.push(m)
+        let bytes = written(m.0, m.1)
+        p.write(k, app, bytes.slice(5, bytes.len()), [])
+        return true
+    }
+    if p.apps[app].begun.is_some() || p.apps[app].said.len() == p.part.most_on_the_way() { return false }
+    match a {
+        .Say { carrying, whole, .. } => {
+            let tag = p.apps[app].next_tag()
+            let bytes = written(tag, carrying)
+            if whole { p.apps[app].said.push((tag, carrying)) } else { p.apps[app].begun = .Some((tag, carrying)) }
+            p.write(k, app, bytes.slice(0, if whole { bytes.len() } else { 5 }), if carrying { [tag] } else { [] })
+        }
+        .SayTwo(_) => {
+            if !p.apps[app].said.is_empty() { return false }
+            let (first, second) = (p.apps[app].next_tag(), p.apps[app].next_tag())
+            let bytes = written(first, true)
+            for b in written(second, true) { bytes.push(b) }
+            for m in [(first, true), (second, true)] { p.apps[app].said.push(m) }
+            p.write(k, app, move bytes, [first, second])
+        }
+        .Garble(_) => {
+            p.apps[app].garbage = true
+            p.write(k, app, [0, 0, 0, 0, 0, 0, 3, 0], [])
+        }
+        _ => {
+            p.apps[app].hoarded = true
+            p.write(k, app, [0], [9, 9, 9, 9])
+        }
+    }
+    true
+}
+
+/// The app reads all it got. Events come whole, in order, and never before their descriptors.
+priv fn Play.read(mut p: Play, k: view std.sync.Mutex<SimKernel>, app: u64) -> bool {
+    let got = k.with { mut k => k.lines[app].room = APP_ROOM; std.mem.replace(mut k.lines[app].got, []) }
+    let fds = k.with { mut k => std.mem.replace(mut k.lines[app].got_fds, []) }
+    if got.is_empty() { return false }
+    let before = p.apps[app].unread.len()
+    for b in got { p.apps[app].unread.push(b) }
+    let bytes = p.apps[app].unread.clone()
+    let (at, f): (u64, u64) = (0, 0)
+    while true {
+        // What came with a byte of this event or an earlier one is there by now.
+        if p.apps[app].owed.is_empty() { if at < bytes.len() { p.breaks("events garbled") }; break }
+        let (tag, carrying) = p.apps[app].owed[0]
+        let whole = written(tag, carrying)
+        let end = std.num.min(at + whole.len(), bytes.len())
+        if bytes.slice(at, end) != whole.slice(0, end - at) { p.breaks("events garbled"); break }
+        if end - at < whole.len() { break }
+        while f < fds.len() && before + fds[f].0 < end { p.apps[app].unread_fds.push(fds[f].1); f += 1 }
+        if carrying && p.apps[app].unread_fds.try_remove(0) != .Some(tag) { p.breaks("descriptor of another event") }
+        let _ = p.apps[app].owed.try_remove(0)
+        at = end
+    }
+    while f < fds.len() { p.apps[app].unread_fds.push(fds[f].1); f += 1 }
+    p.apps[app].unread = bytes.slice(at, bytes.len())
+    true
+}
+
+/// The compositor asks for the next event, and takes the descriptor of a request that has one.
+priv fn Play.next(mut p: Play, k: view std.sync.Mutex<SimKernel>, mut cs: Connections) needs { Sockets } {
+    let waiting = [cs.ring_has(a.client) for a in p.apps]
+    let event = cs.next(mut p.heard)
+    let whose: Option<core.ClientId> = if event is .Some(e) { .Some(told_of(e)) } else { .None }
+    for i in 0..p.apps.len() {
+        // One that had nothing to say when its turn came is not waiting any more.
+        let still = waiting[i] && p.apps[i].client != whose && cs.ring_has(p.apps[i].client)
+        p.apps[i].passed_over = if !still { 0 } else if event is .Some(.Request { .. }) { p.apps[i].passed_over + 1 } else { p.apps[i].passed_over }
+        if p.apps[i].passed_over > 1 { p.breaks("kept waiting") }
+    }
+    let .Some(who) = whose else { return }
+    if event is .Some(.Joined { client, .. }) {
+        let socket = cs.socket_of(client)
+        let app = k.with({ mut k => k.what(socket) }).saturating_sub(SOCKET).to_u64()
+        for a in p.apps { if a.client == .Some(client) { p.breaks("number used again") } }
+        if app >= p.apps.len() || p.apps[app].joined { p.breaks("joined twice"); return }
+        p.apps[app].joined = true
+        p.apps[app].client = .Some(client)
+        return
+    }
+    let .Some(app) = p.apps.find_index({ a => a.client == .Some(who) }) else { p.breaks("heard of a stranger"); return }
+    if p.apps[app].left { p.breaks("heard of after it left"); return }
+    if event is .Some(.Left { reason, .. }) {
+        p.apps[app].left = true
+        let ended = k.with { mut k => k.lines[app].ended }
+        let a = p.apps[app].clone()
+        let right = match reason {
+            .Closed => ended && a.said.is_empty()
+            .Dropped => a.dropped
+            .BadMessage => a.garbage && a.said.is_empty()
+            .TooManyDescriptors => a.hoarded || p.part == .Company
+            .LostDescriptors => a.unlucky
+            .TooMuchUnread => a.cut_short
+        }
+        if !right { p.breaks("sent away for nothing") }
+        return
+    }
+    if p.apps[app].dropped { p.breaks("heard after it was dropped") }
+    let .Some(m) = p.apps[app].said.try_remove(0) else { p.breaks("heard what nobody said"); return }
+    let whole = written(m.0, m.1)
+    if p.heard.object != m.0 || p.heard.body.view_of() != whole[8..] { p.breaks("requests garbled") }
+    if m.1 {
+        if p.heard.descriptors == 0 { p.breaks("descriptor of another request") }
+        // It keeps the last one only, so an app is over its limit for no fault of the compositor.
+        if p.apps[app].holds.try_remove(0) is .Some(raw) { cs.close_one(who, core.FdRef { raw }) }
+        if p.bug == .SwapsDescriptors { if cs.places[0].arrived.try_remove(0) is .Some(fd) { cs.places[0].arrived.push_linear(move fd) } }
+        let taken = cs.take(who)
+        if taken is .Some(fd) && k.with({ mut k => k.what(fd.raw) }) == m.0 { p.apps[app].holds.push(fd.raw) } else { p.breaks("descriptor of another request") }
+    }
+}
+
+/// What must hold once everything that could be written is.
+priv fn Play.after_flush(mut p: Play, k: view std.sync.Mutex<SimKernel>, cs: Connections) {
+    for i in 0..p.apps.len() {
+        let a = p.apps[i].clone()
+        let .Some(client) = a.client else { continue }
+        if cs.find(client).is_some() { continue }
+        if !a.left { p.breaks("gone without a word"); continue }
+        // Its last events went out as far as there was room.
+        let (room, ended, got) = k.with { mut k => (k.lines[i].room, k.lines[i].ended, k.lines[i].got.len()) }
+        let owed: u64 = 0
+        for e in a.owed { owed += if e.1 { 12u64 } else { 8 } }
+        if room > 0 && !ended && !a.cut_short && a.unread.len() + got < owed { p.breaks("last word lost") }
+        p.apps[i].client = .None
+        p.apps[i].holds.clear()
+    }
+}
+
+/// What must hold after every step.
+priv fn Play.judge(mut p: Play, k: view std.sync.Mutex<SimKernel>, cs: Connections) {
+    if k.with({ mut k => k.wrong.clone() }) is .Some(rule) { p.breaks(rule) }
+    let limits = p.part.limits()
+    let ours: u64 = 0
+    let all: u64 = 0
+    for i in 0..cs.places.len_linear() {
+        let whole = cs.places[i].inbox.peek(limits.message) != .Part
+        let ending = cs.places[i].stage is .Ending(_)
+        let busy = cs.places[i].stage == .New || ending || cs.places[i].stage == .Open && (whole || cs.places[i].readable)
+        if busy != cs.places[i].queued || busy != cs.listed(i) { p.breaks("not in turn") }
+        if cs.places[i].stage != .Free { ours += 1 }
+        ours += cs.places[i].descriptors()
+        all += if cs.places[i].stage == .Open { cs.places[i].descriptors() } else { cs.places[i].arrived.len_linear() }
+        if cs.places[i].incoming() > limits.descriptors && cs.places[i].stage == .Open || cs.places[i].outbox.parcels.len_linear() > limits.descriptors || cs.places[i].outbox.waiting() > limits.unread { p.breaks("over a limit") }
+        if cs.places[i].full && !cs.places[i].watching && !cs.places[i].marked { p.breaks("room is never noticed") }
+        if cs.places[i].stage != .Free && cs.places[i].outbox.waiting() > 0 && !cs.places[i].full && !cs.places[i].marked { p.breaks("never sent") }
+    }
+    if all > limits.all_descriptors { p.breaks("over a limit") }
+    if k.with({ mut k => k.open.len() }) != ours { p.breaks("descriptor left open") }
+}
+
+/// From here on the compositor only takes its turns and apps read. Everything whole is heard, whoever has
+/// to go is gone, and then nothing is left to do.
+priv fn Play.settle(mut p: Play, k: view std.sync.Mutex<SimKernel>, mut cs: Connections) needs { Sockets } {
+    k.with { mut k => k.jammed = false }
+    // It may be in the middle of a turn, and only a new one looks at everything.
+    for turn in 0..12u8 {
+        for _ in 0..8u8 { p.next(k, mut cs) }
+        cs.flush()
+        p.after_flush(k, cs)
+        let quiet = turn > 0 && cs.wake(0).is_none()
+        for i in 0..p.apps.len() { if p.read(k, i) { quiet = false } }
+        p.judge(k, cs)
+        if quiet && k.with({ mut k => k.quiet() }) { break }
+    }
+    if cs.wake(0).is_some() || !k.with({ mut k => k.quiet() }) { p.breaks("never rests") }
+    for i in 0..p.apps.len() {
+        let a = p.apps[i].clone()
+        let ended = k.with { mut k => k.lines[i].ended }
+        if a.joined && (ended || a.garbage || a.hoarded || a.dropped) && !a.left { p.breaks("never left") }
+        if a.joined && !a.left && (!a.said.is_empty() || !a.owed.is_empty()) { p.breaks("never heard") }
+        // Only a third app may find no place.
+        if !a.joined && p.part != .Company { p.breaks("never let in") }
+    }
+}
+
+/// Whether `look` would tell of nothing.
+priv fn SimKernel.quiet(k: SimKernel) -> bool {
+    let seen: Vec<os.Ready> = []
+    k.look(mut seen)
+    seen.is_empty()
+}
+
+priv fn told_of(e: core.ClientEvent) -> core.ClientId { match e { .Joined { client, .. } => client, .Request { client } => client, .Left { client, .. } => client } }
+
+priv fn Connections.ring_has(cs: Connections, client: Option<core.ClientId>) -> bool {
+    let .Some(c) = client else { return false }
+    let .Some(i) = cs.find(c) else { return false }
+    cs.places[i].queued && !cs.resting.contains(i) && cs.places[i].served < cs.limits.requests
+}
+
+priv fn Connections.listed(cs: Connections, i: u64) -> bool {
+    for at in 0..cs.ring.len() { if cs.ring.get(at) is .Some(r) && r == i { return true } }
+    cs.resting.contains(i)
+}
+
+priv fn Connections.socket_of(cs: Connections, client: core.ClientId) -> i32 {
+    let .Some(i) = cs.find(client) else { return 0 }
+    if cs.places[i].socket is .Some(s) { s.borrow().raw_fd() } else { 0 }
+}
+
+/// Everything in the apps, the kernel and `Connections` that has a say in what happens later.
+priv fn Play.notes(p: Play, k: SimKernel, cs: Connections) -> Vec<u64> {
+    let n: Vec<u64> = [flag(cs.looked), flag(cs.door_minded), flag(k.minded), flag(k.jammed), p.apps.len()]
+    note_all(mut n, k.door)
+    let ring = cs.ring.clone()
+    n.push(ring.len())
+    while ring.pop_front() is .Some(i) { n.push(i) }
+    note_all(mut n, cs.resting)
+    note_all(mut n, cs.outgoing)
+    for i in 0..p.apps.len() {
+        let a = p.apps[i]
+        for list in [a.said, a.owed, if a.begun is .Some(b) { [b] } else { [] }] {
+            n.push(list.len())
+            for m in list { n.push(m.0.to_u64() * 2 + flag(m.1)) }
+        }
+        for f in [a.garbage, a.hoarded, a.dropped, a.unlucky, a.cut_short, a.joined, a.left] { n.push(flag(f)) }
+        for x in [a.tag.to_u64(), a.event.to_u64(), a.holds.len(), a.passed_over.to_u64(), if a.client is .Some(c) { c.raw.to_u64() + 1 } else { 0 }] { n.push(x) }
+        note_all(mut n, [b.to_u64() for b in a.unread])
+        note_all(mut n, [t.to_u64() for t in a.unread_fds])
+        let l = k.lines[i]
+        n.push(l.toward.len())
+        for t in l.toward {
+            note_all(mut n, [b.to_u64() for b in t.bytes])
+            note_all(mut n, [t.to_u64() for t in t.fds])
+        }
+        for x in [flag(l.ended), l.room, flag(l.room_watched), (l.key ?? DOOR)] { n.push(x) }
+        note_all(mut n, [b.to_u64() for b in l.got])
+        note_all(mut n, [f.0 * 8 + f.1.to_u64() for f in l.got_fds])
+    }
+    for i in 0..cs.places.len_linear() {
+        for x in [cs.places[i].round.to_u64(), stage_note(cs.places[i].stage), cs.places[i].served.to_u64(), cs.places[i].outbox.waiting(), cs.places[i].arrived.len_linear(), cs.places[i].taken.len_linear()] { n.push(x) }
+        for f in [cs.places[i].readable, cs.places[i].full, cs.places[i].watching, cs.places[i].deaf, cs.places[i].queued, cs.places[i].marked] { n.push(flag(f)) }
+        for at in cs.places[i].inbox.at..cs.places[i].inbox.bytes.len() { n.push(cs.places[i].inbox.bytes.byte(at).to_u64()) }
+        n.push(256)
+        for at in cs.places[i].outbox.at..cs.places[i].outbox.bytes.len() { n.push(cs.places[i].outbox.bytes.byte(at).to_u64()) }
+        n.push(256)
+        for parcel in cs.places[i].outbox.parcels.view_linear() { n.push(parcel.at - cs.places[i].outbox.at) }
+        n.push(256)
+    }
+    n
+}
+
+priv fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+priv fn note_all(mut n: Vec<u64>, list: Vec<u64>) {
+    n.push(list.len())
+    for x in list { n.push(x) }
+}
+
+priv fn stage_note(s: Stage) -> u64 {
+    match s {
+        .Free => 0, .New => 1, .Open => 2, .Told => 3
+        .Ending(why) => match why { .Closed => 4, .Dropped => 5, .BadMessage => 6, .TooManyDescriptors => 7, .LostDescriptors => 8, .TooMuchUnread => 9 }
+    }
+}
+
+/// What `Connections` would have done with a bug of this kind.
+priv fn Play.plant(mut p: Play, k: view std.sync.Mutex<SimKernel>, mut cs: Connections, a: PlayAct) needs { Sockets } {
+    if p.bug == .ShutsDoor && a == .Connect { k.with { mut k => k.minded = false } }
+    if cs.places.len_linear() == 0 { return }
+    match p.bug {
+        // The second is planted where descriptors are taken.
+        .None | .SwapsDescriptors => {}
+        .LosesPlace => if a is .Say { .. } { cs.ring.clear() }
+        .LeavesTwice => if a == .Next && cs.places[0].stage == .Told { cs.places[0].stage = .Ending(.Closed); cs.places[0].queued = true; cs.ring.push_back(0) }
+        .IgnoresDrop => if a is .Drop(_) && cs.places[0].stage is .Ending(_) {
+            cs.places[0].stage = .Open
+            cs.places[0].queued = false
+            cs.ring.clear()
+        }
+        .LeaksDescriptor => if a == .Flush && cs.places[0].stage == .Free && p.apps[0].left { k.with { mut k => { let fd = k.lend(3); let _ = std.os.into_raw(move fd) } } }
+        .ForgetsRoom => if cs.places[0].watching { cs.places[0].watching = false }
+        .GarblesRest => if a == .Flush && cs.places[0].outbox.waiting() > 0 { cs.places[0].outbox.bytes.set(cs.places[0].outbox.at, 99) }
+        .FavorsFirst => if cs.ring.len() == 2 && cs.ring.front() is .Some(1) { let _ = cs.ring.pop_front(); cs.ring.push_back(1) }
+        .ForgetsWord => if a is .Drop(_) { cs.places[0].silence() }
+        .KeepsHoard => { cs.limits.descriptors = 9; cs.limits.all_descriptors = 9 }
+        .ClosesTwice => if a == .Flush { k.with { mut k => k.close(std.os.from_raw(9999)) } }
+        .UsesClosed => if a == .Flush { k.with { mut k => let _ = k.what(9999) } }
+        .SendsNothing => if a == .Flush { k.with { mut k => let _ = try k.send(0, [], []) } }
+        .JoinsAgain | .JoinsAnew => if a == .Next && cs.places[0].stage == .Open && cs.places[0].queued {
+            cs.places[0].stage = .New
+            if p.bug == .JoinsAnew { cs.places[0].round += 1 }
+        }
+        .ChangesNumber => if a is .Say { .. } && cs.places[0].stage == .Open { cs.places[0].round += 1 }
+        .EndsForNothing => if a == .Next && cs.places[0].stage == .Open && cs.places[0].queued { cs.places[0].stage = .Ending(.BadMessage) }
+        .HearsDropped => if a is .Drop(_) && cs.places.len_linear() == 2 && cs.places[1].stage is .Ending(_) && !p.apps[1].said.is_empty() {
+            cs.places[1].stage = .Open
+            cs.places[1].readable = true
+        }
+        .HearsTwice => if a == .Next && cs.places[0].inbox.at > 0 && cs.places[0].stage == .Open {
+            cs.places[0].inbox.at = 0
+            if !cs.places[0].queued { cs.places[0].queued = true; cs.ring.push_back(0) }
+        }
+        .MixesBytes => if a == .Next && cs.places[0].inbox.bytes.len() - cs.places[0].inbox.at == 5 { cs.places[0].inbox.bytes.set(cs.places[0].inbox.at, 99) }
+        .HoldsBack => if a is .Send { .. } && cs.places[0].outbox.parcels.len_linear() == 1 { cs.places[0].outbox.parcels[0].at += 12 }
+        .NeverWrites => if a is .Send { .. } { cs.places[0].marked = false; cs.outgoing.clear() }
+        .GoesSilently => if a == .Flush && cs.places[0].stage == .Open && !cs.places[0].queued { cs.places[0].leave() }
+        .WatchesOther => if a is .HangUp(_) { k.with { mut k => k.lines[0].key = .Some(PLACES - 1) } }
+        .StopsWatching => if a == .Flush && !cs.places[0].queued { k.with { mut k => k.lines[0].key = .None } }
+        .ShutsDoor => {}
+    }
+}
+
+/// Every play that can come about, and where each step leads from it.
+priv struct Plays { acts: Vec<PlayAct>, scripts: Vec<Vec<u64>>, broken: Vec<Option<str>>, led: Vec<Vec<Option<u64>>> }
+
+/// Plays `script` with the real code. `.None` if its last step can't be taken. What was `seen` before is
+/// not played to its end again.
+priv fn play(part: PlayPart, bug: PlayBug, acts: Vec<PlayAct>, script: Vec<u64>, seen: Map<Vec<u64>, u64>) -> Option<(Vec<u64>, Option<str>)> {
+    let kernel = std.sync.Mutex.new(SimKernel {})
+    let p = Play { part, bug, heard: core.Message { object: 0, opcode: 0, body: std.bytes.Bytes.new() } }
+    let end = provide { SimSockets(kernel) } {
+        let cs = Connections.within(part.limits())
+        let possible = true
+        for s in script { possible = p.act(kernel, mut cs, acts[s]) }
+        let end: Option<(Vec<u64>, Option<str>)> = .None
+        if possible {
+            p.judge(kernel, cs)
+            let notes = kernel.with { mut k => p.notes(k, cs) }
+            if p.broken.is_none() && !seen.contains(notes) { p.settle(kernel, mut cs) }
+            end = .Some((notes, p.broken.clone()))
+        }
+        cs.close()
+        end
+    }
+    let k = std.sync.Mutex.into_inner(move kernel)
+    if end is .Some(e) && e.1.is_none() && !k.open.is_empty() { return .Some((e.0.clone(), .Some("descriptor left open"))) }
+    end
+}
+
+/// Far more than there are, so that a bug that makes ever more of them ends too.
+priv const MOST_PLAYS: u64 = 200000
+
+priv fn play_all(part: PlayPart, bug: PlayBug) -> Plays {
+    let all = Plays { acts: part.acts(), scripts: [[]], broken: [.None], led: [] }
+    let seen: Map<Vec<u64>, u64> = Map.new<Vec<u64>, u64>()
+    if play(part, bug, all.acts, [], seen) is .Some(start) { seen.insert(start.0.clone(), 0) }
+    while all.led.len() < all.scripts.len() {
+        assert all.scripts.len() < MOST_PLAYS
+        let from = all.scripts[all.led.len()].clone()
+        let led: Vec<Option<u64>> = []
+        for a in 0..all.acts.len() {
+            let script = from.clone()
+            script.push(a)
+            let .Some(to) = play(part, bug, all.acts, script, seen) else { led.push(.None); continue }
+            let known: Option<u64> = if to.1.is_some() { .None } else { seen.get_cloned(to.0) }
+            led.push(.Some(known ?? all.scripts.len()))
+            if known.is_some() { continue }
+            if to.1.is_none() { seen.insert(to.0.clone(), all.scripts.len()) }
+            all.scripts.push(move script)
+            all.broken.push(to.1.clone())
+        }
+        all.led.push(led)
+        // The proof stops at the first broken rule, so nothing after it is needed.
+        if all.broken.find_index({ b => b.is_some() }).is_some() { break }
+    }
+    while all.led.len() < all.scripts.len() { all.led.push([.None for _ in all.acts]) }
+    all
+}
+
+impl verify.Model<u64, u64> for Plays {
+    fn init(_p: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(p: Self, _s: u64, mut out: Vec<u64>) { for a in 0..p.acts.len() { out.push(a) } }
+    fn step(p: Self, s: u64, a: u64) -> Option<u64> { p.led[s][a] }
+    fn check(p: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if p.broken[s] is .Some(rule) { broken.push(verify.FailureId.invariant("apps", .Custom(rule.clone()))) }
+    }
+}
+
+test "every request is heard once, whole and with its own descriptor, however an app cuts it up or ends" {
+    assert verify.spec<Plays, u64, u64>(play_all(.Reading, .None)).explore(.{ name: "apps" }).states_len() == 7862
+}
+
+test "every event goes out once, in order and never before its descriptor, however little an app takes at a time" {
+    assert verify.spec<Plays, u64, u64>(play_all(.Writing, .None)).explore(.{ name: "apps" }).states_len() == 42908
+}
+
+test "a kernel without room for descriptors costs an app its connection at most, and the door opens again" {
+    assert verify.spec<Plays, u64, u64>(play_all(.Trouble, .None)).explore(.{ name: "apps" }).states_len() == 5729
+}
+
+test "apps come and go in any order, take turns, and leave nothing behind" {
+    assert verify.spec<Plays, u64, u64>(play_all(.Company, .None)).explore(.{ name: "apps" }).states_len() == 22354
+}
+
+test "the proof about apps catches a bug against each rule" {
+    for (part, bug, rule) in [
+        (PlayPart.Reading, PlayBug.SwapsDescriptors, "descriptor of another request"), (.Reading, .LosesPlace, "not in turn"), (.Reading, .LeavesTwice, "heard of after it left")
+        (.Reading, .LeaksDescriptor, "descriptor left open"), (.Reading, .KeepsHoard, "over a limit"), (.Writing, .IgnoresDrop, "never left"), (.Writing, .ForgetsRoom, "room is never noticed")
+        (.Writing, .GarblesRest, "events garbled"), (.Writing, .ForgetsWord, "last word lost"), (.Company, .FavorsFirst, "kept waiting")
+        (.Reading, .ClosesTwice, "closed twice"), (.Reading, .UsesClosed, "used after it was closed"), (.Reading, .SendsNothing, "sent a message nobody can take"), (.Reading, .JoinsAgain, "number used again")
+        (.Reading, .JoinsAnew, "joined twice"), (.Reading, .ChangesNumber, "heard of a stranger"), (.Reading, .EndsForNothing, "sent away for nothing"), (.Company, .HearsDropped, "heard after it was dropped")
+        (.Reading, .HearsTwice, "heard what nobody said"), (.Reading, .MixesBytes, "requests garbled"), (.Writing, .HoldsBack, "descriptor of another event"), (.Writing, .NeverWrites, "never sent")
+        (.Reading, .GoesSilently, "gone without a word"), (.Reading, .WatchesOther, "never rests"), (.Reading, .StopsWatching, "never heard"), (.Reading, .ShutsDoor, "never let in")
+    ] {
+        let found = verify.spec<Plays, u64, u64>(play_all(part, bug)).try_explore(.{ name: "apps" })
+        verify.breaks(rule, found.verdict, op: .Some("apps"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+    }
+}
