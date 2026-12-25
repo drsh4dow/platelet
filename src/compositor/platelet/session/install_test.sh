@@ -1,10 +1,40 @@
 #!/bin/sh
-# Installs, updates and removes, with all kinds of things in the way.
-. "$(dirname "$0")/install_testing.sh"
+# Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
+set -u
+repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+work=$(mktemp -d)
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+mkdir "$work/bin"
+cat > "$work/bin/blood" <<'STANDIN'
+#!/bin/sh
+[ -z "${FAIL:-}" ] || exit 1
+echo "program $VERSION" > "$4"
+chmod 755 "$4"
+STANDIN
+printf '#!/bin/sh\necho "sudo was asked"\nexit 1\n' > "$work/bin/sudo"
+chmod +x "$work/bin/blood" "$work/bin/sudo"
+PATH=$work/bin:$PATH
+VERSION=1
+export PATH VERSION
+failed=0
+
+run() { DESTDIR=$root "$repo/install.sh" "$@" > "$work/said" 2>&1; got=$?; }
+new() { root=$work/$1; run; before=$(all); }
+all() { (cd "$root" && find . \( -type f -o -type l \) | LC_ALL=C sort); }
+sums() { (cd "$root" && find . -type f -exec sha256sum {} + | LC_ALL=C sort); }
+check() {
+    what=$1; shift
+    if "$@"; then return; fi
+    echo "WRONG: $what"; sed 's/^/    /' "$work/said"; failed=1
+}
+says() { grep -q -- "$1" "$work/said"; }
+no() { ! "$@"; }
+gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+ended() { [ "$got" = "$1" ]; }
 
 new plain
 check "installs into a folder that is not there yet" ended 0
-for file in "$repo"/src/compositor/platelet/session/platelet* "$repo"/src/compositor/platelet/session/omarchy/*; do
+for file in "$repo"/install.sh "$repo"/src/compositor/platelet/session/platelet* "$repo"/src/compositor/platelet/session/omarchy/*; do
     check "installs $(basename "$file")" [ -n "$(find "$root" -name "$(basename "$file")" -exec cmp -s "$file" {} \; -print)" ]
 done
 (cd "$repo" && find LICENSE licenses -type f) > "$work/licenses"
@@ -28,6 +58,20 @@ check "removes its folders" gone "$root/usr/lib/platelet"
 run remove
 check "removing twice is fine" says "not installed"
 check "removing twice ends with 0" ended 0
+
+root=$work/omarchy
+mkdir -p "$root/etc/greetd"
+echo 'command = "/usr/share/omarchy/default/splash/greeter a"' > "$root/etc/greetd/config.toml"
+run
+check "people read how Omarchy's login screen offers it" says "press F2"
+check "whose configuration stays as it is" [ "$(cat "$root/etc/greetd/config.toml")" = 'command = "/usr/share/omarchy/default/splash/greeter a"' ]
+DESTDIR=$root "$root/usr/lib/platelet/install.sh" > "$work/said" 2>&1; got=$?
+check "what is installed installs nothing" ended 1
+check "and says where to" says "Platelet's repository"
+DESTDIR=$root "$root/usr/lib/platelet/install.sh" remove > "$work/said" 2>&1; got=$?
+check "but removes" ended 0
+check "without a trace" [ "$(all)" = ./etc/greetd/config.toml ]
+check "nor a folder of its own" gone "$root/usr/lib/platelet"
 
 new edited
 echo mine >> "$root/usr/lib/systemd/user/platelet.service"
