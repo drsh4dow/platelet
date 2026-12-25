@@ -1,0 +1,145 @@
+namespace os
+
+/// A thread that takes realtime priority from others before they compute for so long that the kernel ends
+/// the program. A loop then costs the priority and nothing else.
+///
+/// The kernel has a warning of its own, SIGXCPU, which comes only when the thread returns from the kernel.
+/// One that a driver keeps for too long would be ended without it. A timer doesn't wait for that.
+struct Guard { helper: Helper, watched: Watched, held: Vec<Held> }
+
+/// `from` is missing while the thread sleeps in time.
+@derive(Copy) struct Held { begun: Begun, from: Option<Seen> = .None }
+
+/// How long a thread has computed in all, and how often it slept.
+@derive(Copy, Eq, Show) struct Seen { ran_ns: u64, slept: u64 }
+
+/// Has the guard look after a thread, before that becomes a realtime one.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Hold { pub begun: Begun }
+
+/// This thread computed for too long, and is an ordinary one again.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Dropped { pub thread: u64 }
+
+/// The kernel ends a program with a realtime thread that computes for this long without sleeping. rtkit
+/// allows no more.
+const DEADLY_NS: u64 = 200_000_000
+
+/// How long a thread goes on before the guard looks at it, and how long it may then still compute. Both
+/// together leave as much again.
+const PATIENCE_NS: u64 = 50_000_000
+
+priv const SHORTEST_LOOK_NS: u64 = 1_000_000
+priv const REALTIME_LIMIT: i32 = 15
+
+/// The thread's own function, by its name in C.
+pub extern service GuardThread {
+    @c_symbol("platelet_guard_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Starts the guard, and allows threads of this program to compute no longer than rtkit wants. Every
+/// program that this one starts gets the same limit, and none can raise it.
+pub fn start_guard() -> Caller needs { Pairs, Threads, GuardThread, std.os.Libc } fails { std.os.Errno } {
+    let _ = Threads.limit(REALTIME_LIMIT, Room { now: DEADLY_NS / 1000, most: DEADLY_NS / 1000 })?
+    let guard = Caller.open()?
+    errdefer guard.close()
+    guard.start(GuardThread.body())?
+    guard
+}
+
+/// What the guard does about a thread.
+@derive(Copy, Eq, Show) enum Look {
+    /// It slept in time.
+    Rested
+    Again { from: Seen, in_ns: u64 }
+    TooLong
+}
+
+/// `from` is what counts since the thread last slept. `now` is what is the case, for a thread whose timer
+/// went off and wasn't set again. The kernel counts from zero after each sleep, also after one in the
+/// middle of a call.
+fn look(from: Option<Seen>, now: Option<Seen>) -> Look {
+    let .Some(n) = now else { return .Rested }
+    let start = from ?? n
+    if start.slept != n.slept { start = n }
+    let ran = n.ran_ns.saturating_sub(start.ran_ns)
+    if ran >= PATIENCE_NS { return .TooLong }
+    .Again { from: start, in_ns: std.num.max(PATIENCE_NS - ran, SHORTEST_LOOK_NS) }
+}
+
+/// Takes new threads in, and looks at every one that didn't sleep in time. Returns after how many
+/// nanoseconds to look again, even if nothing else happens.
+fn Guard.turn(mut g: Guard) -> Option<u64> needs { Threads, Waiting, std.os.Libc } {
+    while true {
+        let order: Option<Hold> = g.helper.next()
+        let .Some(o) = order else { break }
+        g.held.push(Held { begun: o.begun })
+    }
+    let soonest: Option<u64> = .None
+    for i in 0..g.held.len() {
+        let h = g.held[i]
+        let overdue = went_off(mut g.watched, h.begun.timer ?? -1)
+        let seen = if overdue { (try seen(h.begun.thread)).ok() } else { Option<Seen>.None }
+        match look(h.from, seen) {
+            .Rested => { g.held[i].from = .None }
+            .Again { from, in_ns } => {
+                g.held[i].from = .Some(from)
+                soonest = .Some(std.num.min(soonest ?? in_ns, in_ns))
+            }
+            .TooLong => {
+                // rtkit may make it realtime only now, so the guard goes on looking.
+                g.held[i].from = .None
+                if (try policy_of(h.begun.thread)).ok() == .Some(.Realtime) && (try make_ordinary(h.begun.thread)).is_ok() { g.helper.tell(Dropped { thread: h.begun.thread }) }
+            }
+        }
+    }
+    soonest
+}
+
+/// Sleeps until there is something for `turn`. Without a thread that takes long, nothing wakes it.
+fn Guard.sleep(mut g: Guard, soonest: Option<u64>) needs { Waiting } fails { std.os.Errno } {
+    g.watched.clear()
+    g.helper.watch(mut g.watched)
+    for h in g.held { if h.from.is_none() && h.begun.timer is .Some(timer) { g.watched.add(timer) } }
+    if soonest is .Some(ns) { g.watched.nap(ns)? } else { g.watched.sleep(-1)? }
+}
+
+priv fn went_off(mut w: Watched, timer: i32) -> bool needs { Waiting } {
+    w.clear()
+    w.add(timer)
+    (try w.sleep(0)).is_ok() && w.any_ready()
+}
+
+/// Fails if the thread is gone.
+fn seen(thread: u64) -> Seen needs { Threads, std.os.Libc } fails { std.os.Errno } {
+    let ran = Limit {}
+    let _ = Threads.clock(clock_of(thread), mut ran)?
+    Seen { ran_ns: ran.seconds.to_u64() * 1_000_000_000 + ran.ns.to_u64(), slept: sleeps(thread)? }
+}
+
+/// The kernel's number for the clock that runs while `thread` does.
+priv fn clock_of(thread: u64) -> i32 { (-1 - thread.to_i32()) * 8 + 6 }
+
+priv const SLEEPS: str = "\nvoluntary_ctxt_switches:\t"
+
+priv fn sleeps(thread: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.from_raw(std.os.Libc.open("/proc/self/task/$thread/status", CLOSED_ON_EXEC, 0)?)
+    defer std.os.close_quiet(move file)
+    let bytes: [u8; 8192] = [0; 8192]
+    let text = std.text.from_utf8_lossy(bytes[..std.os.Libc.read(file.borrow().raw_fd(), mut bytes)?.to_u64()])
+    let at = text.find(SLEEPS) catch { _ => fail std.os.Errno { code: std.os.ENOENT } }
+    let rest = text[at + SLEEPS.len()..]
+    std.num.parse_u64(rest[..rest.find("\n") ?? rest.len()]) ?? 0
+}
+
+/// The thread itself. `given` names the lines to and from the main thread.
+@c_fn("platelet_guard_thread")
+pub fn guard_thread(given: u64) -> u64 {
+    provide { Threads, Waiting, std.os.Libc } {
+        let g = Guard { helper: Helper.received(given), watched: Watched.new(), held: Vec.with_capacity<Held>(16) }
+        g.helper.introduce(Begun { thread: thread_number(), timer: .None })
+        while true {
+            let soonest = g.turn()
+            if (try g.sleep(soonest)) is .Err(e) { g.helper.stop(e.message()); break }
+        }
+    }
+    0
+}

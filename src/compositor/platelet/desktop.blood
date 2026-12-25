@@ -1,18 +1,22 @@
 namespace platelet
 
-priv const USAGE_DESKTOP: str = "usage: platelet [--moving] [--seconds N] [--test-delay CONNECTOR=MS] [--test-slow CONNECTOR=TIMES]
+priv const USAGE_DESKTOP: str = "usage: platelet [--moving] [--seconds N] [--test-delay CONNECTOR=MS] [--test-slow CONNECTOR=TIMES] [--test-loop MS]
   --moving       show a moving pattern
   --seconds N    leave after N seconds
   --test-delay   for tests: show every frame of one monitor MS milliseconds late
-  --test-slow    for tests: draw every frame of one monitor TIMES times over"
+  --test-slow    for tests: draw every frame of one monitor TIMES times over
+  --test-loop    for tests: after 3 seconds, compute for MS milliseconds without a break"
 
-@derive(Eq, Show) priv struct Options { backdrop: core.Backdrop = .Still, limit_ns: Option<u64> = .None, late: Late = Late {}, slow: painter.Slow = painter.Slow {} }
+@derive(Eq, Show) priv struct Options { backdrop: core.Backdrop = .Still, limit_ns: Option<u64> = .None, late: Late = Late {}, slow: painter.Slow = painter.Slow {}, loop_ns: Option<u64> = .None }
+
+/// When `--test-loop` begins after the start.
+priv const LOOP_AT_NS: u64 = 3_000_000_000
 
 /// Everything that can end the session early, in words for people.
 priv struct Broken { reason: str }
 
 /// What the compositor runs on besides files, signals and the clock.
-priv bundle Machine = { screens.CardThread, painter.DrawingThread, os.Pairs, os.Threads, os.Pixels, os.Waiting, seat.Host }
+priv bundle Machine = { screens.CardThread, painter.DrawingThread, os.Pairs, os.Threads, Scheduler, os.Pixels, os.Waiting, seat.Host }
 
 /// The compositor. It runs until Ctrl+C, a signal, or `--seconds` have passed.
 pub fn desktop(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.Unsafe, Machine } {
@@ -57,6 +61,13 @@ fn Options.parse(args: [str]) -> Option<Options> {
                 let .Some(slow) = slow_drawing(args[i]) else { return .None }
                 options.slow = slow
             }
+            "--test-loop" => {
+                i += 1
+                if i == args.len() { return .None }
+                let time = std.num.parse_u64(args[i]) ?? 0
+                if time == 0 || time > 10_000 { return .None }
+                options.loop_ns = .Some(time * 1_000_000)
+            }
             _ => return .None
         }
         i += 1
@@ -66,6 +77,8 @@ fn Options.parse(args: [str]) -> Option<Options> {
 
 priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.Unsafe, Machine } fails { Broken, seat.ControlError, std.sys.IoError, std.os.Errno, std.Malformed } {
     let deadline: Option<u64> = if options.limit_ns is .Some(limit) { .Some(std.sys.Clock.now() + limit) } else { .None }
+    let loop_ns = options.loop_ns
+    let loop_at = std.sys.Clock.now() + LOOP_AT_NS
     let left = screens.cards()?
     if left.is_empty() { fail Broken { reason: "this machine has no graphics card that a monitor can be plugged into" } }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -75,11 +88,11 @@ priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.S
     defer std.sync.Mutex.into_inner(move control).close()
     let displays = std.sync.Mutex.new(screens.Displays.open([device for (pci, device) in left]))
     defer std.sync.Mutex.into_inner(move displays).close()
-    // Without it frames can be late on a busy machine, and nothing else changes.
-    let _ = try os.run_soon()
+    let watched = os.Watched.new()
     let priority = Priority.open(seat.SYSTEM_BUS)
     defer priority.close()
-    priority.ask(os.thread_number())
+    priority.ask(os.begin(mut watched), Thread.Main.name(), true)
+    let toiling = [core.GpuId { raw: device.minor } for (pci, device) in left if screens.toils(pci)]
     let painting = std.sync.Mutex.new(painter.Painting.new(options.slow))
     defer std.sync.Mutex.into_inner(move painting).close()
     for (pci, device) in left {
@@ -93,7 +106,6 @@ priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.S
     defer { let _ = std.sync.Mutex.into_inner(move late) }
 
     let c = core.Core.new(settings.Settings {}, options.backdrop)
-    let watched = os.Watched.new()
     while true {
         provide { screens.Live(displays), painter.Live(painting), seat.Live(control), clients.Live, NotedScreens(record), NotedSeat(record), LateScreens(late) } {
             control.with { mut s => displays.with { mut d => painting.with { mut p => record.with { mut r => hand_over(mut s, mut d, mut p, mut r, mut left)? } } } }
@@ -104,9 +116,16 @@ priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.S
         let ended = std.sys.Signals.try_recv(signals)?.is_some() || c.leaving()
         let now = std.sys.Clock.now()
         if ended || (deadline is .Some(at) && now >= at) { break }
-        displays.with { mut d => while d.started() is .Some(thread) { priority.ask(thread) } }
-        painting.with { mut p => while p.started() is .Some(thread) { priority.ask(thread) } }
-        for reason in priority.listen() { std.sys.Stdio.eprintln("platelet: going on at normal priority: $reason") }
+        if loop_ns is .Some(ns) && now >= loop_at {
+            loop_ns = .None
+            while std.sys.Clock.now() < now + ns {}
+        }
+        displays.with { mut d => while d.started() is .Some((card, begun)) {
+            let gpu = core.GpuId { raw: card.minor }
+            priority.ask(begun, Thread.Display(gpu).name(), !toiling.contains(gpu))
+        } }
+        painting.with { mut p => while p.started() is .Some((gpu, begun)) { priority.ask(begun, Thread.Drawing(gpu).name(), !toiling.contains(gpu)) } }
+        for news in priority.listen() { std.sys.Stdio.eprintln("platelet: $news") }
         let cards_wake = sooner(control.with { mut s => s.wake() }, displays.with { mut d => if d.has_news() { .Some(now) } else { .None } })
         let wake = sooner(sooner(c.wake(), deadline), sooner(cards_wake, late.with { mut l => l.wake() }))
         watched.clear()
@@ -119,6 +138,8 @@ priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.S
         record.with { mut r => r.wakeups += 1 }
     }
     let report = record.with { mut r => r.report() }
+    report.push(priority.report())
+    priority.give_back()
     std.sys.Stdio.write_out(report)?
     let saw_one = record.with { mut r => r.saw_one() }
     if !saw_one { fail Broken { reason: "no monitor showed a frame" } }

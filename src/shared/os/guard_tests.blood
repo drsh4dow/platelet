@@ -1,0 +1,176 @@
+namespace os
+
+/// A thread and its guard, 10 ms at a time, with the real `look`. Only what lies between two looks counts
+/// for that, so the model keeps differences, which stay small.
+///
+/// What the kernel does is assumed: a realtime thread's time adds up until it sleeps, also while others
+/// have its CPU, and the guard runs when it is due, because it comes before the threads that it guards.
+@derive(Copy, Eq, Show, Hash) priv struct Watch {
+    realtime: bool = false
+    /// rtkit makes it a realtime thread once at most.
+    granted: bool = false
+    dropped: bool = false
+    /// What the kernel has counted, since when the loop goes on, and since when it hasn't slept.
+    counted: u64 = 0
+    awake: u64 = 0
+    flat: u64 = 0
+    /// What the guard knows: the time computed since its first look, and whether the thread slept since.
+    seen: Option<u64> = .None
+    slept: bool = false
+    /// When the guard looks again.
+    nap: u64 = 0
+}
+
+@derive(Copy, Eq, Show) priv enum WatchAct {
+    Grant
+    Compute
+    /// Another thread has the CPU.
+    Wait
+    /// A call sleeps, such as one that lights a monitor.
+    Block
+    /// The loop is done, sleeps and wakes up again.
+    Rest
+}
+
+@derive(Copy, Eq) priv enum WatchBug { None, IgnoresSleep, StartsAnew, GivesUp }
+
+priv const STEP_NS: u64 = 10_000_000
+
+priv struct Watching { bug: WatchBug }
+
+priv fn Watching.after(m: Watching, s: Watch, a: WatchAct) -> Option<Watch> {
+    let n = s
+    match a {
+        .Grant => { if s.granted { return .None }; n.granted = true; n.realtime = true; return .Some(n) }
+        .Compute => {
+            if s.realtime { n.counted += 1 }
+            n.flat = std.num.min(s.flat + 1, DEADLY_NS / STEP_NS)
+            if s.seen is .Some(ran) { n.seen = .Some(ran + 1) }
+        }
+        .Wait => {}
+        .Block | .Rest => { n.counted = 0; n.flat = 0; n.slept = true }
+    }
+    n.awake = if a == .Rest { 0 } else { std.num.min(s.awake + 1, PATIENCE_NS / STEP_NS) }
+    n.nap = s.nap.saturating_sub(1)
+    n.dropped = false
+    let overdue = n.awake * STEP_NS >= PATIENCE_NS
+    if n.seen.is_some() && n.nap > 0 || n.seen.is_none() && !overdue { return .Some(n) }
+    m.looks(mut n, overdue)
+    .Some(n)
+}
+
+/// The guard looks again at once after it dropped a thread, as its timer is still off.
+priv fn Watching.looks(m: Watching, mut n: Watch, overdue: bool) {
+    let from: Option<Seen> = if n.seen.is_some() { .Some(Seen { ran_ns: 0, slept: 0 }) } else { .None }
+    let now = Seen { ran_ns: (n.seen ?? 0) * STEP_NS, slept: if n.slept && n.seen.is_some() && m.bug != .IgnoresSleep { 1 } else { 0 } }
+    match look(from, if overdue { .Some(now) } else { .None }) {
+        .Rested => { n.seen = .None }
+        .Again { from: start, in_ns } => {
+            if start == now || m.bug == .StartsAnew { n.seen = .Some(0) }
+            n.nap = std.num.max(1, in_ns / STEP_NS)
+        }
+        .TooLong => {
+            n.dropped = n.realtime
+            n.realtime = false
+            n.seen = if m.bug == .GivesUp { .Some(0) } else { .None }
+            n.nap = if m.bug == .GivesUp { 1000 } else { 0 }
+            if m.bug != .GivesUp { m.looks(mut n, overdue) }
+        }
+    }
+    n.slept = false
+}
+
+impl verify.Model<Watch, WatchAct> for Watching {
+    fn init(_m: Self, mut out: Vec<Watch>) { out.push(Watch {}) }
+    fn actions(_m: Self, _s: Watch, mut out: Vec<WatchAct>) { for a in [WatchAct.Grant, .Compute, .Wait, .Block, .Rest] { out.push(a) } }
+    fn step(m: Self, s: Watch, a: WatchAct) -> Option<Watch> { if s.realtime && s.counted * STEP_NS >= DEADLY_NS { .None } else { m.after(s, a) } }
+    fn check(_m: Self, s: Watch, mut broken: Vec<verify.FailureId>) {
+        // Half of what the kernel allows is left even if the guard comes that much later.
+        if s.realtime && s.counted * STEP_NS > DEADLY_NS / 2 { broken.push(verify.FailureId.invariant("guard", .Custom("nearly killed"))) }
+        if s.dropped && s.flat * STEP_NS < PATIENCE_NS { broken.push(verify.FailureId.invariant("guard", .Custom("dropped for nothing"))) }
+    }
+}
+
+test "a realtime thread never computes for more than half of what the kernel allows, and one that sleeps keeps its priority" {
+    assert verify.spec<Watching, Watch, WatchAct>(Watching { bug: .None }).explore(.{ name: "guard" }).states_len() > 100
+}
+
+test "the proof about the guard catches a bug against each rule" {
+    for (bug, rule) in [(WatchBug.StartsAnew, "nearly killed"), (.GivesUp, "nearly killed"), (.IgnoresSleep, "dropped for nothing")] {
+        let found = verify.spec<Watching, Watch, WatchAct>(Watching { bug }).try_explore(.{ name: "guard" })
+        verify.breaks(rule, found.verdict, op: .Some("guard"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+    }
+}
+
+/// Computes for at least `ns` of this thread's own time.
+priv fn compute(ns: u64) needs { Threads, std.os.Libc } fails { std.os.Errno } {
+    let start = seen(thread_number())?.ran_ns
+    while seen(thread_number())?.ran_ns - start < ns {}
+}
+
+test "a loop that goes on for long sets off its timer, and the next sleep stops that" {
+    provide { Threads, Waiting, std.os.Libc } {
+        let (w, other) = (Watched.new(), Watched.new())
+        let timer = begin(mut w).timer ?? -1
+        compute(PATIENCE_NS + 5_000_000)?
+        assert went_off(mut other, timer)
+        // On a busy machine this thread may be put aside for longer than the timer waits.
+        let stopped = false
+        for _ in 0..20u8 { w.sleep(1)?; if !went_off(mut other, timer) { stopped = true } }
+        assert stopped
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sleep_timed(mut w: Watched) needs { Waiting } fails { std.os.Errno } { w.sleep(0)?; w.nap(1000)? }
+
+test "a timed loop allocates nothing" {
+    provide { Threads, Waiting } {
+        let w = Watched.new()
+        let _ = begin(mut w)
+        for _ in 0..3u8 { sleep_timed(mut w)? }
+    }
+}
+
+test "the guard knows how long a thread computed and whether it slept" {
+    provide { Threads, Waiting, std.os.Libc } {
+        let me = thread_number()
+        let before = seen(me)?
+        compute(5_000_000)?
+        let w = Watched.new()
+        w.sleep(2)?
+        let after = seen(me)?
+        assert after.ran_ns - before.ran_ns >= 5_000_000 && after.slept > before.slept
+        assert (try seen(4_194_304)).is_err()
+    }
+}
+
+test "an ordinary thread stays as it is when it is made one, and keeps its nice level and short slice" {
+    provide { Threads, Waiting } {
+        let w = Watched.new()
+        let me = begin(mut w).thread
+        let before = policy_of(me)?
+        make_ordinary(me)?
+        assert policy_of(me)? == before && before is .Ordinary { soon: true, .. }
+    }
+}
+
+test "the real guard says that it runs, and leaves an ordinary thread alone that computes for long" {
+    provide { Pairs, Threads, GuardThread, Waiting, std.os.Libc } {
+        let guard = start_guard()?
+        let w = Watched.new()
+        let begun = begin(mut w)
+        assert guard.order(Hold { begun })
+        compute(3 * PATIENCE_NS)?
+        let (who, words): (Option<Begun>, u64) = (.None, 0)
+        for _ in 0..50u8 {
+            let heard: Option<Heard<Dropped>> = guard.hear()
+            match move heard {
+                .Some(.Started(b)) => { who = .Some(b) }
+                .Some(_) => { words += 1 }
+                .None => { if who.is_some() { break }; w.clear(); guard.watch(mut w); w.sleep(100)? }
+            }
+        }
+        assert who is .Some(b) && b.thread != begun.thread && b.timer.is_none() && words == 0
+    }
+}

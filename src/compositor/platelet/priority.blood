@@ -1,65 +1,179 @@
 namespace platelet
 
-/// Asks rtkit to put the threads that send frames ahead of others when the machine is busy. It is the
-/// service that may do so for ordinary programs. Nothing here waits, and without rtkit everything goes
-/// on as it is. `bus` is empty without a system bus, and `asked` has the requests without an answer.
-linear struct Priority { priv bus: Vec<seat.Bus>, priv asked: Vec<u32> = [] }
+/// Puts the threads that send frames ahead of others when the machine is busy. rtkit is the service that
+/// may do so for ordinary programs. Nothing here waits, and without rtkit everything goes on as it is.
+///
+/// Every thread gets a better nice level. Those that compute only briefly become realtime ones on top of
+/// that, which no ordinary thread can put aside. They get it once the guard has it, so that none is ever
+/// without a guard that can stop it.
+linear struct Priority {
+    /// Empty without a system bus.
+    priv bus: Vec<seat.Bus>
+    /// The requests without an answer.
+    priv asked: Vec<Asked> = []
+    priv threads: Vec<Ahead> = []
+    /// Empty without a system bus, or if it could not start.
+    priv guard: Vec<os.Caller> = []
+    priv guarded: bool = false
+    priv news: Vec<str> = []
+}
 
-/// The nice level -15, the way a message holds it. rtkit allows no more. Its realtime priority would be
-/// stronger, but the kernel ends a program whose realtime thread computes for 200 ms, and one call to
-/// NVIDIA's driver can take longer than that.
+/// A thread that sends frames. It `waits` for the guard.
+priv struct Ahead { begun: os.Begun, name: str, waits: bool }
+
+@derive(Copy) struct Asked { serial: u32, thread: u64, wish: Wish }
+@derive(Copy, Eq, Show) enum Wish { Nice, Realtime, Guard }
+
+/// The nice level -15, the way a message holds it. rtkit allows no more.
 priv const AHEAD: u32 = 0xFFFF_FFF1
+
+/// The guard comes before the threads that it guards.
+priv const REALTIME: u32 = 1
+priv const GUARD: u32 = 2
 
 priv const RTKIT: str = "org.freedesktop.RealtimeKit1"
 
 /// `bus` is where the system bus listens.
-fn Priority.open(bus: str) -> Priority needs { seat.Host } {
+fn Priority.open(bus: str) -> Priority needs { seat.Host, Scheduler } {
     let p = Priority { bus: Vec.new_linear<seat.Bus>() }
-    if move (try seat.Bus.open(bus)) is .Ok(b) { p.bus.push_linear(move b) }
+    match move (try seat.Bus.open(bus)) {
+        .Ok(b) => p.bus.push_linear(move b)
+        .Err(e) => { p.news.push("rtkit can't be asked for priority: ${e.text()}"); return p }
+    }
+    match move (try Scheduler.guard()) {
+        .Ok(guard) => p.guard.push(move guard)
+        .Err(NoGuard { reason }) => p.news.push("no thread becomes a realtime one: $reason")
+    }
     p
 }
 
-fn Priority.close(move p: Priority) needs { seat.Host } {
+fn Priority.close(move p: Priority) needs { seat.Host, Scheduler } {
+    p.give_back()
     let Priority { bus, .. } = move p
     bus.drain_with { move b => b.close() }
 }
 
-/// Asks for the thread that the kernel calls `thread`. `listen` sends it.
-fn Priority.ask(mut p: Priority, thread: u64) {
-    if p.bus.len_linear() == 0 { return }
-    let m = wire.dbus.Message { kind: .Call, destination: RTKIT.clone(), path: "/org/freedesktop/RealtimeKit1", interface: RTKIT.clone(), member: "MakeThreadHighPriority", signature: "ti" }
-    m.payload.push_u64_le(thread)
-    m.payload.push_u32_le(AHEAD)
-    p.asked.push(p.bus.items[0].call(move m))
+/// Makes every thread an ordinary one, before the program ends. That can take longer than the kernel lets
+/// a realtime thread compute.
+fn Priority.give_back(mut p: Priority) needs { Scheduler } {
+    p.guarded = false
+    for t in mut p.threads {
+        t.waits = false
+        if Scheduler.policy(t.begun.thread) == .Some(.Realtime) { Scheduler.make_ordinary(t.begun.thread) }
+    }
 }
 
-/// Sends what is waiting and reads the answers. Returns why threads stay where they are, for each that
-/// does.
-fn Priority.listen(mut p: Priority) -> Vec<str> needs { seat.Host } {
-    let reasons: Vec<str> = []
+/// Asks for a thread, which the report calls `name`. `listen` sends it. Only one that is `brief` may
+/// become a realtime thread.
+fn Priority.ask(mut p: Priority, begun: os.Begun, name: str, brief: bool) needs { std.os.Libc } {
+    p.request(begun.thread, .Nice)
+    p.threads.push(Ahead { begun, name: name.clone(), waits: brief && begun.timer.is_some() && !p.guard.is_empty() })
+    p.go_on()
+}
+
+/// Asks for every thread that waited for the guard.
+priv fn Priority.go_on(mut p: Priority) needs { std.os.Libc } {
+    if !p.guarded { return }
+    for i in 0..p.threads.len() {
+        let begun = p.threads[i].begun
+        if !std.mem.replace(mut p.threads[i].waits, false) { continue }
+        if p.guard[0].order(os.Hold { begun }) { p.request(begun.thread, .Realtime) }
+    }
+}
+
+fn Priority.request(mut p: Priority, thread: u64, wish: Wish) {
+    if p.bus.len_linear() == 0 { return }
+    let nice = wish == .Nice
+    let m = wire.dbus.Message { kind: .Call, destination: RTKIT.clone(), path: "/org/freedesktop/RealtimeKit1", interface: RTKIT.clone(), member: if nice { "MakeThreadHighPriority" } else { "MakeThreadRealtime" }, signature: if nice { "ti" } else { "tu" } }
+    m.payload.push_u64_le(thread)
+    m.payload.push_u32_le(match wish { .Nice => AHEAD, .Realtime => REALTIME, .Guard => GUARD })
+    p.asked.push(Asked { serial: p.bus.items[0].call(move m), thread, wish })
+}
+
+/// Sends what is waiting and reads the answers. Returns what people should know, once.
+fn Priority.listen(mut p: Priority) -> Vec<str> needs { seat.Host, Scheduler } {
+    p.hear_guard()
     while !p.asked.is_empty() {
         match move (try p.bus.items[0].next()) {
             .Ok(.Some(m)) => {
                 if m.kind != .Reply && m.kind != .Error { continue }
-                let .Some(i) = p.asked.find_index({ serial => serial == m.reply_to }) else { continue }
+                let .Some(i) = p.asked.find_index({ a => a.serial == m.reply_to }) else { continue }
+                let asked = p.asked[i]
                 let _ = p.asked.try_remove(i)
-                if m.kind == .Error { reasons.push(m.error.clone()) }
+                if m.kind == .Error { p.refused(asked, m.error) } else { p.granted(asked) }
             }
             .Ok(.None) => break
             .Err(e) => {
                 if p.bus.try_remove(0) is .Some(b) { b.close() }
                 p.asked.clear()
-                reasons.push(e.text())
+                p.news.push("rtkit can't be asked for priority any more: ${e.text()}")
             }
         }
     }
-    reasons
+    std.mem.take(mut p.news)
 }
 
-/// Lists the bus while an answer is due.
+priv fn Priority.granted(mut p: Priority, asked: Asked) needs { Scheduler, std.os.Libc } {
+    match asked.wish {
+        .Nice => {}
+        .Guard => {
+            p.guarded = p.has_guard()
+            p.go_on()
+        }
+        // The guard may be gone since.
+        .Realtime => if !p.guarded { Scheduler.make_ordinary(asked.thread) }
+    }
+}
+
+priv fn Priority.refused(mut p: Priority, asked: Asked, error: str) {
+    p.news.push(match asked.wish {
+        .Nice => "${p.name(asked.thread)} goes on at normal priority: $error"
+        .Realtime => "${p.name(asked.thread)} doesn't become a realtime thread: $error"
+        .Guard => "no thread becomes a realtime one: $error"
+    })
+}
+
+priv fn Priority.has_guard(p: Priority) -> bool { !p.guard.is_empty() && !p.guard[0].has_given_up() }
+
+priv fn Priority.hear_guard(mut p: Priority) needs { Scheduler, std.os.Libc } {
+    while p.has_guard() {
+        let heard: Option<os.Heard<os.Dropped>> = p.guard[0].hear()
+        match move heard {
+            .Some(.Started(begun)) => p.request(begun.thread, .Guard)
+            .Some(.Word(dropped)) => p.news.push("${p.name(dropped.thread)} computed for too long without a break and lost its realtime priority")
+            .Some(.Stopped { reason }) => {
+                p.give_back()
+                p.news.push("no thread is a realtime one any more: $reason")
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn Priority.name(p: Priority, thread: u64) -> str {
+    for t in p.threads { if t.begun.thread == thread { return t.name.clone() } }
+    "thread $thread"
+}
+
+/// Lists the guard, and the bus while an answer is due.
 fn Priority.watch(p: Priority, mut watched: os.Watched) {
+    if p.has_guard() { p.guard[0].watch(mut watched) }
     if p.asked.is_empty() { return }
     let bus = p.bus.view_linear()
     let fd = bus[0].fd().raw_fd()
     if bus[0].wants_write() { watched.add_both_ways(fd) } else { watched.add(fd) }
+}
+
+/// How the kernel runs each thread now.
+fn Priority.report(p: Priority) -> str needs { Scheduler } {
+    let out = "priority\n"
+    for t in p.threads {
+        let how = match Scheduler.policy(t.begun.thread) {
+            .Some(.Realtime) => "realtime"
+            .Some(.Ordinary { nice, soon }) => "nice level $nice${if soon { " and a short time slice" } else { "" }}"
+            .None => "gone"
+        }
+        out.push("  thread ${t.begun.thread}  ${t.name}: $how\n")
+    }
+    out
 }
