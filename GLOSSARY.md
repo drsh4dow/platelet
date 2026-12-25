@@ -32,6 +32,9 @@ _Avoid_: Orphan, moved workspace
 The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard.
 _Avoid_: Active output, focused monitor
 
+**Captured mouse**:
+A mouse that a game holds in one place or inside a part of its window. Super+Escape always gives it back to the person, together with shortcuts that the app holds. The game gets it again when the person clicks on it.
+_Avoid_: Pointer lock, grab
 **Compositor**:
 The part of Platelet that owns the screen, input and windows. The session lasts as long as it does.
 _Avoid_: Window manager, display server
