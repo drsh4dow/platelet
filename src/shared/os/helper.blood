@@ -3,13 +3,12 @@ namespace os
 /// The main thread's end of the lines to a helper, which is a thread for calls that can take long.
 /// Orders go out, words come back, and nothing here ever waits.
 ///
-/// A helper whose line is full is behind. It gets no order until `caught_up`, and what was meant for it
-/// meanwhile is lost, so its owner has to start over with it then. A helper that stopped is given up for
-/// good.
-pub struct Caller { priv orders: Line, priv words: Line, priv letter: Vec<u8>, priv watched: Watched, priv behind: bool = false, priv given_up: bool = false }
+/// A helper whose line is full is behind. It gets no order until `caught_up`, so its owner keeps what still
+/// has to be sent then. A helper that stopped is given up for good.
+pub struct Caller { priv orders: Line, priv words: Line, priv letter: Vec<u8>, priv watched: Watched, priv behind: bool = false, priv given_up: bool = false, priv moved: u64 = 0 }
 
 /// The helper's own end. It waits only for orders and for room to answer.
-pub struct Helper { priv orders: Line, words: Line, priv letter: Vec<u8>, priv watched: Watched }
+pub struct Helper { priv orders: Line, words: Line, priv letter: Vec<u8>, priv watched: Watched, priv over: bool = false }
 
 /// What comes from a helper. It says `Started` first, and nothing after `Stopped`.
 pub enum Heard<W> {
@@ -47,7 +46,7 @@ pub fn Caller.is_behind(c: Caller) -> bool { c.behind }
 /// Whether the helper was behind and takes orders again. True once each time.
 pub fn Caller.caught_up(mut c: Caller) -> bool needs { Waiting } {
     let again = c.behind && !c.given_up && c.orders.has_room(mut c.watched)
-    if again { c.behind = false }
+    if again { c.behind = false; c.moved += 1 }
     again
 }
 
@@ -61,12 +60,17 @@ pub fn Caller.order<O: bind.Pack>(mut c: Caller, o: O) -> bool needs { std.os.Li
     !c.behind
 }
 
-/// The next word, if one is waiting. After `Stopped` the helper is given up.
+/// The next word, if one is waiting. After `Stopped` the helper is given up. A closed line means that too.
 pub fn Caller.hear<W: bind.Pack>(mut c: Caller) -> Option<Heard<W>> needs { std.os.Libc } {
     let bytes: [u8; 4096] = [0; 4096]
     while !c.given_up {
-        let len = c.words.next(mut bytes)
-        if len == 0 { return .None }
+        let came = c.words.next(mut bytes)
+        if came == .Closed {
+            c.given_up = true
+            return .Some(.Stopped { reason: "its line is closed" })
+        }
+        let .Message(len) = came else { return .None }
+        c.moved += 1
         let said = bytes[1..len]
         match bytes[0] {
             STARTED => return .Some(.Started { thread: std.bytes.load_u64_le(said, 0) })
@@ -85,13 +89,17 @@ pub fn Caller.hear<W: bind.Pack>(mut c: Caller) -> Option<Heard<W>> needs { std.
 
 /// Takes back an order that the helper never read, once it is given up. Every descriptor in it is ours
 /// again.
-pub fn Caller.unread<O: bind.Pack>(c: Caller) -> Option<O> needs { std.os.Libc } requires c.given_up { next_on(c.orders) }
+pub fn Caller.unread<O: bind.Pack>(c: Caller) -> Option<O> needs { std.os.Libc } requires c.given_up {
+    let (order, _): (Option<O>, bool) = next_on(c.orders)
+    order
+}
 
-/// Lists what wakes an event loop when the helper says something, or has caught up.
-pub fn Caller.watch(c: Caller, mut w: Watched) {
+/// Lists what wakes an event loop when the helper says something, or has caught up. `what` is as in
+/// `Listing.add`.
+pub fn Caller.list(c: Caller, what: str, mut into: Listing) {
     if c.given_up { return }
-    w.add(c.words.fd())
-    if c.behind { c.orders.watch_room(mut w) }
+    into.add(what, c.words.fd(), c.moved)
+    if c.behind { c.orders.list_room(what, mut into, c.moved) }
 }
 
 /// Takes a word that nobody heard, once the helper is given up. It may still be at work, so more can
@@ -99,8 +107,7 @@ pub fn Caller.watch(c: Caller, mut w: Watched) {
 pub fn Caller.unheard<W: bind.Pack>(c: Caller) -> Option<W> needs { std.os.Libc } requires c.given_up {
     let bytes: [u8; 4096] = [0; 4096]
     while true {
-        let len = c.words.next(mut bytes)
-        if len == 0 { break }
+        let .Message(len) = c.words.next(mut bytes) else { break }
         let word: Option<W> = if bytes[0] == WORD { unpacked(bytes[1..len]) } else { .None }
         if word.is_some() { return word }
     }
@@ -137,7 +144,14 @@ pub fn Helper.stop(mut h: Helper, reason: str) needs { Waiting, std.os.Libc } {
 }
 
 /// The next order, if one is waiting. Every descriptor in it is ours now.
-pub fn Helper.next<O: bind.Pack>(h: Helper) -> Option<O> needs { std.os.Libc } { next_on(h.orders) }
+pub fn Helper.next<O: bind.Pack>(mut h: Helper) -> Option<O> needs { std.os.Libc } {
+    let (order, closed): (Option<O>, bool) = next_on(h.orders)
+    h.over = closed
+    order
+}
+
+/// Whether `next` found the line closed. No order ever comes again, so the thread has to end.
+pub fn Helper.is_over(h: Helper) -> bool { h.over }
 
 /// Says `word`, and waits for room if the main thread is behind.
 pub fn Helper.tell<W: bind.Pack>(mut h: Helper, word: W) needs { Waiting, std.os.Libc } {
@@ -155,15 +169,16 @@ priv fn Helper.send(mut h: Helper) needs { Waiting, std.os.Libc } {
     while !h.words.send(h.letter) { h.words.wait_for_room(mut h.watched) ?? () }
 }
 
-priv fn next_on<M: bind.Pack>(l: Line) -> Option<M> needs { std.os.Libc } {
+/// The next message that can be read, and whether the line is closed.
+priv fn next_on<M: bind.Pack>(l: Line) -> (Option<M>, bool) needs { std.os.Libc } {
     let bytes: [u8; 4096] = [0; 4096]
     while true {
-        let len = l.next(mut bytes)
-        if len == 0 { break }
+        let came = l.next(mut bytes)
+        let .Message(len) = came else { return (.None, came == .Closed) }
         let message: Option<M> = unpacked(bytes[..len])
-        if message.is_some() { return message }
+        if message.is_some() { return (message, false) }
     }
-    .None
+    (.None, false)
 }
 
 priv fn unpacked<M: bind.Pack>(bytes: [u8]) -> Option<M> {
