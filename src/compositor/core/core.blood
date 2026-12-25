@@ -10,6 +10,7 @@ pub struct Core {
     priv lock: Lock
     priv held: Held
     priv backdrop: Backdrop
+    priv detours: Vec<Detour>
     /// Another virtual terminal has the displays.
     priv paused: bool
     priv leaving: bool
@@ -33,6 +34,7 @@ pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
         lock: Lock {}
         held: Held {}
         backdrop
+        detours: []
         paused: false
         leaving: false
         finishing: false
@@ -41,6 +43,9 @@ pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
         scratch: Scratch.new()
     }
 }
+
+/// Has another GPU draw a monitor's pictures. Call it before the first turn.
+pub fn Core.detour(mut c: Core, move d: Detour) { c.detours.push(move d) }
 
 /// Handles everything that is waiting, input first, then shows what changed.
 /// Never waits. The caller sleeps until the next event or `wake`.
@@ -112,8 +117,10 @@ fn Core.on_seat(mut c: Core, e: SeatEvent) needs { Clients, Seat } {
 fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Painter, Screens } {
     match e {
         .Connected { output, connector, gpu, w, h, layouts, reads_on, .. } => {
-            c.place(output, c.settings.turn(connector), w, h, reads_on)
+            let route: Route = if c.detours.find_index({ d => d.connector == connector }) is .Some(i) { c.detours[i].route } else { .Own }
+            c.place(output, c.settings.turn(connector), w, h, reads_on, route)
             Painter.connect(output, connector, gpu, w.to_u32(), h.to_u32(), layouts)
+            if route != .Own { Painter.route(output, route) }
         }
         .Gone { output } => {
             c.outputs.retain { o => o.id != output }
@@ -135,31 +142,46 @@ fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Painter, Screen
         .Cleared { output } => for o in mut c.outputs {
             if o.id != output { continue }
             o.images.cleared()
-            while o.images.spent() is .Some(fb) { Screens.release(output, fb) }
+            let_go(mut o)
         }
         .Imported { output, fb } => for o in mut c.outputs {
             if o.id != output { continue }
             if std.mem.replace(mut o.importing, .None) is .Some(slot) { o.images.fill(slot, fb) }
         }
-        .Failed { output, .. } => {
+        .Failed { output, error } => {
             for o in mut c.outputs {
                 if o.id != output || (!o.flipping && o.importing.is_none()) { continue }
+                // The card may have refused an app's own buffer.
+                let ours = o.images.failed() || o.importing.is_some()
                 o.flipping = false
                 o.importing = .None
                 o.dirty = true
-                o.images.failed()
-                o.refused(now)
+                if ours { spurned(mut o, error, now) } else { o.refused(now) }
             }
         }
     }
 }
 
+/// The card did not take one of a monitor's pictures, or an image for them.
+priv fn spurned(mut o: Output, error: ScreenError, now: u64) needs { Painter, Screens } {
+    if error == .Refused { if o.turned_away(now) { reroute(mut o) } } else { o.refused(now) }
+}
+
+/// Has the painter use the route that `o` just changed to.
+priv fn reroute(mut o: Output) needs { Painter, Screens } {
+    let_go(mut o)
+    Painter.route(o.id, o.route)
+}
+
+/// Gives back the images that nothing needs any more.
+priv fn let_go(mut o: Output) needs { Screens } { while o.images.spent() is .Some(fb) { Screens.release(o.id, fb) } }
+
 /// Puts a new monitor to the right of all others.
-priv fn Core.place(mut c: Core, id: OutputId, turn: settings.Turn, w: i32, h: i32, reads_on: bool) {
+priv fn Core.place(mut c: Core, id: OutputId, turn: settings.Turn, w: i32, h: i32, reads_on: bool, route: Route) {
     let x: i32 = 0
     for o in c.outputs { x = std.num.max(x, o.area.x + o.area.w) }
     let area = if turn.sideways() { Rect { x, y: 0, w: h, h: w } } else { Rect { x, y: 0, w, h } }
-    c.outputs.push(Output { id, area, turn, images: Images { reads_on } })
+    c.outputs.push(Output { id, area, turn, images: Images { reads_on }, route, best: route })
 }
 
 priv fn Core.present(mut c: Core, now: u64) needs { Painter, Screens } {
@@ -170,6 +192,7 @@ priv fn Core.present(mut c: Core, now: u64) needs { Painter, Screens } {
 /// Gets one monitor's next frame on its way.
 priv fn Core.frame(mut c: Core, output: u64, now: u64) needs { Painter, Screens } {
     let o = c.outputs[output]
+    if o.tries_again() { reroute(mut o) }
     // Locked monitors show no windows.
     let count = if c.lock.locked { 0 } else { c.windows.len() }
     let windows = c.windows.view_of()[0..count]
@@ -187,7 +210,7 @@ priv fn Core.frame(mut c: Core, output: u64, now: u64) needs { Painter, Screens 
     c.outputs[output] = o
 }
 
-fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Screens } {
+fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Painter, Screens } {
     let id = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output }
     let .Some(i) = c.outputs.find_index { o => o.id == id } else { return }
     let o = c.outputs[i]
@@ -196,26 +219,23 @@ fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Screens } {
         .Made { slot, buffer, .. } => {
             o.dirty = true
             if !c.holds_back() {
-                match try Screens.import(id, buffer) { .Ok(_) => { o.importing = .Some(slot) }, .Err(_) => o.refused(now) }
+                match try Screens.import(id, buffer) { .Ok(_) => { o.importing = .Some(slot) }, .Err(error) => spurned(mut o, error, now) }
             }
         }
         .Drawn { slot, ready, .. } => {
             if c.holds_back() || asked.locked != c.lock.locked {
                 o.dirty = true
-            } else if (try c.scratch.painted(mut o, slot, ready)).is_ok() {
-                o.flipping = true
             } else {
-                o.dirty = true
-                o.refused(now)
+                match try c.scratch.painted(mut o, slot, ready) {
+                    .Ok(_) => { o.flipping = true }
+                    .Err(error) => { o.dirty = true; spurned(mut o, error, now) }
+                }
             }
         }
         .Failed { error, .. } => {
             o.dirty = true
-            if error == .DeviceLost {
-                o.images.lost()
-                while o.images.spent() is .Some(fb) { Screens.release(id, fb) }
-            }
-            o.refused(now)
+            if error == .DeviceLost { o.images.lost(); let_go(mut o) }
+            if error == .Busy { o.refused(now) } else if o.turned_away(now) { reroute(mut o) }
         }
     }
     c.outputs[i] = o
