@@ -5,7 +5,7 @@ namespace screens
 pub linear struct Displays {
     priv own: Cards
     /// The cards behind the other thread.
-    priv far: Vec<os.Device>
+    priv far: Vec<Far>
     priv ledger: os.Ledger
     priv helper: os.Caller
     priv events: std.VecDeque<core.ScreenEvent>
@@ -13,6 +13,17 @@ pub linear struct Displays {
     priv calls: std.VecDeque<Took>
     priv thread: Option<u64>
     priv fbs: u32
+}
+
+/// A card behind the other thread, as logind has it. What that thread missed while it was behind comes
+/// from here.
+@derive(Copy) priv struct Far {
+    card: os.Device
+    lent: bool = false
+    /// Another terminal has it.
+    away: bool = false
+    /// Its descriptor, while the other thread was not told of it.
+    unsent: Option<i32> = .None
 }
 
 /// Starts a thread for the cards in `far`, if there are any. Every signal that the program handles
@@ -34,7 +45,7 @@ fn Displays.over(far: [os.Device]) -> Displays needs { os.Memory, os.Pairs, std.
     let helper = os.Caller.open()?
     errdefer helper.close()
     Displays {
-        own: Cards.new(0)?, far: far.to_vec(), ledger: os.Ledger.new(), helper
+        own: Cards.new(0)?, far: [Far { card } for card in far], ledger: os.Ledger.new(), helper
         events: std.VecDeque.with_capacity<core.ScreenEvent>(64), troubles: std.VecDeque.with_capacity<Trouble>(4)
         calls: std.VecDeque.with_capacity<Took>(64), thread: .None, fbs: 0
     }
@@ -43,38 +54,50 @@ fn Displays.over(far: [os.Device]) -> Displays needs { os.Memory, os.Pairs, std.
 /// Lets go of the main thread's cards. The other thread is left alone, because its driver may never
 /// answer: the process has to end right after this, and the kernel then takes its cards back.
 pub fn Displays.close(move d: Displays) needs { Hardware } {
-    let Displays { own, .. } = move d
+    let Displays { own, far, .. } = move d
+    for f in far { shut(f.unsent) }
     own.close()
 }
 
 /// Takes a card logind gave us.
 pub fn Displays.lend(mut d: Displays, card: os.Device, move fd: std.os.Fd) needs { Hardware } {
-    if !d.far.contains(card) { d.own.add(card, move fd); return }
+    let .Some(i) = d.far_at(card) else { d.own.add(card, move fd); return }
     let raw = std.os.into_raw(move fd)
-    if !d.order(.Lend { card, fd: raw }) { std.os.close_quiet(std.os.from_raw(raw)) }
+    d.far[i].lent = true
+    if !d.order(.Lend { card, fd: raw }) { d.far[i].unsent = .Some(raw) }
 }
 
 /// Another terminal has the card until `regain`.
 pub fn Displays.pause(mut d: Displays, card: os.Device) needs { std.os.Libc } {
-    if d.far.contains(card) { let _ = d.order(.Pause(card)) } else { d.own.pause(card) }
+    let .Some(i) = d.far_at(card) else { d.own.pause(card); return }
+    d.far[i].away = true
+    let _ = d.order(.Pause(card))
 }
 
 pub fn Displays.regain(mut d: Displays, card: os.Device) needs { Hardware } {
-    if d.far.contains(card) { let _ = d.order(.Regain(card)) } else { d.own.regain(card) }
+    let .Some(i) = d.far_at(card) else { d.own.regain(card); return }
+    d.far[i].away = false
+    let _ = d.order(.Regain(card))
 }
 
 /// Lets go of a card that was taken away.
 pub fn Displays.remove(mut d: Displays, card: os.Device) needs { Hardware } {
-    if d.far.contains(card) { let _ = d.order(.Remove(card)) } else { d.own.remove(card) }
+    let .Some(i) = d.far_at(card) else { d.own.remove(card); return }
+    shut(d.far[i].unsent)
+    d.far[i] = Far { card }
+    let _ = d.order(.Remove(card))
 }
+
+priv fn Displays.far_at(d: Displays, card: os.Device) -> Option<u64> { d.far.find_index { f => f.card == card } }
 
 /// Brings in what the other thread said, and does for the cards of this one what `Cards.listen` does.
 /// Returns whether that looked for monitors.
-pub fn Displays.listen(mut d: Displays, now_ns: u64) -> bool needs { Hotplug, Hardware } {
+pub fn Displays.listen(mut d: Displays, now_ns: u64) -> bool needs { Hotplug, Hardware, os.Waiting } {
     while true {
         let heard: Option<os.Heard<Word>> = d.helper.hear()
         if move heard is .Some(h) { d.hear(move h) } else { break }
     }
+    if d.helper.caught_up() { d.start_over() }
     d.own.listen(now_ns)
 }
 
@@ -136,31 +159,53 @@ priv fn keep(fd: i32) -> i32 needs { std.os.Libc } fails { core.ScreenError } {
     std.os.into_raw(move kept)
 }
 
-/// Hands `o` to the other thread. False if that is given up, and the descriptors in `o` stay ours.
+/// Hands `o` to the other thread. False if that is behind or stopped, and the descriptors in `o` stay
+/// ours. Core goes on without its monitors until it caught up.
 priv fn Displays.order(mut d: Displays, o: Order) -> bool needs { std.os.Libc } {
-    if d.helper.has_given_up() { return false }
-    let sent = d.helper.order(o)
-    if !sent { d.clean_up("its driver does not answer") }
-    sent
+    if d.helper.has_given_up() || d.helper.is_behind() { return false }
+    if d.helper.order(o) { return true }
+    d.lose_monitors()
+    for f in d.far { if f.lent { d.troubles.push_back(.Silent { card: f.card }) } }
+    false
 }
+
+/// Has the other thread light its monitors again, which all get new numbers. What it said about the old
+/// ones can still be on its way.
+priv fn Displays.start_over(mut d: Displays) needs { std.os.Libc } {
+    for i in 0..d.far.len() {
+        let f = d.far[i]
+        if !f.lent { let _ = d.order(.Remove(f.card)); continue }
+        let _ = d.order(.Pause(f.card))
+        let _ = d.order(.Forget(f.card))
+        if f.unsent is .Some(fd) && d.order(.Lend { card: f.card, fd }) { d.far[i].unsent = .None }
+        if !f.away { let _ = d.order(.Regain(f.card)) }
+    }
+}
+
+priv fn Displays.lose_monitors(mut d: Displays) { while d.ledger.take() is .Some(raw) { d.events.push_back(.Gone { output: core.OutputId { raw } }) } }
 
 priv fn Displays.hear(mut d: Displays, move h: os.Heard<Word>) needs { std.os.Libc } {
     match move h {
         .Started { thread } => { d.thread = .Some(thread) }
         .Stopped { reason } => d.clean_up(reason)
-        .Word(.Event(e)) => {
-            note(mut d.ledger, e)
-            d.events.push_back(move e)
+        .Word(.Event(e)) => if note(mut d.ledger, d.helper.is_behind(), e) { d.events.push_back(move e) }
+        .Word(.Trouble(t)) => {
+            if t is .Card { card, .. } && d.far_at(card) is .Some(i) { d.far[i].lent = false }
+            d.troubles.push_back(move t)
         }
-        .Word(.Trouble(t)) => d.troubles.push_back(move t)
         .Word(.Took(call)) => d.calls.push_back(call)
     }
 }
 
 /// Goes on without the other thread, and closes the descriptors in what it never read.
 priv fn Displays.clean_up(mut d: Displays, reason: str) needs { std.os.Libc } {
-    while d.ledger.take() is .Some(raw) { d.events.push_back(.Gone { output: core.OutputId { raw } }) }
-    for card in d.far { d.troubles.push_back(.Card { card, reason: reason.clone() }) }
+    d.lose_monitors()
+    for i in 0..d.far.len() {
+        let f = d.far[i]
+        shut(f.unsent)
+        d.far[i] = Far { card: f.card }
+        d.troubles.push_back(.Card { card: f.card, reason: reason.clone() })
+    }
     while true {
         let order: Option<Order> = d.helper.unread()
         match order {
@@ -178,12 +223,19 @@ fn ask(mut l: os.Ledger, output: core.OutputId) fails { core.ScreenError } {
     match try l.ask(output.raw) { .Ok(_) => {}, .Err(.Gone) => fail .Gone, .Err(.Busy) => fail .Busy }
 }
 
-/// Notes what the other thread said about a monitor.
-fn note(mut l: os.Ledger, e: core.ScreenEvent) {
+/// Notes what the other thread said about a monitor. Returns whether core has to hear it: not if core
+/// was already told that the monitor is gone, or will hear of it anew once the thread caught up.
+fn note(mut l: os.Ledger, behind: bool, e: core.ScreenEvent) -> bool {
+    let known = match e {
+        .Connected { .. } => !behind
+        .Gone { output } | .Flipped { output, .. } | .Failed { output, .. } | .Cleared { output } => l.knows(output.raw)
+    }
+    if !known { return false }
     match e {
         .Connected { output, .. } => l.add(output.raw)
         .Gone { output } => l.drop(output.raw)
         .Flipped { output, .. } | .Failed { output, .. } => l.answered(output.raw)
         .Cleared { .. } => {}
     }
+    true
 }
