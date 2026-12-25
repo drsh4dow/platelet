@@ -1,0 +1,136 @@
+namespace painter
+
+/// The way of a drawn image into someone's memory: through memory that this program can read, or right into a GPU
+/// buffer. Its commands are recorded once, like those of a `Frame`. There is one for each band of the image, so that
+/// little is copied when little changed.
+pub linear struct Outlet {
+    /// Where the pixels go: a buffer that can be read at `at`, or an image of someone's own.
+    priv buffer: u64 = 0
+    priv image: u64 = 0
+    priv memory: u64
+    priv at: u64 = 0
+    priv w: u32
+    priv h: u32
+    /// The first takes the image over, the last gives it back, and the bands are between them.
+    priv commands: Vec<u64>
+    ending: Ending
+}
+
+priv const BANDS: u32 = 16
+/// The bands and what is around them.
+priv const MOST_COMMANDS: u64 = 18
+
+/// Into memory that `write_out` reads.
+pub fn Gpu.outlet(mut gpu: Gpu, frame: Frame) -> Outlet needs { Driver, std.Unsafe } fails { DriverError } {
+    let (w, h) = (frame.buffer.w, frame.buffer.h)
+    let Shared { buffer, memory, at } = gpu.shared(w.to_u64() * h.to_u64() * 4, COPY_TARGET, READABLE)?
+    let o = Outlet { buffer, memory, at, w, h, commands: Vec.with_capacity<u64>(MOST_COMMANDS), ending: Ending.new(0) }
+    errdefer gpu.shut(move o)
+    o.ending.done = gpu.fence()?
+    let theirs = Barrier { from_access: 0, to_access: COPY_READ, from_layout: GENERAL, to_layout: GENERAL, from_family: FOREIGN, to_family: gpu.family, image: frame.image }
+    let take = gpu.recorded(mut o)?
+    Vk.barrier(gpu.calls.barrier, take, EVERYTHING, COPY, 0, 0, 0, 0, 0, 1, theirs)
+    check("vkEndCommandBuffer", Vk.end(gpu.calls.end, take))?
+    let rows = band_rows(h)
+    for y in (0..h).step_by(rows.to_u64()) {
+        let band = gpu.recorded(mut o)?
+        Vk.copy_out(gpu.calls.copy_out, band, frame.image, GENERAL, buffer, 1, Part { offset: y.to_u64() * w.to_u64() * 4, at: [0, y.to_i32(), 0], w, h: std.num.min(rows, h - y) })
+        check("vkEndCommandBuffer", Vk.end(gpu.calls.end, band))?
+    }
+    let give = gpu.recorded(mut o)?
+    Vk.memory_barrier(gpu.calls.barrier, give, COPY, HOST, 0, 1, MemoryBarrier { from_access: COPY_WRITE, to_access: HOST_READ }, 0, 0, 0, 0)
+    Vk.barrier(gpu.calls.barrier, give, COPY, EVERYTHING, 0, 0, 0, 0, 0, 1, Barrier { from_access: COPY_READ, to_access: 0, from_family: gpu.family, to_family: FOREIGN, ..theirs })
+    check("vkEndCommandBuffer", Vk.end(gpu.calls.end, give))?
+    o
+}
+
+/// Into a GPU buffer of the same size. `into.fd` stays the caller's.
+pub fn Gpu.outlet_into(mut gpu: Gpu, frame: Frame, into: core.DmaBuf) -> Outlet needs { Driver, AppMemory, os.Memory, os.Pixels, std.Unsafe, std.os.Libc, std.sys.Fs } fails { DriverError } {
+    let (w, h) = (frame.buffer.w, frame.buffer.h)
+    if into.w != w || into.h != h { fail .BadMemory }
+    let (image, memory) = gpu.borrowed(into, COPY_TARGET)?
+    let o = Outlet { image, memory, w, h, commands: Vec.with_capacity<u64>(1), ending: Ending.new(0) }
+    errdefer gpu.shut(move o)
+    o.ending.done = gpu.fence()?
+    let all = gpu.recorded(mut o)?
+    let theirs = Barrier { from_access: 0, to_access: COPY_READ, from_layout: GENERAL, to_layout: GENERAL, from_family: FOREIGN, to_family: gpu.family, image: frame.image }
+    let ours = Barrier { from_access: 0, to_access: COPY_WRITE, from_layout: 0, to_layout: GENERAL, from_family: gpu.family, to_family: gpu.family, image }
+    Vk.barrier(gpu.calls.barrier, all, EVERYTHING, COPY, 0, 0, 0, 0, 0, 1, theirs)
+    Vk.barrier(gpu.calls.barrier, all, EVERYTHING, COPY, 0, 0, 0, 0, 0, 1, ours)
+    Vk.copy_across(gpu.calls.copy_across, all, frame.image, GENERAL, image, GENERAL, 1, Whole { w, h })
+    Vk.barrier(gpu.calls.barrier, all, COPY, EVERYTHING, 0, 0, 0, 0, 0, 1, Barrier { from_access: COPY_WRITE, to_access: 0, from_layout: GENERAL, to_family: FOREIGN, ..ours })
+    Vk.barrier(gpu.calls.barrier, all, COPY, EVERYTHING, 0, 0, 0, 0, 0, 1, Barrier { from_access: COPY_READ, to_access: 0, from_family: gpu.family, to_family: FOREIGN, ..theirs })
+    check("vkEndCommandBuffer", Vk.end(gpu.calls.end, all))?
+    o
+}
+
+/// Whether it can be used again, for other memory of the same size.
+pub fn Outlet.is_readable(o: Outlet) -> bool { o.at != 0 }
+
+/// New commands of its own, that something can be recorded into.
+priv fn Gpu.recorded(gpu: Gpu, mut o: Outlet) -> u64 needs { Vk } fails { DriverError } {
+    let commands = gpu.commands()?
+    o.commands.push(commands)
+    check("vkBeginCommandBuffer", Vk.begin(gpu.calls.begin, commands, BeginInfo {}))?
+    commands
+}
+
+priv fn band_rows(h: u32) -> u32 { (h + BANDS - 1) / BANDS }
+
+/// Whether anything in those rows is in `areas`.
+fn touches(areas: core.Region, y: i32, rows: i32) -> bool { areas.rects().any { a => a.y < y + rows && a.y + a.h > y } }
+
+/// Starts copying at least `areas`, and returns at once. The GPU must have finished with the image, and with the copy
+/// before.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Gpu.let_out(mut gpu: Gpu, mut o: Outlet, areas: core.Region) needs { Driver, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    gpu.scratch.clear()
+    let list = gpu.scratch.put([0u64; 18])
+    let commands = std.ffi.MutPtr.from_raw<u64>(list)
+    let (count, last, rows) = (0u64, o.commands.len() - 1, band_rows(o.h).to_i32())
+    for i in 0..o.commands.len() {
+        if i > 0 && i < last && !touches(areas, (i - 1).to_i32() * rows, rows) { continue }
+        commands.write_at(count, o.commands[i])
+        count += 1
+    }
+    gpu.start(gpu.queues[(gpu.lanes - 1).to_u64()], count.to_u32(), list, mut o.ending)?
+}
+
+/// Puts `part` of what was let out into the same place of someone's memory. That is as large as the image, and
+/// `part` has no more than `rows_at_once`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Outlet.write_out(o: Outlet, into: core.Pixels, part: core.Rect) needs { AppMemory, std.os.Libc } fails { DriverError } {
+    if !supported(into) || into.w != o.w || into.h != o.h || part.is_empty() || !into.all().covers(part) || part.h > rows_at_once(into, part.w) { fail .BadMemory }
+    // Only shared memory has seals. And a write behind its end would make it larger.
+    if (try std.os.Libc.fcntl(into.fd.raw(), GET_SEALS, 0)).is_err() { fail .BadMemory }
+    let end = AppMemory.lseek(into.fd.raw(), std.ffi.COff.from_i64(0), FROM_THE_END) catch { _ => fail .BadMemory }
+    let (w, h, stride) = (part.w.to_u64() * 4, part.h.to_u64(), into.stride.to_u64())
+    let first = into.offset.to_u64() + part.y.to_u64() * stride + part.x.to_u64() * 4
+    if end < (first + stride * (h - 1) + w).to_i64() { fail .BadMemory }
+    let row = o.w.to_u64() * 4
+    let from = o.at + part.y.to_u64() * row + part.x.to_u64() * 4
+    if w == stride { write_row(into.fd, from, first, w * h)?; return }
+    for y in 0..h { write_row(into.fd, from + y * row, first + y * stride, w)? }
+}
+
+priv fn write_row(fd: events.Lent, from: u64, at: u64, len: u64) needs { AppMemory } fails { DriverError } {
+    let written = AppMemory.pwrite(fd.raw(), from, std.ffi.CSize.from_u64(len), std.ffi.COff.from_i64(at.to_i64())) ?? 0
+    if written != len.to_i64() { fail .BadMemory }
+}
+
+/// The GPU must have finished with it, or be lost.
+pub fn Gpu.shut(gpu: Gpu, move o: Outlet) needs { Driver, std.sys.Fs } {
+    let device = gpu.device
+    for commands in o.commands { Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: commands }) }
+    if o.ending.done != 0 { Vk.destroy_child(gpu.calls.destroy_fence, device, o.ending.done, 0) }
+    if o.buffer != 0 { Vk.destroy_child(gpu.calls.destroy_buffer, device, o.buffer, 0) }
+    if o.image != 0 { Vk.destroy_child(gpu.calls.destroy_image, device, o.image, 0) }
+    Vk.destroy_child(gpu.calls.free, device, o.memory, 0)
+    o.abandon()
+}
+
+/// Closes what is ours and leaves the rest to the kernel.
+pub fn Outlet.abandon(move o: Outlet) needs { std.sys.Fs } {
+    let Outlet { ending, .. } = move o
+    ending.close()
+}
