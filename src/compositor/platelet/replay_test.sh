@@ -7,14 +7,19 @@ trap 'rm -rf "$work"' EXIT
 blood build platelet.fixture.main --dev -o "$work/fixture"
 blood build platelet.main --dev -o "$work/platelet"
 cd "$work"
-for name in first second; do
-    ./fixture "$name.platelet"
-    ./platelet replay "$name.platelet" --json > "$name.json"
+for schedule in start desktop monitors trouble; do
+    for name in first second; do
+        rm -f "$name.platelet"
+        ./fixture "$name.platelet" "$schedule"
+        ./platelet replay "$name.platelet" --json > "$name.json"
+    done
+    cmp first.platelet second.platelet
+    cmp first.json second.json
+    grep -q Exact first.json
+    ./platelet replay first.platelet
 done
-cmp first.platelet second.platelet
-cmp first.json second.json
-grep -q Exact first.json
-./platelet replay first.platelet
+rm -f first.platelet
+./fixture first.platelet
 
 expect() {
     status=0
