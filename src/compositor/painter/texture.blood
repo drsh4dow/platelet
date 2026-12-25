@@ -10,7 +10,7 @@ pub linear struct Texture {
     /// Tells apart two textures that got the same number, one after the other.
     priv serial: u64
     priv image: u64
-    priv memory: u64
+    priv room: Room
     priv view: u64
     /// The commands that take an app's own buffer over from the app, and give it back.
     priv borrow: Option<Borrow> = .None
@@ -18,8 +18,8 @@ pub linear struct Texture {
 
 @derive(Copy) struct Borrow { take: u64, give: u64 }
 
-/// How an app's memory is read, and how a GPU buffer tells its size. An app can cut it short at any time, and then a read is too short, where
-/// memory that is mapped would end this program.
+/// How an app's memory is read, and how a GPU buffer tells its size. An app can cut its memory short at any
+/// time, and then a read is too short, where memory that is mapped would end this program.
 pub extern service AppMemory {
     fn pread(fd: i32, into: u64, len: std.ffi.CSize, at: std.ffi.COff) -> i64 fails { std.os.Errno } = "pread";
     fn lseek(fd: i32, by: std.ffi.COff, from: i32) -> i64 fails { std.os.Errno } = "lseek";
@@ -27,6 +27,8 @@ pub extern service AppMemory {
 
 /// How much is copied before the thread looks for something more urgent. It takes about 0.3 ms.
 const MOST_AT_ONCE: u64 = 524_288
+/// Asking the kernel once more takes as long as reading this much.
+priv const A_READ: u64 = 4096
 pub const FORMATS: [u32; 4] = [0x34325241, 0x34325258, 0x34324241, 0x34324258]
 priv const SAMPLED: u32 = 4
 priv const HOST_TRANSFER: u32 = 0x40_0000
@@ -45,6 +47,38 @@ priv fn stored(format: u32) -> Option<(u32, bool)> {
     .Some((if i < 2 { BGRA } else { RGBA }, i % 2 == 1))
 }
 
+/// End of the last row in bytes. Bound the sides before multiplying by the stride.
+fn rows_end(w: u32, h: u32, stride: u32, offset: u32) -> Option<u64> {
+    if w == 0 || h == 0 || w > core.MOST_SIDE.to_u32() || h > core.MOST_SIDE.to_u32() || stride < 4*w { return .None }
+    .Some(offset.to_u64() + (h - 1).to_u64() * stride.to_u64() + 4*w.to_u64())
+}
+
+fn supported(p: core.Pixels) -> bool {
+    stored(p.format).is_some() && rows_end(p.w, p.h, p.stride, p.offset).is_some() && core.frame.copy_bytes(p.w, p.h).is_some()
+}
+
+/// Linux lists the exporter of a dma-buf in fdinfo. Read only the kernel's description before
+/// asking anything of the descriptor itself. Without this information, decline the import.
+priv fn exported(fd: events.Lent) -> bool needs { std.os.Libc } {
+    let raw = std.os.Libc.open("/proc/self/fdinfo/${fd.raw()}", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
+    defer std.os.close_quiet(std.os.from_raw(raw))
+    let info: [u8; 1024] = [0; 1024]
+    let count = std.os.Libc.read(raw, mut info) ?? 0
+    has_exporter(info[..count.to_u64()])
+}
+
+fn has_exporter(info: [u8]) -> bool {
+    let field = "exp_name:"
+    for i in 0..info.len() {
+        if i > 0 && info[i - 1] != 10 { continue }
+        if i + field.len() >= info.len() { return false }
+        let n: u64 = 0
+        while n < field.len() && info[i + n] == field.byte(n) { n += 1 }
+        if n == field.len() { return true }
+    }
+    false
+}
+
 /// Every format and layout of an app's own buffers that this GPU can draw from.
 pub fn Gpu.readable(mut gpu: Gpu) -> Vec<(u32, u64)> needs { Vk, std.Unsafe } {
     let all: Vec<(u32, u64)> = []
@@ -59,6 +93,7 @@ pub fn Gpu.readable(mut gpu: Gpu) -> Vec<(u32, u64)> needs { Vk, std.Unsafe } {
 
 /// Room for a copy. What is in it at first can be anything, also from another app.
 pub fn Gpu.texture(mut gpu: Gpu, id: core.TextureId, format: u32, w: u32, h: u32) -> Texture needs { Driver, std.Unsafe } fails { DriverError } {
+    let .Some(allowance) = core.frame.copy_bytes(w, h) else { fail .NoMemory }
     let .Some((as_stored, opaque)) = stored(format) else { fail .NoUsableLayout }
     if !gpu.has_room(as_stored, w, h) { fail .NoUsableLayout }
     let device = gpu.device
@@ -67,13 +102,14 @@ pub fn Gpu.texture(mut gpu: Gpu, id: core.TextureId, format: u32, w: u32, h: u32
     errdefer Vk.destroy_child(gpu.calls.destroy_image, device, image, 0)
     let needs_memory = Requirements {}
     Vk.requirements(gpu.calls.image_requirements, device, image, mut needs_memory)
-    let memory = gpu.allocate(needs_memory, DEVICE_LOCAL, 0)?
-    errdefer Vk.destroy_child(gpu.calls.free, device, memory, 0)
-    check("vkBindImageMemory", Vk.bind(gpu.calls.bind_image, device, image, memory, 0))?
+    if needs_memory.size > allowance { fail .NoMemory }
+    let room = gpu.rooms.take(needs_memory.size, needs_memory.types, allowance) ?? Room { memory: gpu.allocate(needs_memory, DEVICE_LOCAL, 0)?, size: needs_memory.size, types: needs_memory.types }
+    errdefer Vk.destroy_child(gpu.calls.free, device, room.memory, 0)
+    check("vkBindImageMemory", Vk.bind(gpu.calls.bind_image, device, image, room.memory, 0))?
     let view = gpu.seen_as(image, as_stored, opaque)?
     errdefer Vk.destroy_child(gpu.calls.destroy_view, device, view, 0)
     check("vkTransitionImageLayoutEXT", Vk.change_layout(gpu.calls.change_layout, device, 1, LayoutChange { image, from: 0, to: GENERAL }))?
-    Texture { id, format, w, h, serial: gpu.serial(), image, memory, view }
+    Texture { id, format, w, h, serial: gpu.serial(), image, room, view }
 }
 
 /// Draws from an app's own buffer from now on, without a copy.
@@ -89,17 +125,20 @@ pub fn Gpu.import(mut gpu: Gpu, id: core.TextureId, from: core.DmaBuf) -> Textur
     let take = gpu.one_barrier(theirs, EVERYTHING, SHADER)?
     errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: take })
     let give = gpu.one_barrier(Barrier { to_access: 0, from_family: gpu.family, to_family: FOREIGN, ..theirs }, SHADER, EVERYTHING)?
-    Texture { id, format: from.format, w: from.w, h: from.h, serial: gpu.serial(), image, memory, view, borrow: .Some(Borrow { take, give }) }
+    Texture { id, format: from.format, w: from.w, h: from.h, serial: gpu.serial(), image, room: Room { memory }, view, borrow: .Some(Borrow { take, give }) }
 }
 
 /// An image over an app's own buffer, and its memory.
 fn Gpu.borrowed(mut gpu: Gpu, from: core.DmaBuf, usage: u32) -> (u64, u64) needs { Driver, AppMemory, os.Memory, os.Pixels, std.Unsafe, std.os.Libc } fails { DriverError } {
     let .Some((as_stored, _)) = stored(from.format) else { fail .NoUsableLayout }
+    let .Some(end) = rows_end(from.w, from.h, from.stride, from.offset) else { fail .BadMemory }
+    if !exported(from.fd) { fail .BadMemory }
+    if !gpu.offered(as_stored).any({ m => m.modifier == from.modifier && m.planes == 1 && m.features & SAMPLED_FEATURE != 0 }) { fail .NoUsableLayout }
     if !gpu.can(as_stored, from.modifier, from.w, from.h, usage, IMPORTABLE) || !gpu.reaches(from.fd) { fail .NoUsableLayout }
     // An app can say anything, and the GPU would read whatever is behind the end.
     let size = AppMemory.lseek(from.fd.raw(), std.ffi.COff.from_i64(0), FROM_THE_END) catch { _ => fail .BadMemory }
-    if size < from.offset.to_i64() + from.stride.to_i64() * from.h.to_i64() { fail .BadMemory }
-    gpu.foreign(from, as_stored, usage)?
+    if size < end.to_i64() { fail .BadMemory }
+    gpu.foreign(from, as_stored, usage, size.to_u64())?
 }
 
 priv fn Gpu.serial(mut gpu: Gpu) -> u64 {
@@ -131,19 +170,29 @@ priv fn Gpu.has_room(gpu: Gpu, format: u32, w: u32, h: u32) -> bool needs { Vk }
     code == 0 && w > 0 && h > 0 && w <= limits.w && h <= limits.h
 }
 
+/// Whether rows of `w` pixels are read together with what lies between them, because that is faster.
+priv fn reads_through(from: core.Pixels, w: i32) -> bool { from.stride % 4 == 0 && from.stride.to_u64() <= w.to_u64() * 4 + A_READ }
+
+/// How many rows of `w` pixels are copied at once. An app picks how they lie in its memory, and none may take long.
+fn rows_at_once(from: core.Pixels, w: i32) -> i32 {
+    (MOST_AT_ONCE / (if reads_through(from, w) { from.stride.to_u64() } else { w.to_u64() * 4 + A_READ })).to_i32()
+}
+
 /// Copies `part` of an app's memory into the same place of a copy. No drawing may use it now. `part` has to
-/// be inside of both, and to fit into `MOST_AT_ONCE`.
+/// be inside of both, and to have no more than `rows_at_once`.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn Gpu.write(mut gpu: Gpu, texture: Texture, from: core.Pixels, part: core.Rect) needs { Driver, AppMemory, std.os.Libc, std.Unsafe } fails { DriverError } {
+    if !supported(from) || !texture.takes(from) || part.is_empty() || !from.all().covers(part) || part.h > rows_at_once(from, part.w) { fail .BadMemory }
     // Only shared memory has seals. A file could keep us waiting for its disk, or for another program.
     if (try std.os.Libc.fcntl(from.fd.raw(), GET_SEALS, 0)).is_err() { fail .BadMemory }
     let (w, h) = (part.w.to_u64() * 4, part.h.to_u64())
     let first = from.offset.to_u64() + part.y.to_u64() * from.stride.to_u64() + part.x.to_u64() * 4
-    if w == from.stride.to_u64() { read_rows(from.fd, gpu.rows.address(0), first, w * h)? } else {
+    let through = reads_through(from, part.w)
+    if through { read_rows(from.fd, gpu.rows.address(0), first, from.stride.to_u64() * (h - 1) + w)? } else {
         for y in 0..h { read_rows(from.fd, gpu.rows.address(y * w), first + y * from.stride.to_u64(), w)? }
     }
     gpu.scratch.clear()
-    let rows = gpu.scratch.put(RowsIn { from: gpu.rows.address(0), at: [part.x, part.y, 0], size: [part.w.to_u32(), part.h.to_u32(), 1] })
+    let rows = gpu.scratch.put(RowsIn { from: gpu.rows.address(0), row: if through { from.stride / 4 } else { 0 }, at: [part.x, part.y, 0], size: [part.w.to_u32(), part.h.to_u32(), 1] })
     check("vkCopyMemoryToImageEXT", Vk.copy_in(gpu.calls.copy_in, gpu.device, CopyIn { image: texture.image, layout: GENERAL, rows }))?
 }
 
@@ -152,13 +201,22 @@ fn read_rows(fd: events.Lent, into: u64, at: u64, len: u64) needs { AppMemory, s
     if got != len.to_i64() { fail .BadMemory }
 }
 
-/// No drawing may use it any more, or the GPU is lost.
-pub fn Gpu.discard(gpu: Gpu, move t: Texture) needs { Driver } {
-    let Texture { image, memory, view, borrow, .. } = move t
+/// No drawing may use it any more, or the GPU is lost. The memory of a copy stays for the next one.
+pub fn Gpu.discard(mut gpu: Gpu, move t: Texture, now: u64) needs { Driver } {
+    let Texture { image, room, view, borrow, .. } = move t
     if borrow is .Some(b) { for commands in [b.take, b.give] { Vk.free_commands(gpu.calls.free_commands, gpu.device, gpu.pool, 1, One { value: commands }) } }
     Vk.destroy_child(gpu.calls.destroy_view, gpu.device, view, 0)
     Vk.destroy_child(gpu.calls.destroy_image, gpu.device, image, 0)
-    Vk.destroy_child(gpu.calls.free, gpu.device, memory, 0)
+    if borrow.is_some() { Vk.destroy_child(gpu.calls.free, gpu.device, room.memory, 0); return }
+    gpu.rooms.keep(room, now)
+    while gpu.rooms.are_too_many() { let _ = gpu.tidy(now) }
+}
+
+/// Gives back memory that no copy needed for a while, some at a time. Whether there was any.
+fn Gpu.tidy(mut gpu: Gpu, now: u64) -> bool needs { Driver } {
+    let .Some(room) = gpu.rooms.give_up(now) else { return false }
+    Vk.destroy_child(gpu.calls.free, gpu.device, room.memory, 0)
+    true
 }
 
 /// Leaves it to the kernel.
