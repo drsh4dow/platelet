@@ -9,8 +9,8 @@ namespace auth
     caller: Option<wire.auth.Attempt>
     outcome: Option<wire.auth.Outcome> = .None
     step: Step = .Next(.Authenticate)
-    /// The program waits for an answer.
-    asking: bool = false
+    /// How many answers the program waits for.
+    asking: u8 = 0
     /// The person sees a question.
     asked: bool = false
     lost: bool = false
@@ -19,15 +19,19 @@ namespace auth
     end: Option<wire.auth.End> = .None
     /// What PAM answered to each call. -2 is nothing yet.
     codes: [i32; 3] = [NOTHING; 3]
-    /// The last outcome in the pipe is about somebody else's check, or about another person.
-    foreign: bool = false
+    /// The outcome is about another person.
+    other: bool = false
+    /// The program wrote something that never belongs.
+    misfit: bool = false
+    /// The person's answer went to a program that the caller had already heard break the rules.
+    leaked: bool = false
 }
 
 @derive(Copy, Eq, Hash, Show) priv enum CheckAct {
     /// PAM is done with a call.
     Returns(i32)
-    Ask
-    Tell
+    /// The program writes one more message, whatever still waits in the pipe.
+    Write(Frame)
     /// PAM sends something that makes no sense, or asks without end.
     Lose
     Answer { whole: bool }
@@ -37,8 +41,6 @@ namespace auth
     Die(Part)
     /// A module ends the program, with a status that may mean yes.
     Quit(u8)
-    /// A whole yes to an earlier check gets into the pipe, and the program exits as if it was ours.
-    Stray
     /// The caller hears everything that waits, or half of it.
     Hear { all: bool }
     /// The program is gone, and the caller has heard everything.
@@ -49,15 +51,21 @@ namespace auth
     Nothing
 }
 
+/// `Old` is a whole yes to an earlier check, and `Foreign` a message that only the caller may send.
+@derive(Copy, Eq, Hash, Show) priv enum Frame { Question, Message, Old, Foreign }
+
 @derive(Copy, Eq, Hash, Show) priv enum Who { Same, Other, Nobody }
 
 @derive(Copy, Eq, Hash, Show) priv enum Part { Nothing, Half, Whole }
 
-@derive(Copy, Eq) priv enum CheckBug { None, TakesRefusal, SkipsAccount, ForgetsLoss, TrustsAnyName, CountsStray, IgnoresCrash, NoClock }
+@derive(Copy, Eq) priv enum CheckBug { None, TakesRefusal, SkipsAccount, ForgetsLoss, TrustsAnyName, CountsOld, SkipsMisfit, AnswersMisfit, IgnoresCrash, NoClock }
 
 @derive(Copy) priv struct CheckModel { bug: CheckBug = .None }
 
 priv const NOTHING: i32 = -2
+
+/// How much may wait in the pipe before one more message. Up to three of them can be heard at once.
+priv const WAITING: u64 = 10
 
 /// One code for each thing that `Call.returned` tells apart, and 9 for all that it does not.
 priv const CODES: [i32; 8] = [SUCCESS, PERM_DENIED, AUTH_ERR, MAXTRIES, NEW_AUTHTOK_REQD, ACCT_EXPIRED, AUTHTOK_EXPIRED, 9]
@@ -67,6 +75,15 @@ priv const OTHER: str = "bob-nobody"
 priv fn talk(lost: bool) -> Talk { Talk { from: -1, to: -1, patience_s: 0, lost } }
 
 priv fn Who.name(w: Who) -> str { match w { .Same => ADA, .Other => OTHER, .Nobody => "" } }
+
+priv fn Frame.bytes(f: Frame, m: CheckModel) -> Vec<u8> {
+    match f {
+        .Question => wire.auth.News.Question { text: "?", hidden: true }.encode()
+        .Message => wire.auth.News.Message { text: "!", is_error: false }.encode()
+        .Old => wire.auth.Outcome.Yes { attempt: if m.bug == .CountsOld { 7 } else { 6 }, user: ADA }.encode()
+        .Foreign => wire.auth.Request.Unlock.encode(7) ?? []
+    }
+}
 
 priv fn Call.index(c: Call) -> u64 { match c { .Authenticate => 0, .Account => 1, .Change => 2 } }
 
@@ -81,7 +98,8 @@ impl verify.Model<CheckState, CheckAct> for CheckModel {
 
     fn actions(_m: Self, _s: CheckState, mut out: Vec<CheckAct>) {
         for code in CODES { out.push(.Returns(code)) }
-        for a in [CheckAct.Ask, .Tell, .Lose, .Stray, .End, .Expire, .NeverStart, .Nothing] { out.push(a) }
+        for a in [CheckAct.Lose, .End, .Expire, .NeverStart, .Nothing] { out.push(a) }
+        for f in [Frame.Question, .Message, .Old, .Foreign] { out.push(.Write(f)) }
         for who in [Who.Same, .Other, .Nobody] { out.push(.Finish(who)) }
         for part in [Part.Nothing, .Half, .Whole] { out.push(.Die(part)) }
         for status in [0u8, 1, 2] { out.push(.Quit(status)) }
@@ -92,7 +110,7 @@ impl verify.Model<CheckState, CheckAct> for CheckModel {
         let .Some(caller) = s.caller.clone() else { return .None }
         let n = s.clone()
         let alive = s.end.is_none()
-        let working = alive && !s.asking && s.step is .Next(_)
+        let working = alive && s.asking == 0 && s.step is .Next(_)
         match a {
             .Nothing => {}
             .Returns(code) => {
@@ -103,11 +121,12 @@ impl verify.Model<CheckState, CheckAct> for CheckModel {
                 n.step = call.returned(heard, s.unlocking, talk(s.lost && m.bug != .ForgetsLoss))
                 if m.bug == .SkipsAccount && n.step == .Next(.Account) { n.step = .Granted }
             }
-            .Ask | .Tell => {
-                // More than one message at a time only makes the pipe longer.
-                if !working || s.lost || !s.pipe.is_empty() { return .None }
-                n.pipe = if a == .Ask { wire.auth.News.Question { text: "?", hidden: true }.encode() } else { wire.auth.News.Message { text: "!", is_error: false }.encode() }
-                n.asking = a == .Ask
+            .Write(f) => {
+                let fits = f == .Question || f == .Message
+                if !alive || s.pipe.len() > WAITING || fits && (s.lost || s.asking > 1 || !(s.step is .Next(_))) { return .None }
+                n.misfit = s.misfit || !fits
+                if f == .Question { n.asking += 1 }
+                if m.bug != .SkipsMisfit || fits || s.pipe.is_empty() { for b in f.bytes(m) { n.pipe.push(b) } }
             }
             .Lose => {
                 if !working { return .None }
@@ -118,17 +137,18 @@ impl verify.Model<CheckState, CheckAct> for CheckModel {
                 let typed = wire.auth.Typed.new()
                 let sent = caller.answer(typed, 0).len()
                 typed.wipe()
-                if sent == 0 { return .None }
+                if sent == 0 && m.bug != .AnswersMisfit { return .None }
+                n.leaked = s.misfit && s.pipe.is_empty()
                 n.caller = .Some(caller)
                 n.asked = false
-                n.asking = false
+                n.asking -= 1
                 if !whole { n.lost = true }
             }
             .Finish(who) => {
                 if !alive || s.step is .Next(_) { return .None }
                 let said = m.finished(s, who)
                 for b in said.encode() { n.pipe.push(b) }
-                n.foreign = who != .Same
+                n.other = who != .Same
                 n.end = .Some(.Exited { status: said.status() })
             }
             .Die(part) => {
@@ -141,14 +161,6 @@ impl verify.Model<CheckState, CheckAct> for CheckModel {
             .Quit(status) => {
                 if !alive { return .None }
                 n.end = .Some(.Exited { status })
-            }
-            .Stray => {
-                if !alive { return .None }
-                let earlier: u64 = if m.bug == .CountsStray { 7 } else { 6 }
-                let said = wire.auth.Outcome.Yes { attempt: earlier, user: ADA }
-                for b in said.encode() { n.pipe.push(b) }
-                n.foreign = true
-                n.end = .Some(.Exited { status: 0 })
             }
             .Hear { all } => {
                 if s.pipe.is_empty() { return .None }
@@ -181,7 +193,8 @@ impl verify.Model<CheckState, CheckAct> for CheckModel {
 
     fn check(_m: Self, s: CheckState, mut broken: Vec<verify.FailureId>) {
         let (person, account, change) = (s.codes[0], s.codes[1], s.codes[2])
-        if s.caller is .Some(c) && c.deadline_ns().is_none() && !s.asked { broken.push(rule("endless")) }
+        if s.caller is .Some(c) && c.deadline_ns().is_none() && (!s.asked || s.misfit && s.pipe.is_empty()) { broken.push(rule("endless")) }
+        if s.leaked { broken.push(rule("leak")) }
         let .Some(outcome) = s.outcome else { return }
         match outcome {
             .Yes { attempt, user } => {
@@ -189,7 +202,8 @@ impl verify.Model<CheckState, CheckAct> for CheckModel {
                 if account != 0 && !(account == NEW_AUTHTOK_REQD && (s.unlocking || change == 0)) { broken.push(rule("not allowed")) }
                 if s.lost { broken.push(rule("lost talk")) }
                 if s.end != .Some(.Exited { status: 0 }) { broken.push(rule("crash")) }
-                if attempt != 7 || s.foreign && (s.unlocking || user != OTHER) { broken.push(rule("somebody else")) }
+                if s.misfit { broken.push(rule("misfit")) }
+                if attempt != 7 || s.other && (s.unlocking || user != OTHER) { broken.push(rule("somebody else")) }
             }
             .No { why } => {
                 if person == 0 && why == .WrongPassword { broken.push(rule("right called wrong")) }
@@ -206,10 +220,10 @@ impl verify.Named<CheckAct> for CheckModel {
     fn action_name(_m: Self, a: CheckAct) -> str {
         match a {
             .Returns(_) => "returns"
-            .Ask | .Tell | .Lose => "talk"
+            .Write(_) | .Lose => "talk"
             .Answer { .. } => "answer"
             .Finish(_) => "finish"
-            .Die(_) | .Quit(_) | .Stray => "fail"
+            .Die(_) | .Quit(_) => "fail"
             .Hear { .. } => "hear"
             .End | .Expire | .NeverStart => "end"
             .Nothing => "nothing"
@@ -223,8 +237,12 @@ impl verify.Named<CheckAct> for CheckModel {
 @derive(Copy, Eq) priv enum CheckTrust { Clock }
 
 impl verify.Temporal<CheckState, CheckAct, CheckWish, CheckTrust> for CheckModel {
-    /// Only a person who sees a question may keep the caller waiting.
-    fn holds(_m: Self, w: CheckWish, s: CheckState) -> bool { (s.outcome.is_some() || s.asked) == (w == .Settled) }
+    /// Only a person who sees a question may keep the caller waiting, and only while the program
+    /// keeps to the rules.
+    fn holds(_m: Self, w: CheckWish, s: CheckState) -> bool {
+        let patient = s.asked && s.caller is .Some(c) && c.deadline_ns().is_none()
+        (s.outcome.is_some() || patient) == (w == .Settled)
+    }
     fn law(_m: Self, a: CheckAct) -> Option<CheckTrust> { if a == .Expire { .Some(.Clock) } else { .None } }
 }
 
@@ -246,11 +264,17 @@ test "only a password that PAM accepted, in this check, by a program that ended 
 }
 
 test "the proof about a password check catches a bug against each rule" {
-    for (bug, name) in [(CheckBug.TakesRefusal, "wrong person"), (.SkipsAccount, "not allowed"), (.ForgetsLoss, "lost talk"), (.TrustsAnyName, "somebody else"), (.CountsStray, "somebody else"), (.IgnoresCrash, "crash")] {
+    for (bug, name) in [(CheckBug.TakesRefusal, "wrong person"), (.SkipsAccount, "not allowed"), (.ForgetsLoss, "lost talk"), (.TrustsAnyName, "somebody else"), (.CountsOld, "misfit"), (.SkipsMisfit, "misfit"), (.AnswersMisfit, "leak"), (.IgnoresCrash, "crash")] {
         let verdict = verify.spec<CheckModel, CheckState, CheckAct>(CheckModel { bug }).try_explore(.{ name: "check", deadlock: false }).verdict
         verify.breaks(name, verdict, op: .Some("outcome")).assert_caught()
     }
     verify.breaks("no clock", settles(CheckModel { bug: .NoClock }), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+}
+
+test "a name that a module made nonsense of is nobody's" {
+    for who in ["", "a\0b", "x".repeat(wire.auth.MAX_USER + 1), "x".repeat(5000)] {
+        for unlocking in [true, false] { assert Step.Granted.outcome(7, who, who, unlocking) == cannot_tell(USER_UNKNOWN) }
+    }
 }
 
 test "PAM lets nobody in with a code that nobody expects" {
