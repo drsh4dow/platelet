@@ -32,6 +32,14 @@ _Avoid_: Direct scanout, bypass, unredirect
 A hidden **workspace** that a key shows over the current one.
 _Avoid_: Special workspace, dropdown
 
+**Action**:
+Something a person can do with the desktop, such as focusing a window. Keys, the `platelet` command and the **shell** all name the same actions.
+_Avoid_: Command, dispatcher
+
+**Chord**:
+A key or mouse button together with the modifiers held for it, such as Super+Shift+Q.
+_Avoid_: Shortcut, hotkey, combo
+
 **Login session**:
 One person's stay at one screen and keyboard, from logging in to logging out, as systemd-logind records it. The **compositor** takes over the display on its behalf.
 _Avoid_: Seat, user session
@@ -55,3 +63,11 @@ _Avoid_: Adapter, implementation, handler, backend
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
+
+**Keymap**:
+The text that tells apps what every key means. Platelet has one, made ahead of time.
+_Avoid_: Keyboard layout, key table
+
+**Modifier**:
+Something like Shift or Caps Lock that changes what other keys mean. It is held while its key is down, and locked if it stays on afterwards.
+_Avoid_: Modifier key, for what the key turns on
