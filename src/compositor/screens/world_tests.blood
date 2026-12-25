@@ -1,0 +1,471 @@
+namespace screens
+
+/// The event loop, `core.Lending` and `core.Core` over `Displays` and the threads of two cards, all of them real.
+/// NVIDIA draws for its own monitors and straight for Intel's, whose pictures are drawn one ahead. While the
+/// loop sleeps this test decides what happens: which thread goes on, when a card reports or refuses a
+/// frame, when the painter answers, and what logind, a cable or a driver that hangs does.
+///
+/// The proofs on both sides try everything: `core/sim/whole_tests.blood` with cards that are made up, and `desk_tests.blood`
+/// with a core that is. This walks through random days where both meet.
+///
+/// Left out: `seat.Control` (`seat/lent_tests.blood` has it with `Lending`), windows and the lock, and a card that
+/// breaks (`desk_tests.blood`).
+priv struct World {
+    /// What happens, until they are used up. Then everything works, and nobody does anything any more.
+    picks: Vec<u64>
+    at: u64 = 0
+    fds: [i32; 2]
+    loans: std.VecDeque<WorldLoan>
+    typed: std.VecDeque<core.SeatEvent>
+    paints: std.VecDeque<core.PaintEvent>
+    moved: u64 = 0
+    /// What the painter was asked and did not answer yet, and the images that it has.
+    asks: Vec<Question> = []
+    made: Vec<(core.OutputId, u32)> = []
+    routes: Vec<(core.OutputId, core.Route)> = []
+    busy: bool = false
+    /// The cards that another terminal has, and those that the loop heard are away.
+    away: [bool; 2] = [false, false]
+    heard: [bool; 2] = [false, false]
+    pauses: u64 = 0
+    /// The pause that logind waits for, and since when at the earliest it could have had an answer.
+    owed: [Option<u64>; 2] = [.None, .None]
+    since: [u64; 2] = [0, 0]
+    /// What a card showed when we let go of it.
+    kept: [Option<SimCard>; 2] = [.None, .None]
+    hangs: [bool; 2] = [false, false]
+    /// Whether a card refused a frame or an image.
+    refuses: bool = false
+    /// The monitors that the core knows, and how many frames each showed since it got quiet.
+    lit: Vec<(core.OutputId, u64)> = []
+    quiet_ns: Option<u64> = .None
+    /// When a signal asked for the end, and whether the loop read it.
+    asked_ns: Option<u64> = .None
+    told: bool = false
+    awake: u64 = 0
+    saw: Saw = Saw {}
+    broken: Option<str> = .None
+}
+
+/// Whether a walk got to where both sides matter.
+@derive(Copy, Eq, Show) priv struct Saw { busy: bool = false, behind: bool = false, copied: bool = false, own: bool = false, again: bool = false, silent: bool = false }
+
+@derive(Copy) priv enum WorldLoan { Given { card: u64, paused: bool }, Stopped { card: u64, pause: u64 }, Returned(u64) }
+
+@derive(Copy) priv struct Question { output: core.OutputId, slot: u32, paints: bool }
+
+@derive(Copy) priv enum Move { Thread(u64), Report(u64), Answer(u64) }
+
+/// No descriptor has this number. The loop finds it ready when logind or the painter has something.
+priv const BELL: i32 = 5000
+priv const MS: u64 = 1_000_000
+
+priv fn gpu(card: u64) -> core.GpuId { core.GpuId { raw: DESK_CARDS[card].minor } }
+priv fn card_of(gpu: core.GpuId) -> u64 { if gpu.raw == NVIDIA.minor { 0 } else { 1 } }
+
+priv fn World.wrong(mut w: World, rule: str) { if w.broken.is_none() { w.broken = .Some(rule.clone()) } }
+
+priv fn World.pick(mut w: World, from: u64) -> u64 {
+    if w.at >= w.picks.len() { w.moved += 1; return w.moved % from }
+    w.at += 1
+    w.picks[w.at - 1] % from
+}
+
+priv fn World.has_news(w: World) -> bool { !w.loans.is_empty() || !w.typed.is_empty() || !w.paints.is_empty() || w.asked_ns.is_some() && !w.told }
+
+priv layer WorldLogind(world: view std.sync.Mutex<World>, workers: view std.sync.Mutex<Vec<Worker>>, sim: view std.sync.Mutex<Sim>): core.Loans, core.Notices, core.Seat, os.Interrupts, os.Sources {
+    fn list(mut into: os.Listing) { world.with { mut w => { into.add("the test", BELL, w.moved) } } }
+    fn hear() {}
+    fn asked() -> bool {
+        world.with { mut w =>
+            let first = w.asked_ns.is_some() && !w.told
+            if first { w.told = true }
+            first
+        }
+    }
+    fn change() -> Option<core.Loan> {
+        world.with { mut w =>
+            let loan = w.loans.pop_front()?
+            w.moved += 1
+            let before = w.heard
+            match loan { .Given { card, paused } => { w.heard[card] = paused }, .Stopped { card, .. } => { w.heard[card] = true }, .Returned(card) => { w.heard[card] = false } }
+            // As `seat.Control` does it.
+            if before == [false, false] && w.heard != before { w.typed.push_back(.Paused) }
+            if before != [false, false] && w.heard == [false, false] { w.typed.push_back(.Resumed) }
+            .Some(match loan {
+                .Given { card, paused } => core.Loan.Given { card: gpu(card), fd: events.Owned.of(std.os.from_raw(w.fds[card])), paused }
+                .Stopped { card, pause } => .Stopped { card: gpu(card), pause }
+                .Returned(card) => .Returned { card: gpu(card) }
+            })
+        }
+    }
+    fn let_go(card: core.GpuId, pause: u64) {
+        let i = card_of(card)
+        let uses = workers.with { mut w => w.items[i].cards.at(DESK_CARDS[i]).is_some() && !w.items[i].cards.away.contains(DESK_CARDS[i]) }
+        let shown = sim.with { mut s => s.cards[i] }
+        world.with { mut w => if w.owed[i] == .Some(pause) {
+            w.owed[i] = .None
+            w.kept[i] = .Some(shown)
+            if uses { w.wrong("left while in use") }
+        } }
+    }
+    fn forget(card: core.GpuId) { let _ = card; world.with { mut w => w.wrong("gave a card up") } }
+    fn tell(notice: core.Notice) {
+        world.with { mut w => match notice {
+            .SilentCard { .. } => { w.saw.silent = true }
+            .DarkMonitor { .. } if w.refuses => {}
+            _ => w.wrong("complained: $notice")
+        } }
+    }
+    fn next() -> Option<core.SeatEvent> { world.with { mut w => w.typed.pop_front() } }
+    fn light(locks: core.Locks) { let _ = locks }
+    fn switch_vt(vt: u32) { let _ = vt }
+}
+
+/// As in `Live`, whose threads can't be made to wait for each other.
+priv layer WorldCards(displays: view std.sync.Mutex<Displays>, world: view std.sync.Mutex<World>): core.Cards, core.Screens, os.Sources needs { os.Polling, os.Sources, os.Waiting, std.os.Libc } {
+    fn lend(card: core.GpuId, move fd: events.Owned) {
+        let raw = std.os.into_raw(fd.take())
+        displays.with { mut d => d.lend(os.Device.graphics(card.raw), std.os.from_raw(raw)) }
+    }
+    fn pause(card: core.GpuId, pause: u64) { displays.with { mut d => d.pause(os.Device.graphics(card.raw), pause) } }
+    fn regain(card: core.GpuId) { displays.with { mut d => d.regain(os.Device.graphics(card.raw)) } }
+    fn remove(card: core.GpuId) { displays.with { mut d => d.remove(os.Device.graphics(card.raw)) } }
+    fn news() -> Option<core.CardNews> { displays.with { mut d => d.news() } }
+
+    fn next() -> Option<core.ScreenEvent> {
+        let e = displays.with { mut d => d.next() }?
+        world.with { mut w => match e {
+            .Connected { output, .. } => w.lit.push((output, 0))
+            .Gone { output } => w.lit.retain { l => l.0 != output }
+            .Flipped { output, .. } => for l in mut w.lit { if l.0 == output { l.1 += 1 } }
+            _ => {}
+        } }
+        .Some(e)
+    }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) fails { core.ScreenError } {
+        let done = displays.with { mut d => try d.import(output, buffer) }
+        if done is .Err(e) { world.with { mut w => w.refused(e) }; fail e }
+    }
+    fn release(output: core.OutputId, fb: core.FbId) { displays.with { mut d => d.release(output, fb) } }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { let _ = output; let _ = plan; false }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        let done = displays.with { mut d => try d.commit(output, plan) }
+        if done is .Err(e) { world.with { mut w => w.refused(e) }; fail e }
+    }
+
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        displays.with { mut d => d.watch(os.Polling.now(), mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        displays.with { mut d => d.listen() }
+    }
+}
+
+priv fn World.refused(mut w: World, e: core.ScreenError) {
+    match e {
+        .Busy => { w.saw.busy = true }
+        .Paused | .Gone | .Refused => w.wrong("asked for what nobody has")
+    }
+}
+
+priv layer WorldPainter(world: view std.sync.Mutex<World>): core.Painter needs { std.os.Libc } {
+    fn next() -> Option<core.PaintEvent> { world.with { mut w => w.paints.pop_front() } }
+    fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) { let _ = connector; let _ = gpu; let _ = w; let _ = h; let _ = layouts; world.with { mut s => { s.routes.push((output, .Own)) } } }
+    fn route(output: core.OutputId, route: core.Route) {
+        world.with { mut w =>
+            if w.asks.find_index({ q => q.output == output }).is_some() { w.wrong("changes the route in the middle") }
+            w.made.retain { i => i.0 != output }
+            for r in mut w.routes { if r.0 == output { r.1 = route } }
+            if route is .Copied(_) { w.saw.copied = true }
+            if route == .Own { w.saw.own = true }
+        }
+    }
+    fn disconnect(output: core.OutputId) {
+        world.with { mut w =>
+            w.asks.retain { q => q.output != output }
+            w.made.retain { i => i.0 != output }
+            w.routes.retain { r => r.0 != output }
+        }
+    }
+    fn image(output: core.OutputId, slot: u32) { world.with { mut w => w.ask(Question { output, slot, paints: false }) } }
+    fn upload(gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region) { let _ = (gpu, texture, from, areas) }
+    fn import(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf) { let _ = (gpu, texture, buffer) }
+    fn forget(gpu: core.GpuId, texture: core.TextureId) { let _ = (gpu, texture) }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) { let _ = areas; let _ = scene; world.with { mut w => w.ask(Question { output, slot, paints: true }) } }
+}
+
+priv fn World.ask(mut w: World, q: Question) {
+    if w.asks.find_index({ o => o.output == q.output }).is_some() { w.wrong("asked twice") }
+    w.asks.push(q)
+}
+
+priv fn World.answer(mut w: World, i: u64) needs { std.os.Libc } {
+    let Question { output, slot, paints } = w.asks[i]
+    let _ = w.asks.try_remove(i)
+    let known = w.made.find_index({ m => m.0 == output && m.1 == slot }).is_some()
+    if w.busy {
+        w.busy = false
+        w.paints.push_back(.Failed { output, error: .Busy })
+    } else if !paints {
+        if !known { w.made.push((output, slot)) }
+        w.paints.push_back(.Made { output, slot, buffer: core.DmaBuf { fd: some_fd(), ..PICTURE_OF_1920 } })
+    } else if known {
+        let own = w.routes.find_index({ r => r.0 == output && r.1 == .Own }).is_some()
+        w.paints.push_back(.Drawn { output, slot, ready: if own { .Some(some_fd()) } else { .None } })
+    } else { w.paints.push_back(.Failed { output, error: .DeviceLost }) }
+}
+
+priv layer NoApps(): core.Clients {
+    fn next(mut message: core.Message) -> Option<core.ClientEvent> { let _ = message.object; .None }
+    fn take(client: core.ClientId) -> Option<events.Owned> { let _ = client; .None }
+    fn close(move fd: events.Owned) { fd.unmake() }
+    fn keep(move fd: events.Owned) -> events.Lent { let lent = fd.lend(); fd.unmake(); lent }
+    fn let_go(fd: events.Lent) { let _ = fd }
+    fn send(client: core.ClientId, event: [u8], fds: [events.Lent]) { let _ = client; let _ = event; let _ = fds }
+    fn publish(text: str) -> Option<events.Lent> { let _ = text; .None }
+    fn is_behind(client: core.ClientId) -> bool { let _ = client; false }
+    fn flush() {}
+    fn drop(client: core.ClientId) { let _ = client }
+}
+
+priv bundle WorldSides = { Sides, std.os.Libc, std.sys.Clock.TestControl }
+
+/// The kernel, which has everything else happen while the loop sleeps.
+priv layer WorldKernel(world: view std.sync.Mutex<World>, workers: view std.sync.Mutex<Vec<Worker>>, displays: view std.sync.Mutex<Displays>, sim: view std.sync.Mutex<Sim>): os.Polling needs { WorldSides } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
+        let start = std.sys.Clock.now()
+        for _ in 0..200_000u64 {
+            let bell: Option<u64> = .None
+            for i in 0..fds.len() { if fds[i].fd == BELL { bell = .Some(i); fds[i].fd = -1 } }
+            let _ = os.Waiting.poll(mut fds, std.ffi.CNfds.from_u64(fds.len()), 0)?
+            if bell is .Some(i) { fds[i].fd = BELL; fds[i].revents = if (world.with { mut w => w.has_news() }) { std.os.POLLIN } else { 0 } }
+            if fds.find_index({ f => f.revents != 0 }).is_some() {
+                // A loop that never sleeps again would hang this test.
+                if (world.with { mut w => { w.awake += 1; w.awake > 1000 } }) { fail std.os.Errno { code: std.os.EBUSY } }
+                return
+            }
+            let end: Option<u64> = if limit_ns is .Some(ns) { .Some(start + ns) } else { .None }
+            if end is .Some(at) && std.sys.Clock.now() >= at { return }
+            world.with { mut w => { w.awake = 0 } }
+            go_on(world, workers, displays, sim, end)
+        }
+        fail std.os.Errno { code: std.os.EBUSY }
+    }
+}
+
+priv layer WorldRest(listing: view std.sync.Mutex<os.Listing>): events.Rest needs { os.Interrupts, os.Polling, os.Sources } {
+    fn now() -> u64 { os.Polling.now() }
+    fn sleep(until: Option<u64>) -> events.Woke fails { events.Sleepless } { listing.with { mut l => l.sleep(until)? } }
+}
+
+/// One thing happens, or time passes until the next one can, at the latest until `end`.
+priv fn go_on(world: view std.sync.Mutex<World>, workers: view std.sync.Mutex<Vec<Worker>>, displays: view std.sync.Mutex<Displays>, sim: view std.sync.Mutex<Sim>, end: Option<u64>) needs { WorldSides } {
+    let now = std.sys.Clock.now()
+    let hangs = world.with { mut w => w.hangs }
+    let moves: Vec<Move> = []
+    let next = end
+    for i in 0..2u64 {
+        if hangs[i] { continue }
+        let (wake, flies) = workers.with { mut w => (thread_wakes(mut w, i, sim, now), w.items[i].cards.reports_soon()) }
+        if wake is .Some(at) && at <= now { moves.push(.Thread(i)) } else { next = events.sooner(next, wake) }
+        if flies { moves.push(.Report(i)) }
+    }
+    for i in 0..(world.with { mut w => w.asks.len() }) { moves.push(.Answer(i)) }
+    let quiet = world.with { mut w => w.at >= w.picks.len() }
+    if quiet { calm_down(world, sim, now) } else if (world.with { mut w => w.pick(if moves.is_empty() { 2 } else { 8 }) }) == 0 {
+        happen(world, displays, sim, now)
+        return
+    }
+    if moves.is_empty() {
+        // Until something else happens.
+        let most = now + 200 * MS
+        std.sys.Clock.TestControl.advance(std.time.nanos(std.num.min(std.num.max(next ?? most, now + 1), most) - now))
+        return
+    }
+    match moves[world.with { mut w => w.pick(moves.len()) }] {
+        .Thread(i) => {
+            workers.with { mut w => turn_once(mut w, i) }
+            sim.with { mut s => if s.hit { s.hit = false; s.faults.clear() } }
+            std.sys.Clock.TestControl.advance(std.time.nanos(100_000))
+        }
+        .Report(i) => {
+            std.sys.Clock.TestControl.advance(std.time.nanos(2 * MS))
+            workers.with { mut w => {
+                let flying = [h.id for h in w.items[i].cards.heads if h.flight.stage == .Sent]
+                let one: Option<u64> = world.with { mut w => if quiet { .None } else { .Some(w.pick(flying.len())) } }
+                for k in 0..flying.len() {
+                    if one is .Some(other) && other != k { continue }
+                    w.items[i].cards.on_events(report_at(FLIP_COMPLETE, flying[k], 1, now), if i == 0 { UNCOUNTED } else { Habits {} })
+                }
+            } }
+        }
+        .Answer(i) => {
+            std.sys.Clock.TestControl.advance(std.time.nanos(MS))
+            world.with { mut w => w.answer(i) }
+        }
+    }
+}
+
+/// When thread `i` wakes up by itself: at once if it has an order or the kernel has news.
+priv fn thread_wakes(mut w: Vec<Worker>, i: u64, sim: view std.sync.Mutex<Sim>, now: u64) -> Option<u64> needs { os.Waiting } {
+    let watched = os.Watched.new()
+    w.items[i].helper.watch(mut watched)
+    if (try watched.sleep(0)).is_ok() && watched.any_ready() || i == 0 && (sim.with { mut s => !s.news.is_empty() }) { return .Some(now) }
+    w.items[i].cards.wake(now)
+}
+
+/// Something that nobody here asked for.
+priv fn happen(world: view std.sync.Mutex<World>, displays: view std.sync.Mutex<Displays>, sim: view std.sync.Mutex<Sim>, now: u64) needs { std.os.Libc } {
+    let (what, which) = world.with { mut w => (w.pick(11), w.pick(2)) }
+    match what {
+        0 | 1 => if (world.with { mut w => w.away == [false, false] }) { world.with { mut w => for i in 0..2u64 { w.stop(i, now) } } } else { give_back(world, sim) }
+        2 => world.with { mut w => if w.away[which] { w.saw.again = true; w.stop(which, now) } }
+        3 => sim.with { mut s => if s.news.is_empty() {
+            let id = 1 + which.to_u32()
+            let plugged = s.cards[0].plugged[id.to_u64()]
+            s.cards[0].plug(id, !plugged)
+            s.news.push_back(.Connector { card: NVIDIA, id })
+        } }
+        4 | 5 => world.with { mut w => { w.hangs[which] = !w.hangs[which]; w.since[which] = now } }
+        6 | 7 | 8 => {
+            let fault = if what == 8 { Fault { of: .Importing, id: 0, kind: .Refused } } else { Fault { of: .Showing, id: 0, kind: if which == 0 { .Refused } else { .Busy } } }
+            sim.with { mut s => if s.faults.is_empty() { s.faults.push(fault) } }
+            world.with { mut w => { w.refuses = true } }
+        }
+        9 => world.with { mut w => if which == 0 { w.made.clear() } else { w.busy = true } }
+        _ => {
+            displays.with { mut d => while !d.sides[which].helper.is_behind() { let _ = d.sides[which].helper.order(Ballast { text: "x".repeat(4000) }) } }
+            world.with { mut w => { w.saw.behind = true } }
+        }
+    }
+}
+
+/// logind asks for a card.
+priv fn World.stop(mut w: World, card: u64, now: u64) {
+    w.pauses += 1
+    if w.owed[card].is_none() { w.since[card] = now }
+    w.away[card] = true
+    w.owed[card] = .Some(w.pauses)
+    w.loans.push_back(.Stopped { card, pause: w.pauses })
+}
+
+/// Every card is ours again. Nothing of ours may have changed one that we let go of.
+priv fn give_back(world: view std.sync.Mutex<World>, sim: view std.sync.Mutex<Sim>) {
+    let cards = sim.with { mut s => s.cards }
+    world.with { mut w =>
+        for i in 0..2u64 {
+            if !w.away[i] { continue }
+            if w.kept[i] is .Some(k) && (k.sockets != cards[i].sockets || k.planes != cards[i].planes) { w.wrong("used after it was left") }
+            w.kept[i] = .None
+            w.away[i] = false
+            w.owed[i] = .None
+            w.loans.push_back(.Returned(i))
+        }
+    }
+}
+
+/// Everything works from now on. Once every monitor moves again, a signal ends the session.
+priv fn calm_down(world: view std.sync.Mutex<World>, sim: view std.sync.Mutex<Sim>, now: u64) {
+    let quiet = world.with { mut w => w.quiet_ns }
+    let Some(since) = quiet else {
+        sim.with { mut s => s.faults.clear() }
+        world.with { mut w => { w.quiet_ns = .Some(now); for l in mut w.lit { l.1 = 0 }; w.hangs = [false, false]; w.busy = false; w.since = [now, now] } }
+        return
+    }
+    // Half a second is enough for a terminal that waits, also behind a line that is full.
+    world.with { mut w => for i in 0..2u64 { if w.owed[i].is_some() && now > w.since[i] + 500 * MS { w.wrong("kept waiting") } } }
+    if (world.with { mut w => w.owed == [.None, .None] && w.away != [false, false] }) {
+        give_back(world, sim)
+        world.with { mut w => for l in mut w.lit { l.1 = 0 } }
+        return
+    }
+    let plugged = sim.with { mut s =>
+        let n: u64 = 0
+        for c in s.cards { for id in c.connectors() { if c.plugged[id.to_u64()] { n += 1 } } }
+        n
+    }
+    world.with { mut w =>
+        if w.asked_ns.is_some() || w.away != [false, false] { return }
+        if w.lit.len() == plugged && w.lit.find_index({ l => l.1 < 8 }).is_none() { w.asked_ns = .Some(now) }
+        if now > since + 60_000 * MS { w.wrong("stands still"); w.asked_ns = .Some(now) }
+    }
+}
+
+/// Lives through a day, and returns what went wrong and what it saw.
+priv fn a_day(picks: Vec<u64>) -> (Option<str>, Saw) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, os.Memory, os.Shm, os.Pairs, os.Waiting, std.os.Libc } fails { std.os.Errno } {
+    let before = open_now()
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    let ended = provide { SimDriver(sim), SimHotplug(sim) } { live(sim, picks)? }
+    let after = open_now()
+    if ended.0.is_none() && after != before { return (.Some("descriptor left open"), ended.1) }
+    ended
+}
+
+priv fn live(sim: view std.sync.Mutex<Sim>, picks: Vec<u64>) -> (Option<str>, Saw) needs { WorldSides, os.Shm } fails { std.os.Errno } {
+    let fds = [os.shared_memory()?, os.shared_memory()?]
+    let (d, w) = two_sides()?
+    sim.with { mut s => { s.fds = fds } }
+    let first = World { picks: picks.clone(), fds, loans: std.VecDeque.with_capacity<WorldLoan>(8), typed: std.VecDeque.with_capacity<core.SeatEvent>(4), paints: std.VecDeque.with_capacity<core.PaintEvent>(8) }
+    for card in 0..2u64 { first.loans.push_back(.Given { card, paused: false }) }
+    let world = std.sync.Mutex.new(move first)
+    let (displays, workers) = (std.sync.Mutex.new(move d), std.sync.Mutex.new(move w))
+    let listing = std.sync.Mutex.new(os.Listing.new())
+    let c = core.Core.new(settings.Settings {}, .Moving)
+    c.monitors.detour(core.Detour { connector: "DP-4", route: .Straight(gpu(0)) })
+    let session = core.Session.new(move c, [gpu(0), gpu(1)])
+    let ended = provide { WorldKernel(world, workers, displays, sim), WorldLogind(world, workers, sim), WorldCards(displays, world), WorldPainter(world), NoApps, WorldRest(listing) } {
+        try { "${session.run(.None)?}" } catch {
+            events.Sleepless { reason } => "never sleeps: $reason"
+            core.SessionError.Refused { reason } => reason.clone()
+            core.SessionError.NoScreen => "no screen"
+            core.SessionError.TakenOver => "taken over"
+            core.SessionError.NoCardLeft => "no card left"
+        }
+    }
+    let ended_ns = std.sys.Clock.now()
+    let heard = std.sync.Mutex.into_inner(move listing)
+    let stalled = heard.stall()
+    let (d, w) = (std.sync.Mutex.into_inner(move displays), std.sync.Mutex.into_inner(move workers))
+    let past = std.sync.Mutex.into_inner(move world)
+    let flying = w.items[0].cards.reports_soon() || w.items[1].cards.reports_soon()
+    settle(mut d, mut w)
+    // Three images for each monitor, and two once Intel draws for its own.
+    let least = 3 * past.lit.len() - 1
+    let images = sim.with { mut s => s.images.len() }
+    end(move d, move w)
+    let wrong = if past.broken is .Some(rule) { rule.clone() } else if ended != "Ending.Asked" { ended } else if stalled is .Some(s) { "blamed ${s.what}" } else if flying || ended_ns > (past.asked_ns ?? 0) + 100 * MS { "ended in the middle of a frame" } else if images < least || images > least + 1 { "$images images for ${past.lit.len()} monitors" } else { "" }
+    (if wrong.is_empty() { .None } else { .Some(wrong) }, past.saw)
+}
+
+/// Lets both threads read what is left, after the loop.
+priv fn settle(mut d: Displays, mut w: Vec<Worker>) needs { Sides } {
+    for _ in 0..4u8 {
+        for i in 0..2u64 { turn_once(mut w, i) }
+        d.listen()
+        while d.next().is_some() {}
+    }
+}
+
+test "on any day every monitor moves on, a card is left in time and not used after that, and the session ends with its last frames shown" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Waiting, std.os.Libc } {
+        let all = Saw {}
+        for seed in 0..DAYS {
+            // A fixed sequence of numbers that looks random.
+            let dice = seed * 0x9E37_79B9 & 0x7FFF_FFFF
+            let picks: Vec<u64> = []
+            for _ in 0..PICKS { dice = dice * 1103515245 + 12345 & 0x7FFF_FFFF; picks.push(dice >> 12) }
+            let (wrong, saw) = a_day(picks)?
+            if wrong is .Some(rule) { assert "day $seed: $rule" == "" }
+            all = Saw { busy: all.busy || saw.busy, behind: all.behind || saw.behind, copied: all.copied || saw.copied, own: all.own || saw.own, again: all.again || saw.again, silent: all.silent || saw.silent }
+        }
+        assert all == Saw { busy: true, behind: true, copied: true, own: true, again: true, silent: true }
+    }
+}
+
+priv const DAYS: u64 = 200
+priv const PICKS: u64 = 600
