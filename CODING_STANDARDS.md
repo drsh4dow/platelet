@@ -46,10 +46,10 @@ Platelet stops at once when it breaks one of its own rules. Going on could show 
 - Say what must be true, in `requires` and `ensures`, or with `assert` in between. Better still, choose a type that makes the wrong value impossible. Leave out what a type or the line above already says.
 - Such a check is only for our own mistakes. What an app, a file, a driver, the network or a person did wrong is an expected failure: refuse it with `fails` or a protocol error before it can reach one.
 - Check an important rule in two places that work differently, such as when a buffer is lent and when it comes back.
-- One condition for each `assert`, so that the report names the one that broke.
+- One condition for each `assert`, so that the report names the one that broke. `requires` and `ensures` may only call functions that surely return, so a rule that searches a list with `while` or a `Pool` is an `assert` at the top.
 - These checks stay on in the released program, where one costs less than a nanosecond. One that walks a list goes where that list is walked anyway, never into a loop. Before a check stops the program no `defer` runs, so nothing may count on cleaning up.
 - Name a limit for every loop, queue, table and wait, and say what happens there. Don't recurse over anything that an app or a file can nest.
-- A function has at most 70 lines. The caller decides, and small pure functions calculate.
+- A function has at most 70 lines, and `blood run purity.main` counts them. The caller decides, and small pure functions calculate.
 - Put the unit in a name: `rest_ns`, `size_bytes`. Arithmetic that overflows stops the program too, so limit numbers from outside before you calculate with them. Converting to a smaller type never stops, it just cuts.
 - Then break each rule in the real code, by hand, and see that the check catches it.
 
