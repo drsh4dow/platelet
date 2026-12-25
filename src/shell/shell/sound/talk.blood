@@ -1,0 +1,256 @@
+namespace shell
+
+/// What we asked the sound server, what it said, and what people changed since. Has no part in how
+/// messages come and go.
+@derive(Eq, Hash) struct Talk {
+    greeting: Greeting = .Greeting
+    /// One for each of `TOPICS`.
+    asked: [Asked; 3] = [.No, .No, .No]
+    /// Which of them the server has answered before.
+    known: [bool; 3] = [false, false, false]
+    speakers: Vec<wire.pulse.Device> = []
+    microphones: Vec<wire.pulse.Device> = []
+    in_use: wire.pulse.InUse = wire.pulse.InUse { speaker: "", microphone: "" }
+    /// At most one of each kind for each device.
+    changes: Vec<Change> = []
+    /// Whether the server still owes us an answer to a change. The next one waits for it, so that
+    /// moving a slider can't pile up requests.
+    changing: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show) enum Greeting { Greeting, Naming, Done }
+
+/// `Again` when something changed after we asked, so the answer may be too old. The server leaves out
+/// news while it has the same news waiting for us, so all of it counts.
+@derive(Copy, Eq, Hash, Show) enum Asked { No, Once, Again }
+
+/// Something a person changed. It counts until the server shows it.
+@derive(Eq, Hash, Show) struct Change { side: wire.pulse.Side, device: str, what: What, stage: Stage = .Waiting }
+
+@derive(Copy, Eq, Hash, Show) enum What { Percent(u32), Muted(bool), InUse }
+
+@derive(Copy, Eq, Hash, Show) enum Stage {
+    Waiting
+    Sent
+    /// The server agreed, but can still tell of the old state for a moment. If it never shows the
+    /// change, then it is right and we are wrong.
+    Agreed { until_ns: u64 }
+}
+
+/// The server refused us or makes no sense, so the connection is of no use.
+@derive(Copy, Eq, Show) struct Useless {}
+
+priv const TOPICS: [wire.pulse.Topic; 3] = [.Speakers, .Microphones, .InUse]
+
+/// How long a change that the server agreed to may take to show.
+const PATIENCE_NS: u64 = 500_000_000
+
+/// What PipeWire shows while the computer has no speaker.
+priv const NO_SPEAKER: str = "auto_null"
+
+/// Every request has a number of its own, because there is never more than one of a kind on its way.
+/// Those about `TOPICS` count up from `ASK`.
+priv const GREET: u32 = 1
+priv const NAME: u32 = 2
+priv const WATCH: u32 = 3
+priv const CHANGE: u32 = 4
+priv const ASK: u32 = 5
+
+/// Starts the conversation. What to send is appended to `out`, here and below.
+fn Talk.start(mut out: std.bytes.Bytes) -> Talk {
+    wire.pulse.Request.Greet.encode(GREET, mut out)
+    Talk {}
+}
+
+/// Takes in one whole message.
+fn Talk.hear(mut t: Talk, bytes: [u8], now_ns: u64, mut out: std.bytes.Bytes) fails { Useless } {
+    try {
+        match wire.pulse.Message.decode(bytes)? {
+            .Other => {}
+            .Changed(topic) => t.ask(topic, mut out)
+            .Error { tag } => {
+                if tag != CHANGE { fail Useless {} }
+                t.changing = false
+                t.changes.retain { c => c.stage != .Sent }
+                t.send_change(mut out)
+            }
+            .Reply { tag, body } => t.on_reply(tag, body, now_ns, mut out)?
+        }
+    } catch { _ => fail Useless {} }
+}
+
+priv fn Talk.on_reply(mut t: Talk, tag: u32, body: wire.pulse.Cursor, now_ns: u64, mut out: std.bytes.Bytes) fails { wire.pulse.Fault } {
+    match tag {
+        GREET => if t.greeting == .Greeting {
+            t.greeting = .Naming
+            wire.pulse.Request.Name("Platelet").encode(NAME, mut out)
+        }
+        NAME => if t.greeting == .Naming {
+            t.greeting = .Done
+            wire.pulse.Request.Watch.encode(WATCH, mut out)
+            for topic in TOPICS { t.ask(topic, mut out) }
+        }
+        CHANGE => {
+            t.changing = false
+            for c in mut t.changes { if c.stage == .Sent { c.stage = .Agreed { until_ns: now_ns + PATIENCE_NS } } }
+            t.send_change(mut out)
+        }
+        _ => for topic in TOPICS { if tag == tag_of(topic) { t.learn(topic, body, mut out)? } }
+    }
+}
+
+priv fn place_of(topic: wire.pulse.Topic) -> u64 { match topic { .Speakers => 0, .Microphones => 1, .InUse => 2 } }
+
+priv fn tag_of(topic: wire.pulse.Topic) -> u32 { ASK + place_of(topic).to_u32() }
+
+/// Makes sure that an answer comes which is newer than this moment.
+priv fn Talk.ask(mut t: Talk, topic: wire.pulse.Topic, mut out: std.bytes.Bytes) {
+    if t.greeting != .Done { return }
+    let i = place_of(topic)
+    if t.asked[i] != .No {
+        t.asked[i] = .Again
+        return
+    }
+    t.asked[i] = .Once
+    wire.pulse.Request.Ask(topic).encode(tag_of(topic), mut out)
+}
+
+/// Takes in the answer about `topic`.
+priv fn Talk.learn(mut t: Talk, topic: wire.pulse.Topic, body: wire.pulse.Cursor, mut out: std.bytes.Bytes) fails { wire.pulse.Fault } {
+    let i = place_of(topic)
+    let was = t.asked[i]
+    if was == .No { return }
+    let c = body
+    match topic {
+        .Speakers => { t.speakers = c.devices(.Speaker)? }
+        .Microphones => { t.microphones = c.devices(.Microphone)? }
+        .InUse => { t.in_use = c.in_use()? }
+    }
+    t.known[i] = true
+    t.asked[i] = .No
+    if was == .Again { t.ask(topic, mut out) }
+    let changes = std.mem.replace(mut t.changes, [])
+    changes.retain { c => t.device(c.side, c.device).is_some() && !(c.stage is .Agreed { .. } && c.topic() == topic && t.shows(c)) }
+    t.changes = changes
+}
+
+/// Which answer shows whether the change happened.
+priv fn Change.topic(c: Change) -> wire.pulse.Topic {
+    if c.what == .InUse { return .InUse }
+    match c.side { .Speaker => .Speakers, .Microphone => .Microphones }
+}
+
+/// Whether the server says that things are the way `c` wants them.
+priv fn Talk.shows(t: Talk, c: Change) -> bool {
+    let .Some(d) = t.device(c.side, c.device) else { return false }
+    match c.what {
+        .Percent(percent) => percent_of(d.channels) == percent
+        .Muted(muted) => d.muted == muted
+        .InUse => t.uses(c.side, c.device)
+    }
+}
+
+priv fn Talk.devices(t: view Talk, side: wire.pulse.Side) -> [wire.pulse.Device] from { t } {
+    match side { .Speaker => t.speakers.view_of(), .Microphone => t.microphones.view_of() }
+}
+
+priv fn Talk.device(t: view Talk, side: wire.pulse.Side, name: str) -> Option<view wire.pulse.Device> from { t } {
+    for d in t.devices(side) { if d.name == name { return .Some(d) } }
+    .None
+}
+
+/// Whether the server says that apps use the device.
+priv fn Talk.uses(t: Talk, side: wire.pulse.Side, name: str) -> bool {
+    match side { .Speaker => t.in_use.speaker == name, .Microphone => t.in_use.microphone == name }
+}
+
+/// Changes something on behalf of a person. The last change of a kind is the one that counts.
+fn Talk.change(mut t: Talk, side: wire.pulse.Side, device: str, what: What, mut out: std.bytes.Bytes) {
+    if t.device(side, device).is_none() { return }
+    let c = Change { side, device: device.clone(), what }
+    t.changes.retain { old => !old.is_replaced_by(c) }
+    t.changes.push(move c)
+    t.send_change(mut out)
+}
+
+priv fn Change.is_replaced_by(old: Change, new: Change) -> bool {
+    if old.side != new.side { return false }
+    match new.what {
+        .InUse => old.what == .InUse
+        .Percent(_) => old.what is .Percent(_) && old.device == new.device
+        .Muted(_) => old.what is .Muted(_) && old.device == new.device
+    }
+}
+
+priv fn Talk.send_change(mut t: Talk, mut out: std.bytes.Bytes) {
+    if t.changing { return }
+    let .Some(i) = t.changes.find_index({ c => c.stage == .Waiting }) else { return }
+    let (side, device, what) = (t.changes[i].side, t.changes[i].device.clone(), t.changes[i].what)
+    let .Some(known) = t.device(side, device) else { return }
+    let request = match what {
+        .Percent(percent) => wire.pulse.Request.SetVolume { side, device, channels: at_percent(known.channels, percent) }
+        .Muted(muted) => wire.pulse.Request.SetMuted { side, device, muted }
+        .InUse => wire.pulse.Request.Choose { side, device }
+    }
+    request.encode(CHANGE, mut out)
+    t.changes[i].stage = .Sent
+    t.changing = true
+}
+
+/// When `expire` has something to do.
+fn Talk.wake(t: Talk) -> Option<u64> {
+    let first: Option<u64> = .None
+    for c in t.changes { if c.stage is .Agreed { until_ns } && until_ns < (first ?? std.u64.MAX) { first = .Some(until_ns) } }
+    first
+}
+
+/// Stops believing in changes that the server never showed.
+fn Talk.expire(mut t: Talk, now_ns: u64) { t.changes.retain { c => !(c.stage is .Agreed { until_ns } && until_ns <= now_ns) } }
+
+/// What people should see, once the server has told us of everything.
+fn Talk.shown(t: Talk) -> Option<Vec<widgets.SoundDevice>> {
+    if t.known != [true, true, true] { return .None }
+    let shown: Vec<widgets.SoundDevice> = []
+    for (side, kind) in [(wire.pulse.Side.Speaker, widgets.SoundKind.Speaker), (wire.pulse.Side.Microphone, widgets.SoundKind.Microphone)] {
+        let chosen = t.changes.find_index { c => c.side == side && c.what == .InUse }
+        for d in t.devices(side) {
+            if d.name == NO_SPEAKER { continue }
+            let s = widgets.SoundDevice {
+                kind
+                name: d.name.clone()
+                label: d.label.clone()
+                percent: percent_of(d.channels)
+                muted: d.muted
+                in_use: if chosen is .Some(i) { t.changes[i].device == d.name } else { t.uses(side, d.name) }
+            }
+            for c in t.changes {
+                if c.side != side || c.device != d.name { continue }
+                match c.what {
+                    .Percent(percent) => { s.percent = percent }
+                    .Muted(muted) => { s.muted = muted }
+                    .InUse => {}
+                }
+            }
+            shown.push(move s)
+        }
+    }
+    .Some(move shown)
+}
+
+priv fn loudest(channels: [u32]) -> u64 {
+    let top: u32 = 0
+    for c in channels { top = std.num.max(top, c) }
+    top.to_u64()
+}
+
+priv fn percent_of(channels: [u32]) -> u32 {
+    let full = wire.pulse.FULL.to_u64()
+    ((loudest(channels) * 100 + full / 2) / full).to_u32()
+}
+
+/// The channels with the loudest at `percent`, and the others as far below it as they were.
+priv fn at_percent(channels: [u32], percent: u32) -> Vec<u32> {
+    let top = loudest(channels)
+    let wanted = (percent.to_u64() * wire.pulse.FULL.to_u64() + 50) / 100
+    [(if top == 0 { wanted } else { c.to_u64() * wanted / top }).to_u32() for c in channels]
+}
