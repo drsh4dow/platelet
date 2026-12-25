@@ -1,0 +1,171 @@
+namespace os
+
+/// The main thread's end of the lines to a helper, which is a thread for calls that can take long.
+/// Orders go out, words come back, and nothing here ever waits.
+///
+/// A helper whose line is full is behind. It gets no order until `caught_up`, and what was meant for it
+/// meanwhile is lost, so its owner has to start over with it then. A helper that stopped is given up for
+/// good.
+pub struct Caller { priv orders: Line, priv words: Line, priv letter: Vec<u8>, priv watched: Watched, priv behind: bool = false, priv given_up: bool = false }
+
+/// The helper's own end. It waits only for orders and for room to answer.
+pub struct Helper { priv orders: Line, words: Line, priv letter: Vec<u8>, priv watched: Watched }
+
+/// What comes from a helper. It says `Started` first, and nothing after `Stopped`.
+pub enum Heard<W> {
+    /// It runs, and this is the kernel's number for its thread.
+    Started { thread: u64 }
+    Stopped { reason: str }
+    Word(W)
+}
+
+priv const WORD: u8 = 0
+priv const STARTED: u8 = 1
+priv const STOPPED: u8 = 2
+
+pub fn Caller.open() -> Caller needs { Pairs, std.os.Libc } fails { std.os.Errno } {
+    let orders = Line.open()?
+    errdefer orders.close()
+    Caller { orders, words: Line.open()?, letter: Vec.with_capacity<u8>(LONGEST), watched: Watched.new() }
+}
+
+/// Starts the helper. `body` gets what `Helper.received` takes. The thread inherits which signals are
+/// blocked, so every signal that the program handles itself has to be blocked by now. Nobody ever
+/// waits for the thread: it ends with the process.
+pub fn Caller.start(c: Caller, body: std.ffi.CFn<fn(u64) -> u64>) needs { Threads } fails { std.os.Errno } { start_thread(body, Line.given(c.orders, c.words))? }
+
+/// Closes the lines, which only a test does. In the program the helper may still use them.
+pub fn Caller.close(c: Caller) needs { std.os.Libc } {
+    c.orders.close()
+    c.words.close()
+}
+
+pub fn Caller.has_given_up(c: Caller) -> bool { c.given_up }
+
+pub fn Caller.is_behind(c: Caller) -> bool { c.behind }
+
+/// Whether the helper was behind and takes orders again. True once each time.
+pub fn Caller.caught_up(mut c: Caller) -> bool needs { Waiting } {
+    let again = c.behind && !c.given_up && c.orders.has_room(mut c.watched)
+    if again { c.behind = false }
+    again
+}
+
+/// Hands `o` over, with every descriptor in it. False if the helper is behind or given up, and then
+/// they stay ours.
+pub fn Caller.order<O: bind.Pack>(mut c: Caller, o: O) -> bool needs { std.os.Libc } {
+    if c.behind || c.given_up { return false }
+    c.letter.clear()
+    o.pack(mut c.letter.items)
+    if !c.orders.send(c.letter) { c.behind = true }
+    !c.behind
+}
+
+/// The next word, if one is waiting. After `Stopped` the helper is given up.
+pub fn Caller.hear<W: bind.Pack>(mut c: Caller) -> Option<Heard<W>> needs { std.os.Libc } {
+    let bytes: [u8; 4096] = [0; 4096]
+    while !c.given_up {
+        let len = c.words.next(mut bytes)
+        if len == 0 { return .None }
+        let said = bytes[1..len]
+        match bytes[0] {
+            STARTED => return .Some(.Started { thread: std.bytes.load_u64_le(said, 0) })
+            STOPPED => {
+                c.given_up = true
+                return .Some(.Stopped { reason: std.text.from_utf8_lossy(said) })
+            }
+            _ => {
+                let word: Option<W> = unpacked(said)
+                if move word is .Some(w) { return .Some(.Word(move w)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Takes back an order that the helper never read, once it is given up. Every descriptor in it is ours
+/// again.
+pub fn Caller.unread<O: bind.Pack>(c: Caller) -> Option<O> needs { std.os.Libc } requires c.given_up { next_on(c.orders) }
+
+/// Lists what wakes an event loop when the helper says something, or has caught up.
+pub fn Caller.watch(c: Caller, mut w: Watched) {
+    if c.given_up { return }
+    w.add(c.words.fd())
+    if c.behind { c.orders.watch_room(mut w) }
+}
+
+/// Takes a word that nobody heard, once the helper is given up. It may still be at work, so more can
+/// come later. Every descriptor in it is ours.
+pub fn Caller.unheard<W: bind.Pack>(c: Caller) -> Option<W> needs { std.os.Libc } requires c.given_up {
+    let bytes: [u8; 4096] = [0; 4096]
+    while true {
+        let len = c.words.next(mut bytes)
+        if len == 0 { break }
+        let word: Option<W> = if bytes[0] == WORD { unpacked(bytes[1..len]) } else { .None }
+        if word.is_some() { return word }
+    }
+    .None
+}
+
+/// `given` is what the thread's body got.
+pub fn Helper.received(given: u64) -> Helper {
+    let (orders, words) = Line.received(given)
+    Helper.on(orders, words)
+}
+
+/// The other end of `c`, for a test to be the helper.
+pub fn Helper.of(c: Caller) -> Helper { Helper.on(c.orders, c.words) }
+
+priv fn Helper.on(orders: Line, words: Line) -> Helper { Helper { orders, words, letter: Vec.with_capacity<u8>(LONGEST), watched: Watched.new() } }
+
+/// Has the thread that calls it run soon after it wakes, and tells the main thread its number.
+pub fn Helper.begin(mut h: Helper) needs { Threads, Waiting, std.os.Libc } {
+    // Without it answers can be late on a busy machine, and nothing else changes.
+    let _ = try run_soon()
+    h.letter.clear()
+    h.letter.push(STARTED)
+    h.letter.push_u64_le(thread_number())
+    h.send()
+}
+
+/// The last word. Let go of everything before, and end the thread after.
+pub fn Helper.stop(mut h: Helper, reason: str) needs { Waiting, std.os.Libc } {
+    h.letter.clear()
+    h.letter.push(STOPPED)
+    for b in std.bytes.of_str(reason) { h.letter.push(b) }
+    h.send()
+}
+
+/// The next order, if one is waiting. Every descriptor in it is ours now.
+pub fn Helper.next<O: bind.Pack>(h: Helper) -> Option<O> needs { std.os.Libc } { next_on(h.orders) }
+
+/// Says `word`, and waits for room if the main thread is behind.
+pub fn Helper.tell<W: bind.Pack>(mut h: Helper, word: W) needs { Waiting, std.os.Libc } {
+    h.letter.clear()
+    h.letter.push(WORD)
+    word.pack(mut h.letter.items)
+    h.send()
+}
+
+/// Lists what wakes the helper when there is an order.
+pub fn Helper.watch(h: Helper, mut w: Watched) { w.add(h.orders.fd()) }
+
+priv fn Helper.send(mut h: Helper) needs { Waiting, std.os.Libc } {
+    while !h.words.send(h.letter) { let _ = try h.words.wait_for_room(mut h.watched) }
+}
+
+priv fn next_on<M: bind.Pack>(l: Line) -> Option<M> needs { std.os.Libc } {
+    let bytes: [u8; 4096] = [0; 4096]
+    while true {
+        let len = l.next(mut bytes)
+        if len == 0 { break }
+        let message: Option<M> = unpacked(bytes[..len])
+        if message.is_some() { return message }
+    }
+    .None
+}
+
+priv fn unpacked<M: bind.Pack>(bytes: [u8]) -> Option<M> {
+    let .Some(r) = (try bind.reader(bytes)).ok() else { return .None }
+    (try bind.Pack.unpack(bytes, mut r)).ok()
+}
