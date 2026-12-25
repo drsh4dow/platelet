@@ -92,6 +92,14 @@ _Avoid_: Headless output, fake monitor
 A part of a `platelet --headless` script that is measured on its own.
 _Avoid_: Phase, section, span
 
+**Scene**:
+Everything one monitor shows at one moment, as a list of items from back to front. The **compositor** decides it, and drawing it takes no further decisions.
+_Avoid_: Frame, render list, scene graph
+
+**Texture**:
+An app's picture that a graphics card can draw. It is a copy of the app's memory, or the app's own image.
+_Avoid_: Surface, buffer
+
 **Speaker**:
 Anything that plays the computer's sound, such as built-in speakers, headphones or a monitor.
 _Avoid_: Output, sink

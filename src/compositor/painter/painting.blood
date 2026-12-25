@@ -20,7 +20,12 @@ struct Side {
     /// What the thread has to know but could not be told yet, because it is behind.
     unsent: Vec<Order> = []
     priv thread: Option<u64> = .None
+    /// What it was asked about textures and did not answer yet.
+    priv asked: Vec<Asked> = Vec.with_capacity<Asked>(64)
 }
+
+/// `frees` if the texture is to go.
+@derive(Copy, Eq) struct Asked { texture: core.TextureId, frees: bool }
 
 /// A monitor whose frames are drawn many times over, to test that a slow GPU holds back no other.
 @derive(Eq, Show) pub struct Slow { pub connector: str = "", pub times: u32 = 1 }
@@ -34,8 +39,7 @@ fn Painting.new(slow: Slow) -> Painting {
     Painting { answers: std.VecDeque.with_capacity<core.PaintEvent>(16), calls: std.VecDeque.with_capacity<Took>(64), troubles: std.VecDeque.with_capacity<str>(4), slow: slow.clone() }
 }
 
-/// For the end of the program. The threads are left alone, because a driver may never answer: the
-/// process has to end right after this.
+/// For the end of the program. The threads are left alone, because a driver may never answer. `os.Ending` stops them.
 fn Painting.close(move p: Painting) needs { std.os.Libc } {
     p.give_back()
     while p.answers.pop_front() is .Some(e) { shut(e) }
@@ -114,7 +118,7 @@ fn Painting.connect(mut p: Painting, output: core.OutputId, connector: str, gpu:
 
 fn Painting.disconnect(mut p: Painting, output: core.OutputId) needs { std.os.Libc } {
     for _ in 0..p.answers.len() {
-        if p.answers.pop_front() is .Some(e) { if about(e) == output { shut(e) } else { p.answers.push_back(e) } }
+        if p.answers.pop_front() is .Some(e) { if about(e) == .Some(output) { shut(e) } else { p.answers.push_back(e) } }
     }
     let .Some(i) = p.with(output) else { return }
     p.sides[i].ledger.drop(output.raw)
@@ -133,10 +137,50 @@ fn Painting.next(mut p: Painting) -> Option<core.PaintEvent> needs { std.os.Libc
 fn Painting.image(mut p: Painting, output: core.OutputId, slot: u32) needs { std.os.Libc } { p.ask(output, .Image { output, slot }) }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Painting.paint(mut p: Painting, output: core.OutputId, slot: u32, scene: core.Scene) needs { std.os.Libc } {
-    if scene.quads.len() > 0 { p.fail_with(output, .Unsupported); return }
-    p.ask(output, .Paint { output, slot, turn: scene.turn, step: scene.step })
+fn Painting.paint(mut p: Painting, output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) needs { std.os.Libc } {
+    if p.with(output) is .Some(i) {
+        // If one of them does not get through, the thread is behind and gets no `Paint` either.
+        let from: u64 = 0
+        while from == 0 || from < scene.items.len() {
+            let _ = p.sides[i].helper.order(Order.Items { output, from: from.to_u32(), bunch: Bunch.of(scene.items, from) })
+            from += MOST_IN_BUNCH
+        }
+    }
+    p.ask(output, .Paint { output, slot, turn: scene.turn, areas })
 }
+
+fn Painting.upload(mut p: Painting, gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region) needs { std.os.Libc } {
+    let fd = p.kept(gpu, texture, from.fd) catch { std.os.Errno { .. } => return }
+    p.request(gpu, Asked { texture, frees: false }, .Upload { texture, from: core.Pixels { fd, ..from }, areas })
+}
+
+fn Painting.import(mut p: Painting, gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf) needs { std.os.Libc } {
+    let fd = p.kept(gpu, texture, buffer.fd) catch { std.os.Errno { .. } => return }
+    p.request(gpu, Asked { texture, frees: false }, .Import { texture, buffer: core.DmaBuf { fd, ..buffer } })
+}
+
+fn Painting.forget(mut p: Painting, gpu: core.GpuId, texture: core.TextureId) needs { std.os.Libc } { p.request(gpu, Asked { texture, frees: true }, .Forget { texture }) }
+
+/// A descriptor for the thread to close. Says so if there is none to be had.
+priv fn Painting.kept(mut p: Painting, gpu: core.GpuId, texture: core.TextureId, lent: events.Lent) -> events.Lent needs { std.os.Libc } fails { std.os.Errno } {
+    let kept = try lent.keep()
+    if kept.is_err() { p.answers.push_back(.Refused { gpu, texture, error: .OutOfMemory }) }
+    events.Lent.over(std.os.into_raw(kept?))
+}
+
+/// Has the GPU do something with a texture, now or once its thread has caught up.
+priv fn Painting.request(mut p: Painting, gpu: core.GpuId, asked: Asked, move o: Order) needs { std.os.Libc } {
+    if p.of(gpu) is .Some(i) && !p.sides[i].helper.has_given_up() {
+        p.sides[i].asked.push(asked)
+        p.sides[i].tell(move o)
+        return
+    }
+    o.shut()
+    p.answers.push_back(asked.in_vain(gpu))
+}
+
+/// The answer of a GPU that nobody can ask.
+priv fn Asked.in_vain(a: Asked, gpu: core.GpuId) -> core.PaintEvent { if a.frees { .Freed { gpu, texture: a.texture } } else { .Refused { gpu, texture: a.texture, error: .Unsupported } } }
 
 priv fn Painting.ask(mut p: Painting, output: core.OutputId, o: Order) needs { std.os.Libc } {
     let .Some(i) = p.with(output) else { p.fail_with(output, .Unsupported); return }
@@ -159,9 +203,16 @@ priv fn Painting.hear(mut p: Painting, i: u64, move w: Word) needs { std.os.Libc
     match move w {
         .Answer { event, took } => {
             p.calls.push_back(took)
-            // The monitor went away before it heard that.
-            if !p.sides[i].ledger.knows(about(event).raw) { shut(event); return }
-            p.sides[i].ledger.answered(about(event).raw)
+            if about(event) is .Some(output) {
+                // The monitor went away before it heard that.
+                if !p.sides[i].ledger.knows(output.raw) { shut(event); return }
+                p.sides[i].ledger.answered(output.raw)
+            }
+            p.answers.push_back(event)
+        }
+        .News(event) => {
+            let about: Option<Asked> = match event { .Taken { texture, .. } | .Refused { texture, .. } => .Some(Asked { texture, frees: false }), .Freed { texture, .. } => .Some(Asked { texture, frees: true }), _ => .None }
+            if about is .Some(a) && p.sides[i].asked.find_index({ o => o == a }) is .Some(at) { let _ = p.sides[i].asked.try_remove(at) }
             p.answers.push_back(event)
         }
         .Took(took) => p.calls.push_back(took)
@@ -170,13 +221,16 @@ priv fn Painting.hear(mut p: Painting, i: u64, move w: Word) needs { std.os.Libc
 }
 
 /// Goes on without a thread that stopped. Its monitors keep the picture they have.
-priv fn Painting.give_up(mut p: Painting, i: u64, reason: str) {
-    p.sides[i].unsent.clear()
+priv fn Painting.give_up(mut p: Painting, i: u64, reason: str) needs { std.os.Libc } {
+    while (try p.sides[i].unsent.pop()) is .Ok(o) { o.shut() }
     p.troubles.push_back("no more frames for the monitors on card${p.sides[i].gpu.raw}: $reason")
     while p.sides[i].ledger.waiting() is .Some(who) {
         p.sides[i].ledger.answered(who)
         p.fail_with(core.OutputId { raw: who }, .Unsupported)
     }
+    let gpu = p.sides[i].gpu
+    p.answers.push_back(.Emptied { gpu })
+    while p.sides[i].asked.try_remove(0) is .Some(a) { p.answers.push_back(a.in_vain(gpu)) }
 }
 
 priv fn Painting.of(p: Painting, gpu: core.GpuId) -> Option<u64> { p.sides.find_index { s => s.gpu == gpu } }
@@ -185,6 +239,12 @@ priv fn Painting.of(p: Painting, gpu: core.GpuId) -> Option<u64> { p.sides.find_
 priv fn Painting.with(p: Painting, output: core.OutputId) -> Option<u64> { p.sides.find_index { s => s.ledger.knows(output.raw) } }
 
 priv fn Painting.give_back(mut p: Painting) needs { std.os.Libc } { if std.mem.replace(mut p.lent, .None) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd.raw())) } }
+
+/// Closes the descriptor in an order that no thread gets.
+priv fn Order.shut(o: Order) needs { std.os.Libc } {
+    let fd: Option<events.Lent> = match o { .Upload { from, .. } => .Some(from.fd), .Import { buffer, .. } => .Some(buffer.fd), _ => .None }
+    if fd is .Some(ours) { std.os.close_quiet(std.os.from_raw(ours.raw())) }
+}
 
 /// Closes the descriptor in an answer from a thread.
 fn shut(e: core.PaintEvent) needs { std.os.Libc } { if lent_in(e) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd.raw())) } }

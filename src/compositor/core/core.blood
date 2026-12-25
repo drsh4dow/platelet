@@ -7,13 +7,18 @@ namespace core
 /// hears what in which order, and `settle` how the others find out.
 pub struct Core {
     pub apps: core.apps.Apps
+    pub buffers: core.buffers.Buffers
     pub surfaces: core.surfaces.Surfaces
+    pub toplevels: core.toplevels.Toplevels
+    pub pictures: core.pictures.Pictures
     pub lock: core.lock.Lock
     pub desk: core.desk.Desk
     pub input: core.input.Input
     pub monitors: core.frame.Monitors
+    pub outputs: core.outputs.Outputs
     pub pointer: core.pointer.Pointer
     pub sleep: core.sleep.Sleep
+    pub textures: core.frame.Textures
     priv settings: settings.Settings
     priv message: Message
 }
@@ -24,13 +29,18 @@ const MESSAGES_PER_TURN: u64 = 64
 pub fn Core.new(move settings: settings.Settings, backdrop: core.frame.Backdrop) -> Core {
     Core {
         apps: core.apps.Apps.new()
+        buffers: core.buffers.Buffers.new()
         surfaces: core.surfaces.Surfaces.new()
+        toplevels: core.toplevels.Toplevels.new()
+        pictures: core.pictures.Pictures.new()
         lock: core.lock.Lock.new()
         desk: core.desk.Desk.new()
-        input: core.input.Input.new()
+        input: core.input.Input.new(settings.touchpad.natural_scrolling)
         monitors: core.frame.Monitors.new(backdrop)
+        outputs: core.outputs.Outputs.new()
         pointer: core.pointer.Pointer.new()
         sleep: core.sleep.Sleep.new()
+        textures: core.frame.Textures.new()
         settings
         message: Message { object: 0, opcode: 0, body: std.bytes.Bytes.with_capacity(wire.wl.MAX_MESSAGE) }
     }
@@ -39,22 +49,68 @@ pub fn Core.new(move settings: settings.Settings, backdrop: core.frame.Backdrop)
 /// Handles everything that is waiting, input first, then shows what changed.
 /// Never waits. The caller sleeps until the next event or `wake`.
 pub fn Core.turn(mut c: Core, now: u64) needs { Clients, Notices, Painter, Power, Screens, Seat } {
-    while Seat.next() is .Some(e) {
-        c.on_seat(e)
-        c.sleep.feel(e, now)
-    }
-    while Screens.next() is .Some(e) { c.on_screen(e, now) }
+    c.hear_people(now)
+    while Screens.next() is .Some(e) { c.on_screen(move e, now) }
     c.hear_apps()
-    c.settle_down(now)
-    // Keys leave before any frame work starts.
     Clients.flush()
-    c.monitors.present(c.lock, c.desk, now)
-    // What can be answered at once is.
-    while Painter.next() is .Some(e) {
-        c.on_paint(e, now)
-        c.monitors.present(c.lock, c.desk, now)
+    c.show(now)
+    // What can be answered at once is, and all answers together cost one look at the windows.
+    while Painter.next() is .Some(first) {
+        c.on_paint(first, now)
+        while Painter.next() is .Some(e) { c.on_paint(e, now) }
+        c.show(now)
     }
     if c.sleep.is_leaving() && (c.is_prepared() || c.sleep.must_leave(now)) { c.sleep.leave() }
+    // An app that waits for its memory or its next size sends nothing that would start another turn.
+    Clients.flush()
+}
+
+/// Handles all that people did. It leaves for the apps before anything else starts.
+fn Core.hear_people(mut c: Core, now: u64) needs { Clients, Seat } {
+    let heard = false
+    while Seat.next() is .Some(e) { c.on_seat(e); c.sleep.feel(e, now); heard = true }
+    if !heard { return }
+    c.point()
+    Clients.flush()
+}
+
+/// Brings what apps drew to the monitors. Windows that change their sizes together appear together.
+fn Core.show(mut c: Core, now: u64) needs { Clients, Notices, Painter, Power, Screens } {
+    for i in 0..c.desk.windows().len() {
+        let w = c.desk.windows()[i]
+        c.pictures.place(mut c.textures, w.picture, c.monitors.gpus([w.output, if w.next is .Some(next) { next.output } else { .None }]))
+        let frame = if c.toplevels.get(w.toplevel) is .Some(t) { t.now.frame } else { Option<Rect>.None }
+        c.pictures.renew(mut c.surfaces, mut c.buffers, mut c.textures, mut c.monitors.changes, w.picture, frame, now)
+    }
+    c.pictures.send(mut c.buffers, mut c.textures)
+    c.show_ready()
+    if c.desk.advance(mut c.pictures, mut c.textures, c.toplevels, now) { c.show_ready() }
+    c.tell_places()
+    c.settle()
+    c.settle_down(now)
+    c.point()
+    c.monitors.present(c.lock, c.desk, c.pictures, c.textures, now)
+}
+
+/// Says to each surface which monitor it is on.
+priv fn Core.tell_places(mut c: Core) needs { Clients } {
+    for i in 0..c.desk.windows().len() {
+        let w = c.desk.windows()[i]
+        let .Some(output) = w.seen.output else { continue }
+        let (on, n) = (c.outputs.key(output), 0u64)
+        while c.pictures.surface(w.picture, n) is .Some(surface) {
+            c.outputs.place(mut c.apps, mut c.surfaces, surface, on)
+            n += 1
+        }
+    }
+    c.outputs.hide_rest(mut c.apps, mut c.surfaces)
+}
+
+priv fn Core.show_ready(mut c: Core) needs { Painter } {
+    for i in 0..c.desk.windows().len() {
+        let w = c.desk.windows()[i]
+        if !c.desk.holds(w, c.pictures, c.toplevels) { c.pictures.advance(mut c.surfaces, mut c.textures, w.picture) }
+    }
 }
 
 /// Hears what the computer says about sleep, and turns off what should be.
@@ -64,7 +120,9 @@ priv fn Core.settle_down(mut c: Core, now: u64) needs { Clients, Notices, Power,
         if e is .Woke { c.monitors.regain() }
         if e is .Denied { wish, reason } { Notices.tell(.Denied { wish, reason: reason.clone() }) }
     }
-    let watched = !c.lock.locked && !c.sleep.is_dark() && c.surfaces.watched(c.desk.picture())
+    let idle = c.settings.idle
+    let timed = idle.lock_after_minutes.is_some() || idle.screens_off_after_minutes.is_some() || idle.suspend_after_minutes.is_some()
+    let watched = timed && !c.lock.locked && !c.sleep.is_dark() && c.surfaces.watched(c.desk, c.monitors, c.pictures, c.textures)
     if c.sleep.turn(c.settings, c.monitors.has_others(), watched, now) && !c.lock.locked {
         c.lock = c.lock.engage()
         c.settle()
@@ -81,6 +139,7 @@ priv fn Core.is_prepared(c: Core) -> bool { c.monitors.are_dark() }
 fn Core.hear_apps(mut c: Core) needs { Clients } {
     for _ in 0..MESSAGES_PER_TURN {
         let .Some(e) = Clients.next(mut c.message) else { return }
+        let windows = c.desk.changes()
         match e {
             .Joined { client, link } => c.apps.join(client, link)
             .Left { client, .. } => c.apps.leave(client)
@@ -93,6 +152,8 @@ fn Core.hear_apps(mut c: Core) needs { Clients } {
             }
         }
         c.settle()
+        // An app that closes a window hears that its keys are up as long as the surface is there.
+        if c.desk.changes() != windows { c.point() }
     }
 }
 
@@ -122,10 +183,20 @@ priv fn refusal(refused: wire.wl.Refused) -> Fault {
 /// changes one part, and doing it again changes nothing.
 fn Core.settle(mut c: Core) needs { Clients } {
     c.clear_ended()
+    c.buffers.settle(mut c.apps)
     c.desk.settle(c.monitors.all(), c.monitors.names())
-    c.monitors.settle(c.lock, c.desk)
+    c.desk.admit(mut c.pictures, c.settings, c.toplevels)
+    c.toplevels.settle(mut c.apps, c.desk, c.settings)
+    c.monitors.settle(c.lock)
+    c.outputs.settle(mut c.apps, c.monitors.all())
     c.pointer.settle(c.monitors.all())
     c.clear_ended()
+}
+
+/// Tells apps who hears people from now on. That looks at all windows, so it isn't done after each request.
+fn Core.point(mut c: Core) needs { Clients } {
+    let aim = core.input.aim(c)
+    c.input.settle(mut c.apps, c.surfaces, aim)
 }
 
 /// Tells the folder of each object that ended.
@@ -148,22 +219,35 @@ pub fn Core.is_still(c: Core) -> bool { c.monitors.are_still() }
 /// When `turn` is due again without an event.
 pub fn Core.wake(c: Core) -> Option<u64> {
     let lock: Option<u64> = if c.lock.locked { .None } else { c.sleep.locks_at(c.settings) }
-    events.sooner(lock, events.sooner(c.monitors.wake(), c.sleep.wake(c.settings)))
+    let frames = events.sooner(c.monitors.wake(), events.sooner(c.desk.wake(), c.pictures.wake()))
+    events.sooner(frames, events.sooner(lock, c.sleep.wake(c.settings)))
 }
 
 fn Core.on_seat(mut c: Core, e: SeatEvent) needs { Clients, Seat } {
     match e {
         .Paused => c.monitors.pause()
         .Resumed => c.monitors.resume()
-        .Move { dx, dy, .. } => c.move_pointer(dx, dy)
+        // Only motion within the same surface can replace an earlier motion.
+        .Move { dx, dy, at_ns, .. } => {
+            c.move_pointer(dx, dy)
+            let aim = core.input.aim(c)
+            c.input.moved(mut c.apps, c.surfaces, aim, at_ns)
+            return
+        }
         _ => {}
     }
     let wakes = match e { .Key { code, down, .. } | .Button { code, down, .. } => c.input.wakes(code, down, c.sleep.is_dark()), _ => false }
-    if wakes { if e is .Key { code, down, .. } { c.input.overhear(code, down) } } else {
-        c.input.hear(mut c.apps, c.lock, c.desk, e)
-        if e is .Key { down: true, .. } && !c.lock.locked { c.desk.typed() }
+    if wakes {
+        if e is .Key { code, down, .. } { c.input.overhear(code, down) }
+        return
     }
-    c.settle()
+    c.point()
+    if e is .Button { down: true, .. } && core.input.aim(c).window is .Some(w) && !(c.desk.focus() is .Some(f) && f.id == w) && c.desk.focus_on(w) {
+        c.settle()
+        c.point()
+    }
+    c.input.hear(mut c.apps, c.lock, c.desk, e)
+    if e is .Key { down: true, .. } && !c.lock.locked { c.desk.typed() }
 }
 
 /// A mouse that goes to another monitor takes the person there. One that stays where it is, while the
@@ -174,9 +258,24 @@ priv fn Core.move_pointer(mut c: Core, dx: f32, dy: f32) {
     if c.pointer.monitor() is .Some(monitor) && was != .Some(monitor) { c.desk.point(monitor) }
 }
 
-fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Clients, Painter, Screens } {
+fn Core.on_screen(mut c: Core, move e: ScreenEvent, now: u64) needs { Clients, Painter, Screens } {
     c.monitors.hear(c.settings, e, now)
+    if e is .Flipped { output, at_ns } && c.monitors.shows(output) is .Some(picture) {
+        let ms = (at_ns / 1_000_000 % 4_294_967_296).to_u32()
+        for w in c.desk.on_screen(output) { c.pictures.done(mut c.surfaces, mut c.apps, w.picture, picture, ms) }
+    }
+    c.outputs.hear(mut c.apps, c.monitors, move e)
     c.settle()
 }
 
-fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Screens } { c.monitors.painted(c.lock, e, now) }
+fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Clients, Screens } {
+    // Until now the monitors of that GPU showed the window without it.
+    let arrived: Option<TextureId> = if e is .Taken { gpu, texture } && !c.textures.is_on(texture, gpu) { .Some(texture) } else { .None }
+    c.textures.hear(e)
+    if arrived is .Some(texture) { c.pictures.arrived(texture) }
+    if c.pictures.hear(mut c.buffers, e, now) is .Some(bad) && c.buffers.get(bad) is .Some(b) {
+        let (client, buffer) = (b.client, b.id.object())
+        c.apps.expel(client, Fault { object: buffer, code: wire.wl_shm.Error.InvalidFd.to_raw(), why: "the memory of a buffer can't be read" })
+    }
+    c.monitors.painted(c.lock, e, now)
+}

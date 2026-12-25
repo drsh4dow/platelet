@@ -1,0 +1,162 @@
+namespace scenes
+
+/// The window that is uploaded and shown, as large as the larger monitor.
+priv const W: i32 = 2560
+priv const H: i32 = 1600
+/// The other monitor on the same GPU.
+priv const SIDE_W: i32 = 1920
+priv const SIDE_H: i32 = 1200
+/// Between two pictures of a monitor.
+priv const PAUSE_NS: u64 = 8_000_000
+/// Of a monitor with 165 Hz.
+priv const REFRESH_NS: u64 = 6_060_606
+priv const WINDOW: core.TextureId = core.TextureId { raw: 1 }
+priv const LARGE: core.OutputId = core.OutputId { raw: 0xFFFF_0000 }
+priv const SIDE: core.OutputId = core.OutputId { raw: 0xFFFF_0001 }
+
+priv bundle Stopwatch = { core.Painter, painter.Reports, os.Polling, os.Sources, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Stdio }
+
+/// What goes on at the same time: an app draws a part of its window again and again, and a monitor shows a
+/// picture every 8 ms. Each upload `renews` its texture if that goes afterwards.
+priv struct Load { upload: Option<(core.Pixels, core.Rect)> = .None, renews: bool = false, texture: core.TextureId = WINDOW, paint: Option<(core.OutputId, core.Scene, core.Rect)> = .None }
+
+/// How long each took, in nanoseconds. `steps` are how long the thread was busy with an app's textures without a look at anything else.
+priv struct Times { uploads: Vec<u64>, pictures: Vec<u64>, steps: Vec<u64>, refused: u64 = 0 }
+
+/// Has `count` of whichever is asked for done, pictures if both are.
+priv fn Load.run(l: Load, gpu: core.GpuId, count: u64) -> Times needs { Stopwatch } {
+    let t = Times { uploads: [], pictures: [], steps: [] }
+    let (uploading, drawing): (Option<u64>, Option<u64>) = (.None, .None)
+    let next_ns = std.sys.Clock.now()
+    let (listing, watched) = (os.Listing.new(), os.Watched.new())
+    while true {
+        let over = (if l.paint.is_some() { t.pictures.len() } else { t.uploads.len() }) >= count || t.refused > 0
+        if over && uploading.is_none() && drawing.is_none() { break }
+        let now = std.sys.Clock.now()
+        if !over && uploading.is_none() && l.upload is .Some((memory, area)) {
+            uploading = .Some(now)
+            core.Painter.upload(gpu, l.texture, memory, core.Region.of(area))
+        }
+        if !over && drawing.is_none() && now >= next_ns && l.paint is .Some((output, scene, area)) {
+            drawing = .Some(std.sys.Clock.now())
+            next_ns = now + PAUSE_NS
+            core.Painter.paint(output, 0, scene, core.Region.of(area))
+        }
+        listing.clear()
+        os.Sources.list(mut listing)
+        listing.rest(.Some(if drawing.is_none() && next_ns > now { next_ns } else { now + PAUSE_NS })) ?? ()
+        os.Sources.hear()
+        while painter.Reports.call() is .Some(c) { if c.work is .Copy | .Import | .Leftovers { t.steps.push(c.until_ns - c.from_ns) } }
+        while core.Painter.next() is .Some(event) {
+            match event {
+                .Taken { .. } => {
+                    if uploading is .Some(from) { t.uploads.push(std.sys.Clock.now() - from) }
+                    if l.renews { core.Painter.forget(gpu, l.texture) } else { uploading = .None }
+                }
+                .Freed { .. } => { uploading = .None }
+                .Drawn { ready, .. } => {
+                    if ready is .Some(fence) {
+                        watched.clear()
+                        watched.add(fence.raw())
+                        watched.sleep(-1) ?? ()
+                    }
+                    if drawing is .Some(from) { t.pictures.push(std.sys.Clock.now() - from) }
+                    drawing = .None
+                }
+                .Refused { .. } => { t.refused += 1; uploading = .None }
+                .Failed { .. } => { t.refused += 1; drawing = .None }
+                _ => {}
+            }
+        }
+    }
+    t
+}
+
+/// The middle, the 95th of 100, and the longest, in milliseconds.
+priv fn summary(times: Vec<u64>) -> str {
+    let sorted = times.clone()
+    sorted.sort()
+    if sorted.is_empty() { return "never" }
+    let last = sorted.len() - 1
+    "median ${in_ms(sorted[last / 2])}, 95th ${in_ms(sorted[last * 95 / 100])}, longest ${in_ms(sorted[last])} ms (${sorted.len()} times)"
+}
+
+priv fn in_ms(ns: u64) -> str {
+    let digits = "${1000 + ns / 1000 % 1000}"
+    "${ns / 1_000_000}.${digits[1..]}"
+}
+
+priv fn window_at(scale_w: i32, scale_h: i32) -> core.Item { core.Item { to: full(scale_w, scale_h), seen: full(scale_w, scale_h), fill: .Texture { texture: WINDOW, from: core.Crop.whole(W, H) } } }
+
+priv fn upright(items: Vec<core.Item>) -> core.Scene { core.Scene { turn: .Upright, items: items.clone() } }
+
+priv fn glass(count: u64) -> core.Scene { upright([core.Item { opacity: 8, ..window_at(W, H) } for _ in 0..count]) }
+
+/// How fast one GPU is. False if it refused something.
+fn measure(gpu: core.GpuId, name: str, layouts: Vec<u64>) -> bool needs { Studio, Stopwatch } fails { std.os.Errno } {
+    let fd = os.shared_memory()?
+    defer std.os.close_quiet(std.os.from_raw(fd))
+    for _ in 0..H { let _ = std.os.Libc.write(fd, [0x80u8 for _ in 0..W * 4])? }
+    let from = pixels(fd, Sheet { w: W, h: H, format: 0 })
+    core.Painter.connect(LARGE, "", gpu, W.to_u32(), H.to_u32(), layouts)
+    core.Painter.connect(SIDE, "", gpu, SIDE_W.to_u32(), SIDE_H.to_u32(), layouts)
+    defer { core.Painter.disconnect(LARGE); core.Painter.disconnect(SIDE) }
+    let ears = Ears { made: [], troubles: [] }
+    for output in [LARGE, SIDE] { core.Painter.image(output, 0); ears.hear(1) }
+    for (_, _, buffer) in ears.made { Eyes.let_go(buffer) }
+    let small = core.Rect { x: 700, y: 500, w: 10, h: 18 }
+    let side = upright([core.Item { to: full(SIDE_W, SIDE_H), seen: full(SIDE_W, SIDE_H), fill: .Pattern { step: 0 } }])
+    let one = upright([window_at(W, H)])
+    let tiles = [core.Item { to: core.Rect { x: i.to_i32() % 16 * 160, y: i.to_i32() / 16 * 100, w: 160, h: 100 }, seen: full(W, H), fill: .Color(core.Color { argb: 0xFF00_0000 | i.to_u32() }) } for i in 0..core.MOST_ITEMS]
+    // The first ones make room, and wake a GPU that saves power.
+    let first = (Load { upload: .Some((from, full(W, H))), paint: .Some((LARGE, side.clone(), full(W, H))) }).run(gpu, 20)
+    std.sys.Stdio.eprintln("$name")
+    let refused = first.refused
+    for (what, load, count) in [
+        ("a whole window of ${W}x$H is copied", Load { upload: .Some((from, full(W, H))) }, 200u64)
+        ("10x18 pixels of it are copied", Load { upload: .Some((from, small)) }, 1000)
+        ("another monitor of ${SIDE_W}x$SIDE_H draws alone", Load { paint: .Some((SIDE, side.clone(), full(SIDE_W, SIDE_H))) }, 500)
+        ("it draws while the whole window is copied all the time", Load { upload: .Some((from, full(W, H))), paint: .Some((SIDE, side.clone(), full(SIDE_W, SIDE_H))) }, 500)
+        ("it draws while 10x18 pixels are copied all the time", Load { upload: .Some((from, small)), paint: .Some((SIDE, side.clone(), full(SIDE_W, SIDE_H))) }, 500)
+        ("${W}x$H shows one window", Load { paint: .Some((LARGE, one.clone(), full(W, H))) }, 300)
+        ("10x18 pixels of that", Load { paint: .Some((LARGE, one.clone(), small)) }, 300)
+        ("the window is stretched by 1.25", Load { paint: .Some((LARGE, upright([window_at(W * 5 / 4, H * 5 / 4)]), full(W, H))) }, 300)
+        ("256 plain tiles", Load { paint: .Some((LARGE, upright(tiles), full(W, H))) }, 300)
+        ("one window of glass", Load { paint: .Some((LARGE, glass(1), full(W, H))) }, 300)
+        ("4 of them on top of each other, the most that one app gets", Load { paint: .Some((LARGE, glass(4), full(W, H))) }, 300)
+        ("16 of them", Load { paint: .Some((LARGE, glass(16), full(W, H))) }, 300)
+        ("256 of them", Load { paint: .Some((LARGE, glass(256), full(W, H))) }, 100)
+    ] {
+        let t = load.run(gpu, count)
+        refused += t.refused
+        if load.upload.is_some() { std.sys.Stdio.eprintln("  $what: copied after ${summary(t.uploads)}") }
+        if load.paint.is_some() { std.sys.Stdio.eprintln("  $what: drawn after ${summary(t.pictures)}") }
+    }
+    refused += strangest(gpu, from)?
+    refused == 0
+}
+
+/// The strangest pictures that an app can send, again and again, while a monitor draws. Returns how much was refused.
+priv fn strangest(gpu: core.GpuId, plain: core.Pixels) -> u64 needs { Studio, Stopwatch } fails { std.os.Errno } {
+    let fd = os.shared_memory()?
+    defer std.os.close_quiet(std.os.from_raw(fd))
+    let some = [0x80u8 for _ in 0..1_048_576u32]
+    for _ in 0..1024u32 { let _ = std.os.Libc.write(fd, some)? }
+    let memory = core.Pixels { fd: events.Lent.over(fd), ..plain }
+    let refused: u64 = 0
+    let side = upright([core.Item { to: full(SIDE_W, SIDE_H), seen: full(SIDE_W, SIDE_H), fill: .Pattern { step: 0 } }])
+    let number: u64 = 100
+    for (what, w, h, stride, renews) in [
+        ("nothing is copied", 0u32, 0u32, 0u32, false), ("8x16384, rows 2048 bytes apart", 8, 16384, 2048, false), ("8x16384, rows 2050 bytes apart", 8, 16384, 2050, false), ("8x16384, rows 65536 bytes apart", 8, 16384, 65536, false), ("1x16384, close together", 1, 16384, 4, false)
+        ("16384x1, a new one each time", 16384, 1, 65536, true), ("16x16, a new one each time", 16, 16, 64, true), ("2560x1600, a new one each time", 2560, 1600, 10240, true), ("4096x4096, a new one each time", 4096, 4096, 16384, true)
+    ] {
+        number += 1
+        let texture = core.TextureId { raw: number }
+        let upload: Option<(core.Pixels, core.Rect)> = if w == 0 { .None } else { .Some((core.Pixels { w, h, stride, ..memory }, full(w.to_i32(), h.to_i32()))) }
+        let t = (Load { upload, renews, texture, paint: .Some((SIDE, side.clone(), full(SIDE_W, SIDE_H))) }).run(gpu, 375)
+        let late = t.pictures.count { ns => ns > REFRESH_NS }
+        std.sys.Stdio.eprintln("  $what: drawn after ${summary(t.pictures)}, $late late; one step ${summary(t.steps)}; copied after ${summary(t.uploads)}")
+        refused += t.refused
+    }
+    refused
+}
