@@ -33,6 +33,7 @@ Policy we expect to swap or extend goes in one of two places:
 - Name layers for what sets them apart: `Live` for the real machine, `Sim*` for tests, and the choice itself for policy.
 - Declare expected failures in `fails`, as cases the caller can act on. Translate system errors inside the layer.
 - A layer that acquires a resource releases it, with `defer` or by ownership.
+- Whatever can wake an event loop is a layer over `os.Sources`. Test that everything that waits in it is listed: a loop sleeps through what isn't.
 
 ## Pure Blood
 
@@ -67,6 +68,7 @@ Code whose next step depends on what happened before, such as locking, pausing o
 ## Tests
 
 - Test compositor behavior through `Core.turn` with the simulated layers in `core/sim/`.
+- Test the whole program with `platelet --headless SCRIPT`, on virtual monitors and with real apps. Wait for a condition there, never for a time.
 - Say what a person or an app would notice, not how the code does it.
 
 ## Documents
