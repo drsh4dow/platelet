@@ -1,0 +1,245 @@
+namespace x11gen
+
+/// A real Xwayland under a headless compositor, with files and network of its own, so that it never meets
+/// the session it is tested in. GLX is off because it would look for a graphics card.
+priv const COMPOSITOR: str = "xwayland disable
+output HEADLESS-1 mode 1920x1080
+exec Xwayland :7 -rootless -shm -extension GLX -noreset -nolisten tcp -nolisten local
+"
+
+priv const PROGRAMS: [str; 4] = ["bwrap", "sway", "Xwayland", "xprop"]
+
+@derive(Copy, Eq, Show) priv enum Ask { Title, Class, Hints, Sizes, Gone, Done, Other }
+
+/// A program that speaks to the server, and what it learned, in words.
+priv struct Peer { c: wire.x11.Connection<Ask>, came: std.bytes.Bytes, out: std.bytes.Bytes, learned: Vec<str> }
+
+priv fn private(folder: str, program: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command("bwrap")
+    c.args = [
+        "--die-with-parent", "--unshare-net", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", "$folder/run", "/run/user"
+        "--bind", folder.clone(), folder.clone(), "--dir", "/tmp/.X11-unix", "--bind", "$folder/x11", "/tmp/.X11-unix", "--clearenv", "--setenv", "PATH", "/usr/bin"
+        "--setenv", "HOME", folder.clone(), "--setenv", "XDG_RUNTIME_DIR", "/run/user", "--setenv", "WLR_BACKENDS", "headless"
+        "--setenv", "WLR_RENDERER", "pixman", "--setenv", "WLR_LIBINPUT_NO_DEVICES", "1", program.clone()
+    ]
+    c.args.append_cloned(args)
+    c
+}
+
+priv fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    if std.sys.Net.recv(fd, mut into)? == 0 { fail std.sys.IoError { path: "", kind: .Other { code: std.os.EPIPE } } }
+}
+
+/// Connects as soon as the server is up.
+priv fn connect(folder: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        match move try std.sys.Unix.connect("$folder/x11/X7") { .Ok(fd) => return move fd, .Err(_) => {} }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.sys.Unix.connect("$folder/x11/X7")?
+}
+
+/// Says hello and waits until the connection is ready.
+priv fn greet(fd: std.os.Fd) -> Peer needs { std.sys.Net } fails { std.sys.IoError, wire.x11.Fault, wire.x11.Refused } {
+    let g = wire.x11.Greeting {}
+    let came = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        match move g.next<Ask>(came, mut at)? {
+            .Send(bytes) => std.sys.Net.send(fd, bytes)?
+            .Wait => receive(fd, mut came)?
+            .Ready(c) => {
+                came.consume(at)
+                return Peer { c: move c, came, out: std.bytes.Bytes.new(), learned: [] }
+            }
+        }
+    }
+}
+
+priv fn Peer.tell<R: wire.x11.Request>(mut p: Peer, request: R) fails { wire.x11.Refusal } { let _ = p.c.tell(request, mut p.out)? }
+
+priv fn Peer.set(mut p: Peer, window: wire.x11.Window, property: wire.x11.Name, kind: wire.x11.Name, data: [u8]) fails { wire.x11.Refusal } {
+    let format: u8 = if kind == .String || kind == .Utf8String { 8 } else { 32 }
+    p.tell(wire.x11.ChangeProperty { mode: .Replace, window, property: p.c.names.atom(property), kind: p.c.names.atom(kind), format, data })?
+}
+
+priv fn Peer.get(mut p: Peer, window: wire.x11.Window, property: wire.x11.Name, note: Ask) fails { wire.x11.Refusal } {
+    let _ = p.c.ask(wire.x11.GetProperty { delete: false, window, property: p.c.names.atom(property), kind: wire.x11.GET_PROPERTY_TYPE_ANY, long_offset: 0, long_length: 1024 }, note, mut p.out)?
+}
+
+/// Sends everything, and returns everything the server says until it has handled that.
+priv fn Peer.settle(mut p: Peer, fd: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError, wire.x11.Fault, wire.x11.Refusal } {
+    p.learned.clear()
+    let _ = p.c.ask(wire.x11.GetInputFocus {}, .Done, mut p.out)?
+    p.hear_until(fd, "done")?
+    p.learned.clone()
+}
+
+priv fn Peer.hear_until(mut p: Peer, fd: std.os.Fd, last: str) needs { std.sys.Net } fails { std.sys.IoError, wire.x11.Fault, wire.x11.Refusal } {
+    loop {
+        let at: u64 = 0
+        while p.c.next(p.came, mut at)? is .Some(heard) {
+            match heard {
+                .Reply { note, message } => match message.read(p.came)? {
+                    .RandrGetScreenResourcesCurrent(s) => {
+                        p.learned.push("outputs: ${s.outputs.len()}")
+                        let outputs = s.outputs
+                        while outputs.next() is .Some(output) { let _ = p.c.ask(wire.x11.RandrGetOutputInfo { output, config_timestamp: s.config_timestamp }, .Other, mut p.out)? }
+                    }
+                    reply => p.learned.push(told(note, reply, p.c.names))
+                }
+                .Failed { note, error } => p.learned.push("failed: ${note ?? .Other} ${error.kind} ${error.bad_value}")
+                .Event { event, sent_by_app: true, .. } => p.learned.push("from an app: $event")
+                .Event { event, .. } => p.learned.push("$event")
+                .Garbled(fault) => p.learned.push("garbled: $fault")
+                .Nothing => {}
+            }
+        }
+        p.came.consume(at)
+        std.sys.Net.send(fd, p.out)?
+        p.out.clear()
+        if p.learned.contains(last) { return }
+        receive(fd, mut p.came)?
+    }
+}
+
+priv fn told(about: Ask, reply: wire.x11.Reply, names: wire.x11.Names) -> str {
+    match (about, reply) {
+        (.Done, _) => "done"
+        (.Title, .GetProperty(p)) => "title: ${p.text(names)}"
+        (.Class, .GetProperty(p)) => "class: ${std.text.from_utf8_lossy(p.class().instance)}, ${std.text.from_utf8_lossy(p.class().class)}"
+        (.Hints, .GetProperty(p)) => "${p.hints()}"
+        (.Sizes, .GetProperty(p)) => "${p.size_hints()}"
+        (_, .QueryTree(t)) => "${numbers(t.children)}"
+        (_, .GetWindowAttributes(a)) => "${a.map_state} ${a.override_redirect} ${a.class}"
+        (_, .GetGeometry(g)) => "geometry: ${g.x} ${g.y} ${g.width} ${g.height}"
+        (_, .GetSelectionOwner(o)) => "owner: ${o.owner.id}"
+        (_, .GetAtomName(n)) => "atom: ${std.text.from_utf8_lossy(n.name)}"
+        (_, .ResQueryClientIds(r)) => {
+            let ids = r.ids
+            if ids.next() is .Some(i) { "pid: ${numbers(i.value)}" } else { "pid: none" }
+        }
+        (_, .RandrGetOutputInfo(o)) => "output: ${std.text.from_utf8_lossy(o.name)} ${o.connection} ${o.modes.len() > 0}"
+        (_, .ShapeGetRectangles(r)) => "shape: ${numbers(r.rectangles)}"
+        _ => "another reply to $about"
+    }
+}
+
+priv fn numbers<T: wire.x11.Item + std.Copy + std.Show>(list: wire.x11.List<T>) -> Vec<str> {
+    let left = list
+    let all: Vec<str> = []
+    while left.next() is .Some(one) { all.push("$one") }
+    all
+}
+
+priv fn words(numbers: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in numbers { out.push_u32_le(n) }
+    out
+}
+
+test "a window manager and an app meet in a real Xwayland" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live } {
+        for name in PROGRAMS {
+            if std.sys.Fs.exists("/usr/bin/$name")? { continue }
+            std.sys.Stdio.eprintln("skipped: the test with a real Xwayland needs $name")
+            return
+        }
+        let temporary = std.r#test.TempDir.with_prefix("px")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let folder = temporary.path()
+        std.sys.Fs.make_dir_all("$folder/run")?
+        std.sys.Fs.make_dir_all("$folder/x11")?
+        std.sys.write_text("$folder/sway.conf", COMPOSITOR)?
+        let server = std.sys.spawn_io(private(folder, "sway", ["-c", "$folder/sway.conf"]), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false })?
+        defer server.abort()
+        let wm_fd = connect(folder)?
+        defer std.sys.Net.close_quiet(move wm_fd)
+        let app_fd = connect(folder)?
+        defer std.sys.Net.close_quiet(move app_fd)
+        let wm = greet(wm_fd)?
+        let app = greet(app_fd)?
+        let root = wm.c.root
+        for e in [wire.x11.Extension.Composite, .Randr, .Res, .Shape, .Xfixes] { assert wm.c.version(e).is_some() }
+
+        // The window manager takes its place, with a cursor of its own.
+        wm.tell(wire.x11.ChangeWindowAttributes { window: root, event_mask: .Some(wire.x11.EVENT_MASK_SUBSTRUCTURE_REDIRECT | wire.x11.EVENT_MASK_SUBSTRUCTURE_NOTIFY) })?
+        wm.tell(wire.x11.CompositeRedirectSubwindows { window: root, update: .Manual })?
+        wm.tell(wire.x11.RandrSelectInput { window: root, enable: wire.x11.RANDR_NOTIFY_MASK_SCREEN_CHANGE })?
+        wm.tell(wire.x11.XfixesSelectSelectionInput { window: root, selection: wm.c.names.atom(.Clipboard), event_mask: wire.x11.XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER })?
+        wm.tell(wire.x11.XfixesSetClientDisconnectMode { disconnect_mode: wire.x11.XFIXES_CLIENT_DISCONNECT_FLAGS_TERMINATE })?
+        let font = wire.x11.Font { id: wm.c.new_id()? }
+        let cursor = wire.x11.Cursor { id: wm.c.new_id()? }
+        wm.tell(wire.x11.OpenFont { fid: font, name: b"cursor" })?
+        wm.tell(wire.x11.CreateGlyphCursor { cid: cursor, source_font: font, mask_font: font, source_char: 68, mask_char: 69, fore_red: 0, fore_green: 0, fore_blue: 0, back_red: 65535, back_green: 65535, back_blue: 65535 })?
+        wm.tell(wire.x11.ChangeWindowAttributes { window: root, cursor: .Some(cursor) })?
+        wm.tell(wire.x11.FreeCursor { cursor })?
+        wm.tell(wire.x11.CloseFont { font })?
+        assert wm.settle(wm_fd)? == ["done"]
+
+        // An app opens a window.
+        let window = wire.x11.Window { id: app.c.new_id()? }
+        app.tell(wire.x11.CreateWindow { depth: 0, wid: window, parent: root, x: 10, y: 20, width: 300, height: 200, border_width: 0, class: .InputOutput, visual: 0, event_mask: .Some(wire.x11.EVENT_MASK_STRUCTURE_NOTIFY) })?
+        app.set(window, .NetWmName, .Utf8String, std.bytes.of_str("héllo"))?
+        app.set(window, .WmClass, .String, b"one\x00Two\x00")?
+        app.set(window, .WmHints, .WmHints, words([257, 0, 0, 0, 0, 0, 0, 0, 0]))?
+        app.set(window, .WmNormalHints, .WmNormalHints, words([16, 0, 0, 0, 0, 120, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?
+        app.tell(wire.x11.MapWindow { window })?
+        assert app.settle(app_fd)? == ["done"]
+        let opened = wire.x11.Event.CreateNotify(wire.x11.CreateNotifyEvent { parent: root, window, x: 10, y: 20, width: 300, height: 200, border_width: 0, override_redirect: false })
+        let wants = wire.x11.Event.MapRequest(wire.x11.MapRequestEvent { parent: root, window })
+        assert wm.settle(wm_fd)? == ["$opened", "$wants", "done"]
+
+        // The window manager learns all about it, with a question in between that the server refuses.
+        let nobody = wire.x11.Window { id: 1 }
+        let _ = wm.c.ask(wire.x11.QueryTree { window: root }, .Other, mut wm.out)?
+        let _ = wm.c.ask(wire.x11.GetWindowAttributes { window }, .Other, mut wm.out)?
+        let _ = wm.c.ask(wire.x11.GetGeometry { drawable: wire.x11.Drawable { id: window.id } }, .Other, mut wm.out)?
+        wm.get(window, .NetWmName, .Title)?
+        wm.get(nobody, .NetWmName, .Gone)?
+        wm.tell(wire.x11.MapWindow { window: nobody })?
+        wm.get(window, .WmClass, .Class)?
+        wm.get(window, .WmHints, .Hints)?
+        wm.get(window, .WmNormalHints, .Sizes)?
+        let _ = wm.c.ask(wire.x11.GetAtomName { atom: wm.c.names.atom(.NetWmStateFullscreen) }, .Other, mut wm.out)?
+        let _ = wm.c.ask(wire.x11.ShapeGetRectangles { window, source_kind: .Bounding }, .Other, mut wm.out)?
+        let _ = wm.c.ask(wire.x11.ResQueryClientIds { specs: [wire.x11.ResClientIdSpec { client: window.id, mask: wire.x11.RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID }] }, .Other, mut wm.out)?
+        let _ = wm.c.ask(wire.x11.RandrGetScreenResourcesCurrent { window: root }, .Other, mut wm.out)?
+        let learned = wm.settle(wm_fd)?
+        assert learned[..11] == [
+            "[Window { id: ${window.id} }]", "MapState.Unmapped false WindowClass.InputOutput", "geometry: 10 20 300 200", "title: héllo"
+            "failed: Ask.Gone ErrorKind.Window 1", "failed: Ask.Other ErrorKind.Window 1", "class: one, Two"
+            "${wire.x11.Hints { input: false, urgent: true }}", "${wire.x11.SizeHints { min: .Some(wire.x11.Size { width: 120, height: 80 }) }}"
+            "atom: _NET_WM_STATE_FULLSCREEN", "shape: [Rectangle { x: 0, y: 0, width: 300, height: 200 }]"
+        ]
+        let me = std.sys.Fs.read_text("/proc/self/stat")?.split(" ")[0]
+        assert learned[11] == "pid: [$me]"
+        assert learned[12..] == ["outputs: 1", "done"]
+
+        // It places the window, shows it, and asks it to close.
+        wm.tell(wire.x11.ConfigureWindow { window, x: .Some(-5), y: .Some(7), width: .Some(640), height: .Some(480), stack_mode: .Some(.Above) })?
+        wm.tell(wire.x11.MapWindow { window })?
+        wm.tell(wire.x11.SetInputFocus { revert_to: .PointerRoot, focus: window, time: wire.x11.TIME_CURRENT_TIME })?
+        wm.set(window, .WmState, .WmState, words([1, 0]))?
+        let close = wire.x11.ClientMessageEvent { format: 32, window, kind: wm.c.names.atom(.WmProtocols), data: wire.x11.ClientMessageData.of_data32([wm.c.names.atom(.WmDeleteWindow).id, 0, 0, 0, 0]) }
+        wm.tell(wire.x11.SendEvent { destination: window, event: close })?
+        let after = wm.settle(wm_fd)?
+        assert after[0].starts_with("output: ") && after[0].ends_with("RandrConnection.Connected true")
+        assert !after.any({ line => line.contains("failed") || line.contains("garbled") })
+        let placed = wire.x11.Event.ConfigureNotify(wire.x11.ConfigureNotifyEvent { event: window, window, above_sibling: wire.x11.WINDOW_NONE, x: -5, y: 7, width: 640, height: 480, border_width: 0, override_redirect: false })
+        let shown = wire.x11.Event.MapNotify(wire.x11.MapNotifyEvent { event: window, window, override_redirect: false })
+        assert app.settle(app_fd)? == ["$placed", "$shown", "from an app: ${wire.x11.Event.ClientMessage(close)}", "done"]
+
+        // The app copies something, and xprop sees the same window as we do.
+        app.tell(wire.x11.SetSelectionOwner { owner: window, selection: app.c.names.atom(.Clipboard), time: wire.x11.TIME_CURRENT_TIME })?
+        assert app.settle(app_fd)? == ["done"]
+        assert wm.settle(wm_fd)?[0].contains("SetSelectionOwner, window: $root, owner: $window, selection: ${wm.c.names.atom(.Clipboard)}")
+        let seen = std.sys.Process.run(private(folder, "xprop", ["-display", ":7", "-id", "${window.id}"]))?.stdout
+        for part in ["window state: Normal", "input focus: False", "urgency hint", "WM_CLASS(STRING) = \"one\", \"Two\"", "_NET_WM_NAME(UTF8_STRING)"] { assert seen.contains(part) }
+
+        // The app hangs, and the window manager ends it.
+        wm.tell(wire.x11.KillClient { resource: window.id })?
+        let gone = wire.x11.Event.DestroyNotify(wire.x11.DestroyNotifyEvent { event: root, window })
+        assert wm.settle(wm_fd)?.contains("$gone")
+    }
+}
