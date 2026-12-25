@@ -12,8 +12,9 @@ copy the files. "remove" deletes them all again.
 say() { printf '%s\n' "$*"; }
 stop() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
-cd "$(dirname "$0")"
 root=${DESTDIR:-}
+if [ -n "$root" ]; then mkdir -p "$root"; root=$(cd "$root" && pwd); fi
+cd "$(dirname "$0")"
 list=usr/lib/platelet/files
 ours=src/compositor/platelet/session
 
