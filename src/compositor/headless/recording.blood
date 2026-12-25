@@ -1,0 +1,142 @@
+namespace headless
+
+@derive(Copy, Eq, Hash, Show) enum Phase { Off, Active, Sealed(Ending) }
+
+@derive(Eq) struct Recording {
+    phase: Phase = .Off
+    records: Vec<Record> = []
+    limit: u64 = RECORDS
+}
+
+fn Recording.start(mut r: Recording) {
+    if r.phase != .Off { return }
+    r.records = Vec.with_capacity<Record>(r.limit)
+    r.phase = .Active
+}
+
+fn Recording.append(mut r: Recording, event: Record) {
+    if r.phase != .Active { return }
+    if r.records.len() == r.limit { r.stop(.Overflow); return }
+    r.records.push(event)
+}
+
+fn Recording.stop(mut r: Recording, end: Ending) {
+    if r.phase == .Active { r.phase = .Sealed(end) }
+}
+
+fn Recording.take(mut r: Recording) -> Trace {
+    r.stop(.Stopped)
+    let end = if r.phase is .Sealed(reason) { reason } else { Ending.Stopped }
+    r.phase = .Off
+    Trace { records: std.mem.take(mut r.records), end }
+}
+
+/// Only the thread running Core.turn borrows this state. No writer has a reference to it.
+pub struct Session {
+    app: VirtualApp = VirtualApp {}
+    priv machine: Machine
+    priv blank: Blank
+    priv client: Option<core.ClientEvent> = .None
+    priv now: u64 = 0
+    /// The next drawing fails.
+    spoils: bool = false
+    priv finishing: bool = false
+    priv recording: Recording = Recording {}
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        machine: Machine.new([Sort { name: "Virtual", w: 800, h: 600, millihertz: REFRESH_MILLIHERTZ }, Sort { name: "Virtual-2", w: 800, h: 600, millihertz: REFRESH_MILLIHERTZ }])
+        blank: Blank { outputs: Vec.with_capacity<Undrawn>(2), answers: std.VecDeque.with_capacity<core.PaintEvent>(8) }
+    }
+}
+
+fn Session.note(mut s: Session, kind: Kind, output: u32 = 0, object: u64 = 0, value: Option<u64> = .None, stimulus: Stimulus = .Tick) {
+    s.recording.append(Record { turn: s.machine.turns(), now_ns: s.now, kind, output, object, value, stimulus })
+}
+
+fn Session.gap(mut s: Session) { s.recording.stop(.Unsupported) }
+
+/// The kernel's code.
+const LEFT_BUTTON: u32 = 0x110
+/// The monitor tells of its pictures more than one refresh after they are on screen.
+priv const LATE_NS: u64 = 15_000_000
+
+fn Session.begin(mut s: Session, step: Stimulus) {
+    s.machine.look()
+    s.now += if step is .WaitNs(ns) { ns.to_u64() } else { 10_000_000 }
+    let now = s.now
+    s.note(.Turn, 0, 0, .None, step)
+    for i in 0..s.machine.count() { s.machine.refresh(i, now, .Some(0)) }
+    let client = core.ClientId { raw: 1 }
+    match step {
+        .Plug => s.machine.plug(0, now)
+        .Unplug => s.machine.unplug(0, now)
+        .PlugSecond => s.machine.plug(1, now)
+        .UnplugSecond => s.machine.unplug(1, now)
+        .Open => s.app.open(0)
+        .OpenNext => s.app.open(1)
+        .Map => if !s.app.draw(0) { s.gap() }
+        .MapNext => if !s.app.draw(1) { s.gap() }
+        // An app without a free buffer waits for one.
+        .Redraw => if s.app.has_buffer(0) && !s.app.draw(0) { s.gap() }
+        .RedrawNext => if s.app.has_buffer(1) && !s.app.draw(1) { s.gap() }
+        .CloseNext => s.app.close(1)
+        .Join => s.client = .Some(.Joined { client, link: .App })
+        .Sync => s.client = .Some(.Request { client })
+        .Leave => s.client = .Some(.Left { client, reason: .Closed })
+        .PointLeft | .PointRight => {
+            let far: f32 = if step == .PointLeft { -400.0 } else { 400.0 }
+            s.machine.type_in(.Move { dx: far, dy: 0.0, raw_dx: far, raw_dy: 0.0, at_ns: now }, now)
+        }
+        .Click => for down in [true, false] { s.machine.type_in(.Button { code: LEFT_BUTTON, down, at_ns: now }, now) }
+        .Motion | .Pair => {
+            s.machine.type_in(.Move { dx: 1.0, dy: 0.0, raw_dx: 1.0, raw_dy: 0.0, at_ns: now }, now)
+            if step == .Pair { s.machine.type_in(.Wheel { x: 0, y: 120, at_ns: now }, now) }
+        }
+        .Pause => s.machine.pause(now)
+        .Resume => s.machine.resume(now)
+        .Refuse => s.machine.refuse(0, 1, .Refused)
+        .Late => s.machine.make_late(0, LATE_NS)
+        .Spoil => s.spoils = true
+        .Tick | .WaitNs(_) => {}
+        .Finish => s.finishing = true
+    }
+}
+
+pub fn capture(state: view std.sync.Mutex<Session>, steps: [Stimulus]) -> Trace needs { core.Outside } {
+    if !supported(steps) { return Trace { records: [], end: .Unsupported } }
+    run_session(state, steps)
+}
+
+fn run_session(state: view std.sync.Mutex<Session>, steps: [Stimulus]) -> Trace needs { core.Outside } {
+    if state.with({ mut s => s.machine.turns() != 0 }) { return Trace { records: [], end: .Unsupported } }
+    let session = core.Session.new(core.Core.new(settings.Settings {}, .Still), [NO_GPU])
+    state.with { mut s => s.recording.start() }
+    for step in steps {
+        state.with { mut s => s.begin(step) }
+        let ended = session.next() catch {
+            core.SessionError.Refused { .. } | core.SessionError.NoScreen | core.SessionError.NoCardLeft | core.SessionError.TakenOver => return state.with { mut s => s.recording.stop(.Failed); s.recording.take() }
+            events.Sleepless { .. } => return state.with { mut s => s.recording.stop(.Failed); s.recording.take() }
+        }
+        state.with { mut s =>
+            let focus: Option<u64> = if session.focus() is .Some(id) { .Some(id.raw.to_u64()) } else { .None }
+            s.note(.Focus, 0, 0, focus)
+            for o in session.monitors() { s.machine.wants(o.id, o.wants_frame()) }
+            if ended != (if s.finishing { Option.Some(core.Ending.Asked) } else { .None }) { s.gap() }
+        }
+    }
+    state.with { mut s =>
+        if !s.finishing { return s.recording.take() }
+        if s.app.pool || s.app.bytes.len() != 0 || s.client.is_some() || !s.blank.answers.is_empty() { s.gap() }
+        s.note(.Exit)
+        s.recording.stop(.Complete)
+        s.recording.take()
+    }
+}
+
+/// A control request can stop the current recording even when the virtual seat
+/// is paused. Session shutdown still returns its prefix to the caller.
+pub fn Session.stop_recording(mut s: Session) { s.recording.stop(.Stopped) }
+
+pub fn Session.is_recording(s: Session) -> bool { s.recording.phase == .Active }

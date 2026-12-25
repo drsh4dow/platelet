@@ -124,6 +124,10 @@ _Avoid_: Phase, section, span
 Everything one monitor shows at one moment, as a list of items from back to front. The **compositor** decides it, and drawing it takes no further decisions.
 _Avoid_: Frame, render list, scene graph
 
+**Frame**:
+One try to show a new picture on one monitor, from beginning it until the monitor shows or refuses it or it is given up. Frames are numbered in the order they began, across all monitors.
+_Avoid_: Refresh, scene, picture
+
 **Texture**:
 An app's picture that a graphics card can draw. It is a copy of the app's memory, or the app's own image.
 _Avoid_: Surface, buffer
