@@ -40,6 +40,10 @@ _Avoid_: Seat, user session
 What people see before a session starts. It exits once the session is running. The **shell**'s lock screen is something else: it guards a session that is already running.
 _Avoid_: Greeter, display manager
 
+**Attempt**:
+One password check, from starting the program that asks PAM to its one outcome. Attempts are numbered, and only a yes to the newest one unlocks the session.
+_Avoid_: Try, authentication
+
 **Service**:
 A named set of operations that Platelet's code can require without knowing who carries them out. The **compositor** reaches monitors, input and apps only through services.
 _Avoid_: Port, interface, daemon
