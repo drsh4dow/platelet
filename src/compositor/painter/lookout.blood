@@ -1,0 +1,226 @@
+namespace painter
+
+/// Goes up with every piece of work that one of the GPU's queues finishes. `sent` is where it will be once
+/// all of it is done.
+@derive(Copy) struct Counter { semaphore: u64 = 0, sent: u64 = 0 }
+
+/// Work that is done once counter number `counter` has come to `value`.
+@derive(Copy, Eq, Show, bind.Pack) struct Mark { counter: u32 = 0, value: u64 = 0 }
+
+/// The counter of the queue that copies. Those before it belong to the lanes.
+const COPIES: u32 = 4
+
+/// What the lookout knows of its GPU: how far each counter has to go, and how far it was when it last looked.
+///
+/// NVIDIA's driver can make a file that turns readable when a drawing is over, but whoever asks for one waits while
+/// any other program leaves the GPU. Its own way to wait has no such trouble, and blocks a thread. So every GPU has a
+/// thread, its lookout, that only waits, and tells the one that draws.
+@derive(Copy, Eq, Hash, Show) struct Lookout { sent: [u64; 5] = [0; 5], seen: [u64; 5] = [0; 5] }
+
+/// What it does next: tell that something is over, sleep until it hears of work, or wait for the GPU.
+@derive(Copy, Eq, Show) enum Turn { Tell, Rest, Wait }
+
+/// The drawing thread waits for `m`.
+fn Lookout.expect(mut l: Lookout, m: Mark) requires m.counter <= COPIES {
+    let i = m.counter.to_u64()
+    l.sent[i] = std.num.max(l.sent[i], m.value)
+}
+
+/// Takes in where the counters are. It rests when all it heard of is over, because NVIDIA's driver wakes up about
+/// every 8 ms while it waits.
+fn Lookout.look(mut l: Lookout, counters: [u64; 5]) -> Turn {
+    let (news, all) = (false, true)
+    for i in 0..5u64 {
+        if counters[i] > l.seen[i] { l.seen[i] = counters[i]; news = true }
+        if l.seen[i] < l.sent[i] { all = false }
+    }
+    if news { .Tell } else if all { .Rest } else { .Wait }
+}
+
+/// Where a counter has to come to end the wait. One is enough, and that includes work sent while it waits, so nobody
+/// ever has to interrupt it.
+fn Lookout.next(l: Lookout) -> [u64; 5] {
+    let next = l.seen
+    for i in 0..5u64 { next[i] = next[i].saturating_add(1) }
+    next
+}
+
+/// What the drawing thread tells the lookout.
+@derive(bind.Pack) enum Watch {
+    /// The device and two of its driver's functions. This comes first, and then each of its counters.
+    Over { device: u64, wait: u64, counted: u64 }
+    Counts { counter: u32, semaphore: u64 }
+    Expect(Mark)
+    End
+}
+
+/// What the lookout says: a counter went up, or it has ended and touches nothing any more. It ends when told to, or
+/// when the driver says that the GPU is `lost`.
+@derive(Copy, bind.Pack) enum Sighting { Progress, Ended { lost: bool } }
+
+/// The drawing thread's end of it.
+struct Bell { lookout: os.Caller, priv watched: os.Watched, priv ended: bool = false, priv lost: bool = false }
+
+/// How long a lookout may take to end. By then it rests, or its GPU is lost and the driver has to return.
+priv const ENDS_IN_MS: i32 = 1000
+/// Everything it can still say after it was told to end, and one more: that a counter went up, and that it ended.
+priv const LAST_WORDS: u64 = 3
+/// How soon it tries again when the driver had no memory to wait with.
+priv const TRIES_AGAIN_IN_MS: i32 = 100
+
+/// The thread's own function, by its name in C.
+pub extern service LookoutThread {
+    @c_symbol("platelet_lookout") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// What it takes to have a lookout.
+pub bundle Post = { LookoutThread, os.Pairs, os.Threads, os.Waiting, std.os.Libc }
+
+/// Without its thread, for a test to be the other side.
+fn Bell.over(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { os.Pairs, std.os.Libc } fails { std.os.Errno } {
+    let b = Bell { lookout: os.Caller.open()?, watched: os.Watched.new() }
+    b.tell(Watch.Over { device, wait: calls.wait, counted: calls.counted })
+    for i in 0..5u32 { b.tell(Watch.Counts { counter: i, semaphore: counters[i.to_u64()].semaphore }) }
+    b
+}
+
+fn Bell.hang(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { Post } fails { std.os.Errno } {
+    let b = Bell.over(device, calls, counters)?
+    errdefer b.lookout.close()
+    b.lookout.start(LookoutThread.body())?
+    b
+}
+
+/// A lookout that rests reads its line, and one that waits has at most one message in it for each image, so there is
+/// always room.
+priv fn Bell.tell(mut b: Bell, w: Watch) needs { std.os.Libc } { let _ = b.lookout.order(w) }
+
+/// Rings once the GPU has come to `m`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Bell.expect(mut b: Bell, m: Mark) needs { std.os.Libc } { if !b.ended { b.tell(Watch.Expect(m)) } }
+
+/// Takes in all that the lookout said, and returns the kernel's number for its thread, once. Ask how far the GPU is
+/// after that and not before, or something can be over that nobody hears of.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Bell.hear(mut b: Bell) -> Option<u64> needs { std.os.Libc } {
+    let number: Option<u64> = .None
+    while true {
+        let heard: Option<os.Heard<Sighting>> = b.lookout.hear()
+        match move heard {
+            .Some(.Started { thread }) => { number = .Some(thread) }
+            .Some(.Word(.Progress)) => {}
+            .Some(.Word(.Ended { lost })) => { b.ended = true; b.lost = lost }
+            .Some(.Stopped { .. }) => { b.ended = true; b.lost = true }
+            .None => break
+        }
+    }
+    number
+}
+
+/// Wakes the loop when it rang.
+fn Bell.watch(b: Bell, mut w: os.Watched) { b.lookout.watch_words(mut w) }
+
+/// Whether the driver told the lookout that the GPU is lost.
+fn Bell.tells_loss(b: Bell) -> bool { b.lost }
+
+/// Has the lookout end once it rests, and waits for nothing.
+fn Bell.leave(mut b: Bell) needs { std.os.Libc } { if !b.ended { b.tell(Watch.End) } }
+
+/// Ends the lookout and waits for that. The GPU must be done or lost. False if it still hangs in the driver, and then
+/// nothing that it uses may be let go.
+fn Bell.take_down(mut b: Bell) -> bool needs { os.Waiting, std.os.Libc } {
+    b.leave()
+    let _ = b.hear()
+    for _ in 0..LAST_WORDS {
+        if b.ended { break }
+        b.watched.clear()
+        b.watch(mut b.watched)
+        if (try b.watched.sleep(ENDS_IN_MS)).is_err() || !b.watched.any_ready() { break }
+        let _ = b.hear()
+    }
+    if b.ended { b.lookout.close() }
+    b.ended
+}
+
+/// The thread itself. `given` names its lines.
+@c_fn("platelet_lookout")
+pub fn lookout_thread(given: u64) -> u64 {
+    provide { std.Unsafe } { provide { Vk, os.Memory, os.Threads, os.Waiting, std.os.Libc } {
+        let h = os.Helper.received(given)
+        h.begin()
+        let ended = try keep_watch(mut h)
+        h.tell(Sighting.Ended { lost: !(ended is .Ok(false)) })
+    } }
+    0
+}
+
+/// Runs until it is told to end, and returns whether the GPU is lost.
+priv fn keep_watch(mut h: os.Helper) -> bool needs { Vk, os.Memory, os.Waiting, std.Unsafe, std.os.Libc } fails { DriverError } {
+    let k = Keeper { scratch: map(4096)?, watched: os.Watched.new() }
+    defer k.close()
+    while true { if k.turn(mut h) is .Some(lost) { return lost } }
+    false
+}
+
+/// The lookout's own things: how to ask the driver, and where to put what it reads.
+linear struct Keeper { scratch: os.Pinned, watched: os.Watched, l: Lookout = Lookout {}, device: u64 = 0, wait: u64 = 0, counted: u64 = 0, semaphores: [u64; 5] = [0; 5], woke: bool = false }
+
+fn Keeper.close(move k: Keeper) needs { os.Memory } { let Keeper { scratch, .. } = move k; scratch.close() }
+
+/// Reads its orders, looks at the counters, and then tells, rests or waits. Returns whether the GPU is lost once it is
+/// time to end.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Keeper.turn(mut k: Keeper, mut h: os.Helper) -> Option<bool> needs { Vk, os.Waiting, std.Unsafe, std.os.Libc } {
+    if k.ends(mut h) { return .Some(false) }
+    let counters: [u64; 5] = [0; 5]
+    for i in 0..5u64 {
+        let code = Vk.counted(k.counted, k.device, k.semaphores[i], mut counters[i])
+        if code < 0 { return k.failed(h, code) }
+    }
+    let woke = std.mem.replace(mut k.woke, false)
+    match k.l.look(counters) {
+        .Tell => { h.tell(Sighting.Progress); .None }
+        .Rest => { k.sleep(h, -1); .None }
+        // The wait ended for nothing, which only happens on a GPU that is lost.
+        .Wait if woke => .Some(true)
+        .Wait => {
+            k.scratch.clear()
+            let code = Vk.wait(k.wait, k.device, WaitInfo { count: 5, semaphores: k.scratch.put_all(k.semaphores), values: k.scratch.put_all(k.l.next()) }, std.u64.MAX)
+            k.woke = code == 0
+            if code < 0 { k.failed(h, code) } else { .None }
+        }
+    }
+}
+
+/// Reads every order that waits, and returns whether one is to end.
+priv fn Keeper.ends(mut k: Keeper, mut h: os.Helper) -> bool needs { std.os.Libc } {
+    while true {
+        let order: Option<Watch> = h.next()
+        match move order {
+            .Some(.Over { device, wait, counted }) => {
+                k.device = device
+                k.wait = wait
+                k.counted = counted
+            }
+            .Some(.Counts { counter, semaphore }) => { k.semaphores[counter.to_u64()] = semaphore }
+            .Some(.Expect(m)) => k.l.expect(m)
+            .Some(.End) => return true
+            .None => return h.is_over()
+        }
+    }
+    true
+}
+
+/// Without memory it tries again soon. Vulkan has no other reason to fail here than that the GPU is lost.
+priv fn Keeper.failed(mut k: Keeper, h: os.Helper, code: i32) -> Option<bool> needs { os.Waiting } {
+    if code != OUT_OF_HOST_MEMORY && code != OUT_OF_DEVICE_MEMORY { return .Some(true) }
+    k.sleep(h, TRIES_AGAIN_IN_MS)
+    .None
+}
+
+/// Sleeps until there is an order.
+priv fn Keeper.sleep(mut k: Keeper, h: os.Helper, limit_ms: i32) needs { os.Waiting } {
+    k.watched.clear()
+    h.watch(mut k.watched)
+    k.watched.sleep(limit_ms) ?? ()
+}

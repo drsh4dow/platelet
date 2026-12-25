@@ -17,6 +17,14 @@ struct Bench {
     lies: bool = false
     /// No drawing of Intel's gets its fence.
     no_fences: bool = false
+    /// What turns readable when a drawing without a fence is over, and when a compiler that was killed is gone.
+    bell: i32 = -1
+    exit: i32 = -1
+    /// How often each was watched.
+    bell_watched: u64 = 0
+    exit_watched: u64 = 0
+    /// The driver never lets go of a GPU.
+    clings: bool = false
     /// More of them that were lost.
     lost_ones: Vec<u64> = []
     /// NVIDIA's GPU has its shaders, or another process compiles them.
@@ -42,7 +50,7 @@ struct Bench {
 }
 
 /// A monitor still has a `wanted` one.
-@derive(Copy) struct BenchFrame { gpu: u64, drawing: bool = false, fenced: bool, submitted: bool = false, gone: bool = false, wanted: bool = false, lane: u32 }
+@derive(Copy) struct BenchFrame { gpu: u64, drawing: bool = false, fenced: bool, submitted: bool = false, owes: bool = false, gone: bool = false, wanted: bool = false, lane: u32 }
 
 @derive(Copy) struct BenchRest { until: u64 = 0, count: u32 = 0 }
 
@@ -87,7 +95,7 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
         let number = bench.with { mut b => b.opened += 1; b.opened - 1 }
         bench_gpu(address, number, if compiling == .Elsewhere { 5 } else { 0 }, compiling == .Here && bench.with { mut b => !b.compiled })?
     }
-    fn close(move gpu: Gpu) {
+    fn close(move gpu: Gpu) fails { DriverError } {
         let now = std.sys.Clock.now()
         bench.with { mut b =>
             b.closed += 1
@@ -96,6 +104,7 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
             for f in b.frames { if f.gpu == gpu.device && (!f.gone || (f.drawing && !b.lost(gpu.device))) { b.wrong += 1 } }
         }
         gpu.abandon()
+        if bench.with({ mut b => b.clings }) { fail .Stuck }
     }
     fn abandon(move gpu: Gpu) { bench.with { mut b => b.abandoned += 1 }; gpu.abandon() }
     fn frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, layouts: [u64], times: u32, route: core.Route) -> Frame fails { DriverError } {
@@ -112,28 +121,33 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
     fn draw(mut gpu: Gpu, mut frame: Frame, look: Look) fails { DriverError } {
         let _ = look
         if bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkQueueSubmit", code: DEVICE_LOST } }
-        let fenced = bench.with { mut b =>
-            if b.frames[frame.canvas.image].drawing || b.frames[frame.canvas.image].gone { b.wrong += 1 }
-            b.frames[frame.canvas.image].drawing = true
-            let fenced = gpu.connection.fenced && !b.no_fences
-            b.frames[frame.canvas.image].submitted = !fenced
-            fenced || !gpu.connection.fenced
+        let refused = bench.with { mut b =>
+            let i = frame.canvas.image
+            if b.frames[i].drawing || b.frames[i].gone { b.wrong += 1 }
+            let refused = gpu.connection.fenced && b.no_fences
+            // While the last fence is owed, nothing is drawn.
+            if !(refused && b.frames[i].owes) {
+                b.frames[i].drawing = true
+                b.frames[i].submitted = refused || !gpu.connection.fenced
+            }
+            b.frames[i].owes = refused
+            refused
         }
-        if !fenced && frame.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
-        if gpu.connection.fenced && fenced { give_out(mut frame) }
-        if !fenced { fail .Refused { call: "vkGetFenceFdKHR", code: OUT_OF_HOST_MEMORY } }
+        if refused && frame.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        if gpu.connection.fenced && !refused { give_out(mut frame) }
+        if refused { fail .Refused { call: "vkGetFenceFdKHR", code: OUT_OF_HOST_MEMORY } }
     }
     fn finished(gpu: Gpu, mut frame: Frame) -> bool fails { DriverError } {
         let f = bench.with { mut b =>
-            let given = if gpu.connection.fenced { !b.no_fences } else { !b.frames[frame.canvas.image].drawing }
-            if given && !b.lost(gpu.device) { b.frames[frame.canvas.image].submitted = false }
+            if !b.frames[frame.canvas.image].drawing && !b.lost(gpu.device) { b.frames[frame.canvas.image].submitted = false }
             b.frames[frame.canvas.image]
         }
-        if f.submitted && bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkGetFenceStatus", code: DEVICE_LOST } }
-        if f.submitted && gpu.connection.fenced { fail .Refused { call: "vkGetFenceFdKHR", code: OUT_OF_HOST_MEMORY } }
-        if gpu.connection.fenced { give_out(mut frame) }
+        if f.submitted && bench.with({ mut b => b.lost(gpu.device) }) { fail .Refused { call: "vkWaitSemaphores", code: DEVICE_LOST } }
+        let _ = frame.submitted
         !f.drawing || bench.with { mut b => b.lies }
     }
+    fn watch(gpu: Gpu, mut into: os.Watched) { let _ = gpu.device; into.add(bench.with { mut b => b.bell_watched += 1; b.bell }) }
+    fn hear(mut gpu: Gpu) -> Option<u64> { let _ = gpu.device; .None }
     fn free(gpu: Gpu, move frame: Frame) {
         bench.with { mut b =>
             let was = b.frames[frame.canvas.image]
@@ -152,7 +166,7 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
             b.killed = false
             b.in_vain = false
         }
-        Compiler { child: Vec.new_linear<std.sys.IoChild>() }
+        Compiler { child: Vec.new_linear<std.sys.IoChild>(), exit: .None }
     }
     fn compiles(mut compiler: Compiler) -> bool {
         // One that was killed is still there when it is first asked about.
@@ -160,18 +174,19 @@ layer BenchDriver(bench: view std.sync.Mutex<Bench>): GpuDriver needs { os.Memor
         compiler.child.len_linear() > 0 || was
     }
     fn kill(mut compiler: Compiler) { let _ = compiler.child.len_linear(); bench.with { mut b => b.kills += 1; b.killed = !b.deaf } }
-    fn stop(move compiler: Compiler) { let Compiler { child } = move compiler; child.drain_with { move c => c.abort() } }
+    fn await_compiler(compiler: Compiler, mut into: os.Watched) { let _ = compiler.child.len_linear(); into.add(bench.with { mut b => b.exit_watched += 1; b.exit }) }
+    fn stop(move compiler: Compiler) { let Compiler { child, exit } = move compiler; if move exit is .Some(fd) { std.sys.Fs.close_quiet(move fd) }; child.drain_with { move c => c.abort() } }
 }
 
 fn bench_gpu(address: str, number: u64, compiling_ns: u64, compiled_here: bool) -> Gpu needs { os.Memory } fails { DriverError } {
     let scratch = map(4096)?
     let connection = Connection { destroy: 0, lookup: 0, instance: 0, physical: if address == NVIDIA_AT { 0 } else { 1 }, origin: Origin { driver: [] }, fenced: address == INTEL_AT }
-    Gpu { connection: move connection, calls: Calls.default(), scratch: move scratch, device: number, family: 0, queues: [0; 4], lanes: 1, pool: 0, copier: .None, set_layout: 0, layout: 0, pipeline: 0, compiling_ns, compiled_here }
+    Gpu { connection: move connection, calls: Calls.default(), scratch: move scratch, device: number, family: 0, queues: [0; 4], lanes: 1, pool: 0, copier: .None, counters: [Counter {}; 5], bell: [], set_layout: 0, layout: 0, pipeline: 0, compiling_ns, compiled_here }
 }
 
 /// Its number is in the place in `buffer`, above the mark of its route.
 fn bench_frame(buffer: core.DmaBuf, move fence: Option<std.os.Fd>) -> Frame {
-    Frame { canvas: Canvas { image: (buffer.offset / 4).to_u64() }, commands: 0, queue: 0, look: Shared { buffer: 0, memory: 0, at: 0 }, fenced: true, done: 0, submitted: false, fence: move fence, fd: std.os.from_raw(-1), buffer }
+    Frame { canvas: Canvas { image: (buffer.offset / 4).to_u64() }, commands: 0, queue: 0, look: Shared { buffer: 0, memory: 0, at: 0 }, fenced: true, done: 0, drawn: Mark {}, fence: move fence, fd: std.os.from_raw(-1), buffer }
 }
 
 /// Gives the frame a fence, unless it still has one that a test put there.
@@ -273,7 +288,7 @@ test "a GPU that is lost while a drawing has no fence yet is noticed" {
         let es = easel_at(INTEL_AT)
         plug(mut es, 0)
         bench.with { mut b => b.no_fences = true }
-        assert show(mut es, 0, 0) == .Some(.OutOfMemory) && paint(mut es, 0, 0) == .Some(.OutOfMemory)
+        assert show(mut es, 0, 0) == .Some(.OutOfMemory) && paint(mut es, 0, 0) == .Some(.Busy)
         bench.with { mut b => b.lost_below = b.opened }
         assert paint(mut es, 0, 0) == .Some(.DeviceLost)
         bench.with { mut b => b.no_fences = false }
@@ -314,13 +329,12 @@ test "an image that exists is not made again" {
     assert std.sync.Mutex.into_inner(move bench).frames.len() == 1
 }
 
-/// Whether the event loop wakes up within 4 s, when a fence is done.
-priv fn wakes(es: Easel) -> bool needs { os.Waiting, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+/// Whether something wakes the event loop now.
+fn wakes(es: Easel) -> bool needs { GpuDriver, os.Waiting, std.os.Libc } fails { std.os.Errno } {
     let watched = os.Watched.new()
     es.watch(mut watched)
-    let start = std.sys.Clock.now()
-    watched.sleep(5000)?
-    std.sys.Clock.now() - start < 4_000_000_000
+    watched.sleep(0)?
+    watched.any_ready()
 }
 
 test "the loop wakes up when an unplugged monitor's last drawing is done" {
@@ -341,44 +355,51 @@ test "the loop wakes up when an unplugged monitor's last drawing is done" {
     } }
 }
 
-test "a drawing nobody else waits for is asked about soon, and less and less often" {
-    let bench = std.sync.Mutex.new(Bench.new())
+/// Whose end nothing tells but the bell: a drawing that a monitor waits for, one that lost its monitor, and one whose
+/// fence could not be had.
+@derive(Copy, Eq, Show) priv enum Unfenced { Awaited, Leftover, Refused }
+
+test "the end of a drawing without a fence wakes the thread, and nothing does before" {
+    for which in [Unfenced.Awaited, .Leftover, .Refused] {
+        let bench = std.sync.Mutex.new(Bench.new())
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+            let l = os.Line.open()?
+            defer l.close()
+            bench.with { mut b => { b.bell = l.fd(); b.no_fences = which == .Refused } }
+            let es = easel_at(if which == .Refused { INTEL_AT } else { NVIDIA_AT })
+            defer es.close()
+            plug(mut es, 0)
+            assert show(mut es, 0, 0) == (if which == .Refused { .Some(core.PaintError.OutOfMemory) } else { .None })
+            if which != .Awaited { es.disconnect(monitor(0)) }
+            assert !wakes(es)? && es.finish().is_none() && !es.sweep()
+            bench.with { mut b => { b.frames[0].drawing = false } }
+            assert l.send(b"over") && wakes(es)?
+            if which == .Awaited { assert es.finish() is .Some((.Drawn { ready: .None, .. }, _)) } else { assert es.sweep() && es.images.len_linear() == 0 }
+        } }
+    }
+}
+
+test "a GPU that its driver never lets go of stays closed until another program had the monitors, and people hear why" {
+    let bench = std.sync.Mutex.new(Bench { clings: true, ..Bench.new() })
     defer { let _ = std.sync.Mutex.into_inner(move bench) }
     provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
         let es = an_easel()
         defer es.close()
         plug(mut es, 0)
-        assert es.nap(std.sys.Clock.now()).is_none()
         assert show(mut es, 0, 0).is_none()
-        let (asked, now) = (0u64, std.sys.Clock.now())
-        let start = now
-        while es.nap(now) is .Some(ns) && now - start < 60_000_000_000 { asked += 1; now += ns }
-        assert es.nap(start) == .Some(100_000) && asked < 200
-        assert es.finish().is_none()
-        bench.with { mut b => { b.frames[0].drawing = false } }
-        assert es.finish() is .Some((.Drawn { ready: .None, .. }, _)) && es.nap(now).is_none()
+        bench.with { mut b => { b.lost_ones.push(0) } }
+        assert paint(mut es, 0, 0) == .Some(.DeviceLost)
+        let news = [es.news() ?? "", es.news() ?? ""]
+        assert news.any({ n => n.contains("does not let go") }) && news.any({ n => n.contains("was lost") })
+        for _ in 0..3u8 {
+            std.sys.Clock.TestControl.advance(std.time.seconds(20))
+            assert (try es.image(monitor(0), 0)) is .Err(.DeviceLost)
+        }
+        assert bench.with { mut b => b.tries } == 1
+        es.regained()
+        assert (try es.image(monitor(0), 0)).is_ok()
     } }
-}
-
-test "a drawing that lost its monitor is asked about as soon as any other, however long the machine has run" {
-    for refused in [false, true] {
-        let bench = std.sync.Mutex.new(Bench.new())
-        defer { let _ = std.sync.Mutex.into_inner(move bench) }
-        provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
-            std.sys.Clock.TestControl.advance(std.time.seconds(36_000))
-            let es = easel_at(if refused { INTEL_AT } else { NVIDIA_AT })
-            defer es.close()
-            if refused {
-                bench.with { mut b => b.no_fences = true }
-                plug(mut es, 0)
-                assert show(mut es, 0, 0) == .Some(.OutOfMemory)
-                es.disconnect(monitor(0))
-            } else {
-                assert es.warmed().work is .Opening { .. } && es.news().is_none()
-            }
-            assert es.nap(std.sys.Clock.now()) == .Some(100_000)
-        } }
-    }
 }
 
 @derive(Copy, Show) priv enum Happens { Show(u64), FinishOldest, FinishNewest, Lose, Replug }

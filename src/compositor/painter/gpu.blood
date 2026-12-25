@@ -17,6 +17,8 @@ namespace painter
     CannotSave { path: str }
     /// An image cannot be handed to the main thread.
     TooManyFiles
+    /// The driver still uses a GPU that is lost.
+    Stuck
 }
 
 pub fn DriverError.explain(e: DriverError) -> str {
@@ -33,6 +35,7 @@ pub fn DriverError.explain(e: DriverError) -> str {
         .Refused { call, code } => "$call failed with Vulkan error $code"
         .CannotSave { path } => "cannot write $path"
         .TooManyFiles => "too many files are open"
+        .Stuck => "the driver does not let go of the GPU it lost"
     }
 }
 
@@ -49,6 +52,10 @@ pub linear struct Gpu {
     priv lanes: u32
     priv pool: u64
     priv copier: Option<Copier>
+    /// How far each of the queues is. The last one is the copier's.
+    priv counters: [Counter; 5]
+    /// Rings when a counter went up. A tool that only waits for its own drawings has none.
+    priv bell: Vec<Bell>
     priv set_layout: u64
     priv layout: u64
     priv pipeline: u64
@@ -123,7 +130,8 @@ pub fn Gpu.abandon(move gpu: Gpu) needs { os.Memory } {
 
 /// The GPU must have finished, or be lost.
 pub fn Gpu.close(move gpu: Gpu) needs { Driver, os.Memory } {
-    let Gpu { connection, calls, scratch, device, pool, copier, set_layout, layout, pipeline, .. } = move gpu
+    let Gpu { connection, calls, scratch, device, pool, copier, counters, set_layout, layout, pipeline, .. } = move gpu
+    for c in counters { Vk.destroy_child(calls.destroy_semaphore, device, c.semaphore, 0) }
     if copier is .Some(c) { Vk.destroy_child(calls.destroy_pool, device, c.pool, 0) }
     Vk.destroy_child(calls.destroy_pool, device, pool, 0)
     Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
@@ -181,7 +189,47 @@ priv fn prepared(move connection: Connection, most_lanes: u32) -> Gpu needs { Dr
         check("vkCreateCommandPool", Vk.create_pool(calls.create_pool, device, PoolInfo { family: copying }, 0, mut c.pool))?
         copier = .Some(c)
     }
-    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queues, lanes, pool, copier, set_layout, layout, pipeline: 0, compiling_ns: 0, compiled_here: false }
+    errdefer { if copier is .Some(c) { Vk.destroy_child(calls.destroy_pool, device, c.pool, 0) } }
+    errdefer Vk.destroy_child(calls.destroy_pool, device, pool, 0)
+    let counters = made_counters(calls, device, mut scratch)?
+    Gpu { connection: move connection, calls, scratch: move scratch, device, family, queues, lanes, pool, copier, counters, bell: [], set_layout, layout, pipeline: 0, compiling_ns: 0, compiled_here: false }
+}
+
+/// One for each lane and one for the copier. All start at 0.
+priv fn made_counters(calls: Calls, device: u64, mut scratch: os.Pinned) -> [Counter; 5] needs { Vk, std.Unsafe } fails { DriverError } {
+    let counters: [Counter; 5] = [Counter {}; 5]
+    errdefer { for c in counters { Vk.destroy_child(calls.destroy_semaphore, device, c.semaphore, 0) } }
+    scratch.clear()
+    let next = scratch.put(CounterInfo {})
+    for i in 0..5u64 { check("vkCreateSemaphore", Vk.create_fence(calls.create_semaphore, device, Info { kind: SEMAPHORE, next }, 0, mut counters[i].semaphore))? }
+    counters
+}
+
+/// Has the thread that draws hear when something is over, from a lookout of its own.
+fn Gpu.hang_bell(mut gpu: Gpu) needs { Post } fails { DriverError } requires gpu.bell.is_empty() {
+    gpu.bell.push(Bell.hang(gpu.device, gpu.calls, gpu.counters) catch { std.os.Errno { .. } => fail .TooManyFiles })
+}
+
+/// The work that the next submission to this queue is.
+fn Gpu.next_mark(gpu: Gpu, counter: u32) -> Mark { Mark { counter, value: gpu.counters[counter.to_u64()].sent + 1 } }
+
+/// The driver took the work that raises a counter to `m`.
+fn Gpu.accepted(mut gpu: Gpu, m: Mark) requires m.value == gpu.counters[m.counter.to_u64()].sent + 1 { gpu.counters[m.counter.to_u64()].sent = m.value }
+
+/// `info`, which raises a counter to `m` when it is over, and signals `also` if that is not 0.
+fn Gpu.counting(mut gpu: Gpu, info: SubmitInfo, m: Mark, also: u64) -> SubmitInfo needs { std.Unsafe } {
+    let first: u64 = if also == 0 { 1 } else { 0 }
+    let count: u32 = if also == 0 { 1 } else { 2 }
+    let (semaphores, values): ([u64; 2], [u64; 2]) = ([also, gpu.counters[m.counter.to_u64()].semaphore], [0, m.value])
+    let next = gpu.scratch.put(CounterValues { signals: count, signal: gpu.scratch.put_all(values[first..]) })
+    SubmitInfo { next, signals: count, signal: gpu.scratch.put_all(semaphores[first..]), ..info }
+}
+
+/// Whether the GPU has come to `m`. Never waits.
+fn Gpu.reached(gpu: Gpu, m: Mark) -> bool needs { Vk } fails { DriverError } {
+    let value: u64 = 0
+    check("vkGetSemaphoreCounterValue", Vk.counted(gpu.calls.counted, gpu.device, gpu.counters[m.counter.to_u64()].semaphore, mut value))?
+    value >= m.value
 }
 
 priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, lanes: u32, copying: Option<u32>, mut scratch: os.Pinned) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
@@ -197,7 +245,7 @@ priv fn open_device(lookup: u64, instance: u64, physical: u64, family: u32, lane
     features[WRITE_WITHOUT_FORMAT] = 1
     let priorities = scratch.put_all([1.0f32; 4])
     let info = DeviceInfo {
-        next: scratch.put(Tail { kind: CACHE_CONTROL_FEATURE, value: 1 })
+        next: scratch.put(Tail { kind: CACHE_CONTROL_FEATURE, next: scratch.put(Tail { kind: COUNTER_FEATURE, value: 1 }), value: 1 })
         queues: if copying.is_some() { 2 } else { 1 }
         queue: scratch.put_all([QueueInfo { family, count: lanes, priorities }, QueueInfo { family: copying ?? 0, priorities }])
         extensions: extensions.len().to_u32()
