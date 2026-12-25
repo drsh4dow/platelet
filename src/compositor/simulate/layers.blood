@@ -1,0 +1,199 @@
+namespace simulate
+
+/// The way from all apps to the compositor, in the order in which they asked.
+struct Street {
+    waiting: std.VecDeque<Arrival> = std.VecDeque.new<Arrival>()
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Descriptors that came with requests and that nobody took yet, each with its app.
+    arrived: Vec<(u32, u32)> = []
+}
+
+@derive(Copy) struct Arrival { client: u32, what: What, from: u64 = 0, to: u64 = 0, fd: Option<u32> = .None }
+
+@derive(Copy, Eq) enum What { Joins, Asks, Leaves }
+
+/// What Platelet itself shares, which stays open.
+priv const PUBLISHED: u32 = 5
+
+fn Street.adds(mut s: Street, client: u32, what: What) { s.waiting.push_back(Arrival { client, what }) }
+
+fn Street.asks<M: wire.wl.Message>(mut s: Street, client: u32, r: wire.wl.Addressed<M>, fd: Option<u32>) {
+    if s.waiting.is_empty() { s.bytes.clear() }
+    let from = s.bytes.len()
+    // Every request here is short.
+    let _ = try wire.wl.encode(r, mut s.bytes)
+    s.waiting.push_back(Arrival { client, what: .Asks, from, to: s.bytes.len(), fd })
+}
+
+/// What the app asked for last is lost with it.
+fn Street.forgets(mut s: Street, client: u32) {
+    for _ in 0..s.waiting.len() { if s.waiting.pop_front() is .Some(a) && (a.client != client || a.what == .Joins) { s.waiting.push_back(a) } }
+}
+
+priv fn World.hands_over(mut w: World, mut message: core.Message) -> Option<core.ClientEvent> {
+    let a = w.street.waiting.pop_front()?
+    let client = core.ClientId { raw: a.client }
+    match a.what {
+        .Joins => { w.note("joined", a.client.to_u64()); .Some(.Joined { client, link: .App }) }
+        .Leaves => {
+            w.note("left", a.client.to_u64())
+            w.street.arrived.retain { f => f.0 != a.client }
+            .Some(.Left { client, reason: .Closed })
+        }
+        .Asks => {
+            if a.fd is .Some(fd) { w.street.arrived.push((a.client, fd)) }
+            let bytes = w.street.bytes.view_range(a.from, a.to)
+            message.descriptors = w.street.arrived.count { f => f.0 == a.client }
+            message.object = bytes.load_u32_le(0)
+            message.opcode = (bytes.load_u32_le(4) & 0xffff).to_u16()
+            message.body.clear()
+            message.body.push_bytes(bytes[8..])
+            w.note("request", a.client.to_u64() << 32 | message.object.to_u64(), std.hash.wyhash(w.street.bytes.view_range(a.from, a.to), 1))
+            .Some(.Request { client })
+        }
+    }
+}
+
+priv fn World.closes(mut w: World, fd: events.Lent) {
+    let i = w.open.find_index { name => events.Lent.made_up(name) == fd }
+    w.must(i.is_some(), .DescriptorClosedTwice) { => "$fd is closed, and isn't open" }
+    if i is .Some(i) {
+        w.asks("close", w.open[i].to_u64())
+        let name = w.open.swap_remove(i) ?? 0
+        w.memories.retain { m => m.name != name }
+    }
+}
+
+layer SimClients(world: view std.sync.Mutex<World>): core.Clients {
+    fn next(mut message: core.Message) -> Option<core.ClientEvent> { world.with { mut w => w.hands_over(mut message) } }
+    fn take(client: core.ClientId) -> Option<events.Owned> {
+        let name = world.with { mut w =>
+            let .Some(i) = w.street.arrived.find_index { f => f.0 == client.raw } else { return Option<u32>.None }
+            let .Some((_, name)) = w.street.arrived.try_remove(i) else { return Option<u32>.None }
+            w.open.push(name)
+            w.asks("take", client.raw.to_u64(), name.to_u64())
+            .Some(name)
+        }
+        if name is .Some(n) { .Some(events.Owned.made_up(n)) } else { .None }
+    }
+    fn close(move fd: events.Owned) { world.with { mut w => w.closes(fd.lend()) }; fd.unmake() }
+    fn keep(move fd: events.Owned) -> events.Lent { let lent = fd.lend(); fd.unmake(); lent }
+    fn let_go(fd: events.Lent) { world.with { mut w => w.closes(fd) } }
+    fn send(client: core.ClientId, event: [u8], fds: [events.Lent]) {
+        world.with { mut w =>
+            w.asks("send", client.raw.to_u64() << 32 | event.load_u32_le(0).to_u64(), std.hash.wyhash(event, fds.len()))
+            w.app_hears(client.raw, event)
+        }
+    }
+    fn publish(bytes: [u8]) -> Option<events.Lent> { let len = bytes.len(); world.with { mut w => w.asks("publish", len) }; .Some(events.Lent.made_up(PUBLISHED)) }
+    fn is_behind(client: core.ClientId) -> bool { world.with { mut w => w.is_behind(client.raw) } }
+    fn flush() { world.with { mut w => w.delivers() } }
+    fn drop(client: core.ClientId) { world.with { mut w => w.asks("drop", client.raw.to_u64()); if w.app_of(client.raw) is .Some(a) { let _ = w.app_quits(a, false) } } }
+}
+
+layer SimSeat(world: view std.sync.Mutex<World>): core.Seat {
+    fn next() -> Option<core.SeatEvent> {
+        world.with { mut w =>
+            let e = w.seat.pop_front()?
+            if e is .Key { code, down, .. } { w.key = .Some((code, down)); w.note("key", code.to_u64(), if down { 1 } else { 0 }) } else { w.note("seat") }
+            if e is .Paused { w.knows_paused = true }
+            if e is .Resumed { w.knows_paused = false }
+            .Some(e)
+        }
+    }
+    fn switch_vt(vt: u32) { world.with { mut w => w.asks("switch", vt.to_u64()); if w.leaves_ns.is_none() && !w.paused { w.leaves_ns = .Some(w.now + 3_000_000) } } }
+    fn light(locks: core.Locks) { world.with { mut w => w.asks("light", if locks.caps { 1 } else { 0 }) } }
+}
+
+layer SimPainter(world: view std.sync.Mutex<World>): core.Painter {
+    fn next() -> Option<core.PaintEvent> {
+        world.with { mut w =>
+            let e = w.answers.pop_front()?
+            let about = match e {
+                .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => { for m in mut w.monitors { if m.output == output.raw { m.asked = false } }; output.raw.to_u64() }
+                .Taken { texture, .. } | .Refused { texture, .. } | .Freed { texture, .. } => texture.raw
+                _ => 0
+            }
+            if w.history.lines is .Some(_) { w.tell("painter: $e") }
+            w.note("painted", about)
+            .Some(e)
+        }
+    }
+    fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) { let _ = (connector.len(), gpu, layouts.len()); world.with { mut all => all.asks("connect", output.raw.to_u64(), w.to_u64() << 32 | h.to_u64()) } }
+    fn route(output: core.OutputId, route: core.Route) { let _ = route; world.with { mut w => w.asks("route", output.raw.to_u64()) } }
+    fn disconnect(output: core.OutputId) { world.with { mut w => w.asks("disconnect", output.raw.to_u64()); w.monitors.retain { m => m.output != output.raw } } }
+    fn image(output: core.OutputId, slot: u32) {
+        world.with { mut w =>
+            w.asks("image", output.raw.to_u64(), slot.to_u64())
+            let .Some(i) = w.monitor(output.raw) else { return }
+            w.questions(i)
+            w.gpu_asked(w.monitors[i].kind.gpu.to_u64(), .Image { output: output.raw, slot })
+        }
+    }
+    fn upload(gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region) {
+        world.with { mut w =>
+            w.asks("upload", texture.raw, from.w.to_u64() << 32 | from.h.to_u64())
+            let seen = w.pixels(from)
+            w.must(seen.is_some(), .DescriptorClosedTwice) { => "a GPU has to copy memory that is closed" }
+            w.gpu_asked(gpu.raw.to_u64(), .Copy { texture, from, areas, seen: seen ?? [0; 16] })
+        }
+    }
+    fn import(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf) { let _ = buffer; world.with { mut w => w.asks("import", texture.raw); w.answers.push_back(.Refused { gpu, texture, error: .Unsupported }) } }
+    fn carry(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf) { let _ = buffer; world.with { mut w => w.asks("carry", texture.raw); w.answers.push_back(.NotCarried { gpu, texture, error: .Unsupported }) } }
+    fn finish(gpu: core.GpuId, texture: core.TextureId) { world.with { mut w => w.asks("finish", texture.raw); w.gpu_asked(gpu.raw.to_u64(), .Finish { texture }) } }
+    fn forget(gpu: core.GpuId, texture: core.TextureId) { world.with { mut w => w.asks("forget", texture.raw); w.gpu_asked(gpu.raw.to_u64(), .Forget { texture }) } }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) {
+        world.with { mut w =>
+            w.asks("paint", output.raw.to_u64() << 32 | slot.to_u64(), scene.items.len())
+            w.paints(output.raw, slot, scene, areas)
+        }
+    }
+}
+
+layer SimScreens(world: view std.sync.Mutex<World>): core.Screens {
+    fn next() -> Option<core.ScreenEvent> {
+        world.with { mut w =>
+            let e = w.screens.pop_front()?
+            if w.history.lines is .Some(_) { w.tell("card: $e") }
+            w.note("screen")
+            .Some(e)
+        }
+    }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) fails { core.ScreenError } { world.with { mut w => w.asks("take image", output.raw.to_u64(), buffer.w.to_u64()); w.takes_image(output.raw, buffer.w)? } }
+    fn release(output: core.OutputId, fb: core.FbId) { world.with { mut w => w.asks("release", output.raw.to_u64(), fb.raw.to_u64()); w.releases_image(output.raw, fb.raw) } }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { let _ = plan.hardware_layers.len(); world.with { mut w => w.asks("accepts", output.raw.to_u64()) }; false }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        let fb = plan.hardware_layers[0].fb.raw
+        world.with { mut w => w.asks("commit", output.raw.to_u64(), fb.to_u64()); w.commits(output.raw, fb)? }
+    }
+}
+
+/// Apps of the first kind share no GPU buffers.
+layer SimSharing(world: view std.sync.Mutex<World>): core.Sharing {
+    fn next() -> Option<core.SharingEvent> { .None }
+    fn size(fd: events.Lent) -> Option<u64> { let _ = fd; .None }
+    fn open(move fd: events.Owned) -> Option<core.TimelineId> { world.with { mut w => w.closes(fd.lend()) }; fd.unmake(); .None }
+    fn close(timeline: core.TimelineId) { let _ = timeline }
+    fn wait(wait: core.WaitId, timeline: core.TimelineId, point: u64) -> bool fails { core.NoFence } { let _ = (wait, timeline, point); true }
+    fn wait_for(wait: core.WaitId, fd: events.Lent) -> bool fails { core.NoFence } { let _ = (wait, fd); true }
+    fn forget(wait: core.WaitId) { let _ = wait }
+    fn signal(timeline: core.TimelineId, point: u64) { let _ = (timeline, point) }
+}
+
+/// The time, and the login session with its cards, which stays as it is.
+layer SimRest(world: view std.sync.Mutex<World>): events.Rest, core.Loans, core.Notices {
+    fn now() -> u64 { world.with { mut w => w.now } }
+    fn sleep(until: Option<u64>) -> events.Woke fails { events.Sleepless } { world.with { mut w => w.sleep(until)? } }
+    fn change() -> Option<core.Loan> { .None }
+    fn let_go(card: core.GpuId, pause: u64) { let _ = (card, pause) }
+    fn forget(card: core.GpuId) { let _ = card }
+    fn tell(notice: core.Notice) { let _ = notice }
+}
+
+layer SimCards: core.Cards {
+    fn lend(card: core.GpuId, move fd: events.Owned) { let _ = card; fd.unmake() }
+    fn pause(card: core.GpuId, pause: u64) { let _ = (card, pause) }
+    fn regain(card: core.GpuId) { let _ = card }
+    fn remove(card: core.GpuId) { let _ = card }
+    fn news() -> Option<core.CardNews> { .None }
+}
