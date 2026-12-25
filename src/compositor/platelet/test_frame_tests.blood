@@ -1,0 +1,112 @@
+namespace platelet
+
+priv layer SimTrials(): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.timeout_ns > 0 && cmd.timeout_ns <= 30_000_000_000
+        assert cmd.args[0] == "test-frame"
+        match cmd.args[2] {
+            "stuck" => fail std.sys.IoError { kind: .TimedOut, path: cmd.program.clone() }
+            "lost" => std.sys.Output { status: .Signal { number: 9 }, stdout: "", stderr: "" }
+            "busy" => std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "copy still pending" }
+            _ => std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "all pixels match" }
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "platelet" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = (pid, sig) }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+test "offscreen can check another GPU after a stuck read, lost driver or unfinished copy" {
+    provide { SimTrials } {
+        for (address, expected) in [("stuck", "timed out"), ("lost", "signal 9"), ("busy", "copy still pending")] {
+            assert trial(["test-frame", "--draw", address.clone()]) is .Err(why) && why.contains(expected)
+            assert trial(["test-frame", "--draw", "other"]) is .Ok(out) && out.stderr == "all pixels match"
+        }
+    }
+}
+
+/// Polling any one submission, alone or while another is outstanding. Waiting
+/// may repeat; the monotonic clock reaches the deadline or the parent kills
+/// the worker. Only the driver can attest completion.
+@derive(Copy, Eq, Hash, Show) priv enum Pending { Both, Slow, Done, Exited }
+@derive(Copy, Eq, Show) priv enum Answer { Ready, Waiting, Timeout, Failed }
+@derive(Copy) priv struct Trials {}
+
+impl verify.Model<Pending, Answer> for Trials {
+    fn init(_m: Self, mut out: Vec<Pending>) { out.push(.Both) }
+    fn actions(_m: Self, _s: Pending, mut out: Vec<Answer>) {
+        for a in [Answer.Ready, .Waiting, .Timeout, .Failed] { out.push(a) }
+    }
+    fn step(_m: Self, s: Pending, a: Answer) -> Option<Pending> {
+        if s is .Done | .Exited { return .None }
+        match a {
+            .Waiting => .Some(s)
+            .Timeout | .Failed => .Some(.Exited)
+            .Ready => if s == .Both { .Some(.Slow) } else { .Some(.Done) }
+        }
+    }
+    fn check(_m: Self, _s: Pending, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Answer> for Trials {
+    fn action_name(_m: Self, a: Answer) -> str { "$a" }
+}
+
+priv struct Polls { ignores_timeout: bool = false, state: Pending = .Both }
+
+impl verify.Snapshot<Pending> for Polls {
+    fn save(p: Self) -> Pending { p.state }
+    fn restore(mut p: Self, move saved: Pending) { p.state = saved }
+}
+
+impl verify.Sut<Pending, Answer> for Polls {
+    fn reset(mut p: Self) { p.state = .Both }
+    fn apply(mut p: Self, a: Answer) fails { verify.Refused } {
+        if p.state is .Done | .Exited { fail verify.Refused {} }
+        let status: Result<bool, painter.DriverError> = if a == .Failed { .Err(.NoMemory) } else { .Ok(a == .Ready) }
+        let action = if p.ignores_timeout && a == .Timeout { Progress.Continue } else { progress(status, a == .Timeout) }
+        match action {
+            .Wait => {}
+            .Exit => { p.state = .Exited }
+            .Continue => { p.state = if p.state == .Both { .Slow } else { .Done } }
+        }
+    }
+    fn observe(p: Self) -> Pending { p.state }
+}
+
+test "offscreen only proceeds after completion, including beside another drawing" {
+    let sp = verify.spec<Trials, Pending, Answer>(Trials {})
+    let space = sp.explore(.{ name: "offscreen" })
+    assert space.states_len() == 4
+    let polls = Polls {}
+    sp.refine(space, mut polls, .{ name: "offscreen" }) { s: Pending => s }
+    let broken = Polls { ignores_timeout: true }
+    verify.breaks("reuse after timeout", sp.try_refine(space, mut broken, .{ name: "offscreen" }) { s: Pending => s }, .{}).assert_caught()
+}
+
+priv struct Stopped { why: str }
+
+/// Draws once, reads the picture back and frees it, as each trial does. Returns whether it was freed while the GPU
+/// was at work, or why the trial stopped before that.
+priv fn trial_of(sent: Result<(), painter.DriverError>, finished: Result<bool, painter.DriverError>, copied: Result<(), painter.DriverError>) -> bool needs { std.sys.Clock } fails { Stopped } {
+    accepted(sent) { why => fail Stopped { why: why.clone() } }?
+    let busy = true
+    completed({ => { busy = finished is .Err(_) | .Ok(false); finished.clone() } }, { why => fail Stopped { why: why.clone() } })?
+    accepted(copied) { why => fail Stopped { why: why.clone() } }?
+    busy
+}
+
+test "a trial stops before it frees a frame whose copy was refused, that never finishes, or that the driver cannot tell about" {
+    provide { std.sys.Clock.Test } {
+        let refused = painter.DriverError.Refused { call: "vkQueueSubmit", code: -1 }
+        assert (try trial_of(.Ok(()), .Ok(true), .Ok(()))) is .Ok(false)
+        assert (try trial_of(.Err(refused.clone()), .Ok(true), .Ok(()))) is .Err(e) && e.why == "vkQueueSubmit failed with Vulkan error -1"
+        assert (try trial_of(.Ok(()), .Ok(true), .Err(refused.clone()))) is .Err(e) && e.why.contains("vkQueueSubmit")
+        assert (try trial_of(.Ok(()), .Err(refused), .Ok(()))) is .Err(e) && e.why.contains("vkQueueSubmit")
+        let start = std.sys.Clock.now()
+        assert (try trial_of(.Ok(()), .Ok(false), .Ok(()))) is .Err(e) && e.why == "the GPU did not finish within 2000 ms"
+        assert std.sys.Clock.now() - start >= 2_000_000_000
+    }
+}
