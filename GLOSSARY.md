@@ -46,6 +46,10 @@ What someone copied or cut, available to paste while the app that offers it is s
 **Primary selection**:
 What someone selected in an app, ready to paste with the middle mouse button. It can differ from the **clipboard**.
 
+**Grab**:
+The mouse's hold on a window, from pressing a button until letting go. The window's place follows from where the pointer is.
+_Avoid_: Drag, for a window. Dragging is what people do with what is in an app, and that has a **drag icon**.
+
 **Drag icon**:
 The picture an app puts beside the pointer to show what someone is dragging.
 
