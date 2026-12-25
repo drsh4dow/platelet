@@ -2,41 +2,28 @@ namespace core
 
 /// Every decision the compositor makes. It reaches the world only through the four services
 /// in `services/`, so a test can run a whole session without a GPU, a monitor or a clock.
+///
+/// Each part owns its state: only the folder that declares it can change what is inside.
 pub struct Core {
+    pub lock: core.lock.Lock
+    pub desk: core.desk.Desk
+    pub input: core.input.Input
+    pub monitors: core.frame.Monitors
     priv settings: settings.Settings
-    priv outputs: Vec<Output>
-    /// Back to front. The last one has keyboard focus.
-    priv windows: Vec<Window>
-    priv lock: Lock
-    priv modifiers: Modifiers
-    priv backdrop: Backdrop
-    /// Another virtual terminal has the displays.
-    priv paused: bool
-    priv leaving: bool
-    priv serial: u32
     priv message: Message
-    priv scratch: Scratch
 }
 
 /// Requests handled per turn, so one busy app cannot starve input or frames.
 priv const MESSAGES_PER_TURN: u64 = 64
 
-/// What monitors show behind windows. The moving one asks for a new frame at every refresh.
-@derive(Copy, Eq, Show) pub enum Backdrop { Still, Moving }
-
-pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
+pub fn Core.new(move settings: settings.Settings, backdrop: core.frame.Backdrop) -> Core {
     Core {
+        lock: core.lock.Lock.new()
+        desk: core.desk.Desk.new()
+        input: core.input.Input.new()
+        monitors: core.frame.Monitors.new(backdrop)
         settings
-        outputs: Vec.with_capacity<Output>(8)
-        windows: Vec.with_capacity<Window>(256)
-        lock: Lock {}
-        modifiers: Modifiers.new()
-        backdrop
-        paused: false
-        leaving: false
-        serial: 0
         message: Message { client: ClientId { raw: 0 }, object: 0, opcode: 0, words: Vec.with_capacity<u32>(1024), fds: Vec.with_capacity<FdRef>(32) }
-        scratch: Scratch.new()
     }
 }
 
@@ -51,162 +38,29 @@ pub fn Core.turn(mut c: Core, now: u64) needs { Clients, Painter, Screens, Seat 
     }
     // Keys leave before any frame work starts.
     Clients.flush()
-    c.present(now)
+    c.monitors.present(c.lock, c.desk, now)
     // What can be answered at once is.
     while Painter.next() is .Some(e) {
         c.on_paint(e, now)
-        c.present(now)
+        c.monitors.present(c.lock, c.desk, now)
     }
 }
 
 /// Whether someone asked to end the session.
-pub fn Core.leaving(c: Core) -> bool { c.leaving }
+pub fn Core.leaving(c: Core) -> bool { c.input.leaving }
 
-/// When `turn` is due again without an event: a monitor could not take its frame and gets another try.
-pub fn Core.wake(c: Core) -> Option<u64> {
-    if c.paused { return .None }
-    let first: Option<u64> = .None
-    for o in c.outputs {
-        if o.due() is .Some(at) && !(first is .Some(f) && f <= at) { first = .Some(at) }
-    }
-    first
-}
+/// When `turn` is due again without an event.
+pub fn Core.wake(c: Core) -> Option<u64> { c.monitors.wake() }
 
 fn Core.on_seat(mut c: Core, e: SeatEvent) needs { Clients, Seat } {
     match e {
-        .Key { code, down, at_ns } => {
-            c.modifiers.key(code, down)
-            match shortcut(c.modifiers.held(), code) {
-                .Some(.SwitchTerminal(vt)) if down => { Seat.switch_vt(vt); return }
-                .Some(.Leave) if down && !c.lock.locked && c.windows.len() == 0 => { c.leaving = true }
-                _ => {}
-            }
-            if !c.lock.locked && c.windows.len() > 0 {
-                c.serial = if c.serial == std.u32.MAX { 1 } else { c.serial + 1 }
-                send_key(c.windows[c.windows.len() - 1], c.serial, code, down, at_ns)
-            }
-        }
-        .Paused => {
-            c.paused = true
-            // Their release goes to the other terminal.
-            c.modifiers.let_go()
-        }
-        .Resumed => {
-            c.paused = false
-            for o in mut c.outputs { o.regained() }
-        }
-        .Move { .. } => {}
+        .Paused => c.monitors.pause()
+        .Resumed => c.monitors.resume()
+        _ => {}
     }
+    c.input.hear(c.lock, c.desk, e)
 }
 
-fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Painter, Screens } {
-    match e {
-        .Connected { output, connector, gpu, w, h, layouts, reads_on, .. } => {
-            c.place(output, c.settings.turn(connector), w, h, reads_on)
-            Painter.connect(output, connector, gpu, w.to_u32(), h.to_u32(), layouts)
-        }
-        .Gone { output } => {
-            c.outputs.retain { o => o.id != output }
-            Painter.disconnect(output)
-        }
-        .Flipped { output, .. } => {
-            for i in 0..c.outputs.len() {
-                if c.outputs[i].id != output { continue }
-                if !c.outputs[i].flipping { continue }
-                c.outputs[i].flipping = false
-                c.outputs[i].refusals = 0
-                c.outputs[i].images.flipped()
-                if c.backdrop == Backdrop.Moving {
-                    c.outputs[i].step = if c.outputs[i].step == std.u32.MAX { 0 } else { c.outputs[i].step + 1 }
-                    c.outputs[i].dirty = true
-                }
-            }
-        }
-        .Cleared { output } => for o in mut c.outputs {
-            if o.id != output { continue }
-            o.images.cleared()
-            while o.images.spent() is .Some(fb) { Screens.release(output, fb) }
-        }
-        .Imported { output, fb } => for o in mut c.outputs {
-            if o.id != output { continue }
-            if std.mem.replace(mut o.importing, .None) is .Some(slot) { o.images.fill(slot, fb) }
-        }
-        .Failed { output, .. } => {
-            for o in mut c.outputs {
-                if o.id != output || (!o.flipping && o.importing.is_none()) { continue }
-                o.flipping = false
-                o.importing = .None
-                o.dirty = true
-                o.images.failed()
-                o.refused(now)
-            }
-        }
-    }
-}
+fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Painter, Screens } { c.monitors.hear(c.settings, e, now) }
 
-/// Puts a new monitor to the right of all others.
-priv fn Core.place(mut c: Core, id: OutputId, turn: settings.Turn, w: i32, h: i32, reads_on: bool) {
-    let x: i32 = 0
-    for o in c.outputs { x = std.num.max(x, o.area.x + o.area.w) }
-    let area = if turn.sideways() { Rect { x, y: 0, w: h, h: w } } else { Rect { x, y: 0, w, h } }
-    c.outputs.push(Output { id, area, turn, images: Images { reads_on } })
-}
-
-priv fn Core.present(mut c: Core, now: u64) needs { Painter, Screens } {
-    if c.paused { return }
-    for i in 0..c.outputs.len() { if c.outputs[i].due() is .Some(at) && at <= now { c.frame(i, now) } }
-}
-
-/// Gets one monitor's next frame on its way.
-priv fn Core.frame(mut c: Core, output: u64, now: u64) needs { Painter, Screens } {
-    let o = c.outputs[output]
-    // Locked monitors show no windows.
-    let count = if c.lock.locked { 0 } else { c.windows.len() }
-    let windows = c.windows.view_of()[0..count]
-    match try c.scratch.direct(o, windows) {
-        .Ok(shown) => {
-            o.dirty = false
-            o.flipping = shown
-            if !shown {
-                o.asked = .Some(Asked { locked: c.lock.locked })
-                c.scratch.ask(o, windows)
-            }
-        }
-        .Err(_) => o.refused(now)
-    }
-    c.outputs[output] = o
-}
-
-fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Screens } {
-    let id = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output }
-    let .Some(i) = c.outputs.find_index { o => o.id == id } else { return }
-    let o = c.outputs[i]
-    let .Some(asked) = std.mem.replace(mut o.asked, .None) else { return }
-    match e {
-        .Made { slot, buffer, .. } => {
-            o.dirty = true
-            if !c.paused {
-                match try Screens.import(id, buffer) { .Ok(_) => { o.importing = .Some(slot) }, .Err(_) => o.refused(now) }
-            }
-        }
-        .Drawn { slot, ready, .. } => {
-            if c.paused || asked.locked != c.lock.locked {
-                o.dirty = true
-            } else if (try c.scratch.painted(mut o, slot, ready)).is_ok() {
-                o.flipping = true
-            } else {
-                o.dirty = true
-                o.refused(now)
-            }
-        }
-        .Failed { error, .. } => {
-            o.dirty = true
-            if error == .DeviceLost {
-                o.images.lost()
-                while o.images.spent() is .Some(fb) { Screens.release(id, fb) }
-            }
-            o.refused(now)
-        }
-    }
-    c.outputs[i] = o
-}
+fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Screens } { c.monitors.painted(c.lock, e, now) }
