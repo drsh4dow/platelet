@@ -1,0 +1,94 @@
+namespace painter
+
+/// An app's own buffer, and rows in the system's memory that this GPU copies it into. Every card can read those, also
+/// one that can't read the buffer. `rows` is an image, because Intel's copies into a plain buffer stay in a cache
+/// where NVIDIA doesn't look.
+pub linear struct Carrier {
+    id: core.TextureId
+    priv image: u64
+    priv memory: u64
+    priv rows: u64
+    priv held: u64
+    priv commands: u64
+    priv ending: Ending
+    priv fd: std.os.Fd
+    /// The rows, for another GPU to `import`.
+    pub buffer: core.DmaBuf
+}
+
+priv const COPY_SOURCE: u32 = 1
+/// Every card can read rows if each is a multiple of this many bytes.
+priv const ROW_STEP: u32 = 256
+
+pub fn Gpu.carrier(mut gpu: Gpu, id: core.TextureId, from: core.DmaBuf) -> Carrier needs { Driver, AppMemory, os.Memory, os.Pixels, std.Unsafe, std.os.Libc } fails { DriverError } {
+    let .Some(allowance) = core.frame.copy_bytes(from.w, from.h) else { fail .NoMemory }
+    let device = gpu.device
+    let (image, memory) = gpu.borrowed(from, COPY_SOURCE)?
+    errdefer Vk.destroy_child(gpu.calls.free, device, memory, 0)
+    errdefer Vk.destroy_child(gpu.calls.destroy_image, device, image, 0)
+
+    let .Some((as_stored, _)) = stored(from.format) else { fail .NoUsableLayout }
+    let stride = (from.w * 4 + ROW_STEP - 1) / ROW_STEP * ROW_STEP
+    if !gpu.can(as_stored, LINEAR, from.w, from.h, COPY_TARGET, EXPORTABLE) { fail .NoUsableLayout }
+    let rows = gpu.laid_out(as_stored, LINEAR, PlaneLayout { stride: stride.to_u64() }, from.w, from.h, COPY_TARGET, allowance)?
+    errdefer Vk.destroy_child(gpu.calls.destroy_image, device, rows, 0)
+    let needs_memory = Requirements {}
+    Vk.requirements(gpu.calls.image_requirements, device, rows, mut needs_memory)
+    if needs_memory.size > allowance { fail .NoMemory }
+    needs_memory.types = gpu.of_the_system(needs_memory.types)
+    let dedicated = gpu.scratch.put(Dedicated { image: rows })
+    let held = gpu.allocate(needs_memory, 0, gpu.scratch.put(Tail { kind: EXPORTED_MEMORY, next: dedicated, value: DMA_BUF.to_u64() }))?
+    errdefer Vk.destroy_child(gpu.calls.free, device, held, 0)
+    check("vkBindImageMemory", Vk.bind(gpu.calls.bind_image, device, rows, held, 0))?
+
+    let commands = gpu.commands()?
+    errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: commands })
+    check("vkBeginCommandBuffer", Vk.begin(gpu.calls.begin, commands, BeginInfo {}))?
+    let theirs = Barrier { from_access: 0, to_access: COPY_READ, from_layout: GENERAL, to_layout: GENERAL, from_family: FOREIGN, to_family: gpu.family, image }
+    Vk.barrier(gpu.calls.barrier, commands, EVERYTHING, COPY, 0, 0, 0, 0, 0, 1, theirs)
+    let ours = Barrier { from_access: 0, to_access: COPY_WRITE, from_layout: 0, to_layout: GENERAL, from_family: gpu.family, to_family: gpu.family, image: rows }
+    Vk.barrier(gpu.calls.barrier, commands, EVERYTHING, COPY, 0, 0, 0, 0, 0, 1, ours)
+    Vk.copy_across(gpu.calls.copy_across, commands, image, GENERAL, rows, GENERAL, 1, Whole { w: from.w, h: from.h })
+    Vk.barrier(gpu.calls.barrier, commands, COPY, EVERYTHING, 0, 0, 0, 0, 0, 1, Barrier { from_access: COPY_WRITE, to_access: 0, from_layout: GENERAL, to_family: FOREIGN, ..ours })
+    Vk.barrier(gpu.calls.barrier, commands, COPY, EVERYTHING, 0, 0, 0, 0, 0, 1, Barrier { from_access: COPY_READ, to_access: 0, from_family: gpu.family, to_family: FOREIGN, ..theirs })
+    check("vkEndCommandBuffer", Vk.end(gpu.calls.end, commands))?
+
+    let done = gpu.fence()?
+    errdefer Vk.destroy_child(gpu.calls.destroy_fence, device, done, 0)
+    let fd = gpu.handed_out(held)?
+    let buffer = core.DmaBuf { fd: events.Lent.of(fd), format: from.format, modifier: LINEAR, w: from.w, h: from.h, stride, offset: 0 }
+    Carrier { id, image, memory, rows, held, commands, ending: Ending.new(done), fd: move fd, buffer }
+}
+
+/// Those kinds of memory that aren't the GPU's own. One without memory of its own has only the system's.
+priv fn Gpu.of_the_system(gpu: Gpu, types: u32) -> u32 needs { Vk } {
+    let memories = Memories { types: [MemoryType {}; 32] }
+    Vk.memories(gpu.calls.memories, gpu.connection.physical, mut memories)
+    let apart: u32 = 0
+    for i in 0..memories.count { if memories.types[i.to_u64()].flags & DEVICE_LOCAL == 0 { apart = apart | 1 << i } }
+    if types & apart == 0 { types } else { types & apart }
+}
+
+/// Starts copying the buffer as it is now, and returns at once. The GPU must have finished the copy before.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Gpu.carry(mut gpu: Gpu, mut c: Carrier) needs { Driver, std.Unsafe, std.sys.Fs } fails { DriverError } {
+    gpu.scratch.clear()
+    let command = gpu.scratch.put(c.commands)
+    gpu.start(gpu.queues[(gpu.lanes - 1).to_u64()], 1, command, mut c.ending)?
+}
+
+/// The GPU must have finished with it, or be lost.
+pub fn Gpu.dismiss(gpu: Gpu, move c: Carrier) needs { Driver, std.sys.Fs } {
+    let device = gpu.device
+    Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: c.commands })
+    Vk.destroy_child(gpu.calls.destroy_fence, device, c.ending.done, 0)
+    for (destroy, child) in [(gpu.calls.destroy_image, c.image), (gpu.calls.free, c.memory), (gpu.calls.destroy_image, c.rows), (gpu.calls.free, c.held)] { Vk.destroy_child(destroy, device, child, 0) }
+    c.abandon()
+}
+
+/// Closes what is ours and leaves the rest to the kernel.
+pub fn Carrier.abandon(move c: Carrier) needs { std.sys.Fs } {
+    let Carrier { ending, fd, .. } = move c
+    ending.close()
+    std.sys.Fs.close_quiet(move fd)
+}

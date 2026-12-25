@@ -8,6 +8,11 @@ namespace core.pictures
     /// `core.frame.MOST_ASKED` on their way, and the others wait here.
     priv copies: Vec<Copying>
     priv busy: Vec<core.ClientId>
+    /// What GPUs still do with the memory of apps, oldest first.
+    priv works: Vec<Work>
+    /// GPU buffers that a picture let go of, and those that took the place of another, until `clean`.
+    priv left: Vec<Piece>
+    priv swaps: Vec<Swap>
     /// Counts what people could see change.
     priv version: u64 = 0
     /// Used again each time, so that a new picture allocates nothing.
@@ -21,6 +26,10 @@ namespace core.pictures
 @derive(Copy, Eq, Show) pub struct Gpus { pub all: [Option<core.GpuId>; 4] = [.None; 4] }
 
 pub const NO_GPU: Gpus = Gpus {}
+
+pub fn Gpus.has(g: Gpus, gpu: core.GpuId) -> bool { g.all.any { a => a == .Some(gpu) } }
+
+pub fn Gpus.add(mut g: Gpus, gpu: core.GpuId) { if !g.has(gpu) && g.all.find_index({ a => a.is_none() }) is .Some(i) { g.all[i] = .Some(gpu) } }
 
 @derive(Eq, Show) priv struct Picture {
     client: core.ClientId
@@ -54,6 +63,15 @@ pub const NO_GPU: Gpus = Gpus {}
     /// A texture is gone from the picture while much is copied to it. So a large change goes in here, and then
     /// the two change places.
     back: Side = Side {}
+    /// The use of a GPU buffer, which this holds. It names nothing for shared memory.
+    shows: core.Key = core.Key.NONE
+    /// Whether the app is done drawing it.
+    ready: bool = true
+    /// What it shows differently from what people see now.
+    damage: core.Region = core.Region.NONE
+    /// The GPUs that can't read the buffer, and whether another one was asked to copy this use of it for them.
+    far: Gpus = NO_GPU
+    carried: bool = false
 }
 
 /// `NO_TEXTURE` until it needs one.
@@ -65,16 +83,25 @@ pub const NO_GPU: Gpus = Gpus {}
 /// The buffer is held until the GPU has `areas` of it.
 @derive(Copy, Eq, Show) priv struct Copying { client: core.ClientId, gpu: core.GpuId, texture: core.TextureId, buffer: core.Key, areas: core.Region, sent: bool = false }
 
+/// Something a GPU was asked for and did not answer yet. Until then the use is held.
+@derive(Copy, Eq, Show) priv struct Work { kind: Kind, gpu: core.GpuId, texture: core.TextureId, commit: core.Key }
+
+/// It takes in a GPU buffer, copies one for other GPUs, or draws with it for the last time.
+@derive(Copy, Eq, Show) priv enum Kind { TakesIn, Carries, Draws }
+
+/// `new` shows the same as `old`, except in `areas`.
+@derive(Copy, Eq, Show) priv struct Swap { old: core.TextureId, new: core.TextureId, areas: core.Region }
+
 priv const NOWHERE: core.Rect = core.Rect { x: 0, y: 0, w: 0, h: 0 }
 priv const NO_TEXTURE: core.TextureId = core.TextureId { raw: 0 }
 priv const REST_NS: u64 = 250_000_000
 /// Intel's GPUs take no longer texture, and a window can go to any monitor.
-priv const LONGEST: i32 = 16_384
+pub const LONGEST: i32 = 16_384
 /// Where an app draws nothing in its room.
 priv const NOTHING_THERE: core.Color = core.Color { argb: 0xff181818 }
 
 pub fn Pictures.new() -> Pictures {
-    Pictures { all: core.Pool.new(), copies: Vec.with_capacity<Copying>(256), busy: Vec.with_capacity<core.ClientId>(64), tree: Vec.with_capacity<core.surfaces.Child>(256), pieces: Vec.with_capacity<Piece>(256) }
+    Pictures { all: core.Pool.new(), copies: Vec.with_capacity<Copying>(256), works: Vec.with_capacity<Work>(256), left: Vec.with_capacity<Piece>(64), swaps: Vec.with_capacity<Swap>(64), busy: Vec.with_capacity<core.ClientId>(64), tree: Vec.with_capacity<core.surfaces.Child>(256), pieces: Vec.with_capacity<Piece>(256) }
 }
 
 pub fn Pictures.add(mut p: Pictures, client: core.ClientId, root: core.surfaces.SurfaceId) -> PictureId { PictureId { key: p.all.add(Picture { client, root }) } }
@@ -82,7 +109,8 @@ pub fn Pictures.add(mut p: Pictures, client: core.ClientId, root: core.surfaces.
 /// Nobody sees it any more.
 pub fn Pictures.remove(mut p: Pictures, mut textures: core.frame.Textures, id: PictureId) needs { core.Painter } {
     let .Some(gone) = p.all.remove(id.key) else { return }
-    for look in [gone.shown, gone.coming] { for q in look.pieces { textures.drop(q.front.texture); textures.drop(q.back.texture) } }
+    p.drop_unused(mut textures, id, gone.shown)
+    if gone.waits { p.drop_unused(mut textures, id, gone.coming) }
 }
 
 /// Which GPUs show the window from now on. One that nobody sees needs no room for its next change.
@@ -92,6 +120,7 @@ pub fn Pictures.place(mut p: Pictures, mut textures: core.frame.Textures, id: Pi
     if gpus == NO_GPU && !q.waits { for piece in q.shown.pieces { textures.drop(piece.back.texture) } }
     let _ = p.all.change(id.key) { mut q =>
         q.gpus = gpus
+        q.refused = 0
         if gpus == NO_GPU && !q.waits { for piece in mut q.shown.pieces { piece.back = Side {} } }
     }
 }
@@ -122,7 +151,14 @@ pub fn Pictures.has(p: Pictures, textures: core.frame.Textures, id: PictureId, c
 }
 
 /// Whether all textures of the newest state are on their GPUs.
-priv fn Pictures.is_there(p: Pictures, textures: core.frame.Textures, q: Picture) -> bool { !p.copies.any { c => q.newer().uses(c.texture) } && q.newer().is_whole(textures, q.gpus) }
+priv fn Pictures.is_there(p: Pictures, textures: core.frame.Textures, q: Picture) -> bool { !p.copies.any { c => q.newer().uses(c.texture) } && p.is_on(textures, q.newer(), q.gpus) && q.newer().is_whole(textures, q.gpus) }
+
+priv fn Pictures.is_on(p: Pictures, textures: core.frame.Textures, l: Look, gpus: Gpus) -> bool { !l.pieces.any { q => !q.ready || gpus.all.any { g => g is .Some(gpu) && !p.is_piece_on(textures, q, gpu) } } }
+
+priv fn Pictures.is_piece_on(p: Pictures, textures: core.frame.Textures, q: Piece, gpu: core.GpuId) -> bool {
+    if !textures.is_on(q.front.texture, gpu) { return false }
+    !q.far.has(gpu) || q.carried && !p.works.any({ w => (w.kind == .Carries || w.kind == .TakesIn) && w.texture == q.front.texture })
+}
 
 /// When a GPU gets another try.
 pub fn Pictures.wake(p: Pictures) -> Option<u64> {
@@ -133,15 +169,22 @@ pub fn Pictures.wake(p: Pictures) -> Option<u64> {
 
 /// Has the GPUs take what the app committed. `frame` is the part that counts as the window, or all of it.
 /// As long as no size changes, new pixels go right into the picture that people see.
-pub fn Pictures.renew(mut p: Pictures, mut surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, mut changes: core.frame.Changes, id: PictureId, frame: Option<core.Rect>, now: u64) needs { core.Painter } {
+pub fn Pictures.renew(mut p: Pictures, mut surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, mut changes: core.frame.Changes, machine: core.gpus.Gpus, id: PictureId, frame: Option<core.Rect>, now: u64) needs { core.Painter } {
     let .Some(q) = p.all.get(id.key) else { return }
     let (root, client, gpus, waits) = (q.root, q.client, q.gpus, q.waits)
     let newest = surfaces.newest(root)
     if newest == 0 || gpus == NO_GPU || newest == q.refused || now < q.rests_until { return }
-    if q.newer().commit == newest && q.newer().is_whole(textures, gpus) || p.copies.any({ c => q.newer().uses(c.texture) }) { return }
+    if p.copies.any({ c => q.newer().uses(c.texture) }) { return }
+    // A GPU may still have rows from a previous use of the same buffer when a window comes back.
+    if q.newer().has_gpu_buffers() {
+        p.resume_gpu(mut buffers, mut textures, machine, id)
+    }
+    let .Some(q) = p.all.get(id.key) else { return }
+    if newest == q.refused || q.newer().commit == newest && q.newer().is_whole(textures, gpus) || p.works.any({ w => w.kind != .Draws && q.newer().uses(w.texture) }) { return }
     p.tree.clear()
     surfaces.lay_out(root, mut p.tree)
     if p.tree.is_empty() { return }
+    if waits && p.tree.any({ c => surfaces.get(c.surface) is .Some(s) && !buffers.is_ready(s.now.buffer) }) { return }
     let next = Look { commit: newest }
     std.mem.swap(mut next.pieces, mut p.pieces)
     next.pieces.clear()
@@ -153,12 +196,26 @@ pub fn Pictures.renew(mut p: Pictures, mut surfaces: core.surfaces.Surfaces, mut
         let size = surface.now.size()
         let piece = Piece { surface: c.surface, to: core.Rect { x: c.at.x, y: c.at.y, w: size.w, h: size.h }, content: surface.now.content }
         fits = fits && piece.content.w <= LONGEST && piece.content.h <= LONGEST
+        if buffers.shown(surface.now.buffer) is .Some(b) && b.source is .Gpu(_) {
+            piece.shows = surface.now.buffer
+            piece.ready = buffers.is_ready(piece.shows)
+            piece.front.texture = b.texture ?? NO_TEXTURE
+        }
         if p.before(id, piece) is .Some(was) {
-            piece.front = was.front
-            piece.back = was.back
-            piece.front.miss(surface.now.damage)
-            piece.back.miss(surface.now.damage)
-        } else { straight = false }
+            if piece.is_shared() {
+                piece.front = was.front
+                piece.back = was.back
+                piece.front.miss(surface.now.damage)
+                piece.back.miss(surface.now.damage)
+            } else {
+                if was.shows == piece.shows { piece = Piece { to: piece.to, ..was } } else { straight = false }
+                piece.damage = was.damage
+                piece.damage.add_all(surface.now.damage)
+            }
+        } else {
+            straight = false
+            if !piece.is_shared() { piece.damage = core.Region.of(piece.content.whole()) }
+        }
         next.pieces.push(piece)
     }
     let changing = next.changing(textures, gpus)
@@ -169,10 +226,12 @@ pub fn Pictures.renew(mut p: Pictures, mut surfaces: core.surfaces.Surfaces, mut
         return
     }
     // What people see now stays as it is until all of the next one is there.
-    if !straight { for piece in mut next.pieces { if !piece.is_whole(textures, gpus) && p.shows(id, piece.front.texture) { let shown = piece.front; piece.front = piece.back; piece.back = shown } } }
+    if !straight { for piece in mut next.pieces { if piece.is_shared() && !piece.is_whole(textures, gpus) && p.shows(id, piece.front.texture) { let shown = piece.front; piece.front = piece.back; piece.back = shown } } }
     next.frame = next.framed(frame)
-    let unchanged = straight && changing == .Some(0) && next.frame == q.shown.frame && next.pieces == q.shown.pieces
-    let taken = fits && p.book(surfaces, mut buffers, mut textures, mut changes, client, gpus, mut next)
+    let unchanged = straight && changing == .Some(0) && p.is_shown(id, next)
+    for piece in next.pieces { if !piece.is_shared() { buffers.hold(piece.shows) } }
+    let taken = fits && p.book(surfaces, mut buffers, mut textures, mut changes, machine, client, gpus, mut next)
+    if straight { for piece in mut next.pieces { if !piece.is_shared() { changes.touch(piece.front.texture, piece.damage); piece.damage = core.Region.NONE } } }
     let _ = p.all.change(id.key) { mut q =>
         q.rests_until = 0
         if !taken { q.refused = newest }
@@ -186,24 +245,35 @@ pub fn Pictures.renew(mut p: Pictures, mut surfaces: core.surfaces.Surfaces, mut
     if straight { p.reveal(mut surfaces, id, !unchanged) }
 }
 
+/// Whether people see exactly that already.
+priv fn Pictures.is_shown(p: Pictures, id: PictureId, look: Look) -> bool {
+    let .Some(q) = p.all.get(id.key) else { return false }
+    look.frame == q.shown.frame && look.pieces == q.shown.pieces
+}
+
 /// The same surface in the newest state, if its size is the same too.
 priv fn Pictures.before(p: Pictures, id: PictureId, piece: Piece) -> Option<Piece> {
     let newer = p.all.get(id.key)?.newer()
-    .Some(newer.pieces[newer.pieces.find_index({ was => was.surface == piece.surface && was.content == piece.content })?])
+    .Some(newer.pieces[newer.pieces.find_index({ was => was.is_like(piece) })?])
 }
 
 /// How many copies an app waits for.
 priv fn Pictures.asked(p: Pictures, textures: core.frame.Textures, client: core.ClientId) -> u64 { textures.asked(client) + p.copies.count({ c => c.client == client && !c.sent }) }
 
 /// Notes all copies that it takes to have `next` on every GPU, and `send` starts them. False if that can't be.
-priv fn Pictures.book(mut p: Pictures, surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, mut changes: core.frame.Changes, client: core.ClientId, gpus: Gpus, mut next: Look) -> bool needs { core.Painter } {
+priv fn Pictures.book(mut p: Pictures, surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, mut changes: core.frame.Changes, machine: core.gpus.Gpus, client: core.ClientId, gpus: Gpus, mut next: Look) -> bool needs { core.Painter } {
     for piece in mut next.pieces {
         if piece.front.texture == NO_TEXTURE {
             let .Ok(new) = try textures.add(client, piece.content.w.to_u32(), piece.content.h.to_u32()) else { return false }
             piece.front.texture = new
+            if !piece.is_shared() { buffers.set_texture(buffers.shown_key(piece.shows), new) }
         }
     }
     for piece in mut next.pieces {
+        if !piece.is_shared() {
+            if !p.take_in(mut buffers, mut textures, machine, mut piece, gpus) { return false }
+            continue
+        }
         let .Some(surface) = surfaces.get(piece.surface) else { continue }
         for gpu in gpus.all {
             let .Some(gpu) = gpu else { continue }
@@ -226,8 +296,9 @@ pub fn Pictures.send(mut p: Pictures, mut buffers: core.buffers.Buffers, mut tex
         let c = p.copies[i]
         i += 1
         if c.sent || p.busy.contains(c.client) { continue }
-        let .Some(buffer) = buffers.get(c.buffer) else { continue }
-        match try textures.upload(c.texture, c.gpu, buffer.pixels, c.areas) {
+        let .Some(buffer) = buffers.shown(c.buffer) else { continue }
+        let .Shared(pixels) = buffer.source else { continue }
+        match try textures.upload(c.texture, c.gpu, pixels, c.areas) {
             .Ok(_) => p.copies[i - 1].sent = true
             .Err(.Busy) => p.busy.push(c.client)
             .Err(_) => {
@@ -241,6 +312,66 @@ pub fn Pictures.send(mut p: Pictures, mut buffers: core.buffers.Buffers, mut tex
     }
 }
 
+/// Revisit a committed GPU buffer after an acquire point, a move or a GPU loss.
+priv fn Pictures.resume_gpu(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, machine: core.gpus.Gpus, id: PictureId) needs { core.Painter } {
+    let .Some(q) = p.all.get(id.key) else { return }
+    let (gpus, waits) = (q.gpus, q.waits)
+    if q.newer().commit == q.refused { return }
+    let look = Look {}
+    let _ = p.all.change(id.key) { mut q =>
+        q.rests_until = 0
+        if waits { std.mem.swap(mut look, mut q.coming) } else { std.mem.swap(mut look, mut q.shown) }
+    }
+    let taken = true
+    for piece in mut look.pieces {
+        if piece.is_shared() { continue }
+        piece.ready = buffers.is_ready(piece.shows)
+        if !p.take_in(mut buffers, mut textures, machine, mut piece, gpus) { taken = false; break }
+    }
+    let _ = p.all.change(id.key) { mut q =>
+        if !taken { q.refused = look.commit }
+        if !waits { std.mem.swap(mut look, mut q.shown) } else if taken { std.mem.swap(mut look, mut q.coming) } else { q.waits = false }
+    }
+    if !taken && waits { p.drop_unused(mut textures, id, look) }
+}
+
+/// Has GPUs draw a GPU buffer from where it is. Those that can't read it get a copy from one that can, as soon as the
+/// app is done drawing.
+priv fn Pictures.take_in(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, machine: core.gpus.Gpus, mut piece: Piece, gpus: Gpus) -> bool needs { core.Painter } {
+    let .Some(buffer) = buffers.shown(piece.shows) else { return true }
+    let .Gpu(from) = buffer.source else { return true }
+    let (refused, format, needs_copy) = (buffer.refused, core.gpus.Format { code: from.format, modifier: from.modifier }, false)
+    // The app didn't have it back since, so it is still the same.
+    if p.is_carried(piece.front.texture) { piece.carried = true }
+    for gpu in gpus.all {
+        let .Some(gpu) = gpu else { continue }
+        if !machine.may_read(gpu, format) || refused.has(gpu) { piece.far.add(gpu) }
+        let there = textures.is_on(piece.front.texture, gpu)
+        if piece.far.has(gpu) { needs_copy = needs_copy || !piece.carried || !there; continue }
+        if there || p.is_asked(.TakesIn, gpu, piece.front.texture) { continue }
+        if (try textures.import(piece.front.texture, gpu, from)) is .Err(e) { return e == .Busy }
+        p.work(mut buffers, .TakesIn, gpu, piece.front.texture, piece.shows)
+    }
+    if !needs_copy { return true }
+    let .Some(carrier) = machine.carrier(format, refused) else { return false }
+    if !piece.ready || p.works.any({ w => w.texture == piece.front.texture }) { return true }
+    if (try textures.carry(piece.front.texture, carrier, from)) is .Err(e) { return e == .Busy }
+    p.work(mut buffers, .Carries, carrier, piece.front.texture, piece.shows)
+    piece.carried = true
+    true
+}
+
+/// Whether any picture shows this texture, with rows of it for other GPUs.
+priv fn Pictures.is_carried(p: Pictures, texture: core.TextureId) -> bool { p.all.all().any { q => q.shown.has_rows(texture) || q.waits && q.coming.has_rows(texture) } }
+
+priv fn Pictures.is_asked(p: Pictures, kind: Kind, gpu: core.GpuId, texture: core.TextureId) -> bool { p.works.any { w => w.kind == kind && w.gpu == gpu && w.texture == texture } }
+
+/// A GPU reads what a commit shows until it answers.
+priv fn Pictures.work(mut p: Pictures, mut buffers: core.buffers.Buffers, kind: Kind, gpu: core.GpuId, texture: core.TextureId, commit: core.Key) {
+    buffers.hold(commit)
+    p.works.push(Work { kind, gpu, texture, commit })
+}
+
 /// Shows the next state if all of it is there.
 pub fn Pictures.advance(mut p: Pictures, mut surfaces: core.surfaces.Surfaces, mut textures: core.frame.Textures, id: PictureId) needs { core.Painter } {
     let .Some(q) = p.all.get(id.key) else { return }
@@ -251,16 +382,45 @@ pub fn Pictures.advance(mut p: Pictures, mut surfaces: core.surfaces.Surfaces, m
         std.mem.swap(mut q.shown, mut q.coming)
         q.waits = false
     }
+    let .Some(q) = p.all.get(id.key) else { return }
+    for piece in q.shown.pieces {
+        if piece.is_shared() { continue }
+        if old.pieces.find_index({ was => was.is_like(piece) }) is .Some(i) { p.swaps.push(Swap { old: old.pieces[i].front.texture, new: piece.front.texture, areas: piece.damage }) }
+    }
     p.drop_unused(mut textures, id, old)
     // Its memory is good for the next one.
     old.pieces.clear()
-    let _ = p.all.change(id.key) { mut q => std.mem.swap(mut old, mut q.coming) }
+    let _ = p.all.change(id.key) { mut q =>
+        for piece in mut q.shown.pieces { piece.damage = core.Region.NONE }
+        std.mem.swap(mut old, mut q.coming)
+    }
     p.reveal(mut surfaces, id, true)
 }
 
-priv fn Pictures.drop_unused(p: Pictures, mut textures: core.frame.Textures, id: PictureId, old: Look) needs { core.Painter } {
-    let .Some(q) = p.all.get(id.key) else { return }
-    for piece in old.pieces { for texture in [piece.front.texture, piece.back.texture] { if !q.shown.uses(texture) && !(q.waits && q.coming.uses(texture)) { textures.drop(texture) } } }
+priv fn Pictures.drop_unused(mut p: Pictures, mut textures: core.frame.Textures, id: PictureId, old: Look) needs { core.Painter } {
+    for piece in old.pieces {
+        if !piece.is_shared() { p.left.push(piece); continue }
+        for texture in [piece.front.texture, piece.back.texture] {
+            if !(p.all.get(id.key) is .Some(q) && (q.shown.uses(texture) || q.waits && q.coming.uses(texture))) { textures.drop(texture) }
+        }
+    }
+}
+
+/// Lets go of the GPU buffers that no picture shows any more, once every drawing that was asked for is done with them.
+pub fn Pictures.clean(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, mut changes: core.frame.Changes) needs { core.Painter } {
+    for s in p.swaps { changes.replace(s.old, s.new, s.areas) }
+    p.swaps.clear()
+    while (try p.left.pop()) is .Ok(piece) {
+        if !p.all.all().any({ q => q.shown.shows(piece.shows) || q.waits && q.coming.shows(piece.shows) }) {
+            for gpu in textures.gpus(piece.front.texture).all {
+                let .Some(gpu) = gpu else { continue }
+                core.Painter.finish(gpu, piece.front.texture)
+                p.work(mut buffers, .Draws, gpu, piece.front.texture, piece.shows)
+            }
+        }
+        buffers.let_go(piece.shows)
+    }
+    while buffers.next_spent() is .Some(t) { textures.drop(t) }
 }
 
 /// Everyone who asked with a commit that is shown now hears of it once a monitor has this picture.
@@ -285,7 +445,8 @@ pub fn Pictures.surface(p: Pictures, id: PictureId, i: u64) -> Option<core.surfa
 pub fn Pictures.shows(p: Pictures, id: PictureId, texture: core.TextureId) -> bool { p.all.get(id.key) is .Some(q) && q.shown.pieces.any({ piece => piece.front.texture == texture }) }
 
 /// Takes in what a GPU answered. The result is an app whose memory can't be read, and the buffer.
-pub fn Pictures.hear(mut p: Pictures, mut buffers: core.buffers.Buffers, e: core.PaintEvent, now: u64) -> Option<core.Key> {
+pub fn Pictures.hear(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, e: core.PaintEvent, now: u64) -> Option<core.Key> needs { core.Painter } {
+    if p.hear_gpu(mut buffers, mut textures, e, now) { return .None }
     let (gpu, texture) = match e { .Taken { gpu, texture } | .Refused { gpu, texture, .. } => (gpu, texture), _ => return .None }
     let i = p.copies.find_index { c => c.sent && c.gpu == gpu && c.texture == texture }?
     let copy = p.copies.try_remove(i) ?? { return .None }
@@ -296,14 +457,57 @@ pub fn Pictures.hear(mut p: Pictures, mut buffers: core.buffers.Buffers, e: core
         q.rests_until = now + REST_NS
         q.lose(texture, gpu)
     }
-    if error == .BadMemory { .Some(copy.buffer) } else { .None }
+    if error == .BadMemory { .Some(buffers.shown_key(copy.buffer)) } else { .None }
+}
+
+priv fn Pictures.hear_gpu(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, e: core.PaintEvent, now: u64) -> bool needs { core.Painter } {
+    let (gpu, texture) = match e { .Taken { gpu, texture } | .Refused { gpu, texture, .. } | .Carried { gpu, texture, .. } | .NotCarried { gpu, texture, .. } | .Unused { gpu, texture } => (gpu, texture), _ => return false }
+    let .Some(i) = p.works.find_index { w => w.gpu == gpu && w.texture == texture && w.kind.is_told_by(e) } else { return false }
+    let .Some(work) = p.works.try_remove(i) else { return false }
+    let buffer = buffers.shown_key(work.commit)
+    if e is .Carried { buffer: rows, .. } { p.pass_on(mut buffers, mut textures, work, rows) }
+    buffers.let_go(work.commit)
+    let error = match e { .Refused { error, .. } | .NotCarried { error, .. } => error, _ => return true }
+    // That GPU will never read it. Whoever wants the picture next finds another way.
+    let never = error == .Unsupported || error == .BadMemory
+    if never { buffers.refuse(buffer, gpu) }
+    p.all.each { move _key, mut q =>
+        if !q.shown.uses(texture) && !(q.waits && q.coming.uses(texture)) { return }
+        // It can't even read the copy.
+        if never && work.kind == .TakesIn && q.newer().is_far(texture, gpu) { q.refused = q.newer().commit }
+        if !never { q.rests_until = now + REST_NS }
+        for piece in mut q.shown.pieces { if piece.front.texture == texture { piece.carried = false } }
+        for piece in mut q.coming.pieces { if piece.front.texture == texture { piece.carried = false } }
+    }
+    true
+}
+
+/// The GPUs that can't read a buffer take in the rows that another one copied it into.
+priv fn Pictures.pass_on(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, done: Work, rows: core.DmaBuf) needs { core.Painter } {
+    let wanted = NO_GPU
+    for q in p.all.all() { for g in q.gpus.all { if g is .Some(gpu) && (q.shown.is_far(done.texture, gpu) || q.waits && q.coming.is_far(done.texture, gpu)) { wanted.add(gpu) } } }
+    for gpu in wanted.all {
+        let .Some(gpu) = gpu else { continue }
+        if textures.is_on(done.texture, gpu) || (try textures.import_rows(done.texture, gpu, rows)).is_err() { continue }
+        p.work(mut buffers, .TakesIn, gpu, done.texture, done.commit)
+    }
+}
+
+/// Whether `e` is an answer to work of this kind.
+priv fn Kind.is_told_by(k: Kind, e: core.PaintEvent) -> bool {
+    match e {
+        .Taken { .. } | .Refused { .. } => k == .TakesIn
+        .Carried { .. } | .NotCarried { .. } => k == .Carries
+        .Unused { .. } => k == .Draws
+        _ => false
+    }
 }
 
 /// Puts what a monitor of `gpu` shows of a window into its room, behind everything so far.
 pub fn Pictures.draw(p: Pictures, textures: core.frame.Textures, id: PictureId, gpu: core.GpuId, room: core.Rect, mut stack: core.frame.Stack) {
     let .Some(q) = p.all.get(id.key) else { return }
     let look = q.shown
-    let there = !look.pieces.is_empty() && look.is_on(textures, Gpus { all: [.Some(gpu), .None, .None, .None] })
+    let there = !look.pieces.is_empty() && p.is_on(textures, look, Gpus { all: [.Some(gpu), .None, .None, .None] })
     if there {
         let (x, y) = (room.x - look.frame.x, room.y - look.frame.y)
         for i in 1..=look.pieces.len() {
@@ -334,7 +538,7 @@ priv fn Look.uses(l: Look, texture: core.TextureId) -> bool { l.pieces.any { q =
 /// How many copies go into what people see, or `.None` if one of them would take its texture out of the picture.
 priv fn Look.changing(l: Look, textures: core.frame.Textures, gpus: Gpus) -> Option<u64> {
     let (count, visible) = (0u64, false)
-    for q in l.pieces { for gpu in gpus.all {
+    for q in l.pieces { if !q.is_shared() { continue }; for gpu in gpus.all {
         let .Some(gpu) = gpu else { continue }
         let areas = q.lacking(textures, gpu)
         if areas.is_empty() { continue }
@@ -346,7 +550,22 @@ priv fn Look.changing(l: Look, textures: core.frame.Textures, gpus: Gpus) -> Opt
     .Some(if visible { count } else { 0 })
 }
 
-priv fn Look.is_on(l: Look, textures: core.frame.Textures, gpus: Gpus) -> bool { !l.pieces.any { q => gpus.all.any { g => g is .Some(gpu) && !textures.is_on(q.front.texture, gpu) } } }
+/// Whether it holds that use of a GPU buffer.
+priv fn Look.shows(l: Look, commit: core.Key) -> bool { l.pieces.any { q => q.shows == commit } }
+
+priv fn Look.has_rows(l: Look, texture: core.TextureId) -> bool { l.pieces.any { q => q.front.texture == texture && q.carried } }
+
+/// Whether an app drew any of it on a GPU.
+priv fn Look.has_gpu_buffers(l: Look) -> bool { l.pieces.any { q => !q.is_shared() } }
+
+/// Whether that GPU can't read the buffer of the texture.
+priv fn Look.is_far(l: Look, texture: core.TextureId, gpu: core.GpuId) -> bool { l.pieces.any { q => q.front.texture == texture && q.far.has(gpu) } }
+
+/// Whether it is in shared memory.
+priv fn Piece.is_shared(q: Piece) -> bool { q.shows == core.Key.NONE }
+
+/// Whether both are of the same surface, and as large and stored the same way.
+priv fn Piece.is_like(a: Piece, b: Piece) -> bool { a.surface == b.surface && a.content == b.content && a.is_shared() == b.is_shared() }
 
 priv fn Look.is_whole(l: Look, textures: core.frame.Textures, gpus: Gpus) -> bool { !l.pieces.any { q => !q.is_whole(textures, gpus) } }
 
@@ -358,7 +577,7 @@ priv fn Look.framed(l: Look, frame: Option<core.Rect>) -> core.Rect {
     if seen.is_empty() { all } else { seen }
 }
 
-priv fn Piece.is_whole(q: Piece, textures: core.frame.Textures, gpus: Gpus) -> bool { !gpus.all.any { g => g is .Some(gpu) && !q.lacking(textures, gpu).is_empty() } }
+priv fn Piece.is_whole(q: Piece, textures: core.frame.Textures, gpus: Gpus) -> bool { !q.is_shared() || !gpus.all.any { g => g is .Some(gpu) && !q.lacking(textures, gpu).is_empty() } }
 
 /// Which pixels a GPU needs for what comes to the front. All of them if it doesn't have the texture.
 priv fn Piece.lacking(q: Piece, textures: core.frame.Textures, gpu: core.GpuId) -> core.Region {
