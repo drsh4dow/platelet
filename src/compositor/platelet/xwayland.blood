@@ -1,34 +1,75 @@
 namespace platelet
 
+/// Xwayland, and the door where X11 apps knock.
 linear struct Server {
+    keeper: Keeper = Keeper {}
     door: Option<XDoor>
     running: Option<XChild> = .None
     changes: u64 = 0
 }
 
+/// The name `:number` is ours by the file that X servers use for that, in both ways in which apps look for it.
 priv linear struct XDoor { number: u64, path: str, listener: std.os.Fd, reserved: std.os.Fd }
 priv linear struct XChild { child: std.sys.IoChild, watch: std.os.Fd }
 
-fn Server.new() -> Server needs { os.Ears, std.os.Libc, std.sys.Process } {
-    let first = 1000 + std.sys.Process.pid().to_u64() % 50000
-    for n in first..first + 16 {
-        let path = "/tmp/.X11-unix/X$n"
-        let .Ok(reserved) = move (try os.reserve_local(path)) else { continue }
-        if move (try std.os.unix_listen_with_mode(path, 32, 0o600)) is .Ok(listener) {
-            return Server { door: .Some(XDoor { number: n, path, listener, reserved }) }
-        }
-        std.os.close_quiet(move reserved)
-    }
-    Server { door: .None }
+priv const NAMES: u64 = 32
+priv const WAITING_APPS: i32 = 128
+priv const KILL_SIGNAL: i32 = 9
+
+/// Takes the first free name from `:first` on. Without one there are no X11 apps, and all else works.
+fn Server.new(first: u64) -> Server needs { os.Ears, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    for n in first..first + NAMES { if move (try open_door(n)) is .Ok(door) { return Server { door: .Some(move door) } } }
+    Server { keeper: Keeper { stage: .Shut }, door: .None }
 }
 
+priv fn open_door(number: u64) -> XDoor needs { os.Ears, std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno } {
+    take_name(number)?
+    errdefer give_back(number)
+    let path = "/tmp/.X11-unix/X$number"
+    let reserved = os.reserve_local(path)?
+    errdefer std.os.close_quiet(move reserved)
+    if is_left_over(path) { std.os.unlink_bytes(std.bytes.of_str(path))? }
+    let listener = std.os.unix_listen_with_mode(path, WAITING_APPS, 0o600)?
+    XDoor { number, path, listener, reserved }
+}
+
+priv fn name_file(number: u64) -> str { "/tmp/.X$number-lock" }
+
+/// Every X server writes its process into such a file, which only one can make.
+priv fn take_name(number: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno } {
+    let path = name_file(number)
+    let written: Option<str> = try std.sys.Fs.read_text(path)
+    if written is .Some(text) {
+        let owner = std.num.parse_u64(text.trim()) ?? fail std.os.Errno { code: std.os.EEXIST }
+        let asked = try std.sys.Process.kill(owner, 0)
+        if !(asked is .Err(e) && e.code == std.os.ESRCH) { fail std.os.Errno { code: std.os.EEXIST } }
+        std.os.unlink_bytes(std.bytes.of_str(path))?
+    }
+    let file = std.os.open(path, std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY, 0o444)?
+    defer std.os.close_quiet(move file)
+    let pid = "${std.sys.Process.pid()}"
+    std.os.write_all(file, std.bytes.of_str("${" ".repeat(10 - std.num.min(pid.len(), 10))}$pid\n"))?
+}
+
+priv fn give_back(number: u64) needs { std.os.Libc } { std.os.unlink_bytes_quiet(std.bytes.of_str(name_file(number))) }
+
+/// Whether a server that is gone left its socket there.
+priv fn is_left_over(path: str) -> bool needs { std.os.Libc } {
+    match move (try std.os.unix_connect_nonblocking(path)) {
+        .Ok(someone) => { std.os.close_quiet(move someone); false }
+        .Err(e) => e.code == std.os.ECONNREFUSED
+    }
+}
+
+/// The name for `DISPLAY`, or nothing.
 fn Server.display(s: Server) -> str { if s.door is .Some(d) { ":${d.number}" } else { "" } }
 
 priv fn XDoor.close(move d: XDoor) needs { std.os.Libc } {
-    let XDoor { path, listener, reserved, .. } = move d
+    let XDoor { number, path, listener, reserved } = move d
     std.os.unlink_bytes_quiet(std.bytes.of_str(path))
     std.os.close_quiet(move listener)
     std.os.close_quiet(move reserved)
+    give_back(number)
 }
 
 priv fn XChild.close(move c: XChild) needs { std.os.Libc, std.sys.Process } {
@@ -43,52 +84,79 @@ fn Server.close(move s: Server) needs { std.os.Libc, std.sys.Process } {
     if move door is .Some(d) { d.close() }
 }
 
+/// What to watch: the door, or the process that is behind it now.
 fn Server.fd(s: Server) -> Option<i32> {
-    if s.running is .Some(c) { return .Some(c.watch.borrow().raw_fd()) }
-    if s.door is .Some(d) { return .Some(d.listener.borrow().raw_fd()) }
-    .None
+    if !s.keeper.minds_door() { return if s.running is .Some(c) { .Some(c.watch.borrow().raw_fd()) } else { .None } }
+    if s.door is .Some(d) { .Some(d.listener.borrow().raw_fd()) } else { .None }
 }
 
-layer OnDemand(server: view std.sync.Mutex<Server>, connections: view std.sync.Mutex<clients.Connections>, folder: str): os.Sources needs { os.Sources, os.Polling, headless.Pids, clients.Sockets, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+/// Has Xwayland run while there are X11 apps. `vars` is what it finds in its environment.
+layer OnDemand(server: view std.sync.Mutex<Server>, connections: view std.sync.Mutex<clients.Connections>, vars: [str]): os.Sources needs { os.Sources, os.Polling, headless.Pids, clients.Sockets, std.os.Libc, std.sys.Process, std.sys.Stdio } {
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
-        let draining = connections.with { mut cs => cs.has_xwayland() }
-        server.with { mut s => if (!draining || s.running.is_some()) && s.fd() is .Some(fd) { into.add("Xwayland", fd, s.changes) } }
+        // Who knocks has to wait until nothing is left of the last one, and would only keep us awake.
+        let clear = connections.with { mut cs => cs.xwayland().clear }
+        server.with { mut s => if (clear || !s.keeper.minds_door()) && s.fd() is .Some(fd) { into.add("Xwayland", fd, s.changes) } }
     }
     fn hear() {
         os.Sources.hear()
-        hear_server(server, connections, folder)
+        let s = server.with { mut state => std.mem.replace(mut state, Server { door: .None }) }
+        s.hear(connections, vars)
+        server.with { mut state => std.mem.replace(mut state, move s) }.close()
     }
 }
 
-priv fn Server.hear(mut s: Server, connections: view std.sync.Mutex<clients.Connections>, folder: str) needs { os.Polling, headless.Pids, clients.Sockets, std.os.Libc, std.sys.Process, std.sys.Stdio } {
-    if s.running.is_none() && connections.with({ mut cs => cs.has_xwayland() }) { return }
-    let .Some(fd) = s.fd() else { return }
-    let poll = [std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }]
-    os.Polling.poll(mut poll, .Some(0)) ?? return
-    if poll[0].revents == 0 { return }
-    s.changes += 1
-    if move (std.mem.replace(mut s.running, .None)) is .Some(c) { c.close(); return }
-    let started: Option<(XChild, i32, i32)> = try launch(fd, s.display(), folder)
-    if move started is .Some(parts) {
-        let (child, a, b) = move parts
-        let ok = connections.with { mut cs => {
-            let first = cs.adopt(std.os.from_raw(a), .Xwayland)
-            let second = cs.adopt(std.os.from_raw(b), .Xwm)
-            first && second
-        } }
-        if ok { if move (std.mem.replace(mut s.running, .Some(move child))) is .Some(old) { old.close() }; return }
-        child.close()
+priv fn Server.hear(mut s: Server, connections: view std.sync.Mutex<clients.Connections>, vars: [str]) needs { os.Polling, headless.Pids, clients.Sockets, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let links = connections.with { mut cs => cs.xwayland() }
+    if s.keeper.minds_door() && !links.clear { return }
+    let was = s.keeper.stage
+    let ended = if s.running is .Some(c) { has_news(c.watch) } else { false }
+    if ended && move (std.mem.replace(mut s.running, .None)) is .Some(c) { c.close() }
+    let order = s.keeper.next(XSight { knocks: s.has_guest(), ended, whole: links.whole, clear: links.clear })
+    if order == .Launch && !s.launches(connections, vars) { order = s.keeper.next(XSight { knocks: true, ended: true, whole: false, clear: false }) }
+    if s.keeper.stage != was { s.changes += 1 }
+    match order {
+        .Kill => if s.running is .Some(c) { let _ = try std.sys.Process.kill(c.child.pid().to_u64(), KILL_SIGNAL) }
+        .Shut => {
+            std.sys.Stdio.eprintln("platelet: Xwayland can't start, so X11 apps don't work until you log in again")
+            if move (std.mem.replace(mut s.door, .None)) is .Some(d) { d.close() }
+        }
+        .Launch | .Nothing => {}
     }
-    std.sys.Stdio.eprintln("platelet: could not start Xwayland")
-    if move (std.mem.replace(mut s.door, .None)) is .Some(d) { d.close() }
 }
+
+priv fn has_news(fd: std.os.Fd) -> bool needs { os.Polling } {
+    let poll = [std.os.PollFd { fd: fd.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }]
+    os.Polling.poll(mut poll, .Some(0)) ?? return false
+    poll[0].revents != 0
+}
+
+priv fn Server.has_guest(s: Server) -> bool needs { os.Polling } { if s.door is .Some(d) { has_news(d.listener) } else { false } }
+
+/// Starts Xwayland and lets in its two connections. False if that didn't work, and nothing of it runs then.
+priv fn Server.launches(mut s: Server, connections: view std.sync.Mutex<clients.Connections>, vars: [str]) -> bool needs { headless.Pids, clients.Sockets, std.os.Libc, std.sys.Process } {
+    let display = s.display()
+    let listener = if s.door is .Some(d) { d.listener.borrow().raw_fd() } else { return false }
+    let started: Option<(XChild, i32, i32)> = try launch(listener, display, vars)
+    let .Some(parts) = move started else { return false }
+    let (child, windows, manager) = move parts
+    let ok = connections.with { mut cs => {
+        let first = cs.adopt(std.os.from_raw(windows), .Xwayland)
+        let second = cs.adopt(std.os.from_raw(manager), .Xwm)
+        first && second
+    } }
+    if !ok { child.close(); return false }
+    if move (std.mem.replace(mut s.running, .Some(move child))) is .Some(old) { old.close() }
+    true
+}
+/// How many seconds it stays after the last app, because the next one often follows at once.
+priv const LINGERS: str = "3"
 
 priv fn inherit(fd: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     std.os.from_raw(std.os.Libc.fcntl(fd, 0, 3)?)
 }
 
-priv fn launch(fd: i32, display: str, folder: str) -> (XChild, i32, i32) needs { headless.Pids, std.os.Libc, std.sys.Process } fails { std.os.Errno, std.sys.IoError } {
+priv fn launch(fd: i32, display: str, vars: [str]) -> (XChild, i32, i32) needs { headless.Pids, std.os.Libc, std.sys.Process } fails { std.os.Errno, std.sys.IoError } {
     let (way, other) = std.os.unix_pair_nonblocking()?
     errdefer std.os.close_quiet(move way)
     defer std.os.close_quiet(move other)
@@ -103,18 +171,14 @@ priv fn launch(fd: i32, display: str, folder: str) -> (XChild, i32, i32) needs {
     defer std.os.close_quiet(move wm)
     std.os.fcntl_nonblocking(wl.borrow().raw_fd(), false)?
     std.os.fcntl_nonblocking(wm.borrow().raw_fd(), false)?
-    let cmd = headless.bound(["/usr/bin/Xwayland", display.clone(), "-rootless", "-shm", "-terminate", "-nolisten", "tcp", "-listenfd", "${listen.borrow().raw_fd()}", "-wm", "${wm.borrow().raw_fd()}"], "${std.sys.Process.pid()}")
-    cmd.env = .Some(["PATH=/usr/bin", "HOME=$folder", "XDG_RUNTIME_DIR=$folder", "WAYLAND_SOCKET=${wl.borrow().raw_fd()}"])
+    let cmd = headless.bound(["/usr/bin/Xwayland", display.clone(), "-rootless", "-terminate", LINGERS, "-nolisten", "tcp", "-listenfd", "${listen.borrow().raw_fd()}", "-wm", "${wm.borrow().raw_fd()}"], "${std.sys.Process.pid()}")
+    let env = vars.to_vec()
+    env.push("WAYLAND_SOCKET=${wl.borrow().raw_fd()}")
+    cmd.env = .Some(env)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
     errdefer child.abort()
     let watch = headless.Pids.pidfd_open(child.pid().to_i32(), 0)?
     let a = std.os.into_raw(move way)
     let b = std.os.into_raw(move manager)
     (XChild { child, watch: std.os.from_raw(watch) }, a, b)
-}
-
-priv fn hear_server(server: view std.sync.Mutex<Server>, connections: view std.sync.Mutex<clients.Connections>, folder: str) needs { os.Polling, headless.Pids, clients.Sockets, std.os.Libc, std.sys.Process, std.sys.Stdio } {
-    let s = server.with { mut state => std.mem.replace(mut state, Server { door: .None }) }
-    s.hear(connections, folder)
-    server.with { mut state => std.mem.replace(mut state, move s) }.close()
 }
