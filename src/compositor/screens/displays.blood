@@ -13,6 +13,7 @@ pub linear struct Displays {
     priv calls: std.VecDeque<Took>
     priv thread: Option<u64>
     priv fbs: u32
+    priv left: std.VecDeque<Left>
 }
 
 /// A card behind the other thread, as logind has it. What that thread missed while it was behind comes
@@ -24,13 +25,20 @@ pub linear struct Displays {
     away: bool = false
     /// Its descriptor, while the other thread was not told of it.
     unsent: Option<i32> = .None
+    /// The number of the last pause.
+    pause: u64 = 0
 }
+
+/// A card that nothing uses any more because of `pause`. The number is the one that `Displays.pause` got.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Left { pub card: os.Device, pub pause: u64 }
 
 /// Starts a thread for the cards in `far`, if there are any. Every signal that the program handles
 /// itself has to be blocked by now, because the thread inherits that.
 pub fn Displays.open(far: [os.Device]) -> Displays needs { Hardware, os.Pairs, os.Threads, CardsThread } fails { std.os.Errno } {
     let d = Displays.over(far)?
     errdefer d.close()
+    let lines = d.helper.clone()
+    errdefer lines.close()
     if !far.is_empty() { d.helper.start(CardsThread.body())? }
     d
 }
@@ -47,7 +55,7 @@ fn Displays.over(far: [os.Device]) -> Displays needs { os.Memory, os.Pairs, std.
     Displays {
         own: Cards.new(0)?, far: [Far { card } for card in far], ledger: os.Ledger.new(), helper
         events: std.VecDeque.with_capacity<core.ScreenEvent>(64), troubles: std.VecDeque.with_capacity<Trouble>(4)
-        calls: std.VecDeque.with_capacity<Took>(64), thread: .None, fbs: 0
+        calls: std.VecDeque.with_capacity<Took>(64), thread: .None, fbs: 0, left: std.VecDeque.with_capacity<Left>(4)
     }
 }
 
@@ -67,12 +75,17 @@ pub fn Displays.lend(mut d: Displays, card: os.Device, move fd: std.os.Fd, now_n
     if !d.order(.Lend { card, fd: raw }) { d.far[i].unsent = .Some(raw) }
 }
 
-/// Another terminal has the card until `regain`.
-pub fn Displays.pause(mut d: Displays, card: os.Device) needs { std.os.Libc } {
-    let .Some(i) = d.far_at(card) else { d.own.pause(card); return }
+/// Another terminal has the card until `regain`. `left` tells when nothing here uses it any more.
+pub fn Displays.pause(mut d: Displays, card: os.Device, pause: u64) needs { std.os.Libc } {
+    let .Some(i) = d.far_at(card) else { d.own.pause(card); d.left.push_back(Left { card, pause }); return }
     d.far[i].away = true
-    let _ = d.order(.Pause(card))
+    d.far[i].pause = pause
+    let _ = d.order(.Pause { card, pause })
 }
+
+/// Which card another terminal can have now, one at a time. The card may be ours again already, or have
+/// been paused once more since: only the number tells. Nothing comes from a thread that does not answer.
+pub fn Displays.left(mut d: Displays) -> Option<Left> { d.left.pop_front() }
 
 pub fn Displays.regain(mut d: Displays, card: os.Device, now_ns: u64) needs { Hardware } {
     let .Some(i) = d.far_at(card) else { d.own.regain(card, now_ns); return }
@@ -123,17 +136,16 @@ pub fn Displays.watch(d: Displays, mut watched: os.Watched) {
     d.own.watch(mut watched)
 }
 
-fn Displays.import(mut d: Displays, output: core.OutputId, buffer: core.DmaBuf) -> core.FbId needs { CardDriver, std.os.Libc } fails { core.ScreenError } {
+fn Displays.import(mut d: Displays, output: core.OutputId, buffer: core.DmaBuf) needs { CardDriver, std.os.Libc } fails { core.ScreenError } {
     d.fbs = d.fbs.wrapping_add(1)
     let fb = core.FbId { raw: d.fbs }
-    if !behind(output) { d.own.import(output, fb, buffer); return fb }
+    if !behind(output) { d.own.import(output, fb, buffer); return }
     if !d.ledger.knows(output.raw) { fail .Gone }
     let kept = keep(buffer.fd.raw)?
     if !d.order(.Import { output, fb, buffer: core.DmaBuf { fd: core.FdRef { raw: kept }, ..buffer } }) {
         shut(.Some(kept))
         fail .Gone
     }
-    fb
 }
 
 fn Displays.release(mut d: Displays, output: core.OutputId, fb: core.FbId) needs { CardDriver, std.os.Libc } {
@@ -175,7 +187,7 @@ priv fn Displays.start_over(mut d: Displays) needs { std.os.Libc } {
     for i in 0..d.far.len() {
         let f = d.far[i]
         if !f.lent { let _ = d.order(.Remove(f.card)); continue }
-        let _ = d.order(.Pause(f.card))
+        let _ = d.order(.Pause { card: f.card, pause: f.pause })
         let _ = d.order(.Forget(f.card))
         if f.unsent is .Some(fd) && d.order(.Lend { card: f.card, fd }) { d.far[i].unsent = .None }
         if !f.away { let _ = d.order(.Regain(f.card)) }
@@ -193,6 +205,7 @@ priv fn Displays.hear(mut d: Displays, move h: os.Heard<Word>) needs { std.os.Li
             if t is .Card { card, .. } && d.far_at(card) is .Some(i) { d.far[i].lent = false }
             d.troubles.push_back(move t)
         }
+        .Word(.Left(left)) => d.left.push_back(left)
         .Word(.Took(call)) => d.calls.push_back(call)
     }
 }
@@ -200,11 +213,12 @@ priv fn Displays.hear(mut d: Displays, move h: os.Heard<Word>) needs { std.os.Li
 /// Goes on without the other thread, and closes the descriptors in what it never read.
 priv fn Displays.clean_up(mut d: Displays, reason: str) needs { std.os.Libc } {
     d.lose_monitors()
-    for i in 0..d.far.len() {
-        let f = d.far[i]
+    for f in mut d.far {
         shut(f.unsent)
-        d.far[i] = Far { card: f.card }
+        // The thread let go of its cards before it stopped.
+        if f.away { d.left.push_back(Left { card: f.card, pause: f.pause }) }
         d.troubles.push_back(.Card { card: f.card, reason: reason.clone() })
+        f = Far { card: f.card }
     }
     while true {
         let order: Option<Order> = d.helper.unread()
@@ -228,14 +242,14 @@ fn ask(mut l: os.Ledger, output: core.OutputId) fails { core.ScreenError } {
 fn note(mut l: os.Ledger, behind: bool, e: core.ScreenEvent) -> bool {
     let known = match e {
         .Connected { .. } => !behind
-        .Gone { output } | .Flipped { output, .. } | .Failed { output, .. } | .Cleared { output } => l.knows(output.raw)
+        .Gone { output } | .Flipped { output, .. } | .Failed { output, .. } | .Cleared { output } | .Imported { output, .. } => l.knows(output.raw)
     }
     if !known { return false }
     match e {
         .Connected { output, .. } => l.add(output.raw)
         .Gone { output } => l.drop(output.raw)
         .Flipped { output, .. } | .Failed { output, .. } => l.answered(output.raw)
-        .Cleared { .. } => {}
+        .Cleared { .. } | .Imported { .. } => {}
     }
     true
 }
