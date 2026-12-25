@@ -1,0 +1,128 @@
+namespace shell
+
+bundle Host = { os.Memory, os.SocketSys, os.Shm, os.Pixels, std.os.Libc }
+
+layer Live(connection: view std.sync.Mutex<Connection>): Panels, os.Sources needs { Host } {
+    fn list(mut into: os.Listing) {
+        connection.with { mut c =>
+            let fd = c.stream.fd().raw_fd()
+            if c.out.bytes.is_empty() { into.add("compositor", fd, c.moved) }
+            else { into.add_both_ways("compositor", fd, c.moved) }
+        }
+    }
+    fn hear() { connection.with { mut c => c.receive() } }
+    fn next() -> Option<(u32, Change)> fails { Failure } {
+        connection.with { mut c => c.next()? }
+    }
+    fn present(monitor: u32, slot: u64, size: Size, mut picture: widgets.Drawing) fails { Failure } {
+        connection.with { mut c => c.display.present(mut c.out, monitor, slot, size, mut picture)? }
+    }
+    fn flush() fails { Failure } { connection.with { mut c => c.flush()? } }
+}
+
+linear struct Connection {
+    stream: os.UnixStream
+    display: Display
+    out: Requests
+    incoming: std.bytes.Bytes
+    at: u64 = 0
+    moved: u64 = 0
+    lost: bool = false
+}
+
+linear struct Requests {
+    bytes: std.bytes.Bytes
+    files: Vec<std.os.Fd>
+    sent: u64 = 0
+}
+
+fn Requests.send<M: wire.wl.Message>(mut out: Requests, message: wire.wl.Addressed<M>) fails { Failure } {
+    if out.bytes.len() + wire.wl.MAX_MESSAGE > os.MAX_BYTES { fail .NoMemory }
+    if (try wire.wl.encode(message, mut out.bytes)).is_err() { fail .BadMessage }
+}
+
+fn connect() -> os.UnixStream needs { os.Memory, std.os.Libc, std.sys.Env } fails { Failure } {
+    try {
+        if std.sys.Env.var("WAYLAND_SOCKET") is .Some(number) {
+            let fd = std.num.parse_u64(number)?
+            if fd < 3 || fd > 2147483647 { fail .Disconnected }
+            return os.UnixStream.over(std.os.from_raw(fd.to_i32()))?
+        }
+        let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? fail .Disconnected
+        let path = if name.starts_with("/") { name.clone() } else { std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? fail .Disconnected, name) }
+        os.UnixStream.over(std.os.unix_connect_nonblocking(path)?)?
+    } catch { _ => fail .Disconnected }
+}
+
+fn Connection.open() -> Connection needs { Host, std.sys.Env } fails { Failure } {
+    let c = Connection {
+        stream: connect()?
+        display: Display {}
+        incoming: std.bytes.Bytes.with_capacity(65536)
+        out: Requests { bytes: std.bytes.Bytes.with_capacity(8192), files: Vec.new_linear<std.os.Fd>() }
+    }
+    errdefer c.close()
+    let display = wire.wl_display.Id { raw: 1 }
+    c.out.send(display.request(.GetRegistry { registry: wire.wl_registry.New { raw: 2 } }))?
+    c.out.send(display.request(.Sync { callback: wire.wl_callback.New { raw: 3 } }))?
+    move c
+}
+
+fn Connection.close(move c: Connection) needs { os.Memory, std.os.Libc } {
+    let Connection { stream, display, out, .. } = move c
+    let Requests { files, .. } = move out
+    files.drain_with { move fd => std.os.close_quiet(move fd) }
+    for surface in display.all { surface.close() }
+    stream.close()
+}
+
+fn Connection.flush(mut c: Connection) needs { os.SocketSys, std.os.Libc } fails { Failure } {
+    if c.out.bytes.is_empty() { return }
+    let files = c.out.files.view_linear()
+    let fds: [i32; 28] = [0; 28]
+    for i in 0..files.len() { fds[i] = files[i].borrow().raw_fd() }
+    let sent = c.stream.send(c.out.bytes.view_of()[c.out.sent..], fds[..files.len()]) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => return
+        _ => fail .Disconnected
+    }
+    if sent == 0 { fail .Disconnected }
+    while c.out.files.try_remove(0) is .Some(fd) { std.os.close_quiet(move fd) }
+    c.moved += sent
+    c.out.sent += sent
+    if c.out.sent == c.out.bytes.len() { c.out.bytes.clear(); c.out.sent = 0 }
+}
+
+fn Connection.receive(mut c: Connection) needs { os.SocketSys, std.os.Libc } {
+    let files = Vec.new_linear<std.os.Fd>()
+    defer files.drain_with { move fd => std.os.close_quiet(move fd) }
+    match try c.stream.recv(65536 - c.incoming.len(), mut c.incoming, mut files) {
+        .Ok(0) => c.lost = true
+        .Ok(n) => c.moved += n
+        .Err(e) => c.lost = e.code != std.os.EAGAIN
+    }
+}
+
+fn Connection.next(mut c: Connection) -> Option<(u32, Change)> needs { os.Memory } fails { Failure } {
+    if c.lost { fail .Disconnected }
+    while c.incoming.len() - c.at >= 8 {
+        let bytes = c.incoming.view_of()[c.at..]
+        let h = wire.Header.decode([bytes.load_u32_le(0), bytes.load_u32_le(4)]) ?? fail .BadMessage
+        let n = h.size.to_u64()
+        if bytes.len() < n { break }
+        c.at += n
+        let raw = wire.wl.Raw { opcode: h.opcode, body: bytes[8..n], descriptors: 1 }
+        let event = c.display.event(mut c.out, h.object, raw) catch {
+            wire.wl.Refused.UnknownOpcode | wire.wl.Refused.Truncated | wire.wl.Refused.Leftover | wire.wl.Refused.BadText | wire.wl.Refused.NoDescriptor | wire.wl.Refused.WrongObject => fail .BadMessage
+            _ => ?
+        }
+        if event.is_some() { return event }
+    }
+    if c.at > 0 {
+        let rest = c.incoming.len() - c.at
+        let bytes = c.incoming.slice_mut(0, c.incoming.len())
+        for i in 0..rest { bytes[i] = bytes[c.at + i] }
+        c.incoming.truncate(rest)
+        c.at = 0
+    }
+    .None
+}
