@@ -1,0 +1,150 @@
+namespace platelet
+
+/// The event loop between a computer and a systemd that guards it. `step` runs the real `Told.sleep`. One
+/// tick is a second, the limit is 6 ticks, and so the loop says something every 2.
+///
+/// What systemd does is an assumption, checked on the real one in a virtual machine:
+/// - its time runs from `READY=1` on, and again from the start with each `WATCHDOG_USEC=`
+/// - `WATCHDOG_USEC=0` stops it
+/// - while it does not read, it ends nobody, and later reads what is left first
+///
+/// Only the difference between times counts, so every step begins at `ZERO_HOUR`. Once the loop's share of the
+/// limit is over it no longer matters for how long, so that stops counting at `LIMIT`.
+@derive(Copy, Eq, Hash, Show) priv struct GuardState {
+    told: Told = .Nothing
+    ours: bool = false
+    /// Apps may start.
+    started: bool = false
+    /// Ticks until systemd ends us.
+    left: Option<u64> = .None
+    /// Nothing will ever happen again.
+    asleep: bool = false
+    broken: Option<GuardRule> = .None
+}
+
+@derive(Copy, Eq, Hash, Show) priv enum GuardRule { EndsHealthy, MissesHang, WakesForNothing, StartsEarly, StartsLate, StartsTwice }
+
+/// A turn that takes `works`, then a sleep until `due` or until something happens, in ticks from there. systemd
+/// takes in what it `hears`, and nothing after that until the next turn.
+@derive(Copy, Eq, Hash, Show) priv struct GuardAct { works: u64, gets: bool, due: Option<u64>, news: Option<u64>, hears: u64 }
+
+@derive(Copy, Eq) priv enum GuardBug { None, WorksTooLong, LosesPause, LosesGuard, OwnsNothing, NeverOwns, SaysReadyAgain, WakesEarly }
+
+@derive(Copy) priv struct GuardModel { bug: GuardBug = .None, limit: u64 = LIMIT }
+
+priv struct GuardDesk { s: GuardState, now: u64 = ZERO_HOUR, news: Option<u64>, hears: u64, limit: u64, bug: GuardBug, lost: bool = false }
+
+priv const TICK: u64 = 1_000_000_000
+priv const ZERO_HOUR: u64 = 100
+priv const LIMIT: u64 = 6
+/// More than one sleep has to say.
+priv const EVERYTHING: u64 = 9
+
+priv fn GuardState.breaks(mut s: GuardState, rule: GuardRule) { if s.broken.is_none() { s.broken = .Some(rule) } }
+
+priv fn GuardDesk.pass(mut d: GuardDesk, ticks: u64) {
+    d.now += ticks
+    if d.hears == 0 { return }
+    if d.s.left is .Some(left) {
+        if left <= ticks { d.s.breaks(.EndsHealthy) }
+        d.s.left = .Some(left.saturating_sub(ticks))
+    }
+}
+
+priv fn GuardDesk.hear(mut d: GuardDesk, news: str) -> bool {
+    if d.hears == 0 { d.lost = true; return false }
+    d.hears -= 1
+    if news.contains("READY=1") {
+        if !d.s.ours { d.s.breaks(.StartsEarly) }
+        if d.s.started { d.s.breaks(.StartsTwice) }
+        d.s.started = true
+        if d.limit > 0 { d.s.left = .Some(d.limit) }
+    } else if news == UNGUARDED {
+        if d.bug != .LosesPause { d.s.left = .None }
+    } else if d.bug != .LosesGuard { d.s.left = .Some((std.num.parse_u64(news.replace("WATCHDOG_USEC=", "")) ?? 0) / 1_000_000) }
+    true
+}
+
+priv layer GuardedRest(desk: view std.sync.Mutex<GuardDesk>): events.Rest {
+    fn now() -> u64 { desk.with { mut d => d.now * TICK } }
+    fn sleep(until: Option<u64>) -> events.Woke fails { events.Sleepless } {
+        desk.with { mut d => {
+            let end: Option<u64> = if until is .Some(at) { .Some((at + TICK - 1) / TICK) } else { .None }
+            if d.bug == .WakesEarly { end = events.sooner(end, .Some(d.now + 1)) }
+            let .Some(at) = events.sooner(end, d.news) else {
+                if d.s.left.is_some() && !d.lost { d.s.breaks(.EndsHealthy) }
+                fail events.Sleepless { reason: "nothing ever happens again" }
+            }
+            d.pass(at.saturating_sub(d.now))
+            if d.news is .Some(n) && n <= d.now { d.news = .None }
+        } }
+        .Again
+    }
+}
+
+priv layer GuardingManager(desk: view std.sync.Mutex<GuardDesk>): Manager { fn tell(news: str) -> bool { desk.with { mut d => d.hear(news) } } }
+
+priv fn GuardState.turn(move s: GuardState, a: GuardAct, m: GuardModel) -> GuardState {
+    let told = s.told
+    if a.gets && !s.ours {
+        s.ours = m.bug != .OwnsNothing
+        if m.bug != .NeverOwns { told.gets_display() }
+    }
+    if m.bug == .SaysReadyAgain && told == .Unguarded { told = .Owing }
+    let begins = ZERO_HOUR + a.works
+    let desk = std.sync.Mutex.new(GuardDesk { s, news: if a.news is .Some(n) { .Some(begins + n) } else { .None }, hears: a.hears, limit: m.limit, bug: m.bug })
+    desk.with { mut d => d.pass(a.works) }
+    let guard = Guard.of(if m.limit == 0 { .None } else { .Some("${m.limit * 1_000_000}") })
+    let due: Option<u64> = if a.due is .Some(n) { .Some((begins + n) * TICK) } else { .None }
+    let slept = provide { GuardedRest(desk), GuardingManager(desk) } { (try told.sleep(guard, due)).is_ok() }
+    let d = std.sync.Mutex.into_inner(move desk)
+    let next = d.s
+    next.asleep = !slept
+    let came = d.now >= begins && (a.news is .Some(n) && d.now >= begins + n || a.due is .Some(n) && d.now >= begins + n)
+    if slept && !came && !d.lost { next.breaks(.WakesForNothing) }
+    if next.ours && !next.started && !d.lost { next.breaks(.StartsLate) }
+    // From here on the next turn may hang.
+    if slept && next.started && m.limit > 0 && next.left.is_none() && !d.lost { next.breaks(.MissesHang) }
+    next.told = if told is .Guarded { since } { .Guarded { since: (ZERO_HOUR - std.num.min(d.now - since / TICK, LIMIT)) * TICK } } else { told }
+    next
+}
+
+impl verify.Model<GuardState, GuardAct> for GuardModel {
+    fn init(_m: Self, mut out: Vec<GuardState>) { out.push(GuardState {}) }
+
+    fn actions(m: Self, _s: GuardState, mut out: Vec<GuardAct>) {
+        let times: [Option<u64>; 6] = [.None, .Some(0), .Some(1), .Some(2), .Some(3), .Some(9)]
+        // A turn may take what the loop leaves of the limit, but not all of it.
+        for works in 0..if m.bug == .WorksTooLong { LIMIT } else { LIMIT - LIMIT / 3 } {
+            for due in times { for news in times { for hears in [0u64, 1, 2, EVERYTHING] { for gets in [false, true] { out.push(GuardAct { works, gets, due, news, hears }) } } } }
+        }
+    }
+
+    fn step(m: Self, s: GuardState, a: GuardAct) -> Option<GuardState> {
+        if s.asleep || s.broken.is_some() || a.gets && s.ours { return .None }
+        .Some(s.turn(a, m))
+    }
+
+    fn check(_m: Self, s: GuardState, mut broken: Vec<verify.FailureId>) { if s.broken is .Some(rule) { broken.push(verify.FailureId.invariant("guard", .Custom(std.text.show(rule)))) } }
+}
+
+impl verify.Named<GuardAct> for GuardModel { fn action_name(_m: Self, a: GuardAct) -> str { if a.hears < EVERYTHING { "turn, unheard" } else { "turn" } } }
+
+test "systemd ends a desktop that hangs and no other, starts apps once the display is ours, and never wakes an idle one, whatever happens when" {
+    for limit in [LIMIT, 0] {
+        let proof = verify.spec<GuardModel, GuardState, GuardAct>(GuardModel { limit }).try_explore(.{ name: "guard" })
+        proof.verdict.assert_proved()
+        assert proof.space.states_len() > 3
+    }
+}
+
+test "the proof about the guard catches a bug against each rule" {
+    for (bug, name, rule) in [
+        (GuardBug.WorksTooLong, "a turn that is longer than what is left", GuardRule.EndsHealthy), (.LosesPause, "a pause that systemd never hears of", .EndsHealthy)
+        (.LosesGuard, "a guard that systemd never hears of", .MissesHang), (.WakesEarly, "sleeps that end by themselves", .WakesForNothing)
+        (.OwnsNothing, "says ready without the display", .StartsEarly), (.NeverOwns, "never says ready", .StartsLate), (.SaysReadyAgain, "says ready again", .StartsTwice)
+    ] {
+        let found = verify.spec<GuardModel, GuardState, GuardAct>(GuardModel { bug }).try_explore(.{ name: "guard" })
+        verify.breaks(name, found.verdict, op: .Some("guard"), kind: .Some(.Custom(std.text.show(rule)))).assert_caught()
+    }
+}
