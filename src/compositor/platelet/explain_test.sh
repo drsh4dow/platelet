@@ -43,3 +43,9 @@ sed '/"kind":"Flipped"/,$d' other.platelet > session.platelet
 printf '{"count":%s,"end":"Stopped"}\n' "$(($(wc -l < session.platelet) - 1))" >> session.platelet
 expect 0 'The trace ends before the monitor answered.' frame 1
 expect 0 '"fate":"Unanswered"' frame 1 --json
+
+# Monitors that answer late, a drawing that fails, and another terminal in between.
+rm session.platelet
+./fixture session.platelet trouble
+expect 0 'The drawing failed' frame 4
+expect 0 'Frame 4, the one before, was skipped.' frame 5
