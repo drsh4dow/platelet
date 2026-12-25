@@ -2,13 +2,23 @@ namespace painter
 
 /// Something that the core asked of a GPU and that is not done yet. Two jobs about the same texture are done in
 /// the order they came, and so are a picture and a job about one of its textures. No texture changes or goes
-/// while a drawing uses it. Apart from that pictures go first, and copies take turns in small steps.
+/// while a drawing uses it. Apart from that pictures go first, and everything else takes turns in small steps, so
+/// no app holds up a monitor, or another app for longer than one step for each thing it asked for.
 @derive(Copy) struct Job { task: Task, last: u64 }
+
+/// The kernel clears new memory while everything else waits, and nothing can break that up. So that takes one part of
+/// this many of a GPU's time.
+priv const BETWEEN_NEW: u64 = 10
+priv const MOST_BETWEEN_NS: u64 = 300_000_000
 
 @derive(Copy) enum Task {
     /// `row` rows of the area number `part` are copied. `fresh` if this made the texture.
     Copy { texture: core.TextureId, from: core.Pixels, areas: core.Region, part: u64 = 0, row: i32 = 0, fresh: bool = false }
     Import { texture: core.TextureId, buffer: core.DmaBuf }
+    /// Copies an app's own buffer for other GPUs.
+    Carry { texture: core.TextureId, buffer: core.DmaBuf }
+    /// Tells once no drawing uses the texture.
+    Finish { texture: core.TextureId }
     Forget { texture: core.TextureId }
     Paint { output: core.OutputId, slot: u32, areas: core.Region }
 }
@@ -19,7 +29,7 @@ namespace painter
 fn Easel.ask(mut es: Easel, task: Task) { es.jobs.push(Job { task, last: es.steps }) }
 
 fn Easel.upload(mut es: Easel, texture: core.TextureId, from: core.Pixels, areas: core.Region) {
-    es.ask(.Copy { texture, from, areas: areas.cut(core.Rect { x: 0, y: 0, w: from.w.to_i32(), h: from.h.to_i32() }) })
+    es.ask(.Copy { texture, from, areas: areas.cut(from.all()) })
 }
 
 /// The next picture of a monitor, some items at a time. The first come with a `from` of 0.
@@ -36,7 +46,8 @@ fn Easel.want(mut es: Easel, output: core.OutputId, slot: u32, turn: settings.Tu
 
 /// Works on the most urgent job that can go on now, but not for long. `.None` if there is none.
 fn Easel.step(mut es: Easel) -> Option<Done> needs { GpuDriver, std.sys.Clock } {
-    if (try es.readable.pop()) is .Ok((format, modifier)) { return .Some(Done { event: .Some(.Reads { gpu: es.gpu, format, modifier }) }) }
+    if (try es.readable.pop()) is .Ok((format, modifier)) { return .Some(Done { event: .Some(.Reads { gpu: es.gpu, format, modifier, more: es.readable.len().to_u32() }) }) }
+    if es.landed() is .Some(done) { return .Some(done) }
     let next: Option<u64> = .None
     for j in 0..es.jobs.len() {
         if (next is .None || next is .Some(n) && es.jobs[j].before(es.jobs[n])) && es.may(j) { next = .Some(j) }
@@ -52,24 +63,26 @@ fn Easel.step(mut es: Easel) -> Option<Done> needs { GpuDriver, std.sys.Clock } 
             .Some(Done { event, took: .Some(took) })
         }
         .Copy { .. } => .Some(es.go_on(j))
-        .Import { .. } | .Forget { .. } => .Some(es.at_once(j))
+        .Import { .. } | .Carry { .. } | .Finish { .. } | .Forget { .. } => .Some(es.at_once(j))
     }
 }
 
 priv fn Job.before(a: Job, b: Job) -> bool { (a.task.rank(), a.last) < (b.task.rank(), b.last) }
 
 /// The descriptor that came with it.
-fn Task.fd(t: Task) -> Option<events.Lent> { match t { .Copy { from, .. } => .Some(from.fd), .Import { buffer, .. } => .Some(buffer.fd), _ => .None } }
+fn Task.fd(t: Task) -> Option<events.Lent> { match t { .Copy { from, .. } => .Some(from.fd), .Import { buffer, .. } | .Carry { buffer, .. } => .Some(buffer.fd), _ => .None } }
 
-priv fn Task.rank(t: Task) -> u8 { match t { .Paint { .. } => 0, .Import { .. } | .Forget { .. } => 1, .Copy { .. } => 2 } }
+priv fn Task.rank(t: Task) -> u8 { if t is .Paint { .. } { 0 } else { 1 } }
 
-priv fn Task.texture(t: Task) -> Option<core.TextureId> { match t { .Copy { texture, .. } | .Import { texture, .. } | .Forget { texture } => .Some(texture), .Paint { .. } => .None } }
+priv fn Task.texture(t: Task) -> Option<core.TextureId> { match t { .Copy { texture, .. } | .Import { texture, .. } | .Carry { texture, .. } | .Finish { texture } | .Forget { texture } => .Some(texture), .Paint { .. } => .None } }
 
 /// Whether nothing that came earlier, and no drawing, is in the way of a job.
 priv fn Easel.may(mut es: Easel, j: u64) -> bool needs { GpuDriver, std.sys.Clock } {
     let task = es.jobs[j].task
     for k in 0..j { if es.collide(task, es.jobs[k].task) { return false } }
     let .Some(texture) = task.texture() else { return true }
+    if es.carries.view_linear().any({ c => c.flies && c.carrier.id == texture }) { return false }
+    if es.makes(task) && std.sys.Clock.now() < es.makes_after { return false }
     for i in 0..es.images.len_linear() {
         if !es.images.view_linear()[i].reads.contains(texture) { continue }
         match try GpuDriver.finished(es.open[0], mut es.images[i].frame) {
@@ -81,6 +94,9 @@ priv fn Easel.may(mut es: Easel, j: u64) -> bool needs { GpuDriver, std.sys.Cloc
     }
     true
 }
+
+/// Whether a job needs room for another texture.
+fn Easel.makes(es: Easel, t: Task) -> bool { t is .Copy { texture, .. } && es.place(texture).is_none() }
 
 priv fn Easel.collide(es: Easel, a: Task, b: Task) -> bool {
     match (a, b) {
@@ -109,9 +125,11 @@ fn Easel.place(es: Easel, texture: core.TextureId) -> Option<u64> {
 /// Copies some more of an app's memory.
 priv fn Easel.go_on(mut es: Easel, j: u64) -> Done needs { GpuDriver, std.sys.Clock } {
     let from_ns = std.sys.Clock.now()
+    let makes = es.makes(es.jobs[j].task)
     let copied = try es.copy_some(j)
     let .Copy { texture, from, fresh, .. } = es.jobs[j].task else { return Done {} }
     let took = es.took(.Copy, from_ns)
+    if makes { es.makes_after = took.until_ns + std.num.min((took.until_ns - from_ns) * BETWEEN_NEW, MOST_BETWEEN_NS) }
     let event: core.PaintEvent = match copied {
         .Ok(false) => return Done { took: .Some(took) }
         .Ok(true) => .Taken { gpu: es.gpu, texture }
@@ -128,21 +146,21 @@ priv fn Easel.go_on(mut es: Easel, j: u64) -> Done needs { GpuDriver, std.sys.Cl
 priv fn Easel.copy_some(mut es: Easel, j: u64) -> bool needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
     let .Copy { texture, from, .. } = es.jobs[j].task else { return true }
     es.opened()?
-    if from.stride.to_u64() < from.w.to_u64() * 4 { fail .BadMemory }
+    if !supported(from) { fail .BadMemory }
     if es.place(texture).is_none() {
         match move (try GpuDriver.texture(mut es.open[0], texture, from.format, from.w, from.h)) {
             .Ok(made) => es.textures.push_linear(move made)
             .Err(e) => fail es.trouble(e)
         }
         // Anything could be in it, so all of it has to be copied. That is also so if a lost GPU had it.
-        es.jobs[j].task = .Copy { texture, from, areas: core.Region.of(core.Rect { x: 0, y: 0, w: from.w.to_i32(), h: from.h.to_i32() }), fresh: true }
+        es.jobs[j].task = .Copy { texture, from, areas: core.Region.of(from.all()), fresh: true }
     }
     let .Copy { areas, part, row, fresh, .. } = es.jobs[j].task else { return true }
     let .Some(k) = es.place(texture) else { fail .Unsupported }
     if !es.textures.view_linear()[k].takes(from) { fail .Unsupported }
     if part == areas.rects().len() { return true }
     let area = areas.rects()[part]
-    let rows = std.num.min((MOST_AT_ONCE / (area.w.to_u64() * 4)).to_i32(), area.h - row)
+    let rows = std.num.min(rows_at_once(from, area.w), area.h - row)
     let written = try GpuDriver.write(mut es.open[0], es.textures.view_linear()[k], from, core.Rect { y: area.y + row, h: rows, ..area })
     if written is .Err(e) { fail es.trouble(e) }
     let over = row + rows == area.h
@@ -152,7 +170,7 @@ priv fn Easel.copy_some(mut es: Easel, j: u64) -> bool needs { GpuDriver, std.sy
 }
 
 /// Whether this app's memory can go into the texture.
-priv fn Texture.takes(t: Texture, from: core.Pixels) -> bool { t.is_copy() && t.w == from.w && t.h == from.h && t.format == from.format }
+fn Texture.takes(t: Texture, from: core.Pixels) -> bool { t.is_copy() && t.w == from.w && t.h == from.h && t.format == from.format }
 
 priv fn Easel.at_once(mut es: Easel, j: u64) -> Done needs { GpuDriver, std.sys.Clock } {
     let from_ns = std.sys.Clock.now()
@@ -164,27 +182,78 @@ priv fn Easel.at_once(mut es: Easel, j: u64) -> Done needs { GpuDriver, std.sys.
             let event: core.PaintEvent = if imported is .Err(error) { .Refused { gpu: es.gpu, texture, error } } else { .Taken { gpu: es.gpu, texture } }
             Done { event: .Some(event), took: .Some(es.took(.Import, from_ns)), fd: .Some(buffer.fd) }
         }
+        .Carry { texture, buffer } => {
+            let started = try es.carry(texture, buffer)
+            Done { event: if started is .Err(error) { .Some(.NotCarried { gpu: es.gpu, texture, error }) } else { .None }, took: .Some(es.took(.Import, from_ns)), fd: .Some(buffer.fd) }
+        }
+        .Finish { texture } => Done { event: .Some(.Unused { gpu: es.gpu, texture }) }
         .Forget { texture } => {
             es.remove(texture)
-            Done { event: .Some(.Freed { gpu: es.gpu, texture }) }
+            if es.carries.view_linear().find_index({ c => c.carrier.id == texture }) is .Some(i) { es.dismiss(i) }
+            Done { event: .Some(.Freed { gpu: es.gpu, texture }), took: .Some(es.took(.Leftovers, from_ns)) }
         }
         _ => Done {}
     }
 }
 
 priv fn Easel.take_in(mut es: Easel, texture: core.TextureId, buffer: core.DmaBuf) needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
-    if es.place(texture).is_some() { fail .Unsupported }
     es.opened()?
     match move (try GpuDriver.import(mut es.open[0], texture, buffer)) {
-        .Ok(made) => es.textures.push_linear(move made)
+        .Ok(made) => { es.remove(texture); es.textures.push_linear(move made) }
         .Err(e) => fail es.trouble(e)
     }
 }
 
+/// Has the GPU copy the buffer into the same rows as the last time.
+priv fn Easel.carry(mut es: Easel, texture: core.TextureId, buffer: core.DmaBuf) needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
+    es.opened()?
+    let place = es.carries.view_linear().find_index { c => c.carrier.id == texture }
+    if place.is_none() {
+        match move (try GpuDriver.carrier(mut es.open[0], texture, buffer)) {
+            .Ok(carrier) => {
+                // Losing the GPU during a drawing must have room to answer every outstanding copy.
+                es.dropped.reserve(es.carries.len_linear() + 1)
+                es.carries.push_linear(Carry { carrier: move carrier })
+            }
+            .Err(e) => fail es.trouble(e)
+        }
+    }
+    let i = place ?? es.carries.len_linear() - 1
+    es.carries[i].began_ns = std.sys.Clock.now()
+    let started = try GpuDriver.carry(mut es.open[0], mut es.carries[i].carrier)
+    if started is .Err(e) { fail es.trouble(e) }
+    es.carries[i].flies = true
+}
+
+/// A copy for other GPUs that is done, or was lost.
+priv fn Easel.landed(mut es: Easel) -> Option<Done> needs { GpuDriver, std.sys.Clock } {
+    for i in 0..es.carries.len_linear() {
+        if !es.carries.view_linear()[i].flies { continue }
+        match try GpuDriver.carried(es.open[0], mut es.carries[i].carrier) {
+            .Ok(true) => {
+                es.carries[i].flies = false
+                let (texture, buffer, fresh, began_ns) = (es.carries[i].carrier.id, es.carries[i].carrier.buffer, es.carries[i].fresh, es.carries[i].began_ns)
+                es.carries[i].fresh = false
+                return .Some(Done { event: .Some(.Carried { gpu: es.gpu, texture, buffer, fresh }), took: .Some(es.took(.Carried, began_ns)) })
+            }
+            .Ok(false) => {}
+            // Any other trouble can be over the next time.
+            .Err(e) => if es.trouble(e) == .DeviceLost { break }
+        }
+    }
+    let texture = (try es.dropped.pop()).ok()?
+    .Some(Done { event: .Some(.NotCarried { gpu: es.gpu, texture, error: .DeviceLost }) })
+}
+
+/// Lets go of a copy that no GPU reads or writes any more.
+fn Easel.dismiss(mut es: Easel, i: u64) needs { GpuDriver } {
+    if es.carries.try_remove(i) is .Some(gone) { let Carry { carrier, .. } = move gone; GpuDriver.dismiss(es.open[0], move carrier) }
+}
+
 /// No drawing uses it any more.
-priv fn Easel.remove(mut es: Easel, texture: core.TextureId) needs { GpuDriver } {
+priv fn Easel.remove(mut es: Easel, texture: core.TextureId) needs { GpuDriver, std.sys.Clock } {
     let .Some(k) = es.place(texture) else { return }
-    if es.textures.try_remove(k) is .Some(gone) { GpuDriver.discard(es.open[0], move gone) }
+    if es.textures.try_remove(k) is .Some(gone) { GpuDriver.discard(mut es.open[0], move gone, std.sys.Clock.now()) }
 }
 
 /// Some items of a picture. A line to a thread has no room for all of them at once.
