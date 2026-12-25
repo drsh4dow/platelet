@@ -1,0 +1,296 @@
+namespace wire.x11
+
+/// Our side of a connection to an X11 server, without the socket. Requests are added to the bytes to send,
+/// and `next` makes sense of the bytes that came. Nothing here ever waits: `T` is the caller's note on what
+/// it asked for, which comes back with the answer.
+pub struct Connection<T: Discard> {
+    /// The window behind all others.
+    pub root: Window
+    pub root_visual: u32
+    /// Known once `Heard.Ready` came.
+    pub names: Names
+    waiting: Waiting<Expected<T>>
+    /// In the order of `EXTENSIONS`.
+    families: Vec<Family>
+    /// Answers to our own first questions that are still missing.
+    unsettled: u64 = 0
+    /// In units of four bytes.
+    longest: u64
+    ids: Ids
+}
+
+/// What one message from the server comes to. It borrows from the bytes that came.
+@derive(Copy) pub enum Heard {
+    /// Extensions can be used from now on, and `Connection.names` is known.
+    Ready
+    Reply(Reply)
+    /// The server refused a request. If it was one with an answer, none will come.
+    Failed(Error)
+    /// The server had handled the request with the number `after` when this happened. An app can make the
+    /// server send any event of the core protocol, and then `sent_by_app` is set.
+    Event { event: Event, after: u64, sent_by_app: bool }
+    /// A message that makes no sense.
+    Garbled(Fault)
+    Nothing
+}
+
+@derive(Copy, Eq, Show) pub struct Error {
+    pub kind: ErrorKind
+    /// What `Connection.ask` or `Connection.tell` returned for the request.
+    pub number: u64
+    /// The window, atom or number that was wrong, if `kind` is about one.
+    pub bad_value: u32
+    pub major_opcode: u8
+    pub minor_opcode: u16
+}
+
+/// The server does not want us.
+pub struct Refused { pub reason: str }
+
+/// The most that a server may send at once. Four million windows fit.
+pub const MAX_MESSAGE: u64 = 16_777_216
+
+/// The most answers to wait for.
+pub const MAX_WAITING: u64 = 4096
+
+@derive(Copy) struct Expected<T: Discard> { asked: Asked, note: Note<T> }
+
+/// Whose question it was. All but the first are ours.
+@derive(Copy) enum Note<T: Discard> {
+    Caller(T)
+    /// Asked only so that an answer comes.
+    Sign
+    Family(Extension)
+    Version(Extension)
+    Atom(Name)
+}
+
+/// What the server said about an extension. `version` stays empty if it has none that we can use.
+@derive(Copy) struct Family { major: u8 = 0, first_event: u8 = 0, first_error: u8 = 0, version: Option<(u32, u32)> = .None }
+
+/// The numbers we may give to windows and the like: `base`, and any bits of `mask`.
+@derive(Copy) struct Ids { base: u32, mask: u32, last: u32 = 0 }
+
+priv const HEAD: u64 = 32
+priv const FIRST_TURN: u64 = 65536
+
+priv const CODE_ERROR: u8 = 0
+priv const CODE_REPLY: u8 = 1
+priv const CODE_KEYMAP: u8 = 11
+priv const CODE_GENERIC: u8 = 35
+priv const SENT_BY_APP: u8 = 128
+priv const FIRST_EXTENSION_EVENT: u8 = 64
+priv const FIRST_EXTENSION_ERROR: u8 = 128
+
+/// The first thing to send. It says that we write numbers with the lowest byte first, and speak X11.
+pub fn hello(mut out: std.bytes.Bytes) { out.push_bytes(b"l\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00") }
+
+/// Reads the server's answer to `hello` at `at`, and asks for the extensions and names. Nothing until all of
+/// the answer is there.
+pub fn Connection.open<T: std.Copy>(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes) -> Option<Connection<T>> fails { Fault, Refused } {
+    let left = bytes[at..]
+    if left.len() < 8 { return .None }
+    let size = 8 + std.bytes.load_u16_le(left, 6).to_u64() * 4
+    if left.len() < size { return .None }
+    at += size
+    let start: u64 = 0
+    match left[0] {
+        0 => {
+            let no = Item.read<SetupFailed>(left[..size], mut start)?
+            fail Refused { reason: std.text.from_utf8_lossy(no.reason) }
+        }
+        1 => {}
+        2 => fail Refused { reason: "it wants a password" }
+        _ => fail .BadValue
+    }
+    let setup = Item.read<Setup>(left[..size], mut start)?
+    let roots = setup.roots
+    let .Some(screen) = roots.next() else { fail .BadValue }
+    if setup.resource_id_mask == 0 { fail .BadValue }
+    let c: Connection<T> = Connection {
+        root: screen.root
+        root_visual: screen.root_visual
+        names: Names.new()
+        families: Vec.filled(EXTENSIONS.len(), Family {})
+        waiting: Waiting { turn: FIRST_TURN, most: MAX_WAITING }
+        longest: setup.maximum_request_length.to_u64()
+        ids: Ids { base: setup.resource_id_base, mask: setup.resource_id_mask }
+    }
+    try { c.settle(mut out)? } catch { Refusal.Full | Refusal.Missing | Refusal.TooLong => fail .BadValue }
+    .Some(move c)
+}
+
+/// Sends a request that has no answer. Returns its number, to compare with `Heard.Event.after`.
+pub fn Connection.tell<T: std.Copy, R: Request>(mut c: Connection<T>, request: R, mut out: std.bytes.Bytes) -> u64 fails { Refusal } {
+    let major = c.major_of(request)?
+    if c.waiting.must_ask() { let _ = c.expect(GetInputFocus {}, 0, .Sign, mut out)? }
+    c.put(request, major, mut out)?
+    c.waiting.tell()
+}
+
+/// Sends a request that has an answer, which comes back with `note`. Returns its number.
+pub fn Connection.ask<T: std.Copy, R: Request + Question>(mut c: Connection<T>, request: R, note: T, mut out: std.bytes.Bytes) -> u64 fails { Refusal } {
+    c.expect(request, c.major_of(request)?, .Caller(note), mut out)?
+}
+
+/// Reads the message at `at` and moves `at` behind it, or returns nothing until all of it is there. `answers`
+/// becomes the note of the question that the message settles, if it does. After a failure the connection is
+/// of no use any more.
+pub fn Connection.next<T: std.Copy>(mut c: Connection<T>, bytes: [u8], mut at: u64, mut answers: Option<T>, mut out: std.bytes.Bytes) -> Option<Heard> from { bytes } fails { Fault } {
+    answers = .None
+    let left = bytes[at..]
+    if left.len() < HEAD { return .None }
+    let code = left[0]
+    let is_long = code == CODE_REPLY || code & ~SENT_BY_APP == CODE_GENERIC
+    let size = HEAD + (if is_long { std.bytes.load_u32_le(left, 4).to_u64() * 4 } else { 0 })
+    if size > MAX_MESSAGE { fail .TooLong }
+    if left.len() < size { return .None }
+    at += size
+    let message = left[..size]
+    let low = std.bytes.load_u16_le(message, 2).to_u64()
+    .Some(match code {
+        CODE_REPLY => c.on_reply(message, low, mut answers, mut out)?
+        CODE_ERROR => c.on_error(message, low, mut answers, mut out)?
+        _ => c.on_event(message, low)?
+    })
+}
+
+/// The version of an extension that both sides know, or nothing if it can't be used.
+pub fn Connection.version<T: std.Copy>(c: Connection<T>, extension: Extension) -> Option<(u32, u32)> { c.families[place_of(extension)].version }
+
+/// A new number for a window, font or cursor.
+pub fn Connection.new_id<T: std.Copy>(mut c: Connection<T>) -> u32 fails { Refusal } { c.ids.next()? }
+
+fn Ids.next(mut i: Ids) -> u32 fails { Refusal } {
+    let step = i.mask & (~i.mask + 1)
+    if i.last > i.mask - step { fail .Full }
+    i.last += step
+    i.base | i.last
+}
+
+priv fn place_of(extension: Extension) -> u64 { EXTENSIONS.find_index({ e => e == extension }) ?? 0 }
+
+/// Asks for everything that we need to know before `Heard.Ready`.
+priv fn Connection.settle<T: std.Copy>(mut c: Connection<T>, mut out: std.bytes.Bytes) fails { Refusal } {
+    for e in EXTENSIONS { let _ = c.expect(QueryExtension { name: std.bytes.of_str(e.text()) }, 0, .Family(e), mut out)? }
+    for (name, text) in NAMES { let _ = c.expect(InternAtom { only_if_exists: false, name: std.bytes.of_str(text) }, 0, .Atom(name), mut out)? }
+    c.unsettled = c.waiting.asked.len()
+}
+
+priv fn Connection.expect<T: std.Copy, R: Request + Question>(mut c: Connection<T>, request: R, major: u8, note: Note<T>, mut out: std.bytes.Bytes) -> u64 fails { Refusal } {
+    if c.waiting.is_full() { fail .Full }
+    c.put(request, major, mut out)?
+    c.waiting.ask(Expected { asked: Question.asked(request), note })
+}
+
+/// The number the server gave the extension that `request` belongs to.
+priv fn Connection.major_of<T: std.Copy, R: Request>(c: Connection<T>, request: R) -> u8 fails { Refusal } {
+    let .Some(e) = Request.extension(request) else { return 0 }
+    let family = c.families[place_of(e)]
+    if family.version.is_none() { fail .Missing }
+    family.major
+}
+
+/// Adds a request to `out`, or leaves `out` as it is.
+priv fn Connection.put<T: std.Copy, R: Request>(c: Connection<T>, request: R, major: u8, mut out: std.bytes.Bytes) fails { Refusal } {
+    let start = out.len()
+    try { finish(request, major, c.longest, mut out)? } catch {
+        Refusal.Full => { out.truncate(start); fail .Full }
+        Refusal.Missing => { out.truncate(start); fail .Missing }
+        Refusal.TooLong => { out.truncate(start); fail .TooLong }
+    }
+}
+
+priv fn finish<R: Request>(request: R, major: u8, longest: u64, mut out: std.bytes.Bytes) fails { Refusal } {
+    let start = out.len()
+    Request.write(request, mut out, major)?
+    pad(mut out, gap(out.len() - start, 4))
+    let words = (out.len() - start) / 4
+    if words > longest { fail .TooLong }
+    out.put_u16_le(start + 2, words.to_u16())
+}
+
+priv fn Connection.on_reply<T: std.Copy>(mut c: Connection<T>, message: [u8], low: u64, mut answers: Option<T>, mut out: std.bytes.Bytes) -> Heard from { message } fails { Fault } {
+    let (_, answered) = c.waiting.hear(low, .Reply)?
+    let .Some(e) = answered else { fail .OutOfOrder }
+    let read = try Reply.read(e.asked, message)
+    if c.settle_own(e.note, if read is .Ok(reply) { .Some(reply) } else { .None }, mut answers, mut out) is .Some(heard) { return heard }
+    match read { .Ok(reply) => .Reply(reply), .Err(fault) => .Garbled(fault) }
+}
+
+priv fn Connection.on_error<T: std.Copy>(mut c: Connection<T>, message: [u8], low: u64, mut answers: Option<T>, mut out: std.bytes.Bytes) -> Heard fails { Fault } {
+    let (number, answered) = c.waiting.hear(low, .Error)?
+    if answered is .Some(e) && c.settle_own(e.note, .None, mut answers, mut out) is .Some(heard) { return heard }
+    let (extension, code) = c.owner(message[1], FIRST_EXTENSION_ERROR, { f => f.first_error })
+    .Failed(Error { kind: ErrorKind.of(extension, code), number, bad_value: std.bytes.load_u32_le(message, 4), minor_opcode: std.bytes.load_u16_le(message, 8), major_opcode: message[10] })
+}
+
+/// What an answer to one of our own questions comes to. If it was the caller's, `answers` becomes their note.
+priv fn Connection.settle_own<T: std.Copy>(mut c: Connection<T>, note: Note<T>, reply: Option<Reply>, mut answers: Option<T>, mut out: std.bytes.Bytes) -> Option<Heard> {
+    match note {
+        .Caller(theirs) => { answers = .Some(theirs.clone()); .None }
+        .Sign => .Some(.Nothing)
+        .Family(_) | .Version(_) | .Atom(_) => .Some(if c.learn(note, reply, mut out) { .Ready } else { .Nothing })
+    }
+}
+
+/// A keymap event has no number. The others can't be forged: the server puts it into those that apps send too.
+priv fn Connection.on_event<T: std.Copy>(mut c: Connection<T>, message: [u8], low: u64) -> Heard fails { Fault } {
+    let (extension, code) = c.owner(message[0] & ~SENT_BY_APP, FIRST_EXTENSION_EVENT, { f => f.first_event })
+    if extension.is_none() && code == CODE_KEYMAP { return .Nothing }
+    let (after, _) = c.waiting.hear(low, .Event)?
+    let read = try Event.read(extension, code, message)
+    match read {
+        .Ok(.Some(event)) => .Event { event, after, sent_by_app: message[0] & SENT_BY_APP != 0 }
+        .Ok(.None) => .Nothing
+        .Err(fault) => .Garbled(fault)
+    }
+}
+
+/// Which extension `code` belongs to, and which of its codes it is. The core protocol has those below `from`.
+priv fn Connection.owner<T: std.Copy>(c: Connection<T>, code: u8, from: u8, first_of: Family -> u8) -> (Option<Extension>, u8) {
+    if code < from { return (.None, code) }
+    let best: u8 = 0
+    let owner: Option<Extension> = .None
+    for i in 0..EXTENSIONS.len() {
+        let first = first_of(c.families[i])
+        if first > best && first <= code { best = first; owner = .Some(EXTENSIONS[i]) }
+    }
+    (owner, code - best)
+}
+
+/// Takes in the answer to one of our own first questions, or that there is none. Returns whether it was the
+/// last one.
+priv fn Connection.learn<T: std.Copy>(mut c: Connection<T>, about: Note<T>, reply: Option<Reply>, mut out: std.bytes.Bytes) -> bool {
+    if about is .Family(e) && reply is .Some(.QueryExtension(q)) && q.present {
+        c.families[place_of(e)] = Family { major: q.major_opcode, first_event: q.first_event, first_error: q.first_error }
+        if (try c.ask_version(e, q.major_opcode, mut out)).is_ok() { return false }
+    }
+    if about is .Version(e) && reply is .Some(r) { c.families[place_of(e)].version = version_in(r) }
+    if about is .Atom(name) && reply is .Some(.InternAtom(a)) { c.names.learn(name, a.atom) }
+    c.unsettled -= 1
+    c.unsettled == 0
+}
+
+/// Says which version we speak, which has to come before anything else about an extension.
+priv fn Connection.ask_version<T: std.Copy>(mut c: Connection<T>, extension: Extension, major: u8, mut out: std.bytes.Bytes) -> u64 fails { Refusal } {
+    let (first, second) = extension.version()
+    match extension {
+        .Composite => c.expect(CompositeQueryVersion { client_major_version: first, client_minor_version: second }, major, .Version(extension), mut out)?
+        .Randr => c.expect(RandrQueryVersion { major_version: first, minor_version: second }, major, .Version(extension), mut out)?
+        .Res => c.expect(ResQueryVersion { client_major: first.to_u8(), client_minor: second.to_u8() }, major, .Version(extension), mut out)?
+        .Shape => c.expect(ShapeQueryVersion {}, major, .Version(extension), mut out)?
+        .Xfixes => c.expect(XfixesQueryVersion { client_major_version: first, client_minor_version: second }, major, .Version(extension), mut out)?
+    }
+}
+
+priv fn version_in(reply: Reply) -> Option<(u32, u32)> {
+    match reply {
+        .CompositeQueryVersion(v) => .Some((v.major_version, v.minor_version))
+        .RandrQueryVersion(v) => .Some((v.major_version, v.minor_version))
+        .ResQueryVersion(v) => .Some((v.server_major.to_u32(), v.server_minor.to_u32()))
+        .ShapeQueryVersion(v) => .Some((v.major_version.to_u32(), v.minor_version.to_u32()))
+        .XfixesQueryVersion(v) => .Some((v.major_version, v.minor_version))
+        _ => .None
+    }
+}
