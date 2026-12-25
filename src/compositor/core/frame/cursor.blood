@@ -1,10 +1,11 @@
 namespace core
 
-/// All shapes in one immutable picture. The owner keeps the file open for the session.
-@derive(Eq) pub struct Theme { pub pixels: Pixels, pub shapes: Vec<CursorShape> }
+/// The shapes for monitors of one scale, in one immutable picture, each as large as it is shown there. The owner
+/// keeps the file open for the session.
+@derive(Eq) pub struct Theme { pub scale: Scale, pub pixels: Pixels, pub shapes: Vec<CursorShape> }
 
-/// Which part of the theme to use and how it fits around the pointer, in desktop pixels.
-@derive(Copy, Eq) pub struct CursorShape { pub from: Rect, pub around: Rect }
+/// Which part of the picture to use, and which of its pixels lies on the one that the mouse is on.
+@derive(Copy, Eq) pub struct CursorShape { pub from: Rect, pub x: i32, pub y: i32 }
 
 /// Only movement wakes a sleeping cursor. Changing shapes while asleep changes what wakes up.
 @derive(Copy, Eq, Hash, Show) struct Activity { until: Option<u64> = .None }
@@ -18,38 +19,65 @@ fn Activity.visible(mut a: Activity, now: u64) -> bool {
 }
 
 @derive(Eq) struct Cursors {
-    theme: Option<Theme> = .None
-    texture: TextureId = TextureId { raw: 0 }
+    themes: Vec<Shapes> = []
     activity: Activity = Activity {}
     picture: Option<core.pictures.PictureId> = .None
+    /// What the app draws on a GPU, in plain rows for the cards. The next picture gets ready while people see another.
+    rows: [Option<Rows>; 2] = [.None; 2]
 }
 
-/// Install at startup, before any input. An idle session needs no clock once the cursor hides.
-pub fn Core.install(mut c: Core, move theme: Theme) {
-    let (w, h) = (theme.pixels.w, theme.pixels.h)
-    let .Ok(texture) = try c.textures.add(ClientId { raw: 0 }, w, h) else { return }
-    c.cursors = Cursors { theme: .Some(move theme), texture }
+@derive(Eq) priv struct Shapes { theme: Theme, texture: TextureId }
+
+@derive(Copy, Eq, Show) priv struct Rows { gpu: GpuId, texture: TextureId, buffer: DmaBuf }
+
+/// Install at startup, before any input, with a theme for each scale that a monitor can have. An idle session needs
+/// no clock once the cursor hides.
+pub fn Core.install(mut c: Core, move themes: Vec<Theme>) {
+    for theme in move themes {
+        let .Ok(texture) = try c.textures.add(ClientId { raw: 0 }, theme.pixels.w, theme.pixels.h) else { continue }
+        c.cursors.themes.push(Shapes { theme: move theme, texture })
+    }
 }
 
 /// Pictures use the same upload and release rules as a window. Keep them ready on all attached GPUs
 /// so crossing a monitor boundary only changes the destination.
-fn Core.cursor_picture(mut c: Core, now: u64) needs { Painter } {
+fn Core.cursor_picture(mut c: Core, now: u64) needs { Painter, Sharing } {
     let id = if c.input.cursor() is .Surface { id, .. } { id } else { core.input.NOBODY }
-    if c.cursors.picture is .Some(old) && (c.pictures.root(old) != id || c.surfaces.get(id).is_none()) {
+    // An app that takes the picture away gets its buffer back.
+    let is_drawn = c.surfaces.get(id) is .Some(s) && s.now.content != core.surfaces.NO_CONTENT
+    if c.cursors.picture is .Some(old) && (c.pictures.root(old) != id || !is_drawn) {
         c.pictures.remove(mut c.textures, old)
         c.cursors.picture = .None
     }
+    for i in 0..2u64 {
+        if c.cursors.rows[i] is .Some(rows) && !(c.cursors.picture is .Some(p) && c.pictures.uses(p, rows.texture)) {
+            Sharing.let_go(rows.buffer.fd)
+            c.cursors.rows[i] = .None
+        }
+    }
+    if !is_drawn { return }
     let .Some(s) = c.surfaces.get(id) else { return }
     let client = s.client
-    if c.cursors.picture.is_none() { c.cursors.picture = .Some(c.pictures.add(client, id)) }
+    if c.cursors.picture.is_none() { c.cursors.picture = .Some(c.pictures.add(client, id, true)) }
     let .Some(picture) = c.cursors.picture else { return }
     let gpus = core.pictures.NO_GPU
-    for o in c.monitors.all() {
-        if gpus.all.any({ g => g == .Some(o.gpu) }) { continue }
-        if gpus.all.find_index({ g => g.is_none() }) is .Some(i) { gpus.all[i] = .Some(o.gpu) }
-    }
+    for o in c.monitors.all() { if !gpus.has(o.gpu) { gpus.add(o.gpu) } }
     c.pictures.place(mut c.textures, picture, gpus)
     c.pictures.renew(mut c.surfaces, mut c.buffers, mut c.textures, mut c.monitors.changes, c.gpus, picture, .None, now)
+}
+
+/// A GPU copied a buffer into rows. If the cursor shows it, cards read them there. If the copy failed, or the GPU is
+/// lost with all that it had, nobody knows what is in them.
+fn Core.hear_rows(mut c: Core, e: PaintEvent) needs { Sharing } {
+    for i in 0..2u64 {
+        let .Some(old) = c.cursors.rows[i] else { continue }
+        let gone = match e { .Carried { texture, .. } | .NotCarried { texture, .. } => old.texture == texture, .Emptied { gpu } => old.gpu == gpu, _ => false }
+        if gone { Sharing.let_go(old.buffer.fd); c.cursors.rows[i] = .None }
+    }
+    let .Carried { gpu, texture, buffer, .. } = e else { return }
+    if !(c.cursors.picture is .Some(p) && c.pictures.uses(p, texture)) { return }
+    let .Some(i) = c.cursors.rows.find_index({ r => r.is_none() }) else { return }
+    if Sharing.keep(buffer.fd) is .Some(fd) { c.cursors.rows[i] = .Some(Rows { gpu, texture, buffer: DmaBuf { fd, ..buffer } }) }
 }
 
 fn Core.cursor(mut c: Core, now: u64) needs { Screens, Painter } {
@@ -68,11 +96,12 @@ priv fn Core.mark(c: Core, o: core.frame.Output) -> Option<core.frame.Mark> {
     match c.input.cursor() {
         .Hidden => .None
         .Shape(shape) => {
-            let .Some(theme) = c.cursors.theme else { return .None }
-            let glyph = theme.shapes.get_cloned(shape.to_raw().to_u64().saturating_sub(1)) ?? theme.shapes[0]
-            let (around, scale) = (glyph.around, o.space.scale)
-            let area = placed(o, at, (-scale.pixels(around.x), -scale.pixels(around.y)), scale.pixels(around.w), scale.pixels(around.h))?
-            .Some(core.frame.Mark { area, image: .Theme { pixels: theme.pixels, texture: c.cursors.texture, from: glyph.from } })
+            if c.cursors.themes.is_empty() { return .None }
+            let s = c.cursors.themes[c.cursors.themes.find_index({ s => s.theme.scale == o.space.scale }) ?? 0]
+            let glyph = s.theme.shapes.get_cloned(shape.to_raw().to_u64().saturating_sub(1)) ?? s.theme.shapes[0]
+            let area = placed(o, at, (glyph.x, glyph.y), glyph.from.w, glyph.from.h)?
+            let from = Crop { x: glyph.from.x * 256, y: glyph.from.y * 256, w: glyph.from.w * 256, h: glyph.from.h * 256 }
+            .Some(core.frame.Mark { area, from, image: .Theme(s.texture), source: .Some(core.frame.Source { pixels: .Shared(s.theme.pixels) }) })
         }
         .Surface { id, x: hot_x, y: hot_y } => {
             let picture = c.cursors.picture?
@@ -80,7 +109,9 @@ priv fn Core.mark(c: Core, o: core.frame.Output) -> Option<core.frame.Mark> {
             if c.pictures.root(picture) != id || surface.now.content == core.surfaces.NO_CONTENT { return .None }
             let (size, scale) = (c.pictures.size(picture), o.space.scale)
             let area = placed(o, at, (scale.pixels(hot_x), scale.pixels(hot_y)), scale.pixels(size.w), scale.pixels(size.h))?
-            .Some(core.frame.Mark { area, image: .App { picture, version: c.pictures.changed(picture), source: c.plain(picture, surface.now, area) } })
+            let (version, only) = (c.pictures.changed(picture), c.pictures.only(picture))
+            let from = if only is .Some(o) { o.from } else { Crop.whole(0, 0) }
+            .Some(core.frame.Mark { area, from, version, image: .App(picture), source: if version > 0 && only is .Some(o) { c.source(surface.now, o) } else { .None } })
         }
     }
 }
@@ -93,12 +124,15 @@ priv fn placed(o: core.frame.Output, at: (f64, f64), hotspot: (i32, i32), w: i32
     .Some(Rect { x: x.to_i32(), y: y.to_i32(), w, h })
 }
 
-/// The app's own pixels, if a card can show them as they are.
-priv fn Core.plain(c: Core, picture: core.pictures.PictureId, state: core.surfaces.State, area: Rect) -> Option<core.frame.Source> {
-    if c.pictures.changed(picture) == 0 || !state.stack.is_empty() { return .None }
-    let b = c.buffers.shown(state.buffer)?
-    let .Shared(pixels) = b.source else { return .None }
-    let crop = state.crop()
-    if pixels.format != 0x34325241 || state.transform != .Normal || !crop.fits(area) { return .None }
-    .Some(core.frame.Source { buffer: state.buffer, pixels, from: Rect { x: crop.x / 256, y: crop.y / 256, w: area.w, h: area.h } })
+/// Where a card can read the app's picture that people see.
+priv fn Core.source(c: Core, now: core.surfaces.State, seen: core.pictures.Only) -> Option<core.frame.Source> {
+    if seen.shows != core.Key.NONE {
+        let rows = c.cursors.rows[c.cursors.rows.find_index({ r => r is .Some(rows) && rows.texture == seen.texture })?]?
+        return .Some(core.frame.Source { pixels: .Gpu(rows.buffer), buffer: seen.shows })
+    }
+    // GPUs may not have a newer one yet, and its size can be another.
+    if now.content != seen.content || now.crop() != seen.from { return .None }
+    let b = c.buffers.shown(now.buffer)?
+    if b.source is .Gpu(_) { return .None }
+    .Some(core.frame.Source { pixels: b.source, buffer: now.buffer })
 }

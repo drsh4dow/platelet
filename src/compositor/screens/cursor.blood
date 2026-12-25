@@ -3,23 +3,50 @@ namespace screens
 /// The card keeps this image until another shape replaces it. Movement needs only its new position.
 @derive(Copy, Eq, Show) pub struct Sprite {
     handle: u32 = 0
+    side: u32 = 0
     visible: bool = false
     version: u64 = 0
-    source: core.Rect = core.Rect { x: 0, y: 0, w: 0, h: 0 }
+    from: core.Crop = core.Crop.whole(0, 0)
     w: i32 = 0
     h: i32 = 0
     turn: settings.Turn = .Upright
 }
 
-priv const SIDE: u32 = 64
+/// The sizes that cards have in common, as far as each says that it can.
+priv const SIDES: [u32; 3] = [64, 128, 256]
+/// The most pixels of an app's picture that are read for one cursor.
+priv const MOST_READ: i64 = 1_048_576
+
 priv const SET_CURSOR: u64 = 0xc01c64a3
+priv const GET_CAP: u64 = 0xc010640c
+priv const CURSOR_WIDTH: u64 = 8
+priv const CURSOR_HEIGHT: u64 = 9
 priv const CREATE_DUMB: u64 = 0xc02064b2
 priv const MAP_DUMB: u64 = 0xc01064b3
 priv const DESTROY_DUMB: u64 = 0xc00464b4
+priv const SYNC_BUFFER: u64 = 0x40086200
+priv const BEGIN_READING: u64 = 1
+priv const END_READING: u64 = 5
 
-fn Card.cursor(card: Card, crtc: u32, mut sprite: Sprite, change: core.CursorPlan) -> bool needs { Drm, os.Memory, os.Pixels, std.os.Libc } {
-    if change is .Show { version, pixels, from, to, turn, screen } {
-        let next = Sprite { version, source: from, w: to.w, h: to.h, turn }
+/// Memory of a GPU that the processor reads. Between these two the kernel has it see what the GPU wrote.
+pub service GpuMemory {
+    fn begin(fd: events.Lent) fails { std.os.Errno }
+    fn end(fd: events.Lent) fails { std.os.Errno }
+}
+
+pub layer GpuMemory.Live: GpuMemory needs { Drm, std.os.Libc } {
+    fn begin(fd: events.Lent) fails { std.os.Errno } { sync(fd, BEGIN_READING)? }
+    fn end(fd: events.Lent) fails { std.os.Errno } { sync(fd, END_READING)? }
+}
+
+priv fn sync(fd: events.Lent, flags: u64) needs { Drm, std.os.Libc } fails { std.os.Errno } {
+    let sync = SyncBuffer { flags }
+    let _ = Drm.sync_buffer(fd.raw(), SYNC_BUFFER, mut sync)?
+}
+
+fn Card.cursor(card: Card, crtc: u32, mut sprite: Sprite, change: core.CursorPlan) -> bool needs { Drm, GpuMemory, os.Memory, os.Pixels, std.os.Libc } {
+    if change is .Show { version, from, pixels, to, turn, screen } {
+        let next = Sprite { version, from, w: to.w, h: to.h, turn }
         if card.place(crtc, mut sprite, next, pixels, to, screen) ?? false { return true }
     }
     let hide = SetCursor { flags: 1, crtc_id: crtc }
@@ -30,21 +57,19 @@ fn Card.cursor(card: Card, crtc: u32, mut sprite: Sprite, change: core.CursorPla
     false
 }
 
-priv fn Card.place(card: Card, crtc: u32, mut sprite: Sprite, next: Sprite, pixels: core.Pixels, to: core.Rect, screen: core.Rect) -> bool needs { Drm, os.Memory, os.Pixels, std.os.Libc } fails { std.os.Errno } {
+priv fn Card.place(card: Card, crtc: u32, mut sprite: Sprite, next: Sprite, pixels: Option<core.buffers.Source>, to: core.Rect, screen: core.Rect) -> bool needs { Drm, GpuMemory, os.Memory, os.Pixels, std.os.Libc } fails { std.os.Errno } {
     let (x, y) = origin(to, next.turn, screen)
-    let set = SetCursor { flags: 2, crtc_id: crtc, x, y }
-    if next != (Sprite { handle: 0, visible: false, ..sprite }) {
-        let .Some(handle) = card.make_sprite(next, pixels)? else { return false }
-        set = SetCursor { flags: 3, width: SIDE, height: SIDE, handle, ..set }
-    } else if !sprite.visible {
-        set = SetCursor { flags: 3, width: SIDE, height: SIDE, handle: sprite.handle, ..set }
+    let (made, set) = (sprite, SetCursor { flags: 2, crtc_id: crtc, x, y })
+    if next != (Sprite { handle: 0, side: 0, visible: false, ..sprite }) {
+        let .Some(source) = pixels else { return false }
+        let .Some((handle, side)) = card.make_sprite(next, source)? else { return false }
+        made = Sprite { handle, side, ..next }
     }
-    errdefer { if set.handle != sprite.handle { card.drop_sprite(set.handle) } }
+    errdefer { if made.handle != sprite.handle { card.drop_sprite(made.handle) } }
+    if made.handle != sprite.handle || !sprite.visible { set = SetCursor { flags: 3, width: made.side, height: made.side, handle: made.handle, ..set } }
     let _ = Drm.cursor(card.raw(), SET_CURSOR, mut set)?
-    if set.handle != 0 {
-        if set.handle != sprite.handle { card.drop_sprite(sprite.handle) }
-        sprite = Sprite { handle: set.handle, visible: true, ..next }
-    }
+    if made.handle != sprite.handle { card.drop_sprite(sprite.handle) }
+    sprite = Sprite { visible: true, ..made }
     true
 }
 
@@ -54,34 +79,83 @@ priv fn Card.drop_sprite(card: Card, handle: u32) needs { Drm } {
     let _ = try Drm.drop(card.raw(), DESTROY_DUMB, mut id)
 }
 
-priv fn Card.make_sprite(card: Card, sprite: Sprite, pixels: core.Pixels) -> Option<u32> needs { Drm, os.Memory, os.Pixels, std.os.Libc } fails { std.os.Errno } {
-    if sprite.w < 1 || sprite.h < 1 || sprite.w > SIDE.to_i32() || sprite.h > SIDE.to_i32() { return .None }
-    let image = CreateDumb { width: SIDE, height: SIDE }
+/// The smallest image that the card takes for a cursor of `w` by `h`.
+priv fn Card.side(card: Card, w: i32, h: i32) -> Option<u32> needs { Drm } {
+    let most: u64 = SIDES[2].to_u64()
+    for capability in [CURSOR_WIDTH, CURSOR_HEIGHT] {
+        let cap = ClientCap { capability }
+        let said = try Drm.client_cap(card.raw(), GET_CAP, mut cap)
+        // The kernel's own answer for a driver that says nothing.
+        most = std.num.min(most, if said.is_ok() { cap.value } else { SIDES[0].to_u64() })
+    }
+    side_for(w, h, most)
+}
+
+fn side_for(w: i32, h: i32, most: u64) -> Option<u32> {
+    if w < 1 || h < 1 { return .None }
+    .Some(SIDES[SIDES.find_index({ side => side.to_u64() <= most && w <= side.to_i32() && h <= side.to_i32() })?])
+}
+
+priv fn Card.make_sprite(card: Card, sprite: Sprite, pixels: core.buffers.Source) -> Option<(u32, u32)> needs { Drm, GpuMemory, os.Memory, os.Pixels, std.os.Libc } fails { std.os.Errno } {
+    let side = card.side(sprite.w, sprite.h)?
+    let words = drawn(sprite, side, pixels)? ?? { return .None }
+    let image = CreateDumb { width: side, height: side }
     let _ = Drm.create_dumb(card.raw(), CREATE_DUMB, mut image)?
     let kept = false
     defer { if !kept { card.drop_sprite(image.handle) } }
-    if image.pitch != SIDE * 4 || image.size < 16384 { return .None }
+    if image.pitch != side * 4 || image.size < words.len() * 4 { return .None }
     let map = MapDumb { handle: image.handle }
     let _ = Drm.map_dumb(card.raw(), MAP_DUMB, mut map)?
     let memory = os.SharedMap.open(card.fd.borrow(), map.offset, image.size)?
     defer memory.close()
-    let words: [u32; 4096] = [0; 4096]
-    let row: [u8; 1024] = [0; 1024]
-    let from = sprite.source
-    if from.w < 1 || from.w > 256 || from.h < 1 || from.h > 256 { return .None }
-    let bytes = from.w.to_u64() * 4
-    for y in 0..sprite.h {
-        let line = from.y + y * from.h / sprite.h
-        let start = pixels.offset.to_u64() + line.to_u64() * pixels.stride.to_u64() + from.x.to_u64() * 4
-        if std.os.Libc.pread(pixels.fd.raw(), mut row, start.to_i64())? < bytes.to_i64() { return .None }
-        for x in 0..sprite.w {
-            let (u, v) = origin(core.Rect { x, y, w: 1, h: 1 }, sprite.turn, core.Rect { x: 0, y: 0, w: if sprite.turn.sideways() { sprite.h } else { sprite.w }, h: if sprite.turn.sideways() { sprite.w } else { sprite.h } })
-            words[v.to_u64() * 64 + u.to_u64()] = std.bytes.load_u32_le(row, (x * from.w / sprite.w).to_u64() * 4)
-        }
-    }
     memory.write(0, words)
     kept = true
-    .Some(image.handle)
+    .Some((image.handle, side))
+}
+
+/// The cursor in the corner of a square image, turned the way the card holds its picture.
+fn drawn(sprite: Sprite, side: u32, pixels: core.buffers.Source) -> Option<Vec<u32>> needs { GpuMemory, os.Memory, os.Pixels, std.os.Libc } fails { std.os.Errno } {
+    let (across, stride) = match pixels { .Shared(p) => (core.Rect { x: 0, y: 0, w: p.w.to_i32(), h: p.h.to_i32() }, p.stride), .Gpu(b) => (core.Rect { x: 0, y: 0, w: b.w.to_i32(), h: b.h.to_i32() }, b.stride) }
+    let from = sprite.from
+    let (left, top) = (from.x / 256, from.y / 256)
+    let part = core.Rect { x: left, y: top, w: (from.x + from.w + 255) / 256 - left, h: (from.y + from.h + 255) / 256 - top }
+    if part.is_empty() || part.cut(across) != part || part.w.to_i64() * part.h.to_i64() > MOST_READ || stride.to_u64() < across.w.to_u64() * 4 { return .None }
+    let read = words_of(pixels, part)? ?? { return .None }
+    let upright = core.Crop { x: from.x - left * 256, y: from.y - top * 256, ..from }.picture(read, part.w.to_u64(), sprite.w, sprite.h)
+    let words = Vec.filled<u32>(side.to_u64() * side.to_u64(), 0)
+    let screen = if sprite.turn.sideways() { core.Rect { x: 0, y: 0, w: sprite.h, h: sprite.w } } else { core.Rect { x: 0, y: 0, w: sprite.w, h: sprite.h } }
+    for y in 0..sprite.h { for x in 0..sprite.w {
+        let (u, v) = origin(core.Rect { x, y, w: 1, h: 1 }, sprite.turn, screen)
+        words[v.to_u64() * side.to_u64() + u.to_u64()] = upright[y.to_u64() * sprite.w.to_u64() + x.to_u64()]
+    } }
+    .Some(move words)
+}
+
+/// `part` of a picture as `0xAARRGGBB`. Nothing if an app's memory ends before.
+priv fn words_of(pixels: core.buffers.Source, part: core.Rect) -> Option<Vec<u32>> needs { GpuMemory, os.Memory, os.Pixels, std.os.Libc } fails { std.os.Errno } {
+    let count = part.w.to_u64()
+    let words = Vec.filled<u32>(count * part.h.to_u64(), 0)
+    let format = match pixels {
+        .Shared(p) => {
+            let row = Vec.filled<u8>(count * 4, 0)
+            for y in 0..part.h.to_u64() {
+                let start = p.offset.to_u64() + (part.y.to_u64() + y) * p.stride.to_u64() + part.x.to_u64() * 4
+                if std.os.Libc.pread(p.fd.raw(), mut row, start.to_i64())? != count.to_i64() * 4 { return .None }
+                for x in 0..count { words[y * count + x] = std.bytes.load_u32_le(row, x * 4) }
+            }
+            p.format
+        }
+        .Gpu(b) => {
+            let memory = os.SharedMap.open_to_read(b.fd, b.offset.to_u64() + b.stride.to_u64() * b.h.to_u64())?
+            defer memory.close()
+            GpuMemory.begin(b.fd)?
+            for y in 0..part.h.to_u64() { memory.read(b.offset.to_u64() + (part.y.to_u64() + y) * b.stride.to_u64() + part.x.to_u64() * 4, mut words[y * count..(y + 1) * count]) }
+            GpuMemory.end(b.fd)?
+            b.format
+        }
+    }
+    for word in mut words { word = core.as_argb(word, format) }
+    .Some(move words)
 }
 
 fn origin(to: core.Rect, turn: settings.Turn, screen: core.Rect) -> (i32, i32) {
