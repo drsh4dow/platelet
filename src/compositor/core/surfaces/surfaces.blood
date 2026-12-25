@@ -15,8 +15,14 @@ namespace core.surfaces
     pub id: wire.wl_surface.Id
     pub now: State = State {}
     pub next: Next = Next {}
+    /// Committed, but it counts only once the surface that this one belongs to is committed too.
+    pub kept: Next = Next {}
     pub role: Option<Role> = .None
+    priv belongs: Option<Belongs> = .None
 }
+
+/// To which surface, and whether both change together.
+@derive(Copy, Eq) priv struct Belongs { to: SurfaceId, together: bool = true }
 
 /// What a surface is for, by the interface that says so. It never changes.
 @derive(Copy, Eq) pub struct Role { pub kind: wire.wl.Interface, priv object: Option<wire.wl.Object>, priv life: core.apps.Life }
@@ -28,6 +34,8 @@ namespace core.surfaces
 
 /// Enough for several shaped windows as high as the largest monitors. It is 1 MiB for each app.
 priv const MOST_RECTS: u64 = 65_536
+/// In one window. A picture has no room for more, and each of its commits looks at all of them.
+priv const MOST_IN_WINDOW: u64 = 256
 /// In one region. Each change looks at all of them, and a turn full of such changes takes 2 ms.
 priv const MOST_IN_ONE: u64 = 8192
 
@@ -42,12 +50,16 @@ pub fn Surfaces.add(mut s: Surfaces, client: core.ClientId, id: wire.wl_surface.
 pub fn Surfaces.add_region(mut s: Surfaces, client: core.ClientId) -> RegionId { RegionId { key: s.regions.add(Region { client }) } }
 
 /// The surface is gone, and nobody will answer what it waited for.
-pub fn Surfaces.remove(mut s: Surfaces, mut apps: core.apps.Apps, id: SurfaceId) {
+pub fn Surfaces.remove(mut s: Surfaces, mut buffers: core.buffers.Buffers, mut apps: core.apps.Apps, id: SurfaceId) {
+    s.leave(id)
     let .Some(gone) = s.all.remove(id.key) else { return }
     s.book(gone.client, gone.room(), 0)
-    for f in gone.now.frames { apps.end(gone.client, f.object()) }
+    for f in gone.now.frames { apps.end(gone.client, f.callback.object()) }
+    for f in gone.kept.frames { apps.end(gone.client, f.object()) }
     for f in gone.next.frames { apps.end(gone.client, f.object()) }
     if gone.next.release is .Some(r) { apps.end(gone.client, r.object()) }
+    buffers.let_go(gone.now.buffer)
+    if gone.kept.buffer is .Some(b) { buffers.let_go(b) }
 }
 
 pub fn Surfaces.remove_region(mut s: Surfaces, id: RegionId) { if s.regions.remove(id.key) is .Some(gone) { s.book(gone.client, gone.area.room(), 0) } }
@@ -76,8 +88,54 @@ pub fn Surfaces.prepare(mut s: Surfaces, id: SurfaceId, change: (mut Next) -> ()
     if client is .Some(c) { s.limit(c)? }
 }
 
-/// Does all at once what was prepared.
-pub fn Surfaces.commit(mut s: Surfaces, id: SurfaceId) { let _ = s.change(id) { mut surface => surface.now.take(mut surface.next) } }
+/// Does all at once what was prepared, also for the surfaces that change together with this one. If it
+/// belongs to another one that way, everything is kept until that one is committed. From here on the app has
+/// to leave the buffer alone.
+pub fn Surfaces.commit(mut s: Surfaces, mut buffers: core.buffers.Buffers, apps: core.apps.Apps, id: SurfaceId) fails { core.Fault } {
+    let .Some(surface) = s.all.get(id.key) else { return }
+    let client = surface.client
+    if surface.next.buffer is .Some(b) {
+        buffers.hold(b)
+        if surface.next.release is .Some(r) { buffers.promise(b, r, apps.life(client, r.object())) }
+    }
+    let unseen: Option<core.Key> = .None
+    let _ = s.change(id) { mut surface =>
+        surface.next.release = .None
+        unseen = surface.kept.join(mut surface.next)
+    }
+    if unseen is .Some(b) { buffers.let_go(b) }
+    if !s.waits(id) { s.show(mut buffers, id) }
+    s.limit(client)?
+}
+
+/// Has everything count that was committed, in the surface and in those that belong to it.
+fn Surfaces.show(mut s: Surfaces, mut buffers: core.buffers.Buffers, id: SurfaceId) {
+    if !(s.all.get(id.key) is .Some(surface) && surface.kept.due) { return }
+    let was = core.Key.NONE
+    let _ = s.change(id) { mut surface =>
+        let (w, h) = if surface.kept.buffer is .Some(b) && buffers.get(b) is .Some(f) { (f.pixels.w.to_i32(), f.pixels.h.to_i32()) } else { (0i32, 0i32) }
+        if surface.kept.buffer.is_some() { was = surface.now.buffer }
+        surface.now.take(mut surface.kept, w, h)
+    }
+    buffers.let_go(was)
+    let i: u64 = 0
+    while s.child(id, i) is .Some(c) {
+        if c.surface != id { s.show(mut buffers, c.surface) }
+        i += 1
+    }
+}
+
+priv fn Surfaces.child(s: Surfaces, id: SurfaceId, i: u64) -> Option<Child> { s.all.get(id.key)?.now.stack.get_cloned(i) }
+
+/// Whether commits of this surface count only with those of another one.
+fn Surfaces.waits(s: Surfaces, id: SurfaceId) -> bool {
+    let at = id
+    while s.all.get(at.key) is .Some(surface) && surface.belongs is .Some(b) {
+        if b.together { return true }
+        at = b.to
+    }
+    false
+}
 
 /// Counts the rectangles too. The result is whose surface it is.
 priv fn Surfaces.change(mut s: Surfaces, id: SurfaceId, change: (mut Surface) -> ()) -> Option<core.ClientId> {
@@ -105,11 +163,13 @@ pub fn Surfaces.give_role(mut s: Surfaces, apps: core.apps.Apps, id: SurfaceId, 
 pub fn Surface.is_played(s: Surface, apps: core.apps.Apps) -> bool { s.role is .Some(r) && r.object is .Some(o) && apps.is(r.life, o) }
 
 fn Surface.room(s: Surface) -> u64 {
-    let room = s.now.opaque.room()
-    if s.now.input is .Some(a) { room += a.room() }
-    if s.next.opaque is .Some(a) { room += a.room() }
-    if s.next.input is .Some(.Some(a)) { room += a.room() }
-    room
+    let now = if s.now.input is .Some(a) { a.room() } else { 0 }
+    s.now.opaque.room() + now + s.next.room() + s.kept.room()
+}
+
+priv fn Next.room(n: Next) -> u64 {
+    let room = if n.opaque is .Some(a) { a.room() } else { 0 }
+    if n.input is .Some(.Some(a)) { room + a.room() } else { room }
 }
 
 fn Surfaces.book(mut s: Surfaces, client: core.ClientId, before: u64, after: u64) {

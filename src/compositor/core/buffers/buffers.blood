@@ -1,0 +1,116 @@
+namespace core.buffers
+
+/// The memory that apps draw into, and who still needs it. An app must leave a buffer alone from the commit
+/// that shows it until it hears that the buffer is free. So everyone who reads one or may have to `hold`s it,
+/// and lets go once.
+@derive(Eq) pub struct Buffers {
+    priv pools: core.Pool<Memory>
+    priv all: core.Pool<Buffer>
+    /// Those that nobody holds any more, and whose apps don't know yet.
+    priv free: Vec<core.Key>
+}
+
+/// Shared memory of an app. It stays open for as long as a buffer lies in it. Only the painter reads it, and
+/// never through a mapping, because the app can take it away at any time.
+@derive(Copy, Eq) priv struct Memory { client: core.ClientId, fd: core.FdRef, size: i32, buffers: u32 = 0, named: bool = true }
+
+@derive(Eq) pub struct Buffer {
+    pub client: core.ClientId
+    pub id: wire.wl_buffer.Id
+    pub pixels: core.Pixels
+    priv life: core.apps.Life
+    priv memory: core.Key
+    priv holds: u32 = 0
+    /// Whether the app still has an object for it.
+    priv named: bool = true
+    /// Who else wants to know when it is free, once for each time.
+    priv asked: Vec<Asked> = []
+}
+
+@derive(Copy, Eq) priv struct Asked { callback: wire.wl_callback.Id, life: core.apps.Life }
+
+/// What GPUs can take, as Wayland and as the kernel call it.
+pub const FORMATS: [(wire.wl_shm.Format, u32); 4] = [(.Argb8888, 0x34325241), (.Xrgb8888, 0x34325258), (.Abgr8888, 0x34324241), (.Xbgr8888, 0x34324258)]
+
+pub fn Buffers.new() -> Buffers { Buffers { pools: core.Pool.new(), all: core.Pool.new(), free: [] } }
+
+pub fn Buffers.get(b: Buffers, key: core.Key) -> Option<view Buffer> from { b } { b.all.get(key) }
+
+/// Takes over a descriptor that the app gave away for good.
+pub fn Buffers.share(mut b: Buffers, client: core.ClientId, fd: core.FdRef, size: i32) -> core.Key { b.pools.add(Memory { client, fd, size }) }
+
+/// False if the memory would get smaller.
+pub fn Buffers.grow(mut b: Buffers, pool: core.Key, size: i32) -> bool {
+    let .Some(m) = b.pools.get(pool) else { return true }
+    if size < m.size { return false }
+    b.pools.change(pool) { mut m => m.size = size }
+}
+
+/// A buffer in shared memory. Nothing if it doesn't fit in there.
+pub fn Buffers.add(mut b: Buffers, id: wire.wl_buffer.Id, life: core.apps.Life, pool: core.Key, offset: i32, w: i32, h: i32, stride: i32, format: u32) -> Option<core.Key> {
+    let m = b.pools.get(pool)?
+    if offset < 0 || w <= 0 || h <= 0 || stride.to_i64() < w.to_i64() * 4 { return .None }
+    if offset.to_i64() + stride.to_i64() * h.to_i64() > m.size.to_i64() { return .None }
+    let pixels = core.Pixels { fd: m.fd, offset: offset.to_u32(), stride: stride.to_u32(), w: w.to_u32(), h: h.to_u32(), format }
+    let key = b.all.add(Buffer { client: m.client, id, pixels, life, memory: pool })
+    let _ = b.pools.change(pool) { mut m => m.buffers += 1 }
+    .Some(key)
+}
+
+/// Someone needs what is in the buffer.
+pub fn Buffers.hold(mut b: Buffers, key: core.Key) { let _ = b.all.change(key) { mut f => f.holds += 1 } }
+
+/// Whoever held it needs it no more.
+pub fn Buffers.let_go(mut b: Buffers, key: core.Key) {
+    let last = false
+    let _ = b.all.change(key) { mut f =>
+        f.holds -= 1
+        last = f.holds == 0
+    }
+    if last { b.free.push(key) }
+}
+
+/// The app wants to hear once when the buffer is free again. Someone has to hold it already.
+pub fn Buffers.promise(mut b: Buffers, key: core.Key, callback: wire.wl_callback.Id, life: core.apps.Life) { let _ = b.all.change(key) { mut f => f.asked.push(Asked { callback, life }) } }
+
+/// The app has no object for this memory any more, or is gone.
+pub fn Buffers.unshare(mut b: Buffers, pool: core.Key) needs { core.Clients } {
+    let _ = b.pools.change(pool) { mut m => m.named = false }
+    b.close(pool)
+}
+
+/// The app has no object for this buffer any more, or is gone. Its content is needed until nobody holds it.
+pub fn Buffers.unname(mut b: Buffers, key: core.Key) needs { core.Clients } {
+    let _ = b.all.change(key) { mut f => f.named = false }
+    b.forget(key)
+}
+
+/// Tells apps which of their buffers are free.
+pub fn Buffers.settle(mut b: Buffers, mut apps: core.apps.Apps) needs { core.Clients } {
+    while (try b.free.pop()) is .Ok(key) {
+        let .Some(f) = b.all.get(key) else { continue }
+        // Someone took it again in the meantime.
+        if f.holds > 0 { continue }
+        let (id, life) = (f.id, f.life)
+        let asked: Vec<Asked> = []
+        let _ = b.all.change(key) { mut f => std.mem.swap(mut asked, mut f.asked) }
+        for a in asked { apps.answer(a.life, a.callback.event(.Done { callback_data: 0 }), []) }
+        apps.answer(life, id.event(.Release), [])
+        b.forget(key)
+    }
+}
+
+/// Lets go of a buffer that neither the app nor anyone here needs.
+priv fn Buffers.forget(mut b: Buffers, key: core.Key) needs { core.Clients } {
+    let .Some(f) = b.all.get(key) else { return }
+    if f.named || f.holds > 0 { return }
+    let pool = f.memory
+    let _ = b.all.remove(key)
+    let _ = b.pools.change(pool) { mut m => m.buffers -= 1 }
+    b.close(pool)
+}
+
+priv fn Buffers.close(mut b: Buffers, pool: core.Key) needs { core.Clients } {
+    if !(b.pools.get(pool) is .Some(m) && !m.named && m.buffers == 0) { return }
+    if b.pools.remove(pool) is .Some(gone) { core.Clients.close(gone.client, gone.fd) }
+}
