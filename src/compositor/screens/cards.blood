@@ -13,6 +13,7 @@ pub linear struct Cards {
     /// The cards that another program may have changed since they were last settled. No frame goes to
     /// them until then.
     priv changed: Vec<os.Device>
+    priv rescues: Vec<Rescue>
     priv ids: u32
 }
 
@@ -78,6 +79,7 @@ pub fn Cards.new() -> Cards needs { os.Memory } fails { std.os.Errno } {
         batch: Batch.open()?
         search: Search.new()
         changed: []
+        rescues: []
         ids: 0
     }
 }
@@ -105,6 +107,7 @@ pub fn Cards.add(mut cs: Cards, device: os.Device, move fd: std.os.Fd) needs { H
 pub fn Cards.regain(mut cs: Cards, device: os.Device) needs { Hardware } {
     let .Some(card) = cs.at(device) else { return }
     if !cs.changed.contains(device) { cs.changed.push(device) }
+    cs.rescues.retain { r => r.card != device }
     cs.ask_all(card)
 }
 
@@ -115,6 +118,7 @@ pub fn Cards.remove(mut cs: Cards, device: os.Device) needs { Hardware } {
         if cs.heads[i].card == device { cs.forget(i) } else { i += 1 }
     }
     cs.changed.retain { d => d != device }
+    cs.rescues.retain { r => r.card != device }
     cs.search.forget(device)
     let .Some(card) = cs.at(device) else { return }
     if cs.cards.try_remove(card) is .Some(held) { held.close() }
@@ -157,12 +161,13 @@ pub fn Cards.drew(mut cs: Cards, output: core.OutputId, c: Canvas, drawn: Drawn)
 
 /// Reads what the cards have to report, for `next`. Where monitors came or went it also takes one
 /// step to find and light them, and that can take the driver many milliseconds. Otherwise it never
-/// waits. Returns whether it took one. While `searching`, call it again as soon as the frames that
-/// came meanwhile are answered. Another terminal has the cards in `away`, so those have to wait.
-pub fn Cards.listen(mut cs: Cards, away: Vec<os.Device>) -> bool needs { Hotplug, Hardware } {
+/// waits. Returns whether it took one. `wake` tells when to call it again. Answer the frames that came
+/// meanwhile before that. Another terminal has the cards in `away`, so those have to wait.
+pub fn Cards.listen(mut cs: Cards, away: Vec<os.Device>, now_ns: u64) -> bool needs { Hotplug, Hardware } {
     while Hotplug.next() is .Some(changed) { cs.hear(changed, away) }
+    for r in mut cs.rescues { if r.wake(now_ns) { cs.search.add(r.card, []) } }
     let step = cs.search.next(away)
-    if step is .Some(s) { cs.take(s) }
+    if step is .Some(s) { cs.take(s, now_ns) }
     let i: u64 = 0
     while i < cs.cards.len_linear() {
         if cs.read(i) is .Err(e) { cs.let_go(i, e) } else { i += 1 }
@@ -170,8 +175,13 @@ pub fn Cards.listen(mut cs: Cards, away: Vec<os.Device>) -> bool needs { Hotplug
     step.is_some()
 }
 
-/// Whether `listen` can find out more about monitors that came or went.
-pub fn Cards.searching(cs: Cards, away: Vec<os.Device>) -> bool { !cs.search.done(away) }
+/// When `listen` has something to do if nothing happens before: `now_ns` for at once.
+pub fn Cards.wake(cs: Cards, away: Vec<os.Device>, now_ns: u64) -> Option<u64> {
+    if !cs.search.done(away) { return .Some(now_ns) }
+    let first: Option<u64> = .None
+    for r in cs.rescues { if r.stage is .Resting { until_ns } && (first ?? until_ns) >= until_ns { first = .Some(until_ns) } }
+    first
+}
 
 pub fn Cards.next(mut cs: Cards) -> Option<core.ScreenEvent> { cs.events.pop_front() }
 
@@ -194,14 +204,14 @@ priv fn Cards.ask_all(mut cs: Cards, card: u64) needs { Hardware } {
     }
 }
 
-priv fn Cards.take(mut cs: Cards, step: Step) needs { Hardware } {
+priv fn Cards.take(mut cs: Cards, step: Step, now_ns: u64) needs { Hardware } {
     let .Some(card) = cs.at(step.card()) else { return }
     let taken: Result<(), Refusal> = match step {
         .Ask { connector, .. } => match move (try CardDriver.ask(cs.cards.view_linear()[card].card, connector)) {
             .Ok(_) => .Ok(())
             .Err(e) => cs.pass_over(step.card(), connector, move e)
         }
-        .Settle(_) => try cs.settle(card)
+        .Settle(_) => try cs.settle(card, now_ns)
     }
     if taken is .Err(e) { cs.let_go(card, e) }
 }
@@ -337,14 +347,16 @@ priv fn Cards.let_go(mut cs: Cards, card: u64, e: Refusal) needs { Hardware } {
 
 /// Lights what is plugged into a card and turns off what is not, as far as its driver knows. Lit
 /// monitors are left alone, unless another program may have changed how the card drives them.
-priv fn Cards.settle(mut cs: Cards, card: u64) needs { CardDriver } fails { Refusal } {
+priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { CardDriver } fails { Refusal } {
     let device = cs.cards.view_linear()[card].device
     let ours = !cs.changed.contains(device)
     let monitors: Vec<Plugged> = []
-    for connector in CardDriver.connectors(cs.cards.view_linear()[card].card)? {
+    let connectors = CardDriver.connectors(cs.cards.view_linear()[card].card)?
+    cs.rescues.retain { r => r.card != device || connectors.contains(r.connector) }
+    for connector in connectors {
         match move (try CardDriver.plugged(cs.cards.view_linear()[card].card, connector)) {
             .Ok(.Some(m)) => monitors.push(m)
-            .Ok(.None) => {}
+            .Ok(.None) => cs.rescues.retain { r => r.card != device || r.connector != connector }
             .Err(e) => if cs.pass_over(device, connector, move e) is .Err(gone) { fail gone.clone() }
         }
     }
@@ -353,6 +365,8 @@ priv fn Cards.settle(mut cs: Cards, card: u64) needs { CardDriver } fails { Refu
     while i < cs.heads.len() {
         if cs.heads[i].card == device {
             let .Some(m) = monitors.find_index({ m => cs.heads[i].shows(m, ours) }) else {
+                let failed = ours && cs.heads[i].state == .Lit && monitors.find_index({ m => m.id == cs.heads[i].route.connector && m.cut_off() }).is_some()
+                if failed { cs.link_failed(i, now_ns) }
                 cs.unplug(card, i)
                 continue
             }
@@ -363,6 +377,7 @@ priv fn Cards.settle(mut cs: Cards, card: u64) needs { CardDriver } fails { Refu
         }
         i += 1
     }
+    monitors.retain { m => cs.rescues.find_index({ r => r.card == device && r.connector == m.id && !(r.stage is .Trying { .. }) }).is_none() }
     if !monitors.is_empty() {
         let parts = CardDriver.parts(cs.cards.view_linear()[card].card)?
         // One at a time, so that what one can't use is left for the next.
@@ -374,6 +389,16 @@ priv fn Cards.settle(mut cs: Cards, card: u64) needs { CardDriver } fails { Refu
         }
     }
     cs.changed.retain { d => d != device }
+}
+
+/// DisplayPort gave up sending to monitor `i`.
+priv fn Cards.link_failed(mut cs: Cards, i: u64, now_ns: u64) {
+    let (card, connector) = (cs.heads[i].card, cs.heads[i].route.connector)
+    let known = cs.rescues.find_index({ r => r.card == card && r.connector == connector })
+    if known.is_none() { cs.rescues.push(Rescue { card, connector, stage: .Trying { since_ns: now_ns } }) }
+    let at = known ?? cs.rescues.len() - 1
+    cs.rescues[at].failed(now_ns)
+    if cs.rescues[at].stage == .GivenUp { cs.complain(cs.heads[i].route.name, "its connection keeps failing. Check the cable, then plug it in again") }
 }
 
 /// Whether the monitor is still `m`, at the best it can show. If the card was `ours` all along, it also
