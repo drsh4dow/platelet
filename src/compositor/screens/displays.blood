@@ -1,0 +1,261 @@
+namespace screens
+
+/// Every graphics card, as the main thread sees them. Each is on a thread of its own, and nothing here
+/// ever waits for one.
+pub linear struct Displays {
+    priv sides: Vec<CardSide> = []
+    priv events: std.VecDeque<core.ScreenEvent>
+    priv troubles: std.VecDeque<Trouble>
+    priv calls: std.VecDeque<Took>
+    priv left: std.VecDeque<Left>
+    priv fbs: u32 = 0
+}
+
+/// One card, as logind has it, and the monitors plugged into it. What its thread missed while it was
+/// behind comes from here.
+struct CardSide {
+    card: os.Device
+    helper: os.Caller
+    priv ledger: os.Ledger
+    priv thread: Option<u64> = .None
+    lent: bool = false
+    /// Another terminal has it.
+    away: bool = false
+    /// Its descriptor, while the thread was not told of it.
+    unsent: Option<i32> = .None
+    /// The number of the last pause.
+    priv pause: u64 = 0
+}
+
+/// A card that nothing uses any more because of `pause`. The number is the one that `Displays.pause` got.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Left { pub card: os.Device, pub pause: u64 }
+
+/// The thread's own function, by its name in C.
+pub extern service CardThread {
+    @c_symbol("platelet_card_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Starts a thread for each of `cards`. One that gets none is reported by `trouble`. Every signal that
+/// the program handles itself has to be blocked by now, because the threads inherit that.
+pub fn Displays.open(cards: [os.Device]) -> Displays needs { os.Pairs, os.Threads, CardThread, std.os.Libc } {
+    let d = Displays.new()
+    for card in cards {
+        if (try d.start(card)) is .Err(e) { d.troubles.push_back(.Card { card, reason: "no thread for it: ${e.message()}" }) }
+    }
+    d
+}
+
+fn Displays.new() -> Displays {
+    Displays { events: std.VecDeque.with_capacity<core.ScreenEvent>(64), troubles: std.VecDeque.with_capacity<Trouble>(4), calls: std.VecDeque.with_capacity<Took>(64), left: std.VecDeque.with_capacity<Left>(4) }
+}
+
+priv fn Displays.start(mut d: Displays, card: os.Device) needs { os.Pairs, os.Threads, CardThread, std.os.Libc } fails { std.os.Errno } {
+    let helper = os.Caller.open()?
+    errdefer helper.close()
+    helper.start(CardThread.body())?
+    d.add(card, move helper)
+}
+
+/// Looks after `card` with `helper`.
+fn Displays.add(mut d: Displays, card: os.Device, move helper: os.Caller) needs { std.os.Libc } {
+    let _ = helper.order(Order.Begin { card, first: d.sides.len().to_u32() << PLACE })
+    d.sides.push(CardSide { card, helper: move helper, ledger: os.Ledger.new() })
+}
+
+/// For the end of the program. The threads are left alone, because a driver may never answer: the process
+/// has to end right after this, and the kernel then takes the cards back.
+pub fn Displays.close(move d: Displays) needs { std.os.Libc } {
+    for s in d.sides { shut(s.unsent) }
+    let Displays { .. } = move d
+}
+
+/// Takes a card logind gave us.
+pub fn Displays.lend(mut d: Displays, card: os.Device, move fd: std.os.Fd) needs { std.os.Libc } {
+    let .Some(i) = d.of(card) else { std.os.close_quiet(move fd); return }
+    let raw = std.os.into_raw(move fd)
+    d.sides[i].lent = true
+    if !d.order(i, .Lend { card, fd: raw }) { d.sides[i].unsent = .Some(raw) }
+}
+
+/// Another terminal has the card until `regain`. `left` tells when nothing here uses it any more.
+pub fn Displays.pause(mut d: Displays, card: os.Device, pause: u64) needs { std.os.Libc } {
+    let .Some(i) = d.of(card) else { d.left.push_back(Left { card, pause }); return }
+    d.sides[i].away = true
+    d.sides[i].pause = pause
+    let _ = d.order(i, .Pause { card, pause })
+}
+
+/// Which card another terminal can have now, one at a time. The card may be ours again already, or have
+/// been paused once more since: only the number tells. Nothing comes from a thread that does not answer.
+pub fn Displays.left(mut d: Displays) -> Option<Left> { d.left.pop_front() }
+
+pub fn Displays.regain(mut d: Displays, card: os.Device) needs { std.os.Libc } {
+    let .Some(i) = d.of(card) else { return }
+    d.sides[i].away = false
+    let _ = d.order(i, .Regain(card))
+}
+
+/// Lets go of a card that was taken away.
+pub fn Displays.remove(mut d: Displays, card: os.Device) needs { std.os.Libc } {
+    let .Some(i) = d.of(card) else { return }
+    shut(d.sides[i].unsent)
+    d.sides[i].unsent = .None
+    d.sides[i].lent = false
+    d.sides[i].away = false
+    let _ = d.order(i, .Remove(card))
+}
+
+/// Brings in what the threads said.
+pub fn Displays.listen(mut d: Displays) needs { os.Waiting, std.os.Libc } {
+    let i: u64 = 0
+    while i < d.sides.len() { if d.hear_all(i) { i += 1 } }
+}
+
+/// Returns whether the thread of card `i` still works.
+priv fn Displays.hear_all(mut d: Displays, i: u64) -> bool needs { os.Waiting, std.os.Libc } {
+    while true {
+        let heard: Option<os.Heard<Word>> = d.sides[i].helper.hear()
+        match move heard {
+            .Some(.Started { thread }) => { d.sides[i].thread = .Some(thread) }
+            .Some(.Stopped { reason }) => { d.clean_up(i, reason); return false }
+            .Some(.Word(w)) => d.hear(i, move w)
+            .None => break
+        }
+    }
+    if d.sides[i].helper.caught_up() { d.start_over(i) }
+    true
+}
+
+pub fn Displays.next(mut d: Displays) -> Option<core.ScreenEvent> { d.events.pop_front() }
+
+/// What went wrong since the last call, one at a time.
+pub fn Displays.trouble(mut d: Displays) -> Option<Trouble> { d.troubles.pop_front() }
+
+/// Which call to a driver took long, one at a time.
+pub fn Displays.call(mut d: Displays) -> Option<Took> { d.calls.pop_front() }
+
+/// The kernel's number for each thread, once, as soon as it runs.
+pub fn Displays.started(mut d: Displays) -> Option<u64> {
+    for s in mut d.sides { if std.mem.replace(mut s.thread, .None) is .Some(thread) { return .Some(thread) } }
+    .None
+}
+
+/// Whether something waits for `next` or `trouble` already.
+pub fn Displays.has_news(d: Displays) -> bool { !d.events.is_empty() || !d.troubles.is_empty() }
+
+/// Lists everything that can have something for `listen`.
+pub fn Displays.watch(d: Displays, mut watched: os.Watched) { for s in d.sides { s.helper.watch(mut watched) } }
+
+fn Displays.import(mut d: Displays, output: core.OutputId, buffer: core.DmaBuf) needs { std.os.Libc } fails { core.ScreenError } {
+    let .Some(i) = d.with(output) else { fail .Gone }
+    d.fbs = d.fbs.wrapping_add(1)
+    let kept = keep(buffer.fd.raw)?
+    if !d.order(i, .Import { output, fb: core.FbId { raw: d.fbs }, buffer: core.DmaBuf { fd: core.FdRef { raw: kept }, ..buffer } }) {
+        shut(.Some(kept))
+        fail .Gone
+    }
+}
+
+fn Displays.release(mut d: Displays, output: core.OutputId, fb: core.FbId) needs { std.os.Libc } {
+    if d.with(output) is .Some(i) { let _ = d.order(i, .Release { output, fb }) }
+}
+
+/// Everything is painted into one image that fills the monitor, because `accepts` agrees to nothing else.
+fn Displays.commit(mut d: Displays, output: core.OutputId, plan: core.Plan) needs { std.os.Libc } fails { core.ScreenError } {
+    if plan.hardware_layers.len() != 1 || plan.vrr || plan.tearing { fail .Refused }
+    let h = plan.hardware_layers[0]
+    let .Some(i) = d.with(output) else { fail .Gone }
+    let fence: Option<i32> = if h.ready is .Some(fd) { .Some(keep(fd.raw)?) } else { .None }
+    let allowed = try ask(mut d.sides[i].ledger, output)
+    if allowed is .Err(e) { shut(fence); fail e }
+    if !d.order(i, .Show { output, fb: h.fb, fence }) { shut(fence); fail .Gone }
+}
+
+priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_index { s => s.card == card } }
+
+/// The card that has this monitor.
+priv fn Displays.with(d: Displays, output: core.OutputId) -> Option<u64> { d.sides.find_index { s => s.ledger.knows(output.raw) } }
+
+priv fn keep(fd: i32) -> i32 needs { std.os.Libc } fails { core.ScreenError } {
+    let kept = os.keep(fd) catch { _ => fail .Refused }
+    std.os.into_raw(move kept)
+}
+
+/// Hands `o` to the thread of card `i`. False if that is behind or stopped, and the descriptors in `o`
+/// stay ours. Core goes on without its monitors until it caught up.
+fn Displays.order(mut d: Displays, i: u64, o: Order) -> bool needs { std.os.Libc } {
+    if d.sides[i].helper.is_behind() { return false }
+    if d.sides[i].helper.order(o) { return true }
+    d.lose_monitors(i)
+    if d.sides[i].lent { d.troubles.push_back(.Silent { card: d.sides[i].card }) }
+    false
+}
+
+/// Has the thread of card `i` light its monitors again, which all get new numbers. What it said about the
+/// old ones can still be on its way.
+priv fn Displays.start_over(mut d: Displays, i: u64) needs { std.os.Libc } {
+    let (card, lent, away, pause, unsent) = (d.sides[i].card, d.sides[i].lent, d.sides[i].away, d.sides[i].pause, d.sides[i].unsent)
+    // The pause waits for its answer also if the card is lost by now.
+    let _ = d.order(i, .Pause { card, pause })
+    if !lent { let _ = d.order(i, .Remove(card)); return }
+    let _ = d.order(i, .Forget(card))
+    if unsent is .Some(fd) && d.order(i, .Lend { card, fd }) { d.sides[i].unsent = .None }
+    if !away { let _ = d.order(i, .Regain(card)) }
+}
+
+priv fn Displays.lose_monitors(mut d: Displays, i: u64) { while d.sides[i].ledger.take() is .Some(raw) { d.events.push_back(.Gone { output: core.OutputId { raw } }) } }
+
+priv fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
+    match move w {
+        .Event(e) => if note(mut d.sides[i].ledger, d.sides[i].helper.is_behind(), e) { d.events.push_back(move e) }
+        .Trouble(t) => {
+            if t is .Card { .. } { d.sides[i].lent = false }
+            d.troubles.push_back(move t)
+        }
+        .Left(left) => d.left.push_back(left)
+        .Took(call) => d.calls.push_back(call)
+    }
+}
+
+/// Goes on without card `i`, whose thread stopped, and closes the descriptors in what that never read.
+priv fn Displays.clean_up(mut d: Displays, i: u64, reason: str) needs { std.os.Libc } {
+    d.lose_monitors(i)
+    let .Some(s) = d.sides.try_remove(i) else { return }
+    shut(s.unsent)
+    // The thread let go of its card before it stopped.
+    if s.away { d.left.push_back(Left { card: s.card, pause: s.pause }) }
+    d.troubles.push_back(.Card { card: s.card, reason: reason.clone() })
+    while true {
+        let order: Option<Order> = s.helper.unread()
+        match order {
+            .Some(.Lend { fd, .. }) => shut(.Some(fd))
+            .Some(.Import { buffer, .. }) => shut(.Some(buffer.fd.raw))
+            .Some(.Show { fence, .. }) => shut(fence)
+            .Some(_) => {}
+            .None => break
+        }
+    }
+    s.helper.close()
+}
+
+/// Whether a frame for `output` can go out now.
+fn ask(mut l: os.Ledger, output: core.OutputId) fails { core.ScreenError } {
+    match try l.ask(output.raw) { .Ok(_) => {}, .Err(.Gone) => fail .Gone, .Err(.Busy) => fail .Busy }
+}
+
+/// Notes what a card's thread said about a monitor. Returns whether core has to hear it: not if core
+/// was already told that the monitor is gone, or will hear of it anew once the thread caught up.
+fn note(mut l: os.Ledger, behind: bool, e: core.ScreenEvent) -> bool {
+    let known = match e {
+        .Connected { .. } => !behind
+        .Gone { output } | .Flipped { output, .. } | .Failed { output, .. } | .Cleared { output } | .Imported { output, .. } => l.knows(output.raw)
+    }
+    if !known { return false }
+    match e {
+        .Connected { output, .. } => l.add(output.raw)
+        .Gone { output } => l.drop(output.raw)
+        .Flipped { output, .. } | .Failed { output, .. } => l.answered(output.raw)
+        .Cleared { .. } | .Imported { .. } => {}
+    }
+    true
+}
