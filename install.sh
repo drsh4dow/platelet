@@ -12,7 +12,7 @@ copy the files. "remove" deletes them all again, and so does /usr/lib/platelet/i
 # All that is ever installed or removed. A name that a later version drops must stay in here for `delete`.
 names='usr/bin/platelet
 usr/lib/platelet/install.sh
-usr/lib/platelet/omarchy/greeter.qml
+usr/lib/platelet/omarchy/Sessions.qml
 usr/lib/platelet/omarchy/quickshell
 usr/lib/systemd/user/platelet.service
 usr/lib/systemd/user/platelet-session.target
@@ -145,7 +145,7 @@ add() {
     cp "$ours/platelet.service" "$ours/platelet-session.target" "$tree/usr/lib/systemd/user/"
     cp "$ours/platelet.desktop" "$tree/usr/share/wayland-sessions/"
     cp "$ours/platelet-portals.conf" "$tree/usr/share/xdg-desktop-portal/"
-    cp "$ours/omarchy/greeter.qml" "$ours/omarchy/quickshell" "$tree/usr/lib/platelet/omarchy/"
+    cp "$ours/omarchy/Sessions.qml" "$ours/omarchy/quickshell" "$tree/usr/lib/platelet/omarchy/"
     cp install.sh "$tree/usr/lib/platelet/"
     find LICENSE licenses -type f | LC_ALL=C sort | while read -r file; do
         printf '==> %s\n\n' "$file"
