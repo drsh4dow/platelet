@@ -1,0 +1,191 @@
+namespace seat
+
+/// One place left for a mandatory answer. The other requests get no replies. The byte limit is
+/// tested separately; this checks the last pending serial, including idle turns and a late reply.
+@derive(Copy, Eq, Hash, Show) priv enum LastPlace { Free, Queued, Sent, Full, Ended, Wrong }
+@derive(Copy, Eq, Hash, Show) priv enum PressureAct { Confirm, Switch, Turn, Reply, Idle }
+@derive(Copy) priv struct Pressure {}
+
+impl verify.Model<LastPlace, PressureAct> for Pressure {
+    fn init(_m: Self, mut out: Vec<LastPlace>) { out.push(.Free) }
+    fn actions(_m: Self, _s: LastPlace, mut out: Vec<PressureAct>) {
+        for a in [PressureAct.Confirm, .Switch, .Turn, .Reply, .Idle] { out.push(a) }
+    }
+    fn step(_m: Self, s: LastPlace, a: PressureAct) -> Option<LastPlace> {
+        if s == .Ended || s == .Full { return .Some(if a == .Turn { .Ended } else { s }) }
+        .Some(match a {
+            .Confirm => if s == .Free { .Queued } else { .Full }
+            .Turn if s == .Queued => .Sent
+            .Reply if s == .Sent => .Free
+            _ => s
+        })
+    }
+    fn check(_m: Self, s: LastPlace, mut broken: Vec<verify.FailureId>) {
+        if s == .Wrong { broken.push(verify.FailureId.invariant("pause", .Custom("wrong reply"))) }
+    }
+}
+
+impl verify.Named<PressureAct> for Pressure {
+    fn action_name(_m: Self, a: PressureAct) -> str { if a == .Confirm { "confirm" } else { std.text.show(a) } }
+}
+
+@derive(Copy, Eq) priv enum PressureWish { Full, Ended }
+@derive(Copy, Eq) priv enum PressureTrust { Turn }
+
+impl verify.Temporal<LastPlace, PressureAct, PressureWish, PressureTrust> for Pressure {
+    fn holds(_m: Self, w: PressureWish, s: LastPlace) -> bool { if w == .Full { s == .Full } else { s == .Ended } }
+    fn law_bit(_m: Self, _t: PressureTrust) -> u8 { 0 }
+    fn law(_m: Self, a: PressureAct) -> Option<PressureTrust> { if a == .Turn { .Some(.Turn) } else { .None } }
+}
+
+/// Reopen the socket on restore. Only the last serial can get a reply, so its value is immaterial.
+/// Record the bytes left to send separately even when a refusal will end the session.
+priv fn under_pressure(script: [PressureAct], drops_reply: bool) -> Played<LastPlace, PressureAct> needs { Host } fails { std.os.Errno, BusError, wire.dbus.Fault, std.Malformed } {
+    let (l, peer) = in_session()?
+    defer l.close()
+    defer peer.close()
+    for i in l.talk.pending.len()..PENDING_ROOM - 1 { l.talk.expect(.SwitchTerminal, 1000 + i.to_u32()) }
+    let serial: u32 = 0
+    let ended = false
+    let wrong = false
+    for a in script {
+        match a {
+            .Confirm => if !drops_reply || l.talk.pending.len() < PENDING_ROOM { l.confirm_pause(CARD) }
+            .Switch => l.switch_terminal(2)
+            .Turn => {
+                match try l.next() {
+                    .Err(.Overloaded) => ended = true
+                    .Ok(.None) => {}
+                    _ => wrong = true
+                }
+            }
+            .Reply if serial != 0 && !l.overloaded => {
+                say(mut peer, wire.dbus.Message { kind: .Reply, serial: 1, reply_to: serial, sender: OWNER }, [])?
+                if l.next()?.is_some() { wrong = true }
+                serial = 0
+            }
+            _ => {}
+        }
+        for m in calls_in(heard(mut peer) ?? std.bytes.Bytes.new())? {
+            if a != .Turn || ended || serial != 0 || m.member != "PauseDeviceComplete" { wrong = true }
+            serial = m.serial
+        }
+        if l.talk.pending.len() > PENDING_ROOM { wrong = true }
+    }
+    let waiting = l.bus.outbox.waiting().len()
+    let state: LastPlace = if wrong { .Wrong } else if ended { .Ended } else if l.overloaded { .Full }
+        else if waiting > 0 { .Queued } else if serial != 0 { .Sent } else { .Free }
+    Played { state, rest: [waiting, l.talk.pending.len()] }
+}
+
+test "the last mandatory reply can leave and be answered, or overload ends the session on the next turn" {
+    provide { Host } {
+        let sp = verify.spec<Pressure, LastPlace, PressureAct>(Pressure {})
+        let space = sp.explore(.{ name: "pressure" })
+        assert space.states_len() == 5
+        let props: Vec<verify.Property<PressureWish>> = [.LeadsTo { trigger: .Full, response: .Ended }]
+        let fair: Vec<verify.Fairness<PressureTrust>> = [.Weak { law: .Turn }]
+        sp.try_liveness_of(space, props, fair, .{ name: "pressure" }).assert_proved()
+        for drops_reply in [false, true] {
+            let code = Replay<Pressure, LastPlace, PressureAct> { model: Pressure {} }
+            while code.unplayed() is .Some(script) { code.add(script.clone(), under_pressure(script, drops_reply)?) }
+            let runs = code.seen.clone()
+            let result = sp.try_refine(space, mut code, .{ name: "pressure" }) { i: u64 => runs[i].state }
+            if drops_reply {
+                verify.breaks("ignored overload", result, op: .Some("confirm"), kind: .Some(.ConformDrift)).assert_caught()
+            } else { result.assert_proved() }
+        }
+    }
+}
+
+test "a refused pause answer wakes the loop although nothing else happens" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        for i in c.logind.talk.pending.len()..PENDING_ROOM { c.logind.talk.expect(.SwitchTerminal, 1000 + i.to_u32()) }
+        say(mut peer, paused("pause"), [])?
+        assert c.next(0)? is .Some(.Stopped { .. })
+        while c.event().is_some() {}
+        c.let_go(CARD, 1)
+        assert c.wake().is_none()
+        assert listed(c, 0)
+        assert (try c.next(0)) is .Err(e) && e == .Bus(.Overloaded)
+    }
+}
+
+/// Match the session's replies at the far end of the socket, including which device was released.
+priv fn expect_pause(mut peer: os.UnixStream, d: os.Device) needs { Host } fails { std.os.Errno, wire.dbus.Fault } {
+    let calls = asked(mut peer)?
+    assert calls.len() == 1 && calls[0].member == "PauseDeviceComplete"
+    let args = calls[0].arguments("uu")?
+    assert args.u32()? == d.major && args.u32()? == d.minor
+}
+
+test "unanswered switches leave room for every keyboard and the display card" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        // Finish AddMatch so every pending request below really is a switch.
+        say(mut peer, wire.dbus.Message { kind: .Reply, serial: 9, reply_to: 2, sender: BUS_NAME }, [])?
+        assert c.next(0)?.is_none() && c.logind.talk.pending.is_empty()
+        for _ in 0..MOST_PENDING {
+            c.switch_terminal(2)
+            assert c.next(0)?.is_none()
+            let calls = asked(mut peer)?
+            assert calls.len() == 1 && calls[0].member == "SwitchTo"
+        }
+        // The first keyboard is live. The others are registered but have no descriptor.
+        for i in c.keyboards.len()..MOST_KEYBOARDS {
+            c.keyboards.push(Keyboard { device: os.Device { major: 13, minor: 100 + i.to_u32() }, fd: .None })
+        }
+        for i in 0..MOST_KEYBOARDS {
+            let keyboard = c.keyboards[i].device
+            say(mut peer, device_paused(keyboard, "pause"), [])?
+            assert c.next(0)?.is_none()
+            expect_pause(mut peer, keyboard)?
+        }
+        say(mut peer, paused("pause"), [])?
+        assert c.next(0)? is .Some(.Stopped { card, .. }) && card == CARD
+        c.let_go(CARD, 1)
+        assert listed(c, 0)
+        assert c.next(0)?.is_none()
+        expect_pause(mut peer, CARD)?
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fill_bus(mut l: Logind, replies: u64) {
+    for _ in 0..MOST_PENDING { l.switch_terminal(2) }
+    for _ in 0..replies { l.confirm_pause(CARD) }
+}
+
+test "a blocked bus keeps whole pause replies behind switches and refuses the first that cannot fit" {
+    provide { Host } {
+        let (l, peer) = in_session()?
+        defer l.close()
+        defer peer.close()
+        let switches = READY_BYTES / l.switch_call.len()
+        let used = switches * l.switch_call.len()
+        let replies = (READY_BYTES + SPARE_BYTES - used) / l.pause_call.len()
+        assert replies >= MOST_KEYBOARDS + 1
+        let count = l.talk.pending.len() + switches + replies
+        assert count < PENDING_ROOM
+        fill_bus(mut l, replies)
+        assert !l.overloaded && l.talk.pending.len() == count
+        let calls = calls_in(l.bus.outbox.waiting())?
+        assert calls.len() == switches + replies
+        for i in 0..calls.len() {
+            assert calls[i].member == (if i < switches { "SwitchTo" } else { "PauseDeviceComplete" })
+            assert calls[i].serial == calls[0].serial + i.to_u32()
+        }
+        let before = l.bus.outbox.waiting().to_vec()
+        l.confirm_pause(CARD)
+        assert l.talk.pending.len() == count && l.bus.outbox.waiting() == before.view_of()
+        assert (try l.next()) is .Err(.Overloaded)
+        assert (try heard(mut peer)) is .Err(e) && e.code == std.os.EAGAIN
+    }
+}

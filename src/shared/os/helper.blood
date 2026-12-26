@@ -5,10 +5,10 @@ namespace os
 ///
 /// A helper whose line is full is behind. It gets no order until `caught_up`, so its owner keeps what still
 /// has to be sent then. A helper that stopped is given up for good.
-pub struct Caller { priv orders: Line, priv words: Line, priv letter: Vec<u8>, priv inbox: Vec<u8>, priv watched: Watched, priv behind: bool = false, priv given_up: bool = false, priv moved: u64 = 0, priv allocated: u64 = 0 }
+pub struct Caller { priv orders: Line, priv words: Line, priv notes: Notes, priv letter: Vec<u8>, priv inbox: Vec<u8>, priv watched: Watched, priv behind: bool = false, priv given_up: bool = false, priv read_notes: u64 = 0, priv messages: u64 = 0, priv moved: u64 = 0, priv allocated: u64 = 0 }
 
 /// The helper's own end. It waits only for orders and for room to answer.
-pub struct Helper { priv orders: Line, words: Line, priv letter: Vec<u8>, priv inbox: Vec<u8>, priv watched: Watched, priv over: bool = false, priv allocated: u64 = 0 }
+pub struct Helper { priv orders: Line, words: Line, priv notes: Notes, priv letter: Vec<u8>, priv inbox: Vec<u8>, priv watched: Watched, priv over: bool = false, priv moved: u64 = 0, priv allocated: u64 = 0 }
 
 /// What comes from a helper. It says `Started` first, and nothing after `Stopped`.
 pub enum Heard<W> {
@@ -21,29 +21,35 @@ pub enum Heard<W> {
 priv const WORD: u8 = 0
 priv const STARTED: u8 = 1
 priv const STOPPED: u8 = 2
-priv const ALLOCATED: u8 = 3
+priv const ALLOCATED: u8 = 0x80
 
-pub fn Caller.open() -> Caller needs { Pairs, std.os.Libc } fails { std.os.Errno } {
+pub fn Caller.open() -> Caller needs { Memory, Pairs, Slots, std.os.Libc } fails { std.os.Errno } {
     let orders = Line.open()?
     errdefer orders.close()
-    Caller { orders, words: Line.open()?, letter: Vec.with_capacity<u8>(LONGEST), inbox: Vec.filled<u8>(LONGEST, 0), watched: Watched.new() }
+    let words = Line.open()?
+    errdefer words.close()
+    Caller { orders, words, notes: Notes.open(NOTES, Line.given(orders, words))?, letter: Vec.with_capacity<u8>(LONGEST), inbox: Vec.filled<u8>(LONGEST, 0), watched: Watched.new() }
 }
 
 /// Starts the helper. `body` gets what `Helper.received` takes. The thread inherits which signals are
 /// blocked, so every signal that the program handles itself has to be blocked by now. Nobody ever
 /// waits for the thread: it ends with the process.
-pub fn Caller.start(c: Caller, body: std.ffi.CFn<fn(u64) -> u64>) needs { Threads } fails { std.os.Errno } { start_thread(body, Line.given(c.orders, c.words))? }
+pub fn Caller.start(c: Caller, body: std.ffi.CFn<fn(u64) -> u64>) needs { Threads } fails { std.os.Errno } { start_thread(body, c.notes.address())? }
 
-/// Closes the lines, which only a test does. In the program the helper may still use them.
-pub fn Caller.close(c: Caller) needs { std.os.Libc } {
+/// Closes the lines and the notes, once the helper has stopped. Before that only a test does.
+pub fn Caller.close(c: Caller) needs { Memory, Slots, std.os.Libc } {
     c.orders.close()
     c.words.close()
+    c.notes.close()
 }
 
 pub fn Caller.has_given_up(c: Caller) -> bool { c.given_up }
 
 /// How often the helper's thread had allocated on Blood's heap before it last slept, as far as was heard.
 pub fn Caller.allocated(c: Caller) -> u64 { c.allocated }
+
+/// Whole messages read, including control words. Making room for an order is not a message.
+pub fn Caller.messages(c: Caller) -> u64 { c.messages }
 
 pub fn Caller.is_behind(c: Caller) -> bool { c.behind }
 
@@ -64,9 +70,17 @@ pub fn Caller.order<O: bind.Pack>(mut c: Caller, o: O) -> bool needs { std.os.Li
     !c.behind
 }
 
+/// Limit the replies from each thread and the packets skipped to find one message. The
+/// unread tail stays on the socket, so the next wait finds it even without another send.
+pub const LINE_BATCH: u64 = 64
+
+/// Room for a full default socket of small orders before checking for completions.
+pub const ORDER_BATCH: u64 = 512
+
 /// The next word, if one is waiting. After `Stopped` the helper is given up. A closed line means that too.
 pub fn Caller.hear<W: bind.Pack>(mut c: Caller) -> Option<Heard<W>> needs { std.os.Libc } {
-    while !c.given_up {
+    if c.given_up { return .None }
+    for _ in 0..LINE_BATCH {
         let came = c.words.next(mut c.inbox)
         if came == .Closed {
             c.given_up = true
@@ -74,10 +88,10 @@ pub fn Caller.hear<W: bind.Pack>(mut c: Caller) -> Option<Heard<W>> needs { std.
         }
         let .Message(len) = came else { return .None }
         c.moved += 1
+        c.messages += 1
         let said = c.inbox[1..len]
         match c.inbox[0] {
             STARTED => return .Some(.Started { thread: std.bytes.load_u64_le(said, 0) })
-            ALLOCATED => { c.allocated = std.bytes.load_u64_le(said, 0) }
             STOPPED => {
                 c.given_up = true
                 return .Some(.Stopped { reason: std.text.from_utf8_lossy(said) })
@@ -91,10 +105,35 @@ pub fn Caller.hear<W: bind.Pack>(mut c: Caller) -> Option<Heard<W>> needs { std.
     .None
 }
 
+/// How many slots this helper published, including gaps. A reply can carry this
+/// count so the caller can read exactly the calls that preceded it.
+pub fn Helper.published(h: Helper) -> u64 { h.notes.total }
+
+/// The next note, even after the helper stopped. With a reply, read through its
+/// last slot. Otherwise read at most a ring each pass, even with a busy writer.
+pub fn Caller.noted<T: bind.Pack>(mut c: Caller, through: Option<u64> = .None) -> Option<Noted<T>> needs { Slots } {
+    while true {
+        if through is .Some(end) {
+            if c.notes.total >= end { c.read_notes = 0; return .None }
+        } else if c.read_notes == NOTES + 1 { c.read_notes = 0; return .None }
+        let .Some(entry) = c.notes.take(mut c.inbox) else { c.read_notes = 0; return .None }
+        if through.is_none() { c.read_notes += 1 }
+        let .Note(end) = entry else { return .Some(.LeftOut) }
+        if c.inbox[0] & ALLOCATED != 0 {
+            c.allocated = std.bytes.load_u64_le(c.inbox, 1)
+            continue
+        }
+        let note: Option<T> = unpacked(c.inbox[1..end])
+        let .Some(n) = move note else { return .Some(.LeftOut) }
+        return .Some(.Note(move n))
+    }
+    .None
+}
+
 /// Takes back an order that the helper never read, once it is given up. Every descriptor in it is ours
 /// again.
 pub fn Caller.unread<O: bind.Pack>(mut c: Caller) -> Option<O> needs { std.os.Libc } requires c.given_up {
-    let (order, _): (Option<O>, bool) = next_on(c.orders, mut c.inbox)
+    let (order, _): (Option<O>, bool) = next_on(c.orders, mut c.inbox, mut c.moved, true)
     order
 }
 
@@ -107,15 +146,16 @@ pub fn Caller.list(c: Caller, what: str, mut into: Listing) {
 }
 
 /// `given` is what the thread's body got.
-pub fn Helper.received(given: u64) -> Helper {
-    let (orders, words) = Line.received(given)
-    Helper.on(orders, words)
+pub fn Helper.received(given: u64) -> Helper needs { Slots } {
+    let notes = Notes.received(given)
+    let (orders, words) = Line.received(notes.given())
+    Helper.on(orders, words, notes)
 }
 
 /// The other end of `c`, for a test to be the helper.
-pub fn Helper.of(c: Caller) -> Helper { Helper.on(c.orders, c.words) }
+pub fn Helper.of(c: Caller) -> Helper { Helper.on(c.orders, c.words, c.notes) }
 
-priv fn Helper.on(orders: Line, words: Line) -> Helper { Helper { orders, words, letter: Vec.with_capacity<u8>(LONGEST), inbox: Vec.filled<u8>(LONGEST, 0), watched: Watched.new() } }
+priv fn Helper.on(orders: Line, words: Line, notes: Notes) -> Helper { Helper { orders, words, notes, letter: Vec.with_capacity<u8>(LONGEST), inbox: Vec.filled<u8>(LONGEST, 0), watched: Watched.new() } }
 
 /// Has the thread that calls it run soon after it wakes, and tells the main thread its number.
 pub fn Helper.begin(mut h: Helper) needs { Threads, Waiting, std.os.Libc } {
@@ -134,7 +174,7 @@ pub fn Helper.stop(mut h: Helper, reason: str) needs { Waiting, std.os.Libc } {
 
 /// The next order, if one is waiting. Every descriptor in it is ours now.
 pub fn Helper.next<O: bind.Pack>(mut h: Helper) -> Option<O> needs { std.os.Libc } {
-    let (order, closed): (Option<O>, bool) = next_on(h.orders, mut h.inbox)
+    let (order, closed): (Option<O>, bool) = next_on(h.orders, mut h.inbox, mut h.moved, false)
     h.over = closed
     order
 }
@@ -150,15 +190,28 @@ pub fn Helper.tell<W: bind.Pack>(mut h: Helper, word: W) needs { Waiting, std.os
     h.send()
 }
 
-/// Lists what wakes the helper when there is an order.
-pub fn Helper.watch(h: Helper, mut w: Watched) { w.add(h.orders.fd()) }
+/// Leaves `note` for the main thread to read when it is awake anyway. Wakes nobody, waits for nothing and allocates
+/// nothing. If `NOTES` of them wait already, this one is left out, and `noted` says so.
+pub fn Helper.note<T: bind.Pack>(mut h: Helper, note: T) needs { Slots } {
+    h.letter.clear()
+    h.letter.push(0)
+    note.pack(mut h.letter.items)
+    assert h.letter.len() <= LONGEST_NOTE + 1
+    h.notes.put(mut h.letter)
+}
+
+/// Lists what wakes the helper when there is an order. `what` is as in `Listing.add`.
+pub fn Helper.list(h: Helper, what: str, mut into: Listing) { into.add(what, h.orders.fd(), h.moved) }
 
 /// Tells how often this thread allocated on Blood's heap, if it did since the last time. Call it before each sleep.
-pub fn Helper.tell_allocated(mut h: Helper) needs { Waiting, std.os.Libc } {
+pub fn Helper.tell_allocated(mut h: Helper) needs { Slots } {
     let count = std.perf.heap_allocs()
     if count == h.allocated { return }
     h.allocated = count
-    h.say(ALLOCATED, count)
+    h.letter.clear()
+    h.letter.push(ALLOCATED)
+    h.letter.push_u64_le(count)
+    h.notes.put(mut h.letter)
 }
 
 priv fn Helper.say(mut h: Helper, what: u8, number: u64) needs { Waiting, std.os.Libc } {
@@ -174,10 +227,14 @@ priv fn Helper.send(mut h: Helper) needs { Waiting, std.os.Libc } {
 }
 
 /// The next message that can be read, and whether the line is closed.
-priv fn next_on<M: bind.Pack>(l: Line, mut inbox: Vec<u8>) -> (Option<M>, bool) needs { std.os.Libc } {
-    while true {
+/// When the helper is gone the line cannot grow. Reclaim even orders behind a full batch
+/// of bad messages, since an order can own a descriptor.
+priv fn next_on<M: bind.Pack>(l: Line, mut inbox: Vec<u8>, mut moved: u64, draining: bool) -> (Option<M>, bool) needs { std.os.Libc } {
+    let start = moved
+    while draining || moved - start < LINE_BATCH {
         let came = l.next(mut inbox)
         let .Message(len) = came else { return (.None, came == .Closed) }
+        moved += 1
         let message: Option<M> = unpacked(inbox[..len])
         if message.is_some() { return (message, false) }
     }

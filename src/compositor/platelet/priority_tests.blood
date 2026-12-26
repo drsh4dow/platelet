@@ -14,11 +14,11 @@ test "rtkit is asked once for a thread, and a refusal is told without waiting" {
         let p = Priority { bus: Vec.new_linear<seat.Bus>() }
         defer p.close()
         p.bus.push_linear(seat.Bus.over(move ours)?)
-        p.ask(4242)
-        assert p.listen().is_empty()
+        p.ask(4242, 0)
+        assert p.listen(0).is_empty()
         let _ = sent_to(bus.borrow().raw_fd())
         let _ = std.os.Libc.write(bus.borrow().raw_fd(), std.bytes.of_str("DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n"))?
-        assert p.listen().is_empty()
+        assert p.listen(0).is_empty()
         let sent = sent_to(bus.borrow().raw_fd())
         let at = std.bytes.of_str("BEGIN\r\n").len()
         at += wire.dbus.Message.size(sent[at..])?
@@ -27,7 +27,7 @@ test "rtkit is asked once for a thread, and a refusal is told without waiting" {
         assert m.destination == RTKIT && m.member == "MakeThreadHighPriority" && c.u64()? == 4242 && c.u32()? == AHEAD
         let refusal = wire.dbus.Message { kind: .Error, serial: 9, reply_to: m.serial, error: "org.freedesktop.DBus.Error.AccessDenied" }
         let _ = std.os.Libc.write(bus.borrow().raw_fd(), refusal.encode().view_of())?
-        assert p.listen() == ["org.freedesktop.DBus.Error.AccessDenied"] && p.asked.is_empty()
+        assert p.listen(0) == ["org.freedesktop.DBus.Error.AccessDenied"] && p.boosts.waiting.is_empty()
     }
 }
 
@@ -35,8 +35,8 @@ test "without a system bus nothing is asked, and nothing is watched" {
     provide { seat.Host } {
         let p = Priority.open("/nonexistent")
         defer p.close()
-        p.ask(4242)
-        assert p.asked.is_empty() && p.listen().is_empty()
+        p.ask(4242, 0)
+        assert p.boosts.waiting.is_empty() && p.listen(0).is_empty()
     }
 }
 
@@ -54,7 +54,7 @@ test "without a system bus nothing is asked, and nothing is watched" {
     HangUp
 }
 
-@derive(Copy, Eq) priv enum AskBug { None, HearsOne, ListensOn, StopsEarly, ForgetsLoss }
+@derive(Copy, Eq) priv enum AskBug { None, HearsOne, ListensOn, StopsEarly, ForgetsLoss, Unlisted, AlwaysListed }
 
 /// What should be the case after some steps, and which rule the real `Priority` broke on the way.
 @derive(Copy, Eq) priv struct Asked { asked: u64 = 0, answered: [bool; 3] = [false, false, false], welcome: bool = false, gossip: bool = false, dead: bool = false, noticed: bool = false }
@@ -83,9 +83,32 @@ priv fn answer_to(which: u64, refuse: bool) -> Vec<u8> {
 
 priv fn bytes(m: wire.dbus.Message) -> Vec<u8> { m.encode().view_of().to_vec() }
 
+/// Readiness alone cannot distinguish an unlisted bus from an empty one. Inspect the
+/// interests that actually reach the kernel on every transition of the proof.
+priv layer CheckBus(fd: i32, due: bool): os.Polling needs { os.Polling } {
+    fn now() -> u64 { 0 }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        if due {
+            if fds.len() != 1 || fds[0].fd != fd || fds[0].events & std.os.POLLIN == 0 { fail .Failed("wrong watch") }
+        } else if !fds.is_empty() { fail .Failed("wrong watch") }
+        os.Polling.poll(mut fds, limit_ns)?
+    }
+    ..
+}
+
+priv fn check_bus(mut listing: os.Listing, fd: i32, due: bool) -> Option<str> needs { os.Polling } {
+    let ready = provide { CheckBus(fd, due) } { try listing.has_news() }
+    match ready {
+        .Err(e) => .Some(e.reason.clone())
+        .Ok(true) => .Some("kept awake")
+        .Ok(false) => .None
+    }
+}
+
 /// Plays `script` with the real `Priority` on a real socket. Returns the first rule its last step broke.
 priv fn ask_all(script: [AskAct], bug: AskBug) -> Option<str> needs { seat.Host, os.Polling } fails { std.os.Errno, events.Sleepless, seat.BusError, wire.dbus.Fault } {
     let (ours, bus) = std.os.unix_pair_nonblocking()?
+    let fd = ours.borrow().raw_fd()
     let far = Vec.new_linear<std.os.Fd>()
     far.push_linear(move bus)
     defer far.drain_with { move fd => std.os.close_quiet(move fd) }
@@ -102,7 +125,7 @@ priv fn ask_all(script: [AskAct], bug: AskBug) -> Option<str> needs { seat.Host,
         s = s.after(a) ?? s
         let raw = if far.len_linear() > 0 { far.view_linear()[0].borrow().raw_fd() } else { -1 }
         let words: Vec<Vec<u8>> = match a {
-            .Ask => { p.ask(4242); [] }
+            .Ask => { p.ask(4242, 0); [] }
             .Welcome => [std.bytes.of_str("DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n")]
             .TurnAway => [std.bytes.of_str("REJECTED\r\n")]
             .Answer { which, refuse } => [answer_to(which, refuse)]
@@ -111,33 +134,39 @@ priv fn ask_all(script: [AskAct], bug: AskBug) -> Option<str> needs { seat.Host,
             .HangUp => { if far.try_remove(0) is .Some(fd) { std.os.close_quiet(move fd) }; [] }
         }
         for m in words { let _ = std.os.Libc.write(raw, m)? }
-        let reasons = p.listen()
-        if bug == .StopsEarly && a is .Answer { .. } { p.asked.clear() }
-        if bug == .ListensOn && a is .Answer { .. } { p.asked.push(7) }
-        if bug == .HearsOne && a == .AnswerBoth { p.asked.push(7) }
+        let reasons = p.listen(0)
+        if bug == .StopsEarly && a is .Answer { .. } { p.boosts.waiting.clear() }
+        if bug == .ListensOn && a is .Answer { .. } { p.boosts.add(7, 7, 0) }
+        if bug == .HearsOne && a == .AnswerBoth { p.boosts.add(7, 7, 0) }
         if bug == .ForgetsLoss { reasons.clear() }
 
         let refusals: u64 = match a { .Answer { refuse: true, .. } => 1, .AnswerBoth => 2, _ => 0 }
         let losses: u64 = if s.noticed && !before.noticed { 1 } else { 0 }
         listing.clear()
-        p.watch(mut listing)
+        if bug != .Unlisted { p.watch(mut listing) }
+        if bug == .AlwaysListed && !s.due() { listing.add("extra", fd, 0) }
         if a != .HangUp && raw >= 0 { for b in sent_to(raw) { sent.push(b) } }
         broken = if reasons.len() != refusals + losses { .Some("told wrong") }
-            else if i + 1 == script.len() && listing.has_news()? { .Some("kept awake") }
-            else if p.asked.is_empty() == s.due() { .Some("stopped at the wrong time") }
-            else if s.welcome && !s.dead && asks_in(sent)? != s.asked { .Some("request lost") }
+            else if p.boosts.waiting.is_empty() == s.due() { .Some("stopped at the wrong time") }
+            else if s.welcome && !s.dead && asks_in(sent, [4242, 4242, 4242])? != s.asked { .Some("request lost") }
+            else if i + 1 == script.len() { check_bus(mut listing, fd, s.due()) }
             else { .None }
     }
     broken
 }
 
 /// How many requests to rtkit are in what we sent.
-priv fn asks_in(sent: Vec<u8>) -> u64 fails { wire.dbus.Fault } {
+priv fn asks_in(sent: Vec<u8>, threads: [u64]) -> u64 fails { wire.dbus.Fault } {
     let at = std.bytes.of_str("\0AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n").len()
     let count: u64 = 0
     while at < sent.len() {
         let size = wire.dbus.Message.size(sent[at..])?
-        if wire.dbus.Message.decode(sent[at..at + size], 0)?.member == "MakeThreadHighPriority" { count += 1 }
+        let m = wire.dbus.Message.decode(sent[at..at + size], 0)?
+        if m.member == "MakeThreadHighPriority" {
+            let c = m.arguments("ti")?
+            assert count < threads.len() && c.u64()? == threads[count] && m.serial == count.to_u32() + 2
+            count += 1
+        }
         at += size
     }
     count
@@ -178,16 +207,18 @@ impl verify.Model<u64, u64> for Asks {
 }
 
 test "the bus is listened to exactly while an answer is due, never keeps the loop awake, and every refusal is told once" {
-    provide { seat.Host, os.Polling.Live, os.Waiting, std.sys.Clock.Live } {
-        assert verify.spec<Asks, u64, u64>(asks(.None)?).explore(.{ name: "priority" }).states_len() == 69
-    }
+    provide { seat.Host, os.Waiting, std.sys.Clock.Live } { provide { os.Polling.Live } {
+        let proof = verify.spec<Asks, u64, u64>(asks(.None)?).try_explore(.{ name: "priority" })
+        proof.verdict.assert_proved()
+        assert proof.space.states_len() == 69
+    } }
 }
 
 test "the proof about priority catches a bug against each rule" {
-    provide { seat.Host, os.Polling.Live, os.Waiting, std.sys.Clock.Live } {
-        for (bug, rule) in [(AskBug.HearsOne, "stopped at the wrong time"), (.ListensOn, "stopped at the wrong time"), (.StopsEarly, "stopped at the wrong time"), (.ForgetsLoss, "told wrong")] {
+    provide { seat.Host, os.Waiting, std.sys.Clock.Live } { provide { os.Polling.Live } {
+        for (bug, rule) in [(AskBug.HearsOne, "stopped at the wrong time"), (.ListensOn, "stopped at the wrong time"), (.StopsEarly, "stopped at the wrong time"), (.ForgetsLoss, "told wrong"), (.Unlisted, "wrong watch"), (.AlwaysListed, "wrong watch")] {
             let found = verify.spec<Asks, u64, u64>(asks(bug)?).try_explore(.{ name: "priority" })
             verify.breaks(rule, found.verdict, op: .Some("priority"), kind: .Some(.Custom(rule.clone()))).assert_caught()
         }
-    }
+    } }
 }

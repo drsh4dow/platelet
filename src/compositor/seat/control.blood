@@ -41,7 +41,7 @@ enum Change {
     Declined { message: str, name: str }
     /// No card is left. logind says the same when cards are unplugged and when another program takes
     /// control of the login session.
-    TakenOver
+    TakenOver(os.Device)
 }
 
 priv const MONOTONIC_TIMES: u64 = 0x400445A0
@@ -56,6 +56,7 @@ priv const UNPLUGGED: i32 = 19
 /// How long logind waits at most until we let go of a card. Without an answer nobody could leave this
 /// terminal, and once logind has the card back the kernel refuses what we still try to show.
 priv const PATIENCE_NS: u64 = 1_000_000_000
+priv const LOGIN_BATCH: u64 = 64
 
 /// Asks logind for `cards` and `keyboards`. `next` tells what comes of it.
 fn Control.over(move logind: Logind, cards: [os.Device], keyboards: [os.Device]) -> Control {
@@ -85,7 +86,7 @@ fn Control.watch(c: Control, mut into: os.Listing) {
     c.logind.watch(mut into)
     for k in c.keyboards { if k.fd is .Some(fd) { into.add("the keyboards", fd, k.heard) } }
     if c.wake() is .Some(at) { into.wake_at("the login session", at, 0) }
-    if !c.untold.events.is_empty() || !c.back.is_empty() { into.wake_at("the login session", 0, 0) }
+    if !c.untold.events.is_empty() || !c.back.is_empty() { into.run_now() }
 }
 
 /// The descriptor of keyboard `i`.
@@ -110,6 +111,7 @@ fn Control.wake(c: Control) -> Option<u64> {
 fn Control.let_go(mut c: Control, card: os.Device, pause: u64) {
     let .Some(i) = c.owed.find_index({ o => o.card == card && o.pause == pause }) else { return }
     let _ = c.owed.try_remove(i)
+    assert !c.owed.any({ o => o.card == card })
     c.logind.confirm_pause(card)
 }
 
@@ -117,7 +119,9 @@ fn Control.let_go(mut c: Control, card: os.Device, pause: u64) {
 /// `event` made room.
 fn Control.next(mut c: Control, now_ns: u64) -> Option<Change> needs { os.SocketSys, std.os.Libc } fails { ControlError } {
     while c.owed.find_index({ o => o.until_ns <= now_ns }) is .Some(i) { c.let_go(c.owed[i].card, c.owed[i].pause) }
-    while !c.untold.is_full() {
+    // Unread messages stay on the watched bus socket.
+    for _ in 0..LOGIN_BATCH {
+        if c.untold.is_full() { break }
         if c.back.try_remove(0) is .Some(card) {
             c.settle(card)
             return .Some(.Returned { card })
@@ -140,18 +144,7 @@ fn Control.next(mut c: Control, now_ns: u64) -> Option<Change> needs { os.Socket
                 }
                 if !paused { c.hear(device) }
             }
-            .Paused { device, asks } => {
-                let before = c.answered(device)
-                if c.cards.contains(device) {
-                    c.lose(device)
-                    c.pauses += 1
-                    if asks { c.owed.push(Owed { card: device, pause: c.pauses, until_ns: if before is .Some(o) { o.until_ns } else { now_ns + PATIENCE_NS } }) }
-                    return .Some(.Stopped { card: device, pause: c.pauses })
-                }
-                c.silence_device(device)
-                // A card we gave up can still be in use.
-                if asks { if before is .Some(o) { c.owed.push(o) } else { c.logind.confirm_pause(device) } }
-            }
+            .Paused { device, asks } => if c.on_pause(device, asks, now_ns) is .Some(change) { return .Some(change) }
             .Resumed { device } => {
                 let _ = c.answered(device)
                 if c.cards.contains(device) {
@@ -160,16 +153,7 @@ fn Control.next(mut c: Control, now_ns: u64) -> Option<Change> needs { os.Socket
                 }
                 c.hear(device)
             }
-            .Lost { device } => {
-                let _ = c.answered(device)
-                if c.cards.contains(device) {
-                    c.forget(device)
-                    if c.cards.is_empty() { fail .TakenOver }
-                    return .Some(.Lost { card: device, reason: "it was removed" })
-                }
-                c.silence_device(device)
-                c.keyboards.retain { k => k.device != device }
-            }
+            .Lost { device } => if c.removed(device)? is .Some(change) { return .Some(change) }
             .Failed { request, name, message } => match request {
                 // The session goes on without that keyboard, or on the terminal it is on.
                 .TakeDevice(device) if !c.cards.contains(device) => {}
@@ -188,6 +172,37 @@ fn Control.next(mut c: Control, now_ns: u64) -> Option<Change> needs { os.Socket
             .Inhibited | .LocksChanged | .Locks(_) => {}
         }
     }
+    .None
+}
+
+priv fn Control.on_pause(mut c: Control, device: os.Device, asks: bool, now_ns: u64) -> Option<Change> needs { std.os.Libc } {
+    let before = c.answered(device)
+    if c.cards.contains(device) {
+        c.lose(device)
+        c.pauses += 1
+        assert !c.owed.any({ o => o.card == device })
+        if asks {
+            let until_ns = if before is .Some(o) { o.until_ns } else { now_ns.saturating_add(PATIENCE_NS) }
+            c.owed.push(Owed { card: device, pause: c.pauses, until_ns })
+        }
+        return .Some(.Stopped { card: device, pause: c.pauses })
+    }
+    c.silence_device(device)
+    // A card we gave up can still be in use.
+    if asks { if before is .Some(o) { c.owed.push(o) } else { c.logind.confirm_pause(device) } }
+    .None
+}
+
+/// Discard the revoked device before reporting its loss.
+priv fn Control.removed(mut c: Control, device: os.Device) -> Option<Change> needs { std.os.Libc } fails { ControlError } {
+    let _ = c.answered(device)
+    if c.cards.contains(device) {
+        c.forget(device)
+        if c.cards.is_empty() { fail .TakenOver(device) }
+        return .Some(.Lost { card: device, reason: "it was removed" })
+    }
+    c.silence_device(device)
+    c.keyboards.retain { k => k.device != device }
     .None
 }
 

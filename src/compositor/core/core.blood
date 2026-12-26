@@ -18,10 +18,21 @@ pub struct Core {
     priv serial: u32
     priv message: Message
     priv scratch: Scratch
+    /// An exhausted batch still needs a chance to see the end of the queue.
+    priv more: bool = false
 }
+
+/// Shared with the scene: every window may need one quad.
+const WINDOW_ROOM: u64 = 256
 
 /// Requests handled per turn, so one busy app cannot starve input or frames.
 priv const MESSAGES_PER_TURN: u64 = 64
+priv const MESSAGE_WORDS: u64 = 1024
+priv const MESSAGE_FDS: u64 = 32
+/// One read and a full set of lost releases from each of 64 keyboards, plus terminal changes.
+priv const INPUTS_PER_TURN: u64 = 64 * (64 + 768 + 1)
+/// Separate allowances for display reports and drawings, up to 64 workers with 64 answers each.
+priv const RESULTS_PER_TURN: u64 = 64 * 64
 
 /// What monitors show behind windows. The moving one asks for a new frame at every refresh.
 @derive(Copy, Eq, Show) pub enum Backdrop { Still, Moving }
@@ -30,7 +41,7 @@ pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
     Core {
         settings
         outputs: Vec.with_capacity<Output>(8)
-        windows: Vec.with_capacity<Window>(256)
+        windows: Vec.with_capacity<Window>(WINDOW_ROOM)
         lock: Lock {}
         held: Held {}
         backdrop
@@ -39,7 +50,7 @@ pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
         leaving: false
         finishing: false
         serial: 0
-        message: Message { client: ClientId { raw: 0 }, object: 0, opcode: 0, words: Vec.with_capacity<u32>(1024), fds: Vec.with_capacity<events.Lent>(32) }
+        message: Message { client: ClientId { raw: 0 }, object: 0, opcode: 0, words: Vec.with_capacity<u32>(MESSAGE_WORDS), fds: Vec.with_capacity<events.Lent>(MESSAGE_FDS) }
         scratch: Scratch.new()
     }
 }
@@ -47,23 +58,35 @@ pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
 /// Has another GPU draw a monitor's pictures. Call it before the first turn.
 pub fn Core.detour(mut c: Core, move d: Detour) { c.detour = d }
 
-/// Handles everything that is waiting, input first, then shows what changed.
+/// Takes one batch from each source in order, then shows what changed.
 /// Never waits. The caller sleeps until the next event or `wake`.
 pub fn Core.turn(mut c: Core, now: u64) needs { Clients, Painter, Screens, Seat } {
-    while Seat.next() is .Some(e) { c.on_seat(e) }
-    // Keys leave before any frame work starts, and what the cards say can already start some.
+    c.more = false
+    for i in 0..INPUTS_PER_TURN {
+        let .Some(e) = Seat.next() else { break }
+        c.on_seat(e)
+        if i + 1 == INPUTS_PER_TURN { c.more = true }
+    }
+    // Even a flip report can submit the next frame. Flush before taking it.
     Clients.flush()
-    while Screens.next() is .Some(e) { c.on_screen(e, now) }
-    for _ in 0..MESSAGES_PER_TURN {
+    for i in 0..RESULTS_PER_TURN {
+        let .Some(e) = Screens.next() else { break }
+        c.on_screen(e, now)
+        if i + 1 == RESULTS_PER_TURN { c.more = true }
+    }
+    for i in 0..MESSAGES_PER_TURN {
         if !Clients.next(mut c.message) { break }
-        Clients.drop(c.message.client, 0, "no protocol is implemented yet")
+        let large = c.message.words.len() > MESSAGE_WORDS || c.message.fds.len() > MESSAGE_FDS
+        Clients.drop(c.message.client, 0, if large { "request too large" } else { "no protocol is implemented yet" })
+        if i + 1 == MESSAGES_PER_TURN { c.more = true }
     }
     Clients.flush()
     c.present(now)
-    // What can be answered at once is.
-    while Painter.next() is .Some(e) {
+    for i in 0..RESULTS_PER_TURN {
+        let .Some(e) = Painter.next() else { break }
         c.on_paint(e, now)
         c.present(now)
+        if i + 1 == RESULTS_PER_TURN { c.more = true }
     }
 }
 
@@ -81,6 +104,7 @@ fn Core.holds_back(c: Core) -> bool { c.paused || c.finishing }
 
 /// When `turn` is due again without an event: a monitor could not take its frame and gets another try.
 pub fn Core.wake(c: Core) -> Option<u64> {
+    if c.more { return .Some(0) }
     if c.holds_back() { return .None }
     let first: Option<u64> = .None
     for o in c.outputs {
@@ -99,7 +123,7 @@ fn Core.on_seat(mut c: Core, e: SeatEvent) needs { Clients, Seat } {
             }
             if !c.lock.locked && c.windows.len() > 0 {
                 c.serial = if c.serial == std.u32.MAX { 1 } else { c.serial + 1 }
-                send_key(c.windows[c.windows.len() - 1], c.serial, code, down, at_ns)
+                c.send_key(code, down, at_ns)
             }
         }
         .Paused => {
@@ -119,7 +143,7 @@ fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Painter, Screen
     match e {
         .Connected { output, connector, gpu, w, h, layouts, reads_on, .. } => {
             let route: Route = if c.detour.connector == connector { c.detour.route } else { .Own }
-            c.place(output, c.settings.turn(connector), w, h, reads_on, route)
+            if !c.place(output, c.settings.turn(connector), w, h, reads_on, route) { return }
             Painter.connect(output, connector, gpu, w.to_u32(), h.to_u32(), layouts)
             if route != .Own { Painter.route(output, route) }
         }
@@ -155,11 +179,14 @@ fn Core.follow(mut c: Core, output: u64, step: Step, now: u64) needs { Painter, 
 }
 
 /// Puts a new monitor to the right of all others.
-priv fn Core.place(mut c: Core, id: OutputId, turn: settings.Turn, w: i32, h: i32, reads_on: bool, route: Route) {
+priv fn Core.place(mut c: Core, id: OutputId, turn: settings.Turn, w: i32, h: i32, reads_on: bool, route: Route) -> bool {
+    if w <= 0 || h <= 0 || c.outputs.any({ o => o.id == id }) { return false }
     let x: i32 = 0
     for o in c.outputs { x = std.num.max(x, o.area.x + o.area.w) }
     let area = if turn.sideways() { Rect { x, y: 0, w: h, h: w } } else { Rect { x, y: 0, w, h } }
+    if x > std.i32.MAX - area.w { return false }
     c.outputs.push(Output { id, area, turn, images: Images { reads_on, ahead: route.ahead() }, route, best: route })
+    true
 }
 
 priv fn Core.present(mut c: Core, now: u64) needs { Painter, Screens } {
@@ -174,6 +201,7 @@ priv fn Core.frame(mut c: Core, output: u64, now: u64) needs { Painter, Screens 
     // Locked monitors show no windows.
     let count = if c.lock.locked { 0 } else { c.windows.len() }
     let windows = c.windows.view_of()[0..count]
+    assert !c.lock.locked || windows.is_empty()
     match try c.scratch.direct(mut o, windows) {
         .Ok(shown) => if shown { o.shows_window() } else if o.images.next() is .Some(slot) { o.asks(slot, c.lock.locked); c.scratch.ask(o, slot, windows) }
         .Err(_) => o.refused(now)
