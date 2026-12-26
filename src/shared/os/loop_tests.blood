@@ -3,16 +3,18 @@ namespace os
 /// The sleep of an event loop: two descriptors and a source with a time, the kernel, and the real
 /// `Listing.rest`. Beside it `step` keeps what is really ready and for how long, and says how long the loop
 /// may sleep. It has to sleep exactly that long:
+/// - not at all with a runnable batch left in memory, even alongside an unread line
 /// - not at all while something is ready or due, unless that kept the loop awake for the whole patience and
 ///   nothing moved, or is closed
-/// - at most for the patience while there is any such source, or one that found no room
-/// - else until something comes, a source is due or its own time is over
+/// - not at all if something new came to a descriptor that is left out, or may have
+/// - else until something comes, also to what is left out, a source is due or its own time is over
 ///
 /// Time goes in steps of 5 ms, half of what one turn counts for at most. The patience is 3 steps instead of 200.
 /// The code only adds and compares, so what counts is whether it is over.
 ///
-/// Left out, because tests beside this have it: that people are told of a source only once, a descriptor that is listed twice or for both ways, more
-/// sources than there is room for, and a kernel that can't wait (`sources_tests.blood`).
+/// It takes for granted what `Polling.edge` promises, which `edges_tests.blood` tries with the real kernel. Left out,
+/// because tests beside this have it: that people are told of a source only once, a descriptor that is listed twice or
+/// for both ways, and a kernel that can't wait (`sources_tests.blood`).
 @derive(Copy, Eq, Hash, Show) priv struct LoopState {
     sources: [Source; 3] = [Source {}, Source {}, Source {}]
     /// How long the last sleep was, up to what counts for a turn, and what `Listing` makes of it.
@@ -21,7 +23,7 @@ namespace os
     broken: Option<LoopRule> = .None
 }
 
-/// The last source is the one with a time, `due` from now. `awake`, `left_out` and `still` are what `Listing` has of it.
+/// The last source is the one with a time, `due` from now. `awake`, `excluded` and `still` are what `Listing` has of it.
 @derive(Copy, Eq, Hash, Show) priv struct Source {
     is: Is = .Unlisted
     due: u8 = 0
@@ -30,10 +32,12 @@ namespace os
     another: bool = false
     /// How long it has really kept the loop awake, and whether the loop may leave it out.
     held: Option<u8> = .None
-    out: bool = false
+    out: Option<Is> = .None
     awake: Option<u8> = .None
-    left_out: bool = false
+    excluded: Option<i16> = .None
     still: bool = false
+    /// The kernel's queue has something to tell of it.
+    news: bool = false
 }
 
 /// `Closed` for the kernel, and `Negative` for everyone.
@@ -42,16 +46,19 @@ namespace os
 @derive(Copy, Eq, Hash, Show) priv enum LoopRule { SleepsTooLong, WakesForNothing, TellsWrongly }
 
 @derive(Copy, Eq, Hash, Show) priv enum LoopAct {
+    Idle
     Becomes(u64, Is)
     /// It read something. There can be more. The source with a time did something and lists the same one.
     Reads(u64, bool)
+    /// Something more comes to one that is ready.
+    Gets(u64)
     /// The last source wants to be woken so long from now.
     Asks(u8)
     /// After a turn that `took` so long. One descriptor gets ready `comes.0` after that.
-    Rest { took: u8, until: Option<u8>, comes: Option<(u8, u64)>, stray: bool, crowded: bool }
+    Rest { took: u8, until: Option<u8>, comes: Option<(u8, u64)>, stray: bool, runnable: bool = false }
 }
 
-@derive(Copy, Eq, Show) priv enum LoopBug { None, BlamesAtOnce, ForgetsWhoIsLeftOut }
+@derive(Copy, Eq, Show) priv enum LoopBug { None, BlamesAtOnce, ForgetsWhoIsLeftOut, NoticesNothing, LooksNowAndThen, MissesBatch }
 @derive(Copy) priv struct LoopModel { bug: LoopBug = .None }
 
 priv const STEP: u64 = 5_000_000
@@ -59,47 +66,74 @@ priv const PATIENT: u8 = 3
 priv const NOON: u64 = 1000 * STEP
 priv const FOR_EVER: u8 = 255
 priv const CLOCK: u64 = 2
+priv const QUEUE: i32 = 9
 priv const NAMES: [str; 3] = ["the first", "the second", "the clock"]
 
 /// The kernel during one sleep.
-priv struct Kerneled { sources: [Source; 3], now: u64, comes: Option<(u8, u64)>, stray: bool, for_ever: bool = false }
+priv struct Kerneled { sources: [Source; 3], marked: [bool; 2], now: u64, comes: Option<(u8, u64)>, stray: bool, bug: LoopBug, for_ever: bool = false }
 
 priv layer LoopKernel(kernel: view std.sync.Mutex<Kerneled>): Polling {
     fn now() -> u64 { kernel.with { mut k => k.now } }
-    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
-        let failed: Option<i32> = .None
-        let ready = kernel.with { mut k =>
-            let ready = k.ready(fds)
-            if ready != [false, false] || limit_ns == .Some(0) { return ready }
-            if std.mem.replace(mut k.stray, false) { failed = .Some(std.os.EINTR); return ready }
-            let rings = k.comes is .Some((_, i)) && fds.find_index({ f => f.fd == i.to_i32() }).is_some()
+    fn edge(unread: [std.os.PollFd]) -> Option<i32> { kernel.with { mut k => k.edge(unread) } }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { WaitError } {
+        let failed: Option<WaitError> = .None
+        let queued = fds.find_index({ f => f.fd == QUEUE })
+        kernel.with { mut k =>
+            if k.any_ready(fds) || limit_ns == .Some(0) { return }
+            if std.mem.replace(mut k.stray, false) { failed = .Some(.Interrupted); return }
+            let rings = k.comes is .Some((_, i)) && (fds.find_index({ f => f.fd == i.to_i32() }).is_some() || queued.is_some() && k.marked[i])
             let limit = limit_ns ?? FOR_EVER.to_u64() * STEP
             if rings && k.comes is .Some((after, i)) && after.to_u64() * STEP <= limit {
                 k.now += after.to_u64() * STEP
                 k.sources[i].is = .Ready
+                k.sources[i].news = k.marked[i]
                 k.comes = .None
-                return k.ready(fds)
+                return
             }
-            if limit_ns.is_none() { k.for_ever = true; failed = .Some(1) }
+            if limit_ns.is_none() { k.for_ever = true; failed = .Some(.Failed("never wakes")) }
             k.now += limit
-            ready
         }
-        if failed is .Some(code) { fail std.os.Errno { code } }
-        for i in 0..fds.len() { fds[i].revents = if fds[i].fd < 0 || !ready[fds[i].fd.to_u64()] { 0 } else if kernel.with({ mut k => k.sources[fds[i].fd.to_u64()].is }) == .Closed { INVALID } else { std.os.POLLIN } }
+        if failed is .Some(e) { fail e }
+        kernel.with { mut k => {
+            for i in 0..fds.len() { fds[i].revents = k.found_at(fds[i].fd) }
+            if queued.is_some() { for s in mut k.sources { s.news = false } }
+        } }
     }
 }
 
-priv fn Kerneled.ready(k: Kerneled, fds: [std.os.PollFd]) -> [bool; 2] {
-    let ready = [false, false]
-    for f in fds { if f.fd >= 0 { ready[f.fd.to_u64()] = k.sources[f.fd.to_u64()].is is .Ready | .Closed } }
-    ready
+priv fn Kerneled.any_ready(k: Kerneled, fds: [std.os.PollFd]) -> bool { fds.find_index({ f => k.found_at(f.fd) != 0 }).is_some() }
+
+priv fn Kerneled.found_at(k: Kerneled, fd: i32) -> i16 {
+    if fd < 0 { return 0 }
+    if fd == QUEUE { return if k.sources.find_index({ s => s.news }).is_some() { std.os.POLLIN } else { 0 } }
+    match k.sources[fd.to_u64()].is { .Ready => std.os.POLLIN, .Closed => INVALID, _ => 0 }
 }
+
+/// What `Edges.over` does: a file that is new in the queue has news, and all are new if one left.
+priv fn Kerneled.edge(mut k: Kerneled, unread: [std.os.PollFd]) -> Option<i32> {
+    if k.bug == .NoticesNothing { k.marked = [false, false]; return .Some(QUEUE) }
+    let left = false
+    for i in 0..CLOCK { if k.marked[i] && unread.find_index({ u => u.fd == i.to_i32() }).is_none() { left = true } }
+    if left { k.marked = [false, false]; for s in mut k.sources { s.news = false } }
+    for u in unread {
+        let i = u.fd.to_u64()
+        if !k.marked[i] { k.sources[i].news = true }
+        k.marked[i] = true
+    }
+    .Some(QUEUE)
+}
+
+/// Whether the queue knows it since the last sleep.
+priv fn Source.is_marked(s: Source) -> bool { s.excluded == .Some(std.os.POLLIN) }
 
 priv fn past(steps: u8, by: u8) -> u8 { if steps > by { steps - by } else { 0 } }
 
 /// Each time that a source asks for is another one. One that is over stays the same.
 priv fn Source.key(s: Source, i: u64, before: bool) -> Key {
-    if i < CLOCK { return .Descriptor(if s.is == .Negative { -1 } else { i.to_i32() }) }
+    if i < CLOCK {
+        let negative = if before && s.out.is_some() { s.out == .Some(.Negative) } else { s.is == .Negative }
+        return .Descriptor { what: i, fd: if negative { -1 } else { i.to_i32() }, wanted: std.os.POLLIN }
+    }
     .Due { what: i, at: if before && s.another { 1 } else if s.due == 0 { 2 } else { NOON + s.due.to_u64() * STEP } }
 }
 
@@ -112,13 +146,16 @@ priv fn LoopState.looks(mut s: LoopState, took: u8) -> bool {
     for i in 0..3u64 {
         let one = s.sources[i]
         one.due = past(one.due, took)
-        if one.is == .Unlisted || one.moved || one.another { one.held = .None; one.out = false }
-        if one.is == .Negative { one.out = true }
-        if !one.out {
+        if one.is == .Unlisted || one.moved || one.another || one.out is .Some(previous) && previous != one.is {
+            one.held = .None
+            one.out = .None
+        }
+        if one.is == .Negative { one.out = .Some(.Negative) }
+        if one.out.is_none() {
             one.held = if !one.is_due(i) { .None } else if one.held is .Some(h) { .Some(h + turn) } else { .Some(0) }
             if one.held is .Some(h) {
                 awake = true
-                one.out = h >= PATIENT || one.is == .Closed
+                if h >= PATIENT || one.is == .Closed { one.out = .Some(one.is) }
             }
         }
         s.sources[i] = one
@@ -130,16 +167,19 @@ impl verify.Model<LoopState, LoopAct> for LoopModel {
     fn init(_m: Self, mut out: Vec<LoopState>) { out.push(LoopState {}) }
 
     fn actions(_m: Self, s: LoopState, mut out: Vec<LoopAct>) {
+        out.push(.Idle)
         for i in 0..CLOCK {
             for is in [Is.Unlisted, .Quiet, .Ready, .Closed, .Negative] { if is != s.sources[i].is && (i == 1 || is is .Quiet | .Ready) { out.push(.Becomes(i, is)) } }
             if s.sources[i].is == .Ready { for more in [false, true] { out.push(.Reads(i, more)) } }
+            if s.sources[i].is_marked() && !s.sources[i].news { out.push(.Gets(i)) }
         }
         if s.sources[CLOCK].is_due(CLOCK) { out.push(.Reads(CLOCK, true)) }
         if s.sources[CLOCK].is != .Unlisted { out.push(.Becomes(CLOCK, .Unlisted)) }
         for due in [0u8, 2] { out.push(.Asks(due)) }
         for took in [1u8, 9] {
-            for (until, crowded) in [(Option<u8>.None, false), (.Some(0), false), (.Some(2), false), (.None, true)] { out.push(.Rest { took, until, comes: .None, stray: false, crowded }) }
-            for i in 0..CLOCK { if s.sources[i].is == .Quiet { for after in [1u8, 7] { out.push(.Rest { took, until: .Some(8), comes: .Some((after, i)), stray: true, crowded: false }) } } }
+            out.push(.Rest { took, until: .None, comes: .None, stray: false, runnable: true })
+            for until in [Option<u8>.None, .Some(0), .Some(2)] { out.push(.Rest { took, until, comes: .None, stray: false }) }
+            for i in 0..CLOCK { if s.sources[i].is is .Quiet | .Ready { out.push(.Rest { took, until: .None, comes: .Some((1, i)), stray: true }) } }
         }
     }
 
@@ -147,24 +187,30 @@ impl verify.Model<LoopState, LoopAct> for LoopModel {
         if s.broken.is_some() { return .None }
         let next = s
         match a {
-            .Becomes(i, is) => next.sources[i].is = is
+            .Idle => return .Some(s)
+            .Becomes(i, is) => {
+                next.sources[i].is = is
+                if is == .Ready && s.sources[i].is_marked() { next.sources[i].news = true }
+            }
             .Reads(i, more) => { next.sources[i].moved = true; if !more { next.sources[i].is = .Quiet } }
+            .Gets(i) => next.sources[i].news = true
             .Asks(due) => next.sources[CLOCK] = Source { is: .Quiet, due, another: true, ..s.sources[CLOCK] }
-            .Rest { took, until, comes, stray, crowded } => {
+            .Rest { took, until, comes, stray, runnable } => {
                 let l = m.listing(s, took)
-                let out = [one.out && !one.moved && !one.another && one.is != .Unlisted for one in s.sources]
+                if runnable && m.bug != .MissesBatch { l.run_now() }
+                let out = [one.out == .Some(one.is) && !one.moved && !one.another && one.is != .Unlisted for one in s.sources]
                 let awake = next.looks(took)
-                let shortest = if awake { 0 } else { until ?? FOR_EVER }
+                let shortest = if runnable || awake || next.hears_again() { 0 } else { until ?? FOR_EVER }
                 for i in 0..3u64 {
                     let one = next.sources[i]
                     if one.is == .Unlisted { continue }
-                    if one.out { shortest = std.num.min(shortest, if awake { 0 } else { PATIENT }) } else if i == CLOCK { shortest = std.num.min(shortest, one.due) }
-                    if comes is .Some((after, which)) && which == i && !one.out { shortest = std.num.min(shortest, after) }
+                    if i == CLOCK && one.out.is_none() { shortest = std.num.min(shortest, one.due) }
+                    if comes is .Some((after, which)) && which == i { shortest = std.num.min(shortest, after) }
                 }
-                if crowded { shortest = std.num.min(shortest, PATIENT); l.crowded = true }
                 let start = NOON
-                let kernel = std.sync.Mutex.new(Kerneled { sources: next.sources, now: start, comes, stray })
-                let _ = provide { LoopKernel(kernel) } { try l.rest(until.map { move steps => start + steps.to_u64() * STEP }) }
+                let wake = if m.bug == .LooksNowAndThen && next.has_unread() && (until ?? FOR_EVER) > PATIENT { Option<u8>.Some(PATIENT) } else { until }
+                let kernel = std.sync.Mutex.new(Kerneled { sources: next.sources, marked: [s.sources[0].is_marked(), s.sources[1].is_marked()], now: start, comes, stray, bug: m.bug })
+                let _ = provide { LoopKernel(kernel) } { try l.rest(wake.map { move steps => start + steps.to_u64() * STEP }) }
                 let k = std.sync.Mutex.into_inner(move kernel)
                 let slept = if k.for_ever { FOR_EVER } else { ((k.now - start) / STEP).to_u8() }
                 if slept != shortest { next.broken = .Some(if slept > shortest { .SleepsTooLong } else { .WakesForNothing }) }
@@ -173,14 +219,13 @@ impl verify.Model<LoopState, LoopAct> for LoopModel {
                 for i in 0..3u64 {
                     let one = next.sources[i]
                     one.is = k.sources[i].is
-                    // It got ready while the loop did not look at it.
-                    if k.comes is .Some((after, which)) && which == i && after <= slept { one.is = .Ready }
-                    if news[i] != (if one.out && !out[i] { 1 } else { 0 }) { next.broken = .Some(.TellsWrongly) }
+                    one.news = k.sources[i].news
+                    if news[i] != (if one.out.is_some() && !out[i] { 1 } else { 0 }) { next.broken = .Some(.TellsWrongly) }
                     let entry = l.ready.find_index({ r => r.key == s.after(i, took).key(i, false) })
                     one.awake = entry.map { move e => (l.ready[e].awake / STEP).to_u8() }
-                    one.left_out = entry is .Some(e) && l.ready[e].left_out
+                    one.excluded = if entry is .Some(e) { l.ready[e].excluded } else { .None }
                     one.still = entry is .Some(e) && l.ready[e].still
-                    if one.left_out { one.awake = .Some(0); one.held = .None }
+                    if one.excluded.is_some() { one.awake = .Some(0); one.held = .None }
                     one.due = past(one.due, slept)
                     one.moved = false
                     one.another = false
@@ -190,10 +235,29 @@ impl verify.Model<LoopState, LoopAct> for LoopModel {
                 next.looked = if k.now == l.looked { 0 } else { 2 }
             }
         }
+        for one in mut next.sources {
+            // Only what `Listing` has of a source can be out of date.
+            if one.awake.is_none() { one.moved = false; one.another = false }
+        }
         .Some(next)
     }
 
     fn check(_m: Self, s: LoopState, mut broken: Vec<verify.FailureId>) { if s.broken is .Some(rule) { broken.push(verify.FailureId.invariant("loop", .Custom(std.text.show(rule)))) } }
+}
+
+priv fn LoopState.has_unread(s: LoopState) -> bool { s.sources.find_index({ one => one.out.is_some() }).is_some() }
+
+/// Whether something may have come to a source that is left out since the loop last had it `hear`. It has
+/// to assume so for one that was just left out, and for the others when one of them is back.
+priv fn LoopState.hears_again(s: LoopState) -> bool {
+    let (unread, news) = (false, false)
+    for i in 0..CLOCK {
+        let one = s.sources[i]
+        let out = one.is == .Ready && one.out.is_some()
+        if out { unread = true }
+        if out != one.is_marked() || one.news { news = true }
+    }
+    unread && news
 }
 
 priv fn LoopState.after(s: LoopState, i: u64, took: u8) -> Source { Source { due: past(s.sources[i].due, took), ..s.sources[i] } }
@@ -201,14 +265,17 @@ priv fn LoopState.after(s: LoopState, i: u64, took: u8) -> Source { Source { due
 /// The real `Listing` in the state that `s` says, with every source listed.
 priv fn LoopModel.listing(m: LoopModel, s: LoopState, took: u8) -> Listing {
     let l = Listing {
-        fds: Vec.with_capacity<std.os.PollFd>(2), listed: Vec.with_capacity<Listed>(2), dues: Vec.with_capacity<Listed>(1), ready: Vec.with_capacity<Ready>(3)
+        fds: Vec.with_capacity<std.os.PollFd>(2), listed: Vec.with_capacity<Listed>(2), dues: Vec.with_capacity<Listed>(1), ready: Vec.with_capacity<Ready>(3), unread: []
         looked: NOON - (s.looked + took).to_u64() * STEP, stalls: std.VecDeque.with_capacity<Stall>(3), patience: PATIENT.to_u64() * STEP
     }
     if m.bug == .BlamesAtOnce { l.patience = STEP }
     for i in 0..3u64 {
         let one = s.after(i, took)
         l.names.push(Name { text: NAMES[i].clone() })
-        if one.awake is .Some(awake) { l.ready.push(Ready { key: one.key(i, true), moved: 0, awake: awake.to_u64() * STEP, left_out: one.left_out && m.bug != .ForgetsWhoIsLeftOut, still: one.still }) }
+        if one.awake is .Some(awake) {
+            let excluded = if m.bug == .ForgetsWhoIsLeftOut { Option<i16>.None } else { one.excluded }
+            l.ready.push(Ready { key: one.key(i, true), moved: 0, awake: awake.to_u64() * STEP, excluded, still: one.still })
+        }
         if one.is == .Unlisted { continue }
         let moved: u64 = if one.moved { 1 } else { 0 }
         if one.key(i, false) is .Due { at, .. } { l.wake_at(NAMES[i], at, moved) } else { l.add(NAMES[i], if one.is == .Negative { -1 } else { i.to_i32() }, moved) }
@@ -216,16 +283,16 @@ priv fn LoopModel.listing(m: LoopModel, s: LoopState, took: u8) -> Listing {
     l
 }
 
-impl verify.Named<LoopAct> for LoopModel { fn action_name(_m: Self, a: LoopAct) -> str { match a { .Becomes(_, _) => "becomes", .Reads(_, _) => "reads", .Asks(_) => "asks", .Rest { .. } => "rest" } } }
+impl verify.Named<LoopAct> for LoopModel { fn action_name(_m: Self, a: LoopAct) -> str { match a { .Idle => "idle", .Becomes(_, _) => "becomes", .Reads(_, _) => "reads", .Gets(_) => "gets", .Asks(_) => "asks", .Rest { .. } => "rest" } } }
 
-test "the loop sleeps exactly until something waits, except for a source that nobody reads, which it looks at now and then" {
+test "the loop sleeps exactly until something waits, and a source that nobody reads wakes it only for what is new" {
     let proof = verify.spec<LoopModel, LoopState, LoopAct>(LoopModel {}).try_explore(.{ name: "loop" })
     proof.verdict.assert_proved()
-    assert proof.space.states_len() == 66270
+    assert proof.space.states_len() == 101070
 }
 
 test "the proof about the loop's sleep catches a bug against its rules" {
-    for (bug, rule) in [(LoopBug.BlamesAtOnce, LoopRule.WakesForNothing), (.ForgetsWhoIsLeftOut, .TellsWrongly)] {
+    for (bug, rule) in [(LoopBug.BlamesAtOnce, LoopRule.TellsWrongly), (.ForgetsWhoIsLeftOut, .TellsWrongly), (.NoticesNothing, .SleepsTooLong), (.LooksNowAndThen, .WakesForNothing), (.MissesBatch, .SleepsTooLong)] {
         let found = verify.spec<LoopModel, LoopState, LoopAct>(LoopModel { bug }).try_explore(.{ name: "loop" })
         verify.breaks(std.text.show(bug), found.verdict, op: .Some("loop"), kind: .Some(.Custom(std.text.show(rule)))).assert_caught()
     }
