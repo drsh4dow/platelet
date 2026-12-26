@@ -1,6 +1,7 @@
 namespace core
 
-/// One monitor with its own clock. A slow monitor never holds back another.
+/// One monitor with its own clock. A slow monitor never holds back another. It decides by itself what comes
+/// next: `Core` tells it what happened, and does the `Step` that it gets back.
 @derive(Copy) pub struct Output {
     pub id: OutputId
     /// Its place on the desktop, the way people see it.
@@ -10,12 +11,10 @@ namespace core
     pub step: u32 = 0
     /// Something on this monitor changed since its last commit.
     pub dirty: bool = true
-    /// A commit is waiting for its refresh. At most one is in flight.
-    pub flipping: bool = false
-    /// The painter has a question about this monitor's next frame and did not answer yet.
-    pub asked: Option<Asked> = .None
-    /// The slot of an image that the card was asked to take and did not answer about yet.
-    pub importing: Option<u32> = .None
+    pub card: CardWork = .Idle
+    /// The painter has a question about this monitor's next frame and did not answer yet. With pictures drawn
+    /// ahead, that can be while the card is `Flipping`.
+    pub asked: Option<OpenQuestion> = .None
     pub images: Images
     /// Where its pictures come from, and the route that was tried first.
     pub route: Route = .Own
@@ -30,9 +29,44 @@ namespace core
     pub rests_until: u64 = 0
 }
 
+/// What a monitor's graphics card was asked for and did not answer about yet. It does one thing at a time.
+@derive(Copy, Eq, Hash, Show) pub enum CardWork {
+    Idle
+    /// To take the image for this slot.
+    Importing(u32)
+    /// To show a frame at the next refresh.
+    Flipping
+}
+
+priv fn CardWork.imports(w: CardWork) -> bool { w is .Importing(_) }
+
+/// What the painter was asked for: a picture in the image of `slot`, or that image if there is none.
+@derive(Copy, Eq, Hash, Show) pub struct OpenQuestion { pub slot: u32, pub asked: Asked }
+
 /// What an answer of the painter is still good for. A picture from before the screen was locked shows
 /// windows, so it must not be seen afterwards.
 @derive(Copy, Eq, Hash, Show) pub struct Asked { pub locked: bool }
+
+/// What is the same for all monitors at one time.
+@derive(Copy) pub struct Moment {
+    pub now: u64
+    /// Nothing may be shown.
+    pub held_back: bool
+    pub locked: bool
+    pub backdrop: Backdrop
+}
+
+/// What to do for a monitor now. It hears how that went: `took` or `sent` if the card takes it, and
+/// `spurned` if not.
+@derive(Copy) pub enum Step {
+    Nothing
+    /// Have the painter use the monitor's new route.
+    Reroute
+    /// Have the card take a new image.
+    Import { slot: u32, buffer: DmaBuf }
+    /// Have the card show the picture in `slot` once it is `ready`.
+    Show { slot: u32, ready: Option<events.Lent> }
+}
 
 priv const SHORTEST_REST_NS: u64 = 10_000_000
 /// How often a rest can double, which makes the longest 10 s.
@@ -40,13 +74,124 @@ priv const MOST_REFUSALS: u32 = 10
 
 /// When the monitor needs its next frame. `.None` if it needs none, or has to wait for its card or the
 /// painter. The frame on its way does not matter if the next one is drawn ahead.
-pub fn Output.due(o: Output) -> Option<u64> { if o.dirty && !o.turns && (!o.flipping || o.draws_ahead()) && o.asked.is_none() && o.importing.is_none() && o.images.next().is_some() { .Some(o.rests_until) } else { .None } }
+pub fn Output.due(o: Output) -> Option<u64> {
+    let free = match o.card { .Idle => true, .Importing(_) => false, .Flipping => o.draws_ahead() }
+    if free && o.dirty && !o.turns && o.asked.is_none() && o.images.next().is_some() { .Some(o.rests_until) } else { .None }
+}
 
 priv fn Output.draws_ahead(o: Output) -> bool { !o.hopes && o.images.ahead && !o.images.has_ready() && o.images.next() is .Some(slot) && o.images.at(slot).is_some() }
 
 /// The whole picture the way its card holds it, before a turned monitor turns it upright.
 pub fn Output.picture(o: Output) -> Rect {
     if o.turn.sideways() { Rect { x: 0, y: 0, w: o.area.h, h: o.area.w } } else { o.area.within(o.area) }
+}
+
+/// Its card has news. An answer that it does not wait for changes nothing.
+pub fn Output.on_screen(mut o: Output, e: ScreenEvent, at: Moment) -> Step {
+    match e {
+        .Flipped { .. } if o.card == .Flipping => o.flipped(at)
+        .Failed { error, .. } if o.card != .Idle => o.failed(error, at.now)
+        .Imported { fb, .. } => {
+            if o.card is .Importing(slot) { o.card = .Idle; o.images.fill(slot, fb) }
+            .Nothing
+        }
+        .Cleared { .. } => { o.images.cleared(); .Nothing }
+        _ => .Nothing
+    }
+}
+
+/// The frame that was on its way is on screen. The picture that waited for that is next.
+priv fn Output.flipped(mut o: Output, at: Moment) -> Step {
+    o.card = .Idle
+    o.refusals = 0
+    o.images.flipped()
+    if !o.images.ahead { o.moves_on(at.backdrop) }
+    let .Some((slot, asked)) = o.images.take_ready() else { return o.settles(at.now) }
+    o.drawn(slot, .None, asked, at)
+}
+
+/// The card will not do what it was at.
+priv fn Output.failed(mut o: Output, error: ScreenError, now: u64) -> Step {
+    // It may have refused an app's own buffer, which says nothing about the route.
+    let ours = o.images.failed() || o.card is .Importing(_)
+    let _ = o.images.take_ready()
+    o.card = .Idle
+    if ours { return o.spurned(error, now) }
+    o.dirty = true
+    o.refused(now)
+    o.settles(now)
+}
+
+/// The painter answers. An answer to anything but the open question changes nothing.
+pub fn Output.on_paint(mut o: Output, e: PaintEvent, at: Moment) -> Step {
+    let .Some(open) = o.asked else { return .Nothing }
+    if !o.waits_for(e, open.slot) { return .Nothing }
+    o.asked = .None
+    match e {
+        .Made { slot, buffer, .. } => {
+            o.dirty = true
+            if at.held_back { .Nothing } else { .Import { slot, buffer } }
+        }
+        .Drawn { slot, ready, .. } => o.drawn(slot, ready, open.asked, at)
+        .Failed { error, .. } => {
+            o.dirty = true
+            if error == .DeviceLost { o.images.lost() }
+            if error == .Busy { o.refused(at.now) } else { o.turns = true }
+            o.settles(at.now)
+        }
+    }
+}
+
+/// Whether `e` can be the answer about the image of `slot`.
+priv fn Output.waits_for(o: Output, e: PaintEvent, slot: u32) -> bool {
+    match e {
+        .Made { slot: made, .. } => made == slot && o.images.lacks(slot)
+        .Drawn { slot: drawn, .. } => drawn == slot && o.images.at(slot).is_some()
+        .Failed { .. } => true
+    }
+}
+
+/// A picture is finished. It is shown, or kept until the one before it is on screen. One that comes while it
+/// may not be shown is drawn again later.
+priv fn Output.drawn(mut o: Output, slot: u32, ready: Option<events.Lent>, asked: Asked, at: Moment) -> Step {
+    if at.held_back || o.turns || asked.locked != at.locked || at.now < o.rests_until {
+        o.dirty = true
+        return o.settles(at.now)
+    }
+    if o.card == .Idle { return .Show { slot, ready } }
+    o.images.set_aside(slot, asked)
+    o.goes_ahead(at.backdrop)
+    .Nothing
+}
+
+/// The painter is asked for the next frame, or for an image first. There is one question
+/// at a time and none while the card takes an image. A new image goes to the card next, so that has to be idle.
+pub fn Output.asks(mut o: Output, slot: u32, locked: bool) requires o.asked.is_none() && !o.card.imports() && (o.images.at(slot).is_some() || o.card == .Idle && o.images.lacks(slot)) {
+    o.dirty = false
+    o.asked = .Some(OpenQuestion { slot, asked: Asked { locked } })
+}
+
+/// The card shows a window's own buffer next.
+pub fn Output.shows_window(mut o: Output) requires o.card == .Idle && o.asked.is_none() {
+    o.dirty = false
+    o.card = .Flipping
+}
+
+/// The card shows the picture in `slot` next.
+pub fn Output.sent(mut o: Output, slot: u32, backdrop: Backdrop) requires o.card == .Idle && o.images.at(slot).is_some() {
+    o.images.sent(slot)
+    o.card = .Flipping
+    o.goes_ahead(backdrop)
+}
+
+/// The card is at the image for `slot`.
+pub fn Output.took(mut o: Output, slot: u32) requires o.card == .Idle && o.asked.is_none() && o.images.lacks(slot) { o.card = .Importing(slot) }
+
+/// The card did not take one of the monitor's pictures, or an image for them.
+pub fn Output.spurned(mut o: Output, error: ScreenError, now: u64) -> Step {
+    o.dirty = true
+    if error == .Refused { o.turns = true } else { o.refused(now) }
+    o.settles(now)
 }
 
 /// A frame did not make it to the screen. It is tried again after a while, and each time later.
@@ -56,20 +201,29 @@ pub fn Output.refused(mut o: Output, now: u64) {
 }
 
 /// Has the pictures take the next route if one was refused and nothing is open any more. After the last route
-/// it is `refused`. Returns whether the route changed. What is on screen stays there until the first picture
-/// from the new route.
-pub fn Output.turned_away(mut o: Output, now: u64) -> bool {
-    if !o.turns || o.flipping || o.asked.is_some() || o.importing.is_some() { return false }
+/// it is `refused`. What is on screen stays there until the first picture from the new route.
+priv fn Output.settles(mut o: Output, now: u64) -> Step {
+    if !o.turns || o.card != .Idle || o.asked.is_some() { return .Nothing }
     o.turns = false
-    let .Some(route) = o.route.next() else { o.refused(now); return false }
+    let .Some(route) = o.route.next() else { o.refused(now); return .Nothing }
     o.take(route)
-    true
+    .Reroute
 }
 
 priv fn Output.take(mut o: Output, route: Route) {
     o.route = route
     o.images.lost()
     o.images.ahead = route.ahead()
+}
+
+/// With pictures drawn ahead, the next one is due as soon as this one is on its way.
+priv fn Output.goes_ahead(mut o: Output, backdrop: Backdrop) { if o.images.ahead && !o.dirty { o.moves_on(backdrop) } }
+
+/// The next picture of a moving backdrop is another one.
+priv fn Output.moves_on(mut o: Output, backdrop: Backdrop) {
+    if backdrop != Backdrop.Moving { return }
+    o.step = if o.step == std.u32.MAX { 0 } else { o.step + 1 }
+    o.dirty = true
 }
 
 /// Starts over after another program had the display.
