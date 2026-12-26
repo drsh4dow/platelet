@@ -9,18 +9,145 @@ test "a wrong slot followed by silence ends the original wait with a failure" {
         let output = monitor(0)
         p.connect(output, "DP", NVIDIA, 64, 64, [LINEAR])
         p.paint(output, 0, STILL)
-        while true {
-            let order: Option<Order> = line.next()
-            let .Some(o) = order else { break }
-            if o is .Paint { ticket, .. } {
-                let took = Took { gpu: NVIDIA, request: ticket.request, work: .Frame { output, drawn: .Some(true) }, from_ns: 1, until_ns: 2 }
-                line.tell(Word.Answer { ticket, event: .Drawn { output, slot: 1, ready: .None }, took })
-            }
-        }
+        let ticket = next_ticket(mut line)
+        let took = Took { gpu: NVIDIA, request: ticket.request, work: .Frame { output, drawn: .Some(true) }, from_ns: 1, until_ns: 2 }
+        line.tell(Word.Answer { transfer: 1, ticket, event: .Drawn { output, slot: 1, ready: .None }, took })
         p.listen()
-        assert p.next() is .Some(.Failed { output: id, .. }) && id == output
+        assert p.next() is .Some(.Failed { output: id, error: .Malformed }) && id == output
         assert p.next().is_none()
+        p.paint(output, 0, STILL)
+        assert p.next() is .Some(.Failed { error: .Malformed, .. })
+        let again: Option<Order> = line.next()
+        assert again.is_none()
         p.sides[0].helper.close()
         p.close()
+    } }
+}
+
+priv fn still_open(fd: i32) -> bool needs { std.os.Libc } { (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn receive_bad(mut p: Painting, mut line: os.Helper, answer: Word, gone: bool) needs { os.Waiting, std.os.Libc } {
+    line.tell(answer)
+    p.listen()
+    let e = p.next()
+    if gone { assert e.is_none() } else { assert e is .Some(.Failed { output, error: .Malformed }) && output == monitor(0) }
+    assert p.next().is_none()
+}
+
+test "discard a first transfer once even after unplug and never close a reused number on replay" {
+    provide { std.Unsafe } { provide { os.Pairs, os.Waiting, std.os.Libc } {
+        for gone in [false, true] { for image in [false, true] {
+            let side = Side.over(NVIDIA, NVIDIA_AT)?
+            let p = Painting.new(Slow {})
+            p.sides.push(move side)
+            defer { p.sides[0].helper.close(); p.close() }
+            let line = os.Helper.of(p.sides[0].helper)
+            let output = monitor(0)
+            p.connect(output, "DP", NVIDIA, 64, 64, [LINEAR])
+            if image { p.image(output, 0) } else { p.paint(output, 0, STILL) }
+            let ticket = next_ticket(mut line)
+            if gone { p.disconnect(output) }
+            let source = os.Line.open()?
+            defer source.close()
+            let copy = std.os.into_raw(events.Lent.over(source.fd()).keep()?)
+            let fd = events.Lent.over(copy)
+            let work: Work = if image { .Image { output, made: true } } else { .Frame { output, drawn: .Some(true) } }
+            let took = Took { gpu: NVIDIA, request: ticket.request, work, from_ns: 1, until_ns: 2 }
+            let buffer = core.DmaBuf { fd, format: FORMAT, modifier: LINEAR, w: 64, h: 64, stride: 256, offset: 0 }
+            let event: core.PaintEvent = if image { .Made { output, slot: 4, buffer } } else { .Drawn { output, slot: 1, ready: .Some(fd) } }
+            let answer = Word.Answer { transfer: 1, ticket, event, took }
+            receive_bad(mut p, mut line, answer, gone)
+            assert !still_open(copy)
+            let replacement = events.Lent.over(source.fd()).keep()?
+            defer std.os.close_quiet(move replacement)
+            assert events.Lent.of(replacement).raw() == copy
+            line.tell(answer)
+            p.listen()
+            assert still_open(copy) && p.next().is_none()
+            if !gone { assert p.call() is .Some(t) && t.work == .Missing }
+            else { assert p.call() == .Some(took) }
+            assert p.call().is_none()
+        } }
+    } }
+}
+
+priv fn next_ticket(mut line: os.Helper) -> Ticket needs { std.os.Libc } {
+    for _ in 0..6u8 {
+        let order: Option<Order> = line.next()
+        match order {
+            .Some(.Image(ticket)) | .Some(.Paint { ticket, .. }) | .Some(.Pull(ticket)) => return ticket
+            .Some(.Bind { ticket, buffer }) => { std.os.close_quiet(std.os.from_raw(buffer.fd.raw())); return ticket }
+            _ => {}
+        }
+    }
+    assert false
+    NOW
+}
+
+priv fn answer_leg(mut line: os.Helper, t: Ticket, gpu: core.GpuId, second: bool, image: bool, bad: bool, transfer: u64) needs { os.Pairs, os.Waiting, std.os.Libc } fails { std.os.Errno } {
+    let output = t.output
+    let slot = if bad { std.u32.MAX } else { t.slot }
+    let work: Work = if image { .Image { output, made: true } } else if second { .Copy { output, copied: .Some(true) } } else { .Frame { output, drawn: .Some(true) } }
+    let took = Took { gpu, request: t.request, work, from_ns: 1, until_ns: 2 }
+    let event: core.PaintEvent = if image {
+        let source = os.Line.open()?
+        defer source.close()
+        let fd = events.Lent.over(std.os.into_raw(events.Lent.over(source.fd()).keep()?))
+        .Made { output, slot, buffer: core.DmaBuf { fd, format: FORMAT, modifier: LINEAR, w: 64, h: 64, stride: 256, offset: 0 } }
+    } else { .Drawn { output, slot, ready: .None } }
+    line.tell(Word.Answer { transfer, ticket: t, event, took })
+}
+
+priv fn close_pair(move p: Painting) needs { std.os.Libc } {
+    for side in p.sides { side.helper.close() }
+    p.close()
+}
+
+test "either GPU can contradict a pulled request while an independent picture finishes" {
+    provide { std.Unsafe } { provide { os.Pairs, os.Waiting, std.os.Libc } {
+        for image in [true, false] { for second in [false, true] {
+            let sides: Vec<Side> = [Side.over(NVIDIA, NVIDIA_AT)?, Side.over(INTEL, INTEL_AT)?]
+            let p = Painting.new(Slow {})
+            p.sides = move sides
+            defer close_pair(move p)
+            let source = os.Helper.of(p.sides[0].helper)
+            let display = os.Helper.of(p.sides[1].helper)
+            let output = monitor(1)
+            p.connect(output, "panel", INTEL, 64, 64, [LINEAR])
+            p.route(output, .Pulled(NVIDIA))
+            if image { p.image(output, 0) } else { p.paint(output, 0, STILL) }
+            let t = next_ticket(mut source)
+            answer_leg(mut source, Ticket { request: 0, ..t }, NVIDIA, false, image, true, 1)?
+            p.listen()
+            assert p.next().is_none() && p.call().is_none()
+            answer_leg(mut source, t, NVIDIA, false, image, !second, 2)?
+            p.listen()
+            if !second {
+                // A bad source cannot transfer anything to the display.
+                for _ in 0..5u8 {
+                    let order: Option<Order> = display.next()
+                    if order.is_none() { break }
+                    assert !(order is .Some(.Bind { .. }) | .Some(.Pull(_)))
+                }
+            }
+            if second {
+                assert p.next().is_none()
+                assert p.call() is .Some(first) && first.gpu == NVIDIA && first.request == t.request
+                assert next_ticket(mut display) == t
+                answer_leg(mut display, t, INTEL, true, image, true, 1)?
+                p.listen()
+            }
+            assert p.next() is .Some(.Failed { output: id, error: .Malformed }) && id == output
+            assert p.next().is_none() && p.call() is .Some(gap) && gap.work == .Missing && p.call().is_none()
+            for side in p.sides { assert side.ledger.waiting().is_none() }
+            p.connect(monitor(0), "other", NVIDIA, 64, 64, [LINEAR])
+            p.paint(monitor(0), 1, STILL)
+            let other = next_ticket(mut source)
+            answer_leg(mut source, other, NVIDIA, false, false, false, 3)?
+            p.listen()
+            assert p.next() is .Some(.Drawn { output: healthy, slot: 1, .. }) && healthy == monitor(0)
+            assert p.next().is_none()
+        } }
     } }
 }
