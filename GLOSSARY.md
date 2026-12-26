@@ -44,6 +44,13 @@ _Avoid_: Window, buffer
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
 
+**Launcher**:
+The part of the **shell** that finds an app by a few letters and starts it.
+_Avoid_: Menu, run dialog, application grid
+
+**Early keys**:
+What a person types between calling the **launcher** and the moment its panel has the keyboard. The launcher gets them, and no window does.
+_Avoid_: Type-ahead, key buffer
 **Direct display**:
 Showing a window's own image on a monitor without the **compositor** redrawing it. A fullscreen game uses it whenever the hardware allows.
 _Avoid_: Direct scanout, bypass, unredirect
