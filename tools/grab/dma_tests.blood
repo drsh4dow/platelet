@@ -1,0 +1,125 @@
+namespace grab
+
+priv struct DmaTrial {
+    first: wire.panel.Slot
+    second: wire.panel.Slot
+    read: wire.panel.Read
+    a: i32
+    b: i32
+    now: u64 = 100
+    calls: u64 = 0
+    lose: u64 = std.u64.MAX
+    exports: u64 = 0
+    starts: u64 = 0
+    ends: u64 = 0
+    last: i32 = -1
+    export_error: i32 = 0
+    start_error: i32 = 0
+    end_error: i32 = 0
+    local_type: i64 = 0
+    received_type: i64 = 0
+}
+
+priv fn DmaTrial.alive(mut s: DmaTrial) -> bool { s.calls += 1; s.calls < s.lose }
+
+/// Real memfd metadata except for the anonymous inode mode returned by
+/// Linux alloc_anon_inode. The temporary fence is an owned test duplicate.
+priv layer ScriptedDma(state: view std.sync.Mutex<DmaTrial>): DmaKernel needs { std.os.Libc } {
+    fn stat(fd: i32) -> Option<std.sys.CStat> {
+        let value = std.sys.CStat { words: [0; 18] }
+        if (try std.os.Libc.fstat(fd, mut value)).is_err() { return .None }
+        let kind = state.with { mut s => if fd == s.a || fd == s.b { s.local_type } else { s.received_type } }
+        value.words[3] = kind | 0x180
+        .Some(value)
+    }
+    fn stamp() -> Stamp {
+        state.with { mut s =>
+            s.now += 1
+            Stamp { ns: s.now, process_ns: s.now * 2, thread_ns: s.now }
+        }
+    }
+    fn ioctl(fd: i32, request: u64, mut arg: std.os.SockValue) -> i32 {
+        if request == 0xC0086202 {
+            assert arg.load_u32_le(0) == 1 && arg.load_u32_le(4) == 0xFFFF_FFFF
+            let error = state.with { mut s => s.exports += 1; s.export_error }
+            if error != 0 { return error }
+            let fence = (std.os.Libc.fcntl(fd, 1030, 0) ?? -1).to_u32()
+            for i in 0..4u64 { arg.bytes[4 + i] = ((fence >> (8 * i.to_u32())) & 255).to_u8() }
+            return 0
+        }
+        assert request == 0x40086200 && arg.load_u32_le(4) == 0
+        let flags = arg.load_u32_le(0)
+        state.with { mut s =>
+            if flags == 1 {
+                assert s.last == -1
+                s.starts += 1
+                s.last = fd
+                s.start_error
+            } else {
+                assert flags == 5 && s.last == fd
+                s.ends += 1
+                s.last = -1
+                s.end_error
+            }
+        }
+    }
+}
+
+priv layer Witness(state: view std.sync.Mutex<DmaTrial>): Provenance {
+    fn active() -> Option<wire.panel.Trial> {
+        state.with { mut s => if s.alive() { .Some(SESSION) } else { .None } }
+    }
+    fn export_of(local: i32) -> Option<wire.panel.Slot> {
+        state.with { mut s =>
+            if !s.alive() { .None } else if local == s.a { .Some(s.first) } else if local == s.b { .Some(s.second) } else { .None }
+        }
+    }
+    fn assignment(fd: i32) -> Check {
+        state.with { mut s =>
+            let on = s.alive()
+            Check { fd, observed: grant(s.read), active: on, covered: on, sequence: s.read.sequence.to_u64(), sequence_ns: s.read.at_ns }
+        }
+    }
+}
+
+priv fn dma_trial(pins: LocalPins, slots: [wire.panel.Slot]) -> DmaTrial {
+    DmaTrial {
+        first: slots[0], second: slots[1], read: request(slots[0], 0)
+        a: pins.number(0), b: pins.number(1)
+    }
+}
+
+test "anonymous DMA inodes reach Ready and finish two reads through the receiver" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        let pins = originals(a, b, slots)?
+        defer { assert pins.close() }
+        let state = std.sync.Mutex.new(dma_trial(pins, slots))
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let before = open_count()
+        let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
+        let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000, .Dma)
+        provide { ScriptedDma(state), Witness(state) } {
+            provide { DmaStorage(pins) } {
+                begin(mut ch, mut r, a, b, slots)
+                for i in 0..2u32 {
+                    let read = request(slots[i.to_u64()], i)
+                    state.with { mut s => s.read = read; s.now = read.granted_ns }
+                    assert send(mut ch, .Read(read)) && r.hear(.Some(window(read, i))) == .Observed
+                    assert reply(mut ch) == .Some(.End { read, status: .Observed })
+                    assert r.picture(0).is_empty()
+                }
+                assert send(mut ch, .Stop(SESSION)) && r.hear(.None) == .Stopped
+                assert r.picture(0) == Vec.filled<u8>(SHORT, 12).view_of()
+                assert r.picture(1) == Vec.filled<u8>(SHORT, 23).view_of()
+            }
+        }
+        assert state.with({ mut s => s.exports == 2 && s.starts == 2 && s.ends == 2 })
+        ch.close()
+        assert r.close() && open_count() == before
+    }
+}
