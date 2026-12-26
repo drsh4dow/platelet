@@ -59,12 +59,22 @@ fn Lookout.next(l: Lookout) -> [u64; 5] {
 @derive(Copy, bind.Pack) enum Sighting { Progress, Ended { lost: bool } }
 
 /// The drawing thread's end of it.
-struct Bell { lookout: os.Caller, priv watched: os.Watched, priv ended: bool = false, priv lost: bool = false }
+struct Bell {
+    lookout: os.Caller
+    priv watched: os.Watched
+    /// Latest unsent value per queue. A newer value covers all earlier work on the same queue.
+    priv pending: [u64; 5] = [0; 5]
+    priv stop_pending: bool = false
+    priv ended: bool = false
+    priv lost: bool = false
+}
 
 /// How long a lookout may take to end. By then it rests, or its GPU is lost and the driver has to return.
 priv const ENDS_IN_MS: i32 = 1000
-/// Everything it can still say after it was told to end, and one more: that a counter went up, and that it ended.
-priv const LAST_WORDS: u64 = 3
+/// Allow for room to send End, startup, progress and acknowledgement.
+priv const LAST_WORDS: u64 = 4
+/// Check the GPU even when more orders keep coming.
+priv const ORDERS_PER_LOOK: u64 = 512
 /// How soon it tries again when the driver had no memory to wait with.
 priv const TRIES_AGAIN_IN_MS: i32 = 100
 
@@ -79,8 +89,11 @@ pub bundle Post = { LookoutThread, os.Pairs, os.Threads, os.Waiting, std.os.Libc
 /// Without its thread, for a test to be the other side.
 fn Bell.over(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { os.Pairs, std.os.Libc } fails { std.os.Errno } {
     let b = Bell { lookout: os.Caller.open()?, watched: os.Watched.new() }
-    b.tell(Watch.Over { device, wait: calls.wait, counted: calls.counted })
-    for i in 0..5u32 { b.tell(Watch.Counts { counter: i, semaphore: counters[i.to_u64()].semaphore }) }
+    errdefer b.lookout.close()
+    if !b.lookout.order(Watch.Over { device, wait: calls.wait, counted: calls.counted }) { fail std.os.Errno { code: std.os.EAGAIN } }
+    for i in 0..5u32 {
+        if !b.lookout.order(Watch.Counts { counter: i, semaphore: counters[i.to_u64()].semaphore }) { fail std.os.Errno { code: std.os.EAGAIN } }
+    }
     b
 }
 
@@ -91,20 +104,31 @@ fn Bell.hang(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { 
     b
 }
 
-/// A lookout that rests reads its line, and one that waits has at most one message in it for each image, so there is
-/// always room.
-priv fn Bell.tell(mut b: Bell, w: Watch) needs { std.os.Libc } { let _ = b.lookout.order(w) }
-
-/// Rings once the GPU has come to `m`.
+/// A fast drawing can finish and its image be reused before the lookout even reads its order.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Bell.expect(mut b: Bell, m: Mark) needs { std.os.Libc } { if !b.ended { b.tell(Watch.Expect(m)) } }
+fn Bell.expect(mut b: Bell, m: Mark) needs { std.os.Libc } requires m.counter <= COPIES {
+    if b.ended || b.stop_pending || b.lookout.order(Watch.Expect(m)) { return }
+    let i = m.counter.to_u64()
+    b.pending[i] = std.num.max(b.pending[i], m.value)
+}
+
+/// Once the line has room, forward everything still owed. An end supersedes all pending orders.
+priv fn Bell.retry(mut b: Bell) needs { os.Waiting, std.os.Libc } {
+    if b.ended || !b.lookout.caught_up() { return }
+    if b.stop_pending { b.leave(); return }
+    for i in 0..5u64 {
+        if b.pending[i] == 0 { continue }
+        if !b.lookout.order(Watch.Expect(Mark { counter: i.to_u32(), value: b.pending[i] })) { return }
+        b.pending[i] = 0
+    }
+}
 
 /// Takes in all that the lookout said, and returns the kernel's number for its thread, once. Ask how far the GPU is
 /// after that and not before, or something can be over that nobody hears of.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Bell.hear(mut b: Bell) -> Option<u64> needs { std.os.Libc } {
+fn Bell.hear(mut b: Bell) -> Option<u64> needs { os.Waiting, std.os.Libc } {
     let number: Option<u64> = .None
-    while true {
+    for _ in 0..ORDERS_PER_LOOK {
         let heard: Option<os.Heard<Sighting>> = b.lookout.hear()
         match move heard {
             .Some(.Started { thread }) => { number = .Some(thread) }
@@ -114,17 +138,21 @@ fn Bell.hear(mut b: Bell) -> Option<u64> needs { std.os.Libc } {
             .None => break
         }
     }
+    b.retry()
     number
 }
 
 /// Wakes the loop when it rang.
-fn Bell.watch(b: Bell, mut w: os.Watched) { b.lookout.watch_words(mut w) }
+fn Bell.watch(b: Bell, mut w: os.Watched) { if !b.ended { b.lookout.watch(mut w) } }
 
 /// Whether the driver told the lookout that the GPU is lost.
 fn Bell.tells_loss(b: Bell) -> bool { b.lost }
 
 /// Has the lookout end once it rests, and waits for nothing.
-fn Bell.leave(mut b: Bell) needs { std.os.Libc } { if !b.ended { b.tell(Watch.End) } }
+fn Bell.leave(mut b: Bell) needs { std.os.Libc } {
+    if b.ended { return }
+    b.stop_pending = !b.lookout.order(Watch.End)
+}
 
 /// Ends the lookout and waits for that. The GPU must be done or lost. False if it still hangs in the driver, and then
 /// nothing that it uses may be let go.
@@ -163,7 +191,7 @@ priv fn keep_watch(mut h: os.Helper) -> bool needs { Vk, os.Memory, os.Waiting, 
 }
 
 /// The lookout's own things: how to ask the driver, and where to put what it reads.
-linear struct Keeper { scratch: os.Pinned, watched: os.Watched, l: Lookout = Lookout {}, device: u64 = 0, wait: u64 = 0, counted: u64 = 0, semaphores: [u64; 5] = [0; 5], woke: bool = false }
+linear struct Keeper { scratch: os.Pinned, watched: os.Watched, l: Lookout = Lookout {}, device: u64 = 0, wait: u64 = 0, counted: u64 = 0, semaphores: [u64; 5] = [0; 5], configured: u32 = 0, woke: bool = false }
 
 fn Keeper.close(move k: Keeper) needs { os.Memory } { let Keeper { scratch, .. } = move k; scratch.close() }
 
@@ -172,6 +200,8 @@ fn Keeper.close(move k: Keeper) needs { os.Memory } { let Keeper { scratch, .. }
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 fn Keeper.turn(mut k: Keeper, mut h: os.Helper) -> Option<bool> needs { Vk, os.Waiting, std.Unsafe, std.os.Libc } {
     if k.ends(mut h) { return .Some(false) }
+    // A signal may have interrupted a read partway through setup.
+    if k.configured < 5 { k.sleep(h, -1); return .None }
     let counters: [u64; 5] = [0; 5]
     for i in 0..5u64 {
         let code = Vk.counted(k.counted, k.device, k.semaphores[i], mut counters[i])
@@ -194,7 +224,7 @@ fn Keeper.turn(mut k: Keeper, mut h: os.Helper) -> Option<bool> needs { Vk, os.W
 
 /// Reads every order that waits, and returns whether one is to end.
 priv fn Keeper.ends(mut k: Keeper, mut h: os.Helper) -> bool needs { std.os.Libc } {
-    while true {
+    for _ in 0..ORDERS_PER_LOOK {
         let order: Option<Watch> = h.next()
         match move order {
             .Some(.Over { device, wait, counted }) => {
@@ -202,13 +232,13 @@ priv fn Keeper.ends(mut k: Keeper, mut h: os.Helper) -> bool needs { std.os.Libc
                 k.wait = wait
                 k.counted = counted
             }
-            .Some(.Counts { counter, semaphore }) => { k.semaphores[counter.to_u64()] = semaphore }
+            .Some(.Counts { counter, semaphore }) => { k.semaphores[counter.to_u64()] = semaphore; k.configured += 1 }
             .Some(.Expect(m)) => k.l.expect(m)
             .Some(.End) => return true
             .None => return h.is_over()
         }
     }
-    true
+    false
 }
 
 /// Without memory it tries again soon. Vulkan has no other reason to fail here than that the GPU is lost.
