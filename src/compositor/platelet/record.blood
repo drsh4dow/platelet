@@ -2,6 +2,10 @@ namespace platelet
 
 /// What the kernel reported about every monitor during a run, and how long it held us up.
 @derive(Eq) struct Record {
+    trace: Witness = Witness {}
+    /// Forced trials need the original monitors without enabling fallback tracking.
+    required: Vec<Wanted> = []
+    inventory: Vec<Wanted> = []
     runs: Vec<Run>
     wakeups: u64
     main_thread: u64 = 0
@@ -20,6 +24,8 @@ namespace platelet
     away: bool
     /// How often another terminal got the display.
     switches: u64 = 0
+    /// When the seat most recently gave us back the display.
+    priv resumed_ns: u64 = 0
     /// Calls that took long, and how many more did not fit.
     slow: Vec<Call>
     unlisted: u64
@@ -33,6 +39,8 @@ namespace platelet
     priv steady: Vec<Call> = Vec.with_capacity<Call>(16)
 }
 
+@derive(Copy, Eq) priv enum PendingPaint { Idle, Image(u32), ImageFailed, Picture(u32) }
+
 /// One monitor from when it was plugged in until it was unplugged.
 @derive(Eq) struct Run {
     output: core.OutputId
@@ -42,11 +50,15 @@ namespace platelet
     w: i32 = 0
     h: i32 = 0
     millihertz: u32 = 0
+    trail: Trail = Trail {}
     route: core.Route = .Own
+    /// The first foreign selection replaces the default Own before any work.
+    rerouted: bool = false
     /// How many pictures each GPU told that it drew for it.
     painters: Vec<(core.GpuId, u64)> = []
+    staged: u64 = 0
     receipt: Receipt = Receipt {}
-    copied_by: Option<core.GpuId> = .None
+    copiers: Vec<core.GpuId> = Vec.with_capacity<core.GpuId>(MAX_PAINTERS)
     copies: u64 = 0
     copy_failures: u64 = 0
     draw_failures: u64 = 0
@@ -58,7 +70,8 @@ namespace platelet
     /// The step that the core last asked to be drawn, the slot that it last had an image for, and the step in the last
     /// frame that was sent.
     priv asked: u32 = 0
-    priv made: u64 = 0
+    priv made: Option<u64> = .None
+    priv pending: PendingPaint = .Idle
     priv shown: Option<u32> = .None
     gone: bool = false
     commits: u64 = 0
@@ -167,6 +180,7 @@ priv const NO_CALLS: [Call; 32] = [Call {}; 32]
 /// The calls to one GPU's driver.
 @derive(Copy, Eq) struct Drawn {
     gpu: core.GpuId
+    staged: u64 = 0
     frames: u64 = 0, failed: u64 = 0, longest_ns: u64 = 0, longest_finish_ns: u64 = 0
     copies: u64 = 0, copy_failures: u64 = 0, longest_copy_ns: u64 = 0, longest_copy_finish_ns: u64 = 0
     images: u64 = 0, longest_image_ns: u64 = 0
@@ -218,6 +232,7 @@ layer NotedScreens(record: view std.sync.Mutex<Record>): core.Screens needs { co
         let end = std.sys.Clock.now()
         let refused = sent.err()
         record.with { mut r => {
+            if !r.inventory.is_empty() { r.verify_plan(output, plan) }
             if refused.is_none() { r.on_sent(output, plan) }
             r.submitted(output, plan.submission, refused, start, end)
         } }
@@ -232,9 +247,13 @@ layer NotedPainter(record: view std.sync.Mutex<Record>): core.Painter needs { co
         if event is .Some(e) { record.with { mut r => r.on_paint(e) } }
         event
     }
+    fn image(output: core.OutputId, slot: u32) {
+        core.Painter.image(output, slot)
+        record.with { mut r => r.on_image(output, slot) }
+    }
     fn paint(output: core.OutputId, slot: u32, scene: core.Scene) {
         core.Painter.paint(output, slot, scene)
-        record.with { mut r => r.on_ask(output, scene.step) }
+        record.with { mut r => r.on_ask(output, scene.step, slot) }
     }
     fn route(output: core.OutputId, route: core.Route) {
         core.Painter.route(output, route)
@@ -289,13 +308,16 @@ priv fn Record.count(mut r: Record, i: u64) {
 
 fn Record.on_seat(mut r: Record, e: core.SeatEvent) {
     if e is .Paused {
+        if r.trace.enabled() { r.trace.invalid = true }
         r.away = true
         r.switches += 1
         for i in 0..r.runs.len() { r.leaves(i, r.now_ns) }
     }
     if e is .Resumed {
         r.away = false
+        r.resumed_ns = r.now_ns
         for run in mut r.runs {
+            if !r.inventory.is_empty() { run.trail.returned = true }
             run.lit = false
             run.refused_ns = .None
             if run.flying is .Some(f) { run.flying = .Some(Flight { lights: false, ..f }) }
@@ -373,6 +395,7 @@ priv fn Span.took(s: Span) -> u64 { s.until_ns.saturating_sub(s.from_ns) }
 /// Notes a call on a card's display thread.
 fn Record.on_display(mut r: Record, call: screens.Took) {
     let what: Work = match call.work {
+        .Primary(p) => { r.trace.primary(call.card.minor, p); return }
         .Missing => { r.missing_calls = true; return }
         .Cards => .Cards
         .Monitors => .Monitors
@@ -400,6 +423,15 @@ fn Record.on_drawing(mut r: Record, call: painter.Took) {
         .Memory => .Memory
         .Image { output, made } => {
             let .Some(i) = r.runs.find_index { run => run.output == output } else { r.note(Call { what: .Making, span }); return }
+            if !made && !r.inventory.is_empty() {
+                // The route keeps the report for history. Only this image can use it.
+                if r.runs[i].pending is .Image(_) && r.runs[i].route == .Copied(call.gpu) &&
+                    call.request > r.runs[i].receipt.request && call.until_ns >= call.from_ns &&
+                    r.runs[i].trail.current.end == .Running && r.runs[i].trail.current.missing_queue_request == 0 {
+                    r.runs[i].pending = .ImageFailed
+                    r.runs[i].trail.current.missing_queue_request = call.request
+                } else { r.runs[i].trail.invalid = true }
+            }
             if made && r.drawn.find_index({ d => d.gpu == call.gpu }) is .Some(g) {
                 r.drawn[g].images += 1
                 r.drawn[g].longest_image_ns = std.num.max(r.drawn[g].longest_image_ns, span.took())
@@ -410,6 +442,7 @@ fn Record.on_drawing(mut r: Record, call: painter.Took) {
         .Finished { output, .. } | .Frame { output, .. } | .Copy { output, .. } | .CopyFinished { output, .. } => {
             let .Some(i) = r.runs.find_index { run => run.output == output } else { r.missing_calls = true; return }
             r.on_result(i, call)
+            if r.trace.output == .Some(output) && r.runs[i].receipt.bad { r.trace.invalid = true }
             if call.work is .Finished { .. } | .CopyFinished { .. } { return }
             if call.work is .Copy { .. } { .Copying(i) } else { .Drawing(i) }
         }
@@ -424,28 +457,40 @@ priv fn Record.on_result(mut r: Record, i: u64, call: painter.Took) {
     match call.work {
         .Frame { output, drawn } => {
             r.drawn[g].longest_ns = std.num.max(r.drawn[g].longest_ns, took)
-            if drawn != .Some(false) { r.reached(output, ASKED, call.until_ns) }
+            if !r.runs[i].gone && drawn != .Some(false) { r.reached(output, ASKED, call.until_ns) }
         }
         .Finished { .. } => { r.drawn[g].longest_finish_ns = std.num.max(r.drawn[g].longest_finish_ns, took) }
         .Copy { .. } => { r.drawn[g].longest_copy_ns = std.num.max(r.drawn[g].longest_copy_ns, took) }
         .CopyFinished { .. } => { r.drawn[g].longest_copy_finish_ns = std.num.max(r.drawn[g].longest_copy_finish_ns, took) }
         _ => return
     }
+    // An unplug can overtake the timing. Keep the cost, but never answer a later output.
+    if r.runs[i].gone { return }
     if call.work is .Copy { .. } | .CopyFinished { .. } {
-        if call.gpu != r.runs[i].gpu { r.runs[i].receipt.bad = true; return }
+        if !(route is .Pulled(_)) || call.gpu != r.runs[i].gpu { r.runs[i].receipt.bad = true }
     }
-    match r.runs[i].receipt.take(call, route is .Pulled(_)) {
+    match r.runs[i].receipt.take(call, route) {
         .None => {}
         .Some(.Copied(true)) => {
             r.drawn[g].copies += 1
+            if !r.inventory.is_empty() { r.runs[i].trail.current.copies += 1 }
             r.runs[i].copies += 1
-            r.runs[i].copied_by = .Some(call.gpu)
+            if !r.runs[i].copiers.contains(call.gpu) {
+                if r.runs[i].copiers.len() < MAX_PAINTERS { r.runs[i].copiers.push(call.gpu) } else { r.runs[i].receipt.bad = true }
+            }
         }
         .Some(.Copied(false)) => { r.drawn[g].copy_failures += 1; r.runs[i].copy_failures += 1 }
         .Some(.Drawn(true)) => {
+            if !r.inventory.is_empty() {
+                r.runs[i].trail.current.drawings += 1
+                if call.staged { r.runs[i].trail.current.staged += 1 }
+                if route == .Own && call.gpu != r.runs[i].gpu { r.runs[i].trail.invalid = true }
+            }
             r.drawn[g].frames += 1
+            if call.staged { r.drawn[g].staged += 1; r.runs[i].staged += 1 }
             r.runs[i].drew(call.gpu)
-            if route is .Pulled(source) && (source != call.gpu || source == r.runs[i].gpu) { r.runs[i].receipt.bad = true }
+            if r.trace.output == .Some(r.runs[i].output) { r.trace.draw = .Some(Draw { gpu: call.gpu, request: call.request }) }
+            if route != .Own && call.gpu == r.runs[i].gpu { r.runs[i].receipt.bad = true }
         }
         .Some(.Drawn(false)) => { r.drawn[g].failed += 1; r.runs[i].draw_failures += 1 }
     }
@@ -464,28 +509,98 @@ fn Run.drawings(run: Run) -> u64 {
 }
 
 /// The core asks for a picture of this step. It has one question about a monitor open at a time.
-fn Record.on_ask(mut r: Record, output: core.OutputId, step: u32) { for run in mut r.runs { if run.output == output { run.receipt.ask(); run.asked = step } } }
+fn Record.on_ask(mut r: Record, output: core.OutputId, step: u32, slot: u32 = 0) {
+    if r.trace.output == .Some(output) { r.trace.slot = slot; r.trace.draw = .None }
+    for run in mut r.runs { if run.output == output && !run.gone { run.receipt.ask(); run.asked = step; run.pending = .Picture(slot); run.made = .None } }
+}
+
+/// The recorder observes requests independently. A bogus reply must never
+/// choose an image or turn an earlier gap into a successful picture.
+fn Record.on_image(mut r: Record, output: core.OutputId, slot: u32) {
+    for run in mut r.runs { if run.output == output && !run.gone { run.pending = .Image(slot); run.made = .None } }
+}
 
 fn Record.on_paint(mut r: Record, e: core.PaintEvent) {
-    match e {
-        .Made { output, slot, .. } => for run in mut r.runs { if run.output == output { run.made = slot.to_u64() } }
-        .Drawn { output, slot, .. } => for run in mut r.runs { if run.output == output {
-            run.receipt.answer(true)
-            run.drawn += 1
-            if run.route is .Pulled(_) { run.pulled += 1 }
-            run.images[slot.to_u64()].step = .Some(run.asked)
-        } }
-        .Failed { output, .. } => for run in mut r.runs {
-            if run.output == output && run.receipt.stage != .Idle { run.receipt.answer(false) }
+    let id = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output }
+    for run in mut r.runs {
+        if run.output != id { continue }
+        // The reply carries no generation beyond the output number.
+        if run.gone { return }
+        let pending = std.mem.replace(mut run.pending, .Idle)
+        let watched = r.trace.output == .Some(id)
+        match e {
+            .Made { slot, .. } => {
+                if pending == .Image(slot) && slot.to_u64() < run.images.len() { run.made = .Some(slot.to_u64()); return }
+            }
+            .Drawn { slot, .. } => {
+                if pending == .Picture(slot) && slot.to_u64() < run.images.len() && slot.to_u64() < r.trace.draws.len() {
+                    run.receipt.answer(true)
+                    // A reporting gap spoils the trial. The core still heard this picture.
+                    if watched && run.receipt.bad { r.trace.invalid = true }
+                    if !watched || r.trace.slot == slot {
+                        if watched { r.trace.draws[slot.to_u64()] = std.mem.replace(mut r.trace.draw, .None) }
+                        if !r.inventory.is_empty() {
+                            if r.away { run.trail.current.withheld += 1 } else { run.trail.current.pending_since = r.now_ns }
+                        }
+                        run.drawn += 1
+                        if run.route is .Pulled(_) { run.pulled += 1 }
+                        run.images[slot.to_u64()].step = .Some(run.asked)
+                        return
+                    }
+                }
+            }
+            .Failed { error, .. } => {
+                if !r.inventory.is_empty() {
+                    run.trail.current.end = if pending == .ImageFailed && error is .NoCopyQueue { gpu, request } && run.route == .Copied(gpu) &&
+                        request != 0 && request == run.trail.current.missing_queue_request && run.receipt.stage == .Idle { .NoCopyQueue } else { .Failed }
+                }
+                if run.receipt.stage != .Idle { run.receipt.answer(false) }
+                if error != .Malformed { return }
+            }
+        }
+        run.receipt.bad = true
+        run.receipt.stage = .Idle
+        run.made = .None
+        if watched { r.trace.invalid = true }
+    }
+}
+
+/// Only the first import after a matching image can supply its framebuffer.
+fn Record.on_import(mut r: Record, output: core.OutputId, fb: core.FbId) {
+    for run in mut r.runs {
+        if run.output != output || run.gone { continue }
+        if std.mem.replace(mut run.made, .None) is .Some(slot) && slot < run.images.len() {
+            run.images[slot] = Image { fb: .Some(fb) }
         }
     }
 }
 
-/// The card can show the image that was made last.
-fn Record.on_import(mut r: Record, output: core.OutputId, fb: core.FbId) { for run in mut r.runs { if run.output == output { run.images[run.made] = Image { fb: .Some(fb) } } } }
+/// An injected refusal has no on_sent, but needs the same fresh image as an admitted plan.
+priv fn Record.verify_plan(mut r: Record, output: core.OutputId, plan: core.Plan) {
+    for run in mut r.runs {
+        if run.output != output { continue }
+        if plan.hardware_layers.len() != 1 || plan.vrr || plan.tearing {
+            run.trail.invalid = true
+            return
+        }
+        let fb = plan.hardware_layers[0].fb
+        let found = false
+        for image in run.images {
+            if image.fb != .Some(fb) { continue }
+            if found || image.step.is_none() || image.step == run.shown { run.trail.invalid = true }
+            found = true
+        }
+        if !found { run.trail.invalid = true }
+    }
+}
 
 /// The card took this frame.
-fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) { for run in mut r.runs { if run.output == output { run.sends(plan) } } }
+fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) {
+    for run in mut r.runs { if run.output == output {
+        if r.trace.output == .Some(output) { r.trace.sent(run, plan) }
+        run.sends(plan)
+    } }
+}
 
 priv fn Run.sends(mut run: Run, plan: core.Plan) {
     let step: Option<u32> = .None
@@ -494,20 +609,36 @@ priv fn Run.sends(mut run: Run, plan: core.Plan) {
     run.shown = step
 }
 
+fn source_of(route: core.Route) -> Option<core.GpuId> {
+    match route { .Own => .None, .Straight(gpu) | .Copied(gpu) | .Pulled(gpu) => .Some(gpu) }
+}
+
 /// A monitor's pictures take this route from now on.
 fn Record.on_route(mut r: Record, output: core.OutputId, route: core.Route) {
+    if r.trace.output == .Some(output) && route != r.trace.route { r.trace.invalid = true }
     // The source may have no monitor, or its monitor may connect after the panel.
-    let source = match route { .Own => Option<core.GpuId>.None, .Straight(gpu) | .Copied(gpu) | .Pulled(gpu) => Option.Some(gpu) }
-    if source is .Some(gpu) {
+    if source_of(route) is .Some(gpu) {
         if !r.drawn.any({ d => d.gpu == gpu }) {
             if r.drawn.len() < MAX_PAINTERS { r.drawn.push(Drawn { gpu }) } else { r.missing_calls = true }
         }
     }
-    for run in mut r.runs { if run.output == output { run.route = route } }
+    for run in mut r.runs {
+        if run.output != output { continue }
+        if !r.inventory.is_empty() {
+            run.trail.route(route, run.flying.is_some() || run.receipt.stage != .Idle)
+            for image in mut run.images { image.step = .None }
+        }
+        if run.route != route && (run.route != .Own || run.receipt.request != 0 || run.commits != 0) { run.rerouted = true }
+        run.route = route
+    }
 }
 
 fn Record.submitted(mut r: Record, output: core.OutputId, submission: core.Submission, refused: Option<core.ScreenError>, from_ns: u64, until_ns: u64) {
     let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
+    if !r.inventory.is_empty() {
+        if r.runs[i].flying.is_some() { r.runs[i].trail.invalid = true }
+        r.runs[i].trail.attempt(submission, refused)
+    }
     let lights = !r.runs[i].lit
     r.now_ns = std.num.max(r.now_ns, until_ns)
     r.runs[i].sent_ns = from_ns
@@ -524,14 +655,16 @@ fn Record.submitted(mut r: Record, output: core.OutputId, submission: core.Submi
 }
 
 fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
+    if r.trace.enabled() { r.trace.screen(e) }
     match e {
         .Connected { output, connector, gpu, w, h, millihertz, .. } => {
             let title = "$connector  ${w}x$h at ${std.text.fmt_f64_fixed(millihertz.to_f64() / 1000.0, 3)} Hz"
             if r.drawn.find_index({ d => d.gpu == gpu }).is_none() { r.drawn.push(Drawn { gpu }) }
-            r.runs.push(Run { output, gpu, title, connector: connector.clone(), w, h, millihertz, painters: Vec.with_capacity<(core.GpuId, u64)>(MAX_PAINTERS), ticks: Ticks.new(millihertz), misses: Vec.with_capacity<Miss>(MOST_MISSES) })
+            r.runs.push(Run { output, gpu, title, trail: if r.inventory.is_empty() { Trail {} } else { Trail.new() }, connector: connector.clone(), w, h, millihertz, painters: Vec.with_capacity<(core.GpuId, u64)>(MAX_PAINTERS), ticks: Ticks.new(millihertz), misses: Vec.with_capacity<Miss>(MOST_MISSES) })
         }
         .Flipped { output, submission, sequence, at_ns } => {
             let .Some(i) = r.pending(output, submission) else { return }
+            if !r.inventory.is_empty() { r.runs[i].trail.shown(at_ns) }
             r.runs[i].counted = sequence.is_some()
             for c in r.longest {
                 if c.span.on == .Display(r.runs[i].gpu) { r.runs[i].unreported_ns = std.num.min(c.span.took(), LONG_NS) }
@@ -540,16 +673,23 @@ fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
             r.runs[i].flipped(Flip { sequence: sequence ?? 0, at_ns }, r.away, r.now_ns, r.calls)
         }
         .Failed { output, submission: .Some(id), error } => if r.pending(output, id) is .Some(i) {
+            if !r.inventory.is_empty() {
+                r.runs[i].trail.current.end = if error == .Refused { .DisplayRefused } else { .Failed }
+            }
             r.runs[i].commits -= 1
             r.failed(i, error)
         }
         .Unknown { output, submission } => if r.pending(output, submission) is .Some(i) {
             if r.runs[i].flying is .Some(f) && !f.unknown {
+                if !r.inventory.is_empty() { r.runs[i].trail.current.end = .Unknown }
                 r.runs[i].unknowns += 1
                 r.runs[i].flying = .Some(Flight { unknown: true, ..f })
             }
         }
-        .Failed { submission: .None, .. } | .Cleared { .. } | .Imported { .. } => {}
+        .Failed { output, submission: .None, .. } => if !r.inventory.is_empty() {
+            for run in mut r.runs { if run.output == output { run.trail.current.end = .Failed } }
+        }
+        .Cleared { .. } | .Imported { .. } => {}
         .Gone { output } => for i in 0..r.runs.len() { if r.runs[i].output == output && !r.runs[i].gone { r.runs[i].gone = true; r.leaves(i, r.now_ns) } }
     }
 }
@@ -735,9 +875,12 @@ fn Record.saw_one(r: Record) -> bool { r.runs.find_index({ run => run.frames > 0
 
 fn Record.report(r: Record) -> str {
     let out = ""
+    // A contradictory request or failure can arrive after the last submission.
+    let bad_receipt = false
     for run in r.runs {
+        if run.receipt.bad && r.trace.output == .Some(run.output) { bad_receipt = true }
         out.push("${run.title}${if run.gone { ", unplugged" } else { "" }}\n  frames     ${run.frames} shown, ${run.commits} sent, ${run.refused} refused, ${run.early} too early, ${run.strays} sent while paused\n")
-        if run.unknowns > 0 { out.push("  unknown    ${run.unknowns} submissions initially reported unknown\n") }
+        out.push("  unknown    ${run.unknowns} submissions initially reported unknown\n")
         if run.unresolved() { out.push("  uncertain  the last submission has no known outcome\n") }
         out.push(r.start_of(run))
         if run.frames == 0 { continue }
@@ -758,6 +901,7 @@ fn Record.report(r: Record) -> str {
     }
     for d in r.drawn {
         out.push("drawing on card${d.gpu.raw}, on ${Thread.Drawing(d.gpu).name()}\n  frames     ${d.frames} drawn, ${d.failed} not, longest ${ms(d.longest_ns)} ms\n  images     ${d.images} made, longest ${ms(d.longest_image_ns)} ms\n")
+        out.push("  staged     ${d.staged} copied by the producer\n")
         out.push("  copies     ${d.copies} copied, ${d.copy_failures} not, longest ${ms(d.longest_copy_ns)} ms\n")
         if d.longest_copy_finish_ns > 0 { out.push("  finished   longest ${ms(d.longest_copy_finish_ns)} ms after the GPU was told to copy\n") }
         if d.longest_finish_ns > 0 { out.push("  finished   longest ${ms(d.longest_finish_ns)} ms after the GPU was told to draw\n") }
@@ -768,6 +912,7 @@ fn Record.report(r: Record) -> str {
     for call in r.slow { out.push("waited ${ms(call.span.took())} ms at ${call.span.from_ns} ns: ${r.name(call)}${if call.span.on == .Main { "" } else { "  on ${call.span.on.name()}" }}\n") }
     if r.unlisted > 0 { out.push("waited ${r.unlisted} more times\n") }
     out.push("woke up ${r.wakeups} times\nallocated memory in ${r.allocating} turns, the last after ${r.allocated_at ?? 0} wakeups, ${r.allocated_for.name()}\n")
+    r.trace.write(mut out, r.missing_calls || bad_receipt)
     out
 }
 
