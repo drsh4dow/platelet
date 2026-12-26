@@ -9,8 +9,8 @@ pub service Sources {
     fn hear()
 }
 
-/// What an event loop sleeps on, listed anew before each sleep. It allocates only when more is listed than
-/// ever before, and it starts with room for more than most machines need.
+/// What an event loop sleeps on, listed anew before each sleep. Sources have fixed names. A full
+/// list refuses the wait before the kernel can see an incomplete set.
 ///
 /// A source that keeps the loop from sleeping for a second, and does nothing about it, is left out. After
 /// that it wakes the loop once for each new thing that comes there, so that it can `hear` again, and never
@@ -32,6 +32,8 @@ pub struct Listing {
     priv stalls: std.VecDeque<Stall>
     /// How long a source may keep the loop awake with nothing moving.
     priv patience: u64 = 1_000_000_000
+    priv full: bool = false
+    priv runnable: bool = false
 }
 
 /// `what` is a place in `names`.
@@ -54,6 +56,10 @@ pub fn Stall.text(s: Stall) -> str { "trouble with ${s.what}: ${s.why}" }
 /// everything a program has one of.
 priv const USUAL: u64 = 512
 priv const USUAL_TIMES: u64 = 64
+// Leave a second set of slots for devices arriving during a handover, plus the edge queue.
+const MAX_FDS: u64 = USUAL * 2
+priv const MAX_TIMES: u64 = USUAL_TIMES * 2
+priv const MAX_NAMES: u64 = 128
 
 /// `POLLNVAL`: the descriptor is closed.
 priv const INVALID: i16 = 32
@@ -61,10 +67,14 @@ priv const INVALID: i16 = 32
 /// What one turn counts for at most. Nobody is to blame if the whole program stood still for a while.
 priv const LONGEST_TURN: u64 = 10_000_000
 
+/// Refuse a storm of stray signals or empty kernel replies without a single usable observation.
+priv const MAX_ATTEMPTS: u64 = 64
+
 pub fn Listing.new() -> Listing {
     Listing {
-        fds: Vec.with_capacity<std.os.PollFd>(USUAL + 1), listed: Vec.with_capacity<Listed>(USUAL), dues: Vec.with_capacity<Listed>(USUAL_TIMES)
-        unread: Vec.with_capacity<std.os.PollFd>(4), ready: Vec.with_capacity<Ready>(USUAL + USUAL_TIMES), stalls: std.VecDeque.with_capacity<Stall>(4)
+        fds: Vec.with_capacity<std.os.PollFd>(MAX_FDS + 1), listed: Vec.with_capacity<Listed>(MAX_FDS), dues: Vec.with_capacity<Listed>(MAX_TIMES)
+        unread: Vec.with_capacity<std.os.PollFd>(MAX_FDS), ready: Vec.with_capacity<Ready>(MAX_FDS + MAX_TIMES)
+        names: Vec.with_capacity<Name>(MAX_NAMES), stalls: std.VecDeque.with_capacity<Stall>(MAX_NAMES)
     }
 }
 
@@ -82,11 +92,18 @@ pub fn Listing.add_room(mut l: Listing, what: str, fd: i32, moved: u64) { l.push
 /// Wakes the loop at `at`, if nothing does before. A time that is over means at once. `moved` is as in
 /// `add`, for a source that can have the same time again after it did something. Others say 0.
 pub fn Listing.wake_at(mut l: Listing, what: str, at: u64, moved: u64) {
-    let place = l.place_of(what)
+    if l.dues.len() == MAX_TIMES { l.full = true; return }
+    let .Some(place) = l.place_of(what) else { return }
     l.dues.push(Listed { key: .Due { what: place, at }, what: place, moved })
 }
 
+/// Work already in memory needs no kernel wakeup. It stays runnable even if an unrelated
+/// descriptor or a stuck timer has been left out.
+pub fn Listing.run_now(mut l: Listing) { l.runnable = true }
+
 pub fn Listing.clear(mut l: Listing) {
+    l.full = false
+    l.runnable = false
     l.fds.clear()
     l.listed.clear()
     l.dues.clear()
@@ -96,15 +113,17 @@ pub fn Listing.clear(mut l: Listing) {
 pub fn Listing.stall(mut l: Listing) -> Option<Stall> { l.stalls.pop_front() }
 
 priv fn Listing.push(mut l: Listing, what: str, fd: i32, wanted: i16, moved: u64) {
-    let place = l.place_of(what)
+    if l.listed.len() == MAX_FDS { l.full = true; return }
+    let .Some(place) = l.place_of(what) else { return }
     l.fds.push(std.os.PollFd { fd, events: wanted, revents: 0 })
     l.listed.push(Listed { key: .Descriptor { what: place, fd, wanted }, what: place, moved })
 }
 
-priv fn Listing.place_of(mut l: Listing, what: str) -> u64 {
-    if l.names.find_index({ n => n.text == what }) is .Some(i) { return i }
+priv fn Listing.place_of(mut l: Listing, what: str) -> Option<u64> {
+    if l.names.find_index({ n => n.text == what }) is .Some(i) { return .Some(i) }
+    if l.names.len() == MAX_NAMES { l.full = true; return .None }
     l.names.push(Name { text: what.clone() })
-    l.names.len() - 1
+    .Some(l.names.len() - 1)
 }
 
 priv fn Listing.tell(mut l: Listing, place: u64, why: str) {
@@ -128,13 +147,18 @@ pub fn Listing.turn(mut l: Listing, until: Option<u64>) needs { Polling, Sources
     Sources.hear()
 }
 
-/// Sleeps until one of them is ready, a source is due, or it is `until`. Fails only if the kernel can't
-/// wait at all.
+/// Sleeps until one source is ready, a source is due, or it is `until`. Refuses an incomplete wait.
 pub fn Listing.rest(mut l: Listing, until: Option<u64>) needs { Polling } fails { events.Sleepless } {
+    if l.full { fail events.Sleepless { reason: "too many sources to wait for" } }
     // This looks at what is left out too, because it may have changed.
-    while !l.wait(.Some(0))? { if until is .Some(at) && Polling.now() >= at { return } }
+    let tries: u64 = 0
+    while !l.wait(.Some(0))? {
+        if l.runnable || until is .Some(at) && Polling.now() >= at { return }
+        tries += 1
+        if tries == MAX_ATTEMPTS { fail events.Sleepless { reason: "cannot check for news" } }
+    }
     l.forget_moved()
-    let end = until
+    let end: Option<u64> = if l.runnable { .Some(0) } else { until }
     l.unread.clear()
     for i in 0..l.listed.len() {
         if l.fds[i].fd < 0 { l.note(l.listed[i], 0, INVALID) }
@@ -147,13 +171,18 @@ pub fn Listing.rest(mut l: Listing, until: Option<u64>) needs { Polling } fails 
     for d in l.dues { if d.key is .Due { at, .. } && !l.leaves_out(d.key) { end = events.sooner(end, .Some(at)) } }
     l.note_ready(Polling.now())
     let edge = Polling.edge(l.unread)
-    if l.any_ready() { return }
-    if edge is .Some(fd) { l.fds.push(std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }) }
-    while true {
-        let limit_ns: Option<u64> = if end is .Some(at) { .Some(at.saturating_sub(Polling.now())) } else { .None }
-        if limit_ns == .Some(0) { break }
-        if l.wait(limit_ns)? && l.any_ready() { break }
+    if l.any_ready() || end is .Some(at) && at <= Polling.now() { return }
+    if edge is .Some(fd) {
+        l.fds.push(std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 })
+    } else if !l.unread.is_empty() {
+        fail events.Sleepless { reason: "cannot watch every unread source" }
     }
+    for _ in 0..MAX_ATTEMPTS {
+        let limit_ns: Option<u64> = if end is .Some(at) { .Some(at.saturating_sub(Polling.now())) } else { .None }
+        if limit_ns == .Some(0) || l.wait(limit_ns)? && l.any_ready() { return }
+    }
+    if end is .Some(at) && at <= Polling.now() { return }
+    fail events.Sleepless { reason: "the kernel repeatedly interrupted the wait" }
 }
 
 priv fn Listing.wait(mut l: Listing, limit_ns: Option<u64>) -> bool needs { Polling } fails { events.Sleepless } {
@@ -172,7 +201,7 @@ priv fn Listing.wait(mut l: Listing, limit_ns: Option<u64>) -> bool needs { Poll
 pub fn Listing.has_news(mut l: Listing) -> bool needs { Polling } fails { events.Sleepless } {
     l.rest(.Some(0))?
     let now = Polling.now()
-    l.any_ready() || l.dues.find_index({ d => d.key is .Due { at, .. } && now >= at }).is_some()
+    l.runnable || l.any_ready() || l.dues.find_index({ d => d.key is .Due { at, .. } && now >= at }).is_some()
 }
 
 priv fn Listing.any_ready(l: Listing) -> bool { l.fds.find_index({ f => f.revents != 0 }).is_some() }
