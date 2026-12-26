@@ -1,0 +1,183 @@
+namespace seat
+
+/// The old request might be read on either side of a replug. In particular,
+/// logind may have lent the new device and will never withdraw an old one.
+priv fn crossed_request(gap: bool, same: bool, paused_loan: bool, answer_first: bool) needs { Host, os.Waiting } fails { std.os.Errno, BusError, ControlError, wire.dbus.Fault, std.Malformed } {
+    let (c, peer, keys) = in_control([CARD])?
+    defer c.close()
+    defer peer.close()
+    defer keys.close()
+    std.os.close_quiet(c.received().take())
+    let gpu = core.GpuId { raw: OTHER_CARD.minor }
+    let next = if same { "first" } else { "second" }
+    let before = c.logind.talk.pending.len()
+    c.discover(gpu, .Some("first"))
+    if gap { assert c.arrivals.recheck(c.cards, true) == std.u64.MAX } else { c.discover(gpu, .None) }
+    if !answer_first { c.discover(gpu, .Some(next.clone())) }
+    assert c.next(0)?.is_none()
+    let first = asked(mut peer)?
+    assert first.len() == 1 && wanted(first[0])? == ("TakeDevice", OTHER_CARD.minor)
+    let discarded = lend(mut peer, first[0].serial, paused_loan)?
+    defer discarded.close()
+    assert c.next(0)?.is_none() && c.arrivals.newcomer.is_none() && is_closed(mut discarded)
+    if answer_first { c.discover(gpu, .Some(next.clone())) }
+    assert c.next(0)?.is_none()
+    let calls = asked(mut peer)?
+    assert calls.len() == 2 && calls[0].member == "ReleaseDevice"
+    let params = calls[0].arguments("uu")?
+    assert params.u32()? == OTHER_CARD.major && params.u32()? == OTHER_CARD.minor
+    assert wanted(calls[1])? == ("TakeDevice", OTHER_CARD.minor)
+    assert c.logind.talk.pending.len() == before + 1
+    say(mut peer, wire.dbus.Message { kind: .Reply, serial: 7, reply_to: calls[0].serial, sender: OWNER }, [])?
+    lend(mut peer, calls[1].serial, paused_loan)?.close()
+    assert c.next(0)? is .Some(.Lent { card, paused }) && card == OTHER_CARD && paused == paused_loan
+    std.os.close_quiet(c.received().take())
+    assert c.arrivals.newcomer == .Some((gpu, next))
+    if paused_loan { assert c.event() is .Some(.Paused) }
+    assert c.next(0)?.is_none() && !listed(c, 0) && c.logind.talk.pending.len() == before
+}
+
+test "a grant crossed by a replug or a gap is returned before asking for the current device" {
+    provide { Host, os.Waiting } {
+        for gap in [false, true] { for same in [false, true] {
+            for stopped in [false, true] { for first in [false, true] {
+                crossed_request(gap, same, stopped, first)?
+            } }
+        } }
+    }
+}
+
+/// A removal can overtake the startup grant, too. Never route that grant to
+/// the worker for the old PCI function, even if that worker is still there.
+test "a startup grant overtaken by replacement cannot claim the new device" {
+    provide { Host, os.Waiting } {
+        for broke in [false, true] { for lost in [false, true] {
+            let (c, peer) = asked_for([CARD])?
+            defer c.close()
+            defer peer.close()
+            let gpu = core.GpuId { raw: CARD.minor }
+            if broke { c.forget(CARD) }
+            if lost { assert c.arrivals.recheck(c.cards, true) == std.u64.MAX } else { c.discover(gpu, .None) }
+            c.discover(gpu, .Some("second"))
+            let old = lend(mut peer, FIRST + 3, true)?
+            defer old.close()
+            let change = c.next(0)?
+            if broke { assert change.is_none() } else { assert change is .Some(.Lost { card, .. }) && card == CARD }
+            assert is_closed(mut old) && c.event().is_none()
+            assert c.next(0)?.is_none()
+            let calls = asked(mut peer)?
+            assert calls.len() == 2 && calls[0].member == "ReleaseDevice"
+            assert wanted(calls[1])? == ("TakeDevice", CARD.minor)
+            lend(mut peer, calls[1].serial, false)?.close()
+            assert c.next(0)? is .Some(.Lent { card, paused: false }) && card == CARD
+            std.os.close_quiet(c.received().take())
+            assert c.arrivals.newcomer == .Some((gpu, "second")) && !listed(c, 0)
+        } }
+    }
+}
+
+/// The withdrawal of the first grant may already be in the socket when
+/// ReleaseDevice and the second TakeDevice go out. It must not strand the
+/// new candidate, even if logind rejects the release as already withdrawn.
+test "a late withdrawal can cross the return of an unused grant" {
+    provide { Host, os.Waiting } {
+        for refused_again in [false, true] {
+            let (c, peer, keys) = in_control([CARD])?
+            defer c.close()
+            defer peer.close()
+            defer keys.close()
+            let gpu = core.GpuId { raw: OTHER_CARD.minor }
+            c.discover(gpu, .Some("first"))
+            assert c.next(0)?.is_none()
+            let original = asked(mut peer)?
+            c.discover(gpu, .None)
+            c.discover(gpu, .Some("second"))
+            lend(mut peer, original[0].serial, false)?.close()
+            assert c.next(0)?.is_none()
+            let second = asked(mut peer)?
+            assert second.len() == 2 && second[0].member == "ReleaseDevice"
+            say(mut peer, device_paused(OTHER_CARD, "gone"), [])?
+            say(mut peer, refused(second[0].serial), [])?
+            let uncertain = lend(mut peer, second[1].serial, false)?
+            defer uncertain.close()
+            assert c.next(0)?.is_none() && is_closed(mut uncertain) && c.arrivals.newcomer.is_none()
+            let calls = calls_in(heard(mut peer) ?? std.bytes.Bytes.new())?
+            assert calls.len() == 2 && calls[0].member == "ReleaseDevice"
+            assert wanted(calls[1])? == ("TakeDevice", OTHER_CARD.minor)
+            if refused_again {
+                say(mut peer, refused(calls[1].serial), [])?
+                assert c.next(0)?.is_none() && c.arrivals.newcomer.is_none()
+            } else {
+                lend(mut peer, calls[1].serial, false)?.close()
+                assert c.next(0)? is .Some(.Lent { card, .. }) && card == OTHER_CARD
+                std.os.close_quiet(c.received().take())
+                assert c.arrivals.newcomer == .Some((gpu, "second"))
+            }
+            assert c.next(0)?.is_none() && !listed(c, 3_600_000_000_000)
+            assert (heard(mut peer) ?? std.bytes.Bytes.new()).is_empty()
+        }
+    }
+}
+
+test "a removal before control supersedes the startup worker even when the initial request fails" {
+    provide { Host, os.Waiting } {
+        for refused_first in [false, true] {
+            let (l, peer) = connected()?
+            defer peer.close()
+            let c = Control.over(move l, [CARD], [])
+            defer c.close()
+            let gpu = core.GpuId { raw: CARD.minor }
+            c.discover(gpu, .None)
+            c.discover(gpu, .Some("second"))
+            assert c.next(0)?.is_none()
+            say(mut peer, path_reply(FIRST), [])?
+            assert c.next(0)?.is_none()
+            say(mut peer, session_reply(FIRST + 1)?, [])?
+            assert c.next(0)?.is_none()
+            say(mut peer, wire.dbus.Message { kind: .Reply, serial: 7, reply_to: FIRST + 2, sender: OWNER }, [])?
+            assert c.next(0)?.is_none()
+            let startup = asked(mut peer)?
+            assert startup.len() == 4 && wanted(startup[3])? == ("TakeDevice", CARD.minor)
+            if refused_first { say(mut peer, refused(startup[3].serial), [])? } else { lend(mut peer, startup[3].serial, false)?.close() }
+            assert c.next(0)? is .Some(.Lost { card, .. }) && card == CARD
+            assert c.next(0)?.is_none()
+            let calls = asked(mut peer)?
+            let i = if refused_first { 0u64 } else { 1u64 }
+            if !refused_first { assert calls[0].member == "ReleaseDevice" }
+            assert calls.len() == i + 1 && wanted(calls[i])? == ("TakeDevice", CARD.minor)
+            lend(mut peer, calls[i].serial, false)?.close()
+            assert c.next(0)? is .Some(.Lent { card, .. }) && card == CARD
+            std.os.close_quiet(c.received().take())
+            assert c.arrivals.newcomer == .Some((gpu, "second")) && !listed(c, 0)
+        }
+    }
+}
+
+/// Nothing came back from the first scan. Only a post-withdrawal check
+/// can distinguish the vanished candidate from a later replacement.
+test "a failed scan while waiting for withdrawal gets one fresh check" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let gpu = core.GpuId { raw: CARD.minor }
+        c.discover(gpu, .None)
+        c.discover(gpu, .Some("stale"))
+        for _ in 0..3u8 { assert c.arrivals.recheck(c.cards, true) == std.u64.MAX }
+        say(mut peer, paused("gone"), [])?
+        assert (try c.next(0)) is .Err(.TakenOver(_))
+        assert c.next(0)?.is_none() && listed(c, 0)
+        assert (heard(mut peer) ?? std.bytes.Bytes.new()).is_empty()
+        assert c.arrivals.recheck(c.cards, false) == 1u64 << CARD.minor.to_u64()
+        assert !listed(c, 0) && c.arrivals.recheck(c.cards, false) == 0
+        c.discover(gpu, .Some("current"))
+        assert c.next(0)?.is_none()
+        let calls = asked(mut peer)?
+        assert calls.len() == 1 && wanted(calls[0])? == ("TakeDevice", CARD.minor)
+        lend(mut peer, calls[0].serial, false)?.close()
+        assert c.next(0)? is .Some(.Lent { card, .. }) && card == CARD
+        std.os.close_quiet(c.received().take())
+        assert c.arrivals.newcomer == .Some((gpu, "current")) && !listed(c, 0)
+    }
+}
