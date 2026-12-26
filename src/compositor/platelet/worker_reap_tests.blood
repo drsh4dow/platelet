@@ -1,0 +1,199 @@
+namespace platelet
+
+@derive(Copy) priv enum Disturbance { Observe, Interrupt, FailExit }
+@derive(Copy) priv struct WaitLog { calls: u64 = 0, exits: u64 = 0, signals: u64 = 0 }
+
+/// With the pipe pair drained, the remaining descriptor watches the child.
+priv layer Disturbed(kind: Disturbance, log: view std.sync.Mutex<WaitLog>): os.Polling needs { os.Polling } {
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
+        let exit = fds.len() == 1
+        let call = log.with { mut l => {
+            l.calls += 1
+            if exit { l.exits += 1 }
+            l.calls
+        } }
+        match kind {
+            .Interrupt => { if call % 2 == 1 { fail std.os.Errno { code: std.os.EINTR } } }
+            .FailExit => { if exit { fail std.os.Errno { code: std.os.ENOMEM } } }
+            .Observe => {}
+        }
+        os.Polling.poll(mut fds, limit_ns) catch {
+            e => {
+                if e.code == std.os.EINTR { log.with { mut l => { l.signals += 1 } } }
+                fail e
+            }
+        }
+    }
+    ..
+}
+
+test "a broken exit wait leaves no worker zombie or live helper" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let count = std.sys.Fs.list("/proc/self/fd")?.len()
+        let log = std.sync.Mutex.new(WaitLog {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        provide { Disturbed(.FailExit, log) } {
+            for _ in 0..4u64 {
+                let start = std.sys.Clock.now()
+                let .Ok(o) = run_fixture("reap", "") else { assert false; return }
+                let elapsed = std.sys.Clock.now() - start
+                assert elapsed < 1_700_000_000
+                assert o.status == .Unknown && !o.timed_out && o.stderr == "platelet: original cause"
+                let pids = o.stdout.split(" ")
+                assert pids.len() == 2
+                assert stopped(std.num.parse_u64(pids[0])?, false)
+                assert stopped(std.num.parse_u64(pids[1])?, true)
+                assert std.sys.Fs.list("/proc/self/fd")?.len() == count
+                std.sys.Stdio.eprintln("wait failed: reaped ${pids[0]}, helper ${pids[1]} stopped in $elapsed ns")
+            }
+        }
+        assert log.with { mut l => l.exits } >= 4
+    }
+}
+
+test "a failed wait cannot certify a complete trial or an unsupported route" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let t = request_for(.Copied, false)
+        let good = completed_trial(t).stdout
+        let refused = reply(t, [Observation { stage: .Allocate, result: .Unsupported, problem: .Some("first refusal") }])
+        let log = std.sync.Mutex.new(WaitLog {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        provide { Disturbed(.FailExit, log) } {
+            let pair = request_pair(t, run_fixture("lost-exit", good))
+            assert !pair.verified() && pair.routes[1].offscreen == .Unknown
+            assert pair.routes[1].work.pictures_checked == 65
+            assert pair.routes[1].problems[0].ends_with("platelet: original cause")
+            let refused_pair = request_pair(t, run_fixture("lost-exit", refused.stdout))
+            assert !refused_pair.verified() && refused_pair.routes[1].offscreen == .Unknown
+            let problems = refused_pair.routes[1].problems
+            assert problems.len() == 2 && problems[0].ends_with("first refusal") && problems[1].ends_with("platelet: original cause")
+        }
+        assert log.with { mut l => l.exits } >= 2
+        assert request_pair(t, run_fixture("ok", good)).verified()
+    }
+}
+
+test "interrupted waits preserve the judgement, progress, cause and time limit" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let t = request_for(.Copied, false)
+        let good = completed_trial(t).stdout
+        let log = std.sync.Mutex.new(WaitLog {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        provide { Disturbed(.Interrupt, log) } {
+            let whole = request_pair(t, run_fixture("ok", good))
+            assert whole.verified() && whole.routes[1].work.pictures_checked == 65
+            assert run_fixture("late-exit", "") is .Ok(o) && o.status == .Code { code: 2 } && !o.timed_out
+            let start = std.sys.Clock.now()
+            let hung = request_pair(t, run_fixture("lost-exit", good))
+            let elapsed = std.sys.Clock.now() - start
+            assert elapsed >= 500_000_000 && elapsed < 1_500_000_000
+            assert !hung.verified() && hung.routes[1].offscreen == .Unknown
+            assert hung.routes[1].work.pictures_checked == 65
+            assert hung.routes[1].problems[0].ends_with("timed out: platelet: original cause")
+        }
+        assert log.with { mut l => l.exits } >= 2
+    }
+}
+
+priv layer CutShort: os.Polling needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn poll(mut _fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
+        let left = limit_ns ?? 0
+        assert left == 100 - std.sys.Clock.now()
+        std.sys.Clock.TestControl.advance(std.time.nanos(std.num.min(35, left)))
+        fail std.os.Errno { code: std.os.EINTR }
+    }
+}
+
+test "a stream of interruptions spends one deadline" {
+    provide { std.sys.Clock.Test, CutShort } {
+        let fds = [std.os.PollFd { fd: -1, events: 0, revents: 0 }]
+        assert (try wait_ready(mut fds, 0, 100)) is .Err(e) && e.kind == .TimedOut
+        assert std.sys.Clock.now() == 100
+    }
+}
+
+priv extern service ChildSignal {
+    @c_symbol("platelet_test_child_signal") fn body() -> std.ffi.CFn<fn(i32) -> ()>;
+}
+
+@c_fn("platelet_test_child_signal", signal_safe: true)
+priv fn child_signal(_number: i32) {}
+
+/// The other child's exit interrupts a real kernel wait. Reap both children
+/// before checking the result, and restore the previous disposition on exit.
+test "a real SIGCHLD during a quiet wait does not end the trial" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc, ChildSignal } {
+        worker_fixture()?
+        let log = std.sync.Mutex.new(WaitLog {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let action = std.os.LinuxSigaction { handler: ChildSignal.body().raw(), mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let old = action
+        let _ = std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .Some(action), mut old)?
+        defer { let _ = try std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .Some(old), mut action) }
+        let other = fixture_helper("late-exit")?
+        let start = std.sys.Clock.now()
+        let answer = provide { Disturbed(.Observe, log) } { run_fixture("quiet", "") }
+        let elapsed = std.sys.Clock.now() - start
+        let status = other.wait()?
+        let signals = log.with { mut l => l.signals }
+        std.sys.Stdio.eprintln("SIGCHLD: $signals real EINTR, $elapsed ns")
+        assert status == .Code { code: 2 } && signals > 0
+        assert answer is .Ok(o) && o.timed_out && o.status == .Unknown
+        assert elapsed >= 500_000_000 && elapsed < 1_500_000_000
+    }
+}
+
+test "one quiet trial sleeps independently until the real deadline" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let log = std.sync.Mutex.new(WaitLog {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let cmd = fixture_command("quiet", "")
+        cmd.timeout_ns = 3_000_000_000
+        let switches = voluntary_switches()?
+        let start = std.sys.Clock.now()
+        let answer = provide { Disturbed(.Observe, log) } { route_worker(cmd) }
+        let elapsed = std.sys.Clock.now() - start
+        let wakes = voluntary_switches()? - switches
+        let calls = log.with { mut l => l.calls }
+        std.sys.Stdio.eprintln("quiet: $wakes switches, wait calls=$calls in $elapsed ns")
+        assert answer is .Ok(o) && o.timed_out && o.status == .Unknown
+        assert elapsed >= cmd.timeout_ns && elapsed < 4_500_000_000
+        assert wakes < 25 && calls < 5
+    }
+}
+
+test "a stalled route ends when its owner disappears without another write" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc, os.Threads, OwnerThread } {
+        if std.sys.Env.var("PLATELET_TEST_WORKER") is .Some(mode) && mode == "owner" {
+            watch_owner()?
+            std.sys.Process.exit(fixture_exit("quiet", "ready")?)
+        }
+        let count = std.sys.Fs.list("/proc/self/fd")?.len()
+        let (out, writer) = worker_pipe()?
+        let cmd = fixture_command("owner", "")
+        cmd.timeout_ns = 0
+        let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: worker_stream(writer), stderr: .Null, reset_sigpipe: true, own_group: true
+        })
+        std.os.close_quiet(move writer)
+        let child = match move started {
+            .Ok(c) => move c
+            .Err(e) => { std.os.close_quiet(move out); fail e }
+        }
+        let pid = child.pid()
+        let bytes = std.bytes.Bytes.new()
+        let ready = try std.sys.read_fd_within(out.borrow().raw_fd(), "owner", mut bytes, 1_000_000_000, false)
+        std.os.close_quiet(move out)
+        let status = try await_exit(mut child, std.sys.Clock.now(), 1_000_000_000)
+        stop_worker(move child)
+        assert ready is .Ok(5) && bytes.to_str()? == "ready"
+        assert status is .Ok(.Code { code: 1 })
+        assert stopped(pid.to_u64(), false)
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == count
+    }
+}
