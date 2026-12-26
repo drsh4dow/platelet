@@ -1,0 +1,136 @@
+namespace judge
+
+/// Record retains all calls of at least a millisecond, plus the two
+/// per-worker maxima even if they were shorter.
+const SLOW_NS: i64 = 1_000_000
+priv const LISTED_CALLS: u64 = 2048
+
+struct Timings { whole: Vec<Call> = [], measured: Vec<Call> = [], slow: Vec<Call> = [] }
+
+priv fn exact_call(line: str, scope: str, run: Run, p: wire.probe.Report) -> Option<Call> {
+    let .Some(from): Option<i64> = try std.num.parse_i64(between(line, " call ", "..") ?? "") else { return .None }
+    let .Some(to): Option<i64> = try std.num.parse_i64(between(line, "..", " ns on ") ?? "") else { return .None }
+    // The runner snapshots the display before launching Platelet. Startup can precede the switch.
+    let before = run.displays.find_index({ d => d.moment is .Before })?
+    if run.displays[before].at <= 0 || from < run.displays[before].at || to < from || to.to_u64() > p.charged_until_ns { return .None }
+    let worker = between(line, " ns on ", ": ")?
+    let what = between(line, ": ", "\n")?
+    if line != "  $scope call $from..$to ns on $worker: $what" { return .None }
+    let c = Call { from, to, what, on: thread(worker) }
+    if from == to && c.on is .Drawing(_) && !c.what.starts_with("a frame drawn for ") && !c.what.starts_with("a frame copied for ") { return .None }
+    if c.worker() == worker && recognized(c, run, p) { .Some(c) } else { .None }
+}
+
+priv fn Call.worker(c: Call) -> str {
+    match c.on {
+        .Main => "the main thread"
+        .Cards(card) => "$card's display thread"
+        .Drawing(card) => "$card's drawing thread"
+        .Unknown => ""
+    }
+}
+
+fn Call.time_ms(c: Call) -> f64 requires c.from >= 0 && c.to >= c.from ensures { ms => ms >= 0.0 } { (c.to - c.from).to_f64() / 1e6 }
+
+priv fn Call.describes(c: Call, said: wire.probe.Call) -> bool {
+    c.worker() == said.thread && c.what == said.what && c.time_ms() == said.ms
+}
+
+priv fn Call.printed(c: Call, slow: bool) -> str {
+    let ms = fixed(c.time_ms(), 3)
+    if !slow { return "  longest  on ${c.worker()}: $ms ms, ${c.what}" }
+    let on = if c.on == .Main { "" } else { "  on ${c.worker()}" }
+    "waited $ms ms at ${c.from} ns: ${c.what}$on"
+}
+
+priv fn raw_calls(run: Run, p: wire.probe.Report, log: str) -> Option<Timings> {
+    let lines = log.lines()
+    let start = lines.find_index({ l => l == "drawing and display calls" })?
+    let end = lines.find_index({ l => l.starts_with("woke up ") || l.starts_with("allocated memory in ") })?
+    if start >= end { return .None }
+    for i in 0..start {
+        let line = lines[i].trim()
+        if ["waited", "longest", "whole call", "measured call", "slow call", "drawing and display calls", "display calls"].any({ tag => line.starts_with(tag) }) { return .None }
+    }
+    // The allocation and verdict checks diagnose missing lines themselves.
+    let verdict = lines.find_index({ l => l == "PASSED" || l == "FAILED" }) ?? end
+    if verdict < end { return .None }
+    for i in end..verdict {
+        if !lines[i].starts_with("woke up ") && !lines[i].starts_with("allocated memory in ") { return .None }
+    }
+    let times = Timings {}
+    let i = start + 1
+    while i < end {
+        let line = lines[i]
+        if line.starts_with("  whole call ") && times.measured.is_empty() && times.slow.is_empty() {
+            let c = exact_call(line, "whole", run, p)?
+            if times.whole.any({ w => w.on == c.on }) || lines[i + 1] != c.printed(false) { return .None }
+            times.whole.push(c)
+            i += 2
+        } else if line.starts_with("  measured call ") && times.slow.is_empty() {
+            let c = exact_call(line, "measured", run, p)?
+            if c.from.to_u64() < p.from_ns || times.measured.any({ w => w.on == c.on }) { return .None }
+            times.measured.push(c)
+            i += 1
+        } else {
+            let c = exact_call(line, "slow", run, p)?
+            if c.to - c.from < SLOW_NS || times.slow.len() >= LISTED_CALLS || lines[i + 1] != c.printed(true) { return .None }
+            times.slow.push(c)
+            i += 2
+        }
+    }
+    .Some(times)
+}
+
+/// A slow maximum must itself be listed. Check order before discarding
+/// work that could not have held up a refresh.
+priv fn supported(maxima: [Call], slow: [Call], since: u64) -> bool {
+    let ends = Vec.filled<i64>(maxima.len(), 0)
+    let seen = Vec.filled<bool>(maxima.len(), false)
+    for c in slow {
+        if c.from.to_u64() < since { continue }
+        let .Some(i) = maxima.find_index { w => w.on == c.on } else { return false }
+        let w = maxima[i]
+        if c.from < ends[i] || c.to - c.from > w.to - w.from { return false }
+        if c.to - c.from == w.to - w.from && c.from < w.from { return false }
+        ends[i] = c.to
+        if c == w { seen[i] = true }
+    }
+    for i in 0..maxima.len() {
+        if !seen[i] && maxima[i].to - maxima[i].from >= SLOW_NS { return false }
+    }
+    true
+}
+
+priv fn Timings.matches(t: Timings, p: wire.probe.Report) -> bool {
+    let .Some(longest) = p.longest_call else { return false }
+    if t.whole.is_empty() || t.measured.is_empty() || t.measured.len() != p.longest_calls.len() { return false }
+    if p.frames > 0 && !t.measured.any({ c => c.on == .Main }) { return false }
+    let best: u64 = 0
+    for i in 0..t.whole.len() {
+        let c = t.whole[i]
+        if c.to - c.from > t.whole[best].to - t.whole[best].from { best = i }
+        if c.from.to_u64() >= p.from_ns && !t.measured.contains(c) { return false }
+    }
+    for i in 0..t.measured.len() {
+        let c = t.measured[i]
+        if !c.describes(p.longest_calls[i]) { return false }
+        let .Some(j) = t.whole.find_index { w => w.on == c.on } else { return false }
+        let w = t.whole[j]
+        if c.to - c.from > w.to - w.from || c != w && c.from < w.to { return false }
+        if t.slow.any({ a => a.on == c.on && a.from.to_u64() < p.from_ns && a.to > c.from }) { return false }
+    }
+    t.whole[best].describes(longest) && supported(t.whole, t.slow, 0) && supported(t.measured, t.slow, p.from_ns)
+}
+
+/// The hold checker needs the operation without its mode, but only after
+/// validating the entire label, every duration and the order on each worker.
+priv fn verified_calls(run: Run, p: wire.probe.Report, log: str) -> Option<Vec<Call>> {
+    let t = raw_calls(run, p, log)?
+    if !t.matches(p) || !drawing_times(t, run, p, log) { return .None }
+    let calls: Vec<Call> = []
+    for c in t.slow {
+        calls.push(Call { from: c.from, to: c.to, what: c.what.split("  ")[0].clone(), on: c.on.clone() })
+    }
+    .Some(calls)
+}
