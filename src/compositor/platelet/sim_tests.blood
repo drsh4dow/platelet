@@ -50,7 +50,9 @@ struct Sim {
     /// What the loop takes for the time, once its clock stands still.
     frozen: Option<u64> = .None
     /// Which GPU draws for each monitor, the calls that this took, and what the threads for that allocated.
-    painters: [u32; 3] = [0, 1, 2]
+    routes: [core.Route; 3] = [.Own; 3]
+    needs_pull: bool = false
+    copy_fault: Option<CopyFault> = .None
     calls: std.VecDeque<painter.Took>
     allocated: u64 = 0
     /// The same for the threads that show frames.
@@ -85,14 +87,17 @@ struct Sim {
 @derive(Copy, Eq, Show) enum Happening {
     Card(u32), Unplugged(u32), Press(u32), Release(u32), Leaves, Back, Signal
     Connects(u32), Shows(u32), Took { output: u32, fb: u32 }, LetsGo { card: u32, pause: u64 }, Breaks(u32), Hangs(u32), Refuses(u64), Rejects(u32), Skips(u32), Delays(u32), Allocates, ShowsAllocate, Clutters, Untold, Doubled, Quits, Freezes
-    Made { output: u32, slot: u32 }, Drew { output: u32, slot: u32 }
+    Made { output: u32, slot: u32 }, Drew { output: u32, slot: u32, request: u64 }
+    NeedsPull, SpoilsCopy(CopyFault), Copied { output: core.OutputId, slot: u32, request: u64, fault: Option<CopyFault> }
 }
 
 @derive(Copy, Eq, Show) enum Line { Login, Cards, Drawing, Signals }
 
 @derive(Copy) enum SimLoan { Given(u32), Stopped { card: u32, pause: u64 }, Returned(u32), Lost(u32) }
 
-enum News { Loan(SimLoan), Seat(core.SeatEvent), Screen(core.ScreenEvent), Card(core.CardNews), Paint(core.PaintEvent), Signal }
+@derive(Copy, Eq, Show) enum CopyFault { Untold, Doubled, Early, Local, Stale, Refused, Dropped }
+
+enum News { Calls, Loan(SimLoan), Seat(core.SeatEvent), Screen(core.ScreenEvent), Card(core.CardNews), Paint(core.PaintEvent), Signal }
 
 const REFRESH: u64 = 16 * MS
 
@@ -185,16 +190,59 @@ priv fn Sim.happens(mut m: Sim, what: Happening) {
         .Doubled => { m.doubled = true }
         .Quits => { m.quits = true }
         .Freezes => { m.frozen = .Some(m.now) }
-        .Made { output, slot } => m.tell(.Drawing, .Paint(.Made { output: core.OutputId { raw: output }, slot, buffer: core.DmaBuf { fd: events.Lent.made_up(0), format: 0, modifier: 0, w: 0, h: 0, stride: 0, offset: 0 } }))
-        .Drew { output, slot } => {
-            let times: u8 = if std.mem.replace(mut m.untold, false) { 0 } else if std.mem.replace(mut m.doubled, false) { 2 } else { 1 }
-            for _ in 0..times {
-                if m.calls.len() == 16 { let _ = m.calls.pop_front() }
-                m.calls.push_back(painter.Took { gpu: gpu_id(m.painters[output.to_u64()]), work: .Frame { output: core.OutputId { raw: output }, drawn: .Some(true) }, from_ns: m.now - 100_000, until_ns: m.now })
+        .NeedsPull => { m.needs_pull = true }
+        .SpoilsCopy(fault) => { m.copy_fault = .Some(fault) }
+        .Made { output, slot } => {
+            let id = core.OutputId { raw: output }
+            if m.needs_pull && m.routes[output.to_u64()] is .Straight(_) | .Copied(_) {
+                m.tell(.Drawing, .Paint(.Failed { output: id, error: .Unsupported }))
+            } else {
+                m.tell(.Drawing, .Paint(.Made { output: id, slot, buffer: core.DmaBuf { fd: events.Lent.made_up(0), format: 0, modifier: 0, w: 0, h: 0, stride: 0, offset: 0 } }))
             }
-            m.tell(.Drawing, .Paint(.Drawn { output: core.OutputId { raw: output }, slot, ready: .None }))
         }
+        .Drew { output, slot, request } => m.drew(core.OutputId { raw: output }, slot, request)
+        .Copied { output, slot, request, fault } => m.copied(output, slot, request, fault)
     }
+}
+
+priv fn Sim.report(mut m: Sim, call: painter.Took) {
+    if m.calls.len() == 16 { let _ = m.calls.pop_front() }
+    m.calls.push_back(call)
+}
+
+priv fn Sim.drew(mut m: Sim, output: core.OutputId, slot: u32, request: u64) {
+    let route = m.routes[output.raw.to_u64()]
+    let gpu = match route { .Own => gpu_id(output.raw), .Straight(g) | .Copied(g) | .Pulled(g) => g }
+    let times: u8 = if std.mem.replace(mut m.untold, false) { 0 } else if std.mem.replace(mut m.doubled, false) { 2 } else { 1 }
+    let end = if route is .Pulled(_) { m.now - 50_000 } else { m.now }
+    for _ in 0..times {
+        m.report(painter.Took { gpu, request, work: .Frame { output, drawn: .Some(true) }, from_ns: end - 100_000, until_ns: end })
+    }
+    if route is .Pulled(_) {
+        let fault = std.mem.replace(mut m.copy_fault, .None)
+        if fault != .Some(.Local) {
+            let from_ns = if fault == .Some(.Early) { end - 1 } else { end }
+            m.report(painter.Took { gpu: gpu_id(output.raw), request, work: .Copy { output, copied: .None }, from_ns, until_ns: m.now })
+        }
+        m.tell(.Drawing, .Calls)
+        m.soon(MS, .Copied { output, slot, request, fault })
+    } else { m.tell(.Drawing, .Paint(.Drawn { output, slot, ready: .None })) }
+}
+
+priv fn Sim.copied(mut m: Sim, output: core.OutputId, slot: u32, request: u64, fault: Option<CopyFault>) {
+    let work: painter.Work = match fault {
+        .Some(.Local) => .Frame { output, drawn: .Some(true) }
+        .Some(.Dropped) => .Missing
+        _ => .CopyFinished { output, copied: fault != .Some(.Refused) }
+    }
+    let call = painter.Took {
+        gpu: gpu_id(output.raw), work, request: if fault == .Some(.Stale) { request - 1 } else { request }
+        from_ns: m.now - MS - 50_000, until_ns: m.now
+    }
+    if fault != .Some(.Untold) { m.report(call) }
+    if fault == .Some(.Doubled) { m.report(call) }
+    if fault == .Some(.Refused) { m.tell(.Drawing, .Paint(.Failed { output, error: .Unsupported })) }
+    else { m.tell(.Drawing, .Paint(.Drawn { output, slot, ready: .None })) }
 }
 
 /// Why the card does not take the next frame for `output`.
@@ -265,6 +313,7 @@ priv fn Sim.hear(mut m: Sim, line: Line) {
             .Seat(e) => m.typed.push_back(e)
             .Screen(e) => m.screens.push_back(move e)
             .Card(n) => m.news.push_back(move n)
+            .Calls => {}
             .Paint(e) => m.paints.push_back(e)
             .Signal => { m.asked = true }
         }
@@ -377,12 +426,12 @@ layer SimDrawing(m: view std.sync.Mutex<Sim>): core.Painter, os.Sources needs { 
     fn hear() { os.Sources.hear(); m.with { mut s => s.hear(.Drawing) } }
     fn next() -> Option<core.PaintEvent> { m.with { mut s => s.paints.pop_front() } }
     fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) { let _ = output; let _ = connector; let _ = gpu; let _ = w; let _ = h; let _ = layouts }
-    fn route(output: core.OutputId, route: core.Route) { m.with { mut s => s.painters[output.raw.to_u64()] = match route { .Own => output.raw, .Straight(gpu) | .Copied(gpu) => gpu.raw } } }
+    fn route(output: core.OutputId, route: core.Route) { m.with { mut s => s.routes[output.raw.to_u64()] = route } }
     fn disconnect(output: core.OutputId) { let _ = output }
     fn image(output: core.OutputId, slot: u32) { m.with { mut s => s.soon(3 * MS, .Made { output: output.raw, slot }) } }
     fn import(output: core.OutputId, buffer: core.DmaBuf) -> core.TextureId { let _ = output; let _ = buffer; core.TextureId { raw: 1 } }
     fn upload(texture: core.TextureId, pixels: [u8], damage: [core.Rect]) { let _ = texture; let _ = pixels; let _ = damage }
-    fn paint(output: core.OutputId, slot: u32, scene: core.Scene) { let _ = scene; m.with { mut s => if !s.quits { s.drawings += 1; s.soon(2 * MS, .Drew { output: output.raw, slot }) } } }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene) { let _ = scene; m.with { mut s => if !s.quits { s.drawings += 1; s.soon(2 * MS, .Drew { output: output.raw, slot, request: s.drawings }) } } }
 }
 
 layer SimNotices(m: view std.sync.Mutex<Sim>): core.Notices { fn tell(notice: core.Notice) { m.with { mut s => s.notices.push(notice.clone()) } } }
