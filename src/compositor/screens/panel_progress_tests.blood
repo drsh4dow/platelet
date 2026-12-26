@@ -6,7 +6,7 @@ priv const RATES: [u64; 4] = [75, 144, 165, 165]
 priv const PHASE_NS: [u64; 4] = [2_000_000, 3_000_000, 5_000_000, 20_000_000]
 priv const LAST_PICTURE: u64 = 8
 
-@derive(Copy, Eq) priv enum MotionCut { Complete, StaleScan, Uncertain }
+@derive(Copy, Eq) priv enum MotionCut { Complete, Late, StaleScan, Uncertain }
 
 priv fn active_ns(i: u64, n: u64) -> u64 { PHASE_NS[i] + (n - 1) * 1_000_000_000 / RATES[i] }
 priv fn head_index(id: core.OutputId) -> u64 { if id == INTEL_FIRST { 3 } else { id.raw.to_u64() } }
@@ -97,7 +97,30 @@ priv fn NeighbourJournal.brackets(j: NeighbourJournal, grant: u64, discharge: u6
         last.active + margin < j.closed && last.delivery + margin + 1000 < j.closed
 }
 
+test "neighbour flips must fall strictly inside capture and surround both reads on both clocks" {
+    let j = NeighbourJournal { opened: 10_000, closed: 50_000 }
+    for i in 1..=2u64 {
+        j.rows.push(NeighbourSample { step: i.to_u32(), submission: core.Submission { raw: i }, sequence: 0, active: i * 20_000, delivery: i * 20_000 })
+    }
+    // Touch each boundary with one clock while the other still fits.
+    for delivery in [false, true] {
+        let margin = if delivery { 3000u64 } else { 2000 }
+        for (row, edge, inward) in [(0u64, 10_000 + margin, 1i64), (0, 25_000 - margin, -1), (1, 35_000 + margin, 1), (1, 50_000 - margin, -1)] {
+            let saved = j.rows[row]
+            for offset in [0i64, inward] {
+                let stamp = (edge.to_i64() + offset).to_u64()
+                if delivery { j.rows[row].delivery = stamp } else { j.rows[row].active = stamp }
+                assert j.brackets(25_000, 35_000, 60_000, 1000) == (offset != 0)
+            }
+            j.rows[row] = saved
+        }
+    }
+    assert !j.brackets(25_000, 35_000, 52_000, 1000)
+    assert j.brackets(25_000, 35_000, 52_001, 1000)
+}
+
 priv linear struct MovingPanel {
+    cut: MotionCut
     journals: [NeighbourJournal; 3] = [NeighbourJournal {}, NeighbourJournal {}, NeighbourJournal {}]
     first_grant: u64 = 0
     last_discharge: u64 = 0
@@ -167,7 +190,13 @@ priv fn MovingPanel.submit(mut m: MovingPanel, id: core.OutputId, plan: core.Pla
         let f = m.frame(q)
         assert f.submission == plan.submission && m.keeper.session.can_submit(f)
         let active = active_ns(3, n)
-        let b = ScanBounds { frame: f, sequence: 90 + n.to_u32(), max_lead_ns: 400_000, after_ns: active + 2_000, before_ns: active + 5_980_000 }
+        // Leave room for a 400 us early delivery plus clock and bucket
+        // error. The late reader keeps the original overlong permit.
+        let b = ScanBounds {
+            frame: f, sequence: 90 + n.to_u32(), max_lead_ns: 400_000
+            after_ns: active + (if m.cut == .Complete { 20_000 } else { 2_000 })
+            before_ns: active + (if m.cut == .Complete { 5_600_000 } else { 5_980_000 })
+        }
         m.keeper.session.commit(mut m.d, a, f, plan, if n == 2 || n == 3 { .Some(b) } else { .None })?
         turn_once(mut m.workers, 1)
         assert m.submitted.is_none()
@@ -351,7 +380,7 @@ priv fn MovingPanel.land(mut m: MovingPanel, i: u64, n: u64, received: u64) need
     m.motion[i].flipped += 1
     m.motion[i].cleared += 1
     m.events.push_back(move flip.physical)
-    assert clear.to_core == !(i == 3 && n == 4)
+    assert clear.to_core == !(i == 3 && n == 4 && m.cut != .Complete)
     if clear.to_core { m.events.push_back(move clear.physical) }
 }
 
@@ -392,6 +421,12 @@ priv fn MovingPanel.reserve(mut m: MovingPanel, n: u64, stale: bool) needs { Pan
         observed_ns: if stale { a.now_ns - 1 } else { a.now_ns }
     }
     assert m.reading.is_none() && m.keeper.hear(mut m.d, a).is_none()
+    if m.cut == .Complete {
+        let .Some(alarm) = m.keeper.session.feed.queue[0].alarm else { fail .Refused }
+        // Independent microsecond trace at active + 10 us, with 1 us error.
+        assert alarm.due_ns > scan.at_ns + 12_000 && alarm.due_ns + 1000 <= a.now_ns
+        assert alarm.received_ns > scan.at_ns + 12_000 && alarm.received_ns <= a.now_ns
+    }
     let granted = m.keeper.grant(mut m.d, a, scan)
     if stale {
         assert !granted && m.keeper.sender.failed() && no_command(mut m.peer)
@@ -401,7 +436,10 @@ priv fn MovingPanel.reserve(mut m: MovingPanel, n: u64, stale: bool) needs { Pan
     assert granted
     let .Read(r) = take_message(mut m.peer, .None)? else { fail .Refused }
     assert r.submission == n && r.step == f.step && r.slot.fb == p.fb.raw && r.slot.raw == p.raw && r.attempt == p.attempt
-    assert r.sequence == scan.sequence && r.at_ns == scan.at_ns && r.granted_ns == a.now_ns && r.deadline_ns == active + 5_980_000
+    assert r.sequence == scan.sequence && r.at_ns == scan.at_ns && r.granted_ns == a.now_ns
+    if m.cut == .Complete {
+        assert r.deadline_ns == active + 5_600_000 && r.deadline_ns <= active_ns(3, n + 1) - 403_000
+    } else { assert r.deadline_ns == active + 5_980_000 }
     assert m.keeper.session.feed.queue[0].window.reader is .Some(h) && h.read.primary == p && h.read.slot == f.slot
     if n == 2 { m.first_grant = r.granted_ns }
     m.reading = .Some(r)
@@ -411,7 +449,8 @@ priv fn MovingPanel.reserve(mut m: MovingPanel, n: u64, stale: bool) needs { Pan
 priv fn MovingPanel.discharge(mut m: MovingPanel, uncertain: bool) needs { PanelIO } fails { core.ScreenError } {
     let .Some(r) = m.reading else { fail .Refused }
     let .Some(held) = m.keeper.session.feed.queue[0].window.reader else { fail .Refused }
-    let displaced = r.submission == 3
+    let displaced = r.submission == 3 && m.cut != .Complete
+    assert held.withheld.is_some() == displaced
     if displaced {
         assert held.withheld == .Some(core.Submission { raw: 4 }) && m.motion[3].forwarded == 3
         assert !m.keeper.session.feed.queue[0].window.writable(held.read.panel, held.read.slot)
@@ -419,7 +458,7 @@ priv fn MovingPanel.discharge(mut m: MovingPanel, uncertain: bool) needs { Panel
     let end = wire.panel.Message.End { read: r, status: if uncertain { .Uncertain } else { .Observed } }
     assert end.encode(mut m.bytes) && m.peer.send(m.bytes)
     let a = m.at(m.now + 50_000)
-    assert a.now_ns < r.deadline_ns
+    assert a.now_ns + m.keeper.sampling.error_ns < r.deadline_ns
     let result = m.keeper.hear(mut m.d, a)
     if uncertain {
         assert result.is_none() && m.keeper.sender.failed() && m.keeper.session.pins.state == .Revoked
@@ -432,8 +471,10 @@ priv fn MovingPanel.discharge(mut m: MovingPanel, uncertain: bool) needs { Panel
         let .Some(e) = result else { fail .Refused }
         assert e is .Cleared { output, submission } && output == INTEL_FIRST && submission.raw == 4
         m.events.push_back(move e)
-        assert m.keeper.sender.stop() && take_message(mut m.peer, .None)? == .Stop(r.slot.trial) && no_command(mut m.peer)
     } else { assert result.is_none() }
+    if r.submission == 3 {
+        assert m.keeper.sender.stop() && take_message(mut m.peer, .None)? == .Stop(r.slot.trial) && no_command(mut m.peer)
+    }
     m.last_discharge = a.now_ns
     m.discharges += 1
     m.reading = .None
@@ -520,14 +561,17 @@ priv fn stop_drawing(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>) ne
     assert rig.with { mut m => m.phase == .Answered(q) && m.motion[3].submitted == LAST_PICTURE - 1 }
 }
 
-priv fn moving_schedule(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>, cut: MotionCut) needs { MovingTurn } fails { core.ScreenError } {
+priv fn moving_schedule(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>) needs { MovingTurn } fails { core.ScreenError } {
+    let cut = rig.with { mut m => m.cut }
+    let second_end = if cut == .Complete { 3u64 } else { 4 }
     // Connection and three imports, each answer wakes a separate turn.
     for _ in 0..4u64 { moving_turn(mut c, rig) }
     complete_drawing(mut c, rig)?
     assert rig.with { mut m => m.motion[3].submitted == 1 && m.motion[3].asked == 2 }
     for n in 1..=LAST_PICTURE {
         let active = active_ns(3, n)
-        let received = if n == 4 { active - 300_000 } else { active + 10_000 }
+        let sampled = n == 2 || n == 3
+        let received = if n == 4 { active - 300_000 } else if sampled && cut == .Complete { active + 15_000 } else { active + 10_000 }
         neighbours_until(mut c, rig, received)?
         let delivery = rig.with { mut m => try m.land(3, n, received) }
         if delivery is .Err(e) { fail e }
@@ -535,11 +579,11 @@ priv fn moving_schedule(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>,
             let opened = rig.with { mut m => try m.handshake() }
             if opened is .Err(e) { fail e }
         }
-        if n == 2 || n == 3 {
+        if sampled {
             let read = rig.with { mut m => try m.reserve(n, n == 3 && cut == .StaleScan) }
             if read is .Err(e) { fail e }
         }
-        if n == 4 && cut == .Complete {
+        if n == 4 && cut == .Late {
             // Core can submit the already completed fifth frame. With the
             // third image still held it has no slot for a sixth drawing.
             moving_turn(mut c, rig)
@@ -548,7 +592,7 @@ priv fn moving_schedule(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>,
                 panel.submitted == 5 && panel.asked == 5 && panel.forwarded == 3 && m.reading.is_some()
             }
         }
-        if n == 2 || n == 4 {
+        if n == 2 || n == second_end {
             let answer = rig.with { mut m => try m.discharge(cut == .Uncertain && n == 4) }
             if answer is .Err(e) { fail e }
         }
@@ -580,13 +624,16 @@ priv fn moving_schedule(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>,
     assert c.is_still() && c.wake().is_none()
 }
 
-priv fn MovingPanel.close(move m: MovingPanel, sim: view std.sync.Mutex<Sim>, cut: MotionCut) needs { PinRig } {
-    let MovingPanel { keeper, d, workers, peer, first_grant, last_discharge, motion, pending, phase, events, answers, physical, held, reading, submitted, .. } = move m
+priv fn MovingPanel.close(move m: MovingPanel, sim: view std.sync.Mutex<Sim>) needs { PinRig } {
+    let MovingPanel { cut, keeper, d, workers, peer, first_grant, last_discharge, motion, pending, phase, events, answers, physical, held, reading, submitted, .. } = move m
     peer.close()
     assert events.is_empty() && answers.is_empty() && held.is_none() && submitted.is_none()
-    if cut == .Complete {
+    if cut is .Complete | .Late {
         assert first_grant == 26_110_606
-        assert last_discharge < 37_879_000
+        // The fourth delivery is in the 37.881 ms bucket. Its earliest
+        // edge includes both trace rounding and the 1 us clock error.
+        assert (last_discharge < 37_879_000) == (cut == .Complete)
+        assert last_discharge == (if cut == .Complete { 32_221_212 } else { 37_931_818 })
         assert phase == .Done && reading.is_none() && keeper.sender.phase == .Stopped && keeper.session.writer == .Free
         assert physical.len() == LAST_PICTURE - 1 && motion[3].flipped == LAST_PICTURE
         for i in 0..physical.len() {
@@ -595,7 +642,8 @@ priv fn MovingPanel.close(move m: MovingPanel, sim: view std.sync.Mutex<Sim>, cu
             let ns = physical[i].received_ns
             assert physical[i].output == INTEL_FIRST && physical[i].by == successor.submission
             assert old.submission.raw == i + 1 && successor.submission.raw == i + 2 && old.attempt < successor.attempt
-            assert ns == (if i == 2 { active_ns(3, 4) - 300_000 } else { active_ns(3, i + 2) + 10_000 })
+            let lag = if i < 2 && cut == .Complete { 15_000u64 } else { 10_000 }
+            assert ns == (if i == 2 { active_ns(3, 4) - 300_000 } else { active_ns(3, i + 2) + lag })
             if i > 0 { assert physical[i - 1].successor == old && physical[i - 1].slot == physical[i].old_slot }
         }
         for i in 0..4u64 {
@@ -620,17 +668,17 @@ priv fn progress_run(mut trials: PanelTrials, sim: view std.sync.Mutex<Sim>, fil
     d.witness = .Some(INTEL_FIRST)
     let sampling = PanelSampling { period_ns: 1_000_000_000, divisor: 165, error_ns: 1000, portion: .Centers, count: 2 }
     let keeper = PanelKeeper { session: PanelSession.new(mut trials, t), sender: PanelSender.new(move packet), sampling }
-    let m = MovingPanel { keeper, d, workers, peer, files: [f for f in files] }
+    let m = MovingPanel { cut, keeper, d, workers, peer, files: [f for f in files] }
     for _ in 0..4u64 {
         let .Some(e) = m.d.next() else { assert false; break }
         assert e is .Connected { .. }
         m.events.push_back(move e)
     }
     let rig = std.sync.Mutex.new(move m)
-    defer { let owned = std.sync.Mutex.into_inner(move rig); owned.close(sim, cut) }
+    defer { let owned = std.sync.Mutex.into_inner(move rig); owned.close(sim) }
     let c = core.Core.new(settings.Settings {}, .Moving)
     c.detour(core.Detour { connector: "DP-4", route })
-    provide { MovingScreens(rig), MovingPainter(rig), MovingSeat, NoApps } { moving_schedule(mut c, rig, cut)? }
+    provide { MovingScreens(rig), MovingPainter(rig), MovingSeat, NoApps } { moving_schedule(mut c, rig)? }
 }
 
 test "Core stops with the terminal answer held while three neighbours move and every panel read stays charged until discharge" {
@@ -646,7 +694,7 @@ test "Core stops with the terminal answer held while three neighbours move and e
         let gpu = core.GpuId { raw: 1 }
         let before = open_now()
         for route in [core.Route.Straight(gpu), .Copied(gpu), .Pulled(gpu)] {
-            for cut in [MotionCut.Complete, .StaleScan, .Uncertain] {
+            for cut in [MotionCut.Complete, .Late, .StaleScan, .Uncertain] {
                 let machine = Sim.new([1, 2, 3, 4])
                 machine.cards[0].early = false
                 let sim = std.sync.Mutex.new(move machine)
