@@ -1,0 +1,161 @@
+namespace platelet
+
+/// At most one return to the original route. Extra transitions invalidate the trial.
+/// Keep the counters in the run and allocate strings only when writing the final report.
+priv const MOST_LEGS: u64 = 8
+@derive(Copy, Eq) priv struct Passage {
+    route: core.Route
+    after_return: bool
+    drawings: u64 = 0
+    withheld: u64 = 0
+    pending_since: u64 = 0
+    staged: u64 = 0
+    copies: u64 = 0
+    attempts: u64 = 0
+    admitted: u64 = 0
+    shown: u64 = 0
+    first_ns: u64 = 0
+    last_ns: u64 = 0
+    missing_queue_request: u64 = 0
+    end: wire.probe.ResultOfRoute = .Running
+}
+
+@derive(Eq) struct Trail {
+    past: Vec<Passage> = []
+    current: Passage = Passage { route: .Own, after_return: false }
+    last: u64 = 0
+    injected: Option<core.Submission> = .None
+    invalid: bool = false
+    returned: bool = false
+}
+
+fn Trail.new() -> Trail { Trail { past: Vec.with_capacity<Passage>(MOST_LEGS) } }
+
+fn Trail.route(mut t: Trail, route: core.Route, busy: bool) {
+    if busy || t.injected.is_some() { t.invalid = true }
+    if t.last != 0 || t.current.route != .Own || t.current.drawings != 0 {
+        if t.past.len() >= MOST_LEGS - 1 { t.invalid = true; return }
+        if t.returned && route is .Straight(_) && t.current.end == .Running { t.current.end = .Interrupted }
+        t.past.push(t.current)
+    }
+    t.current = Passage { route, after_return: t.returned }
+    t.returned = false
+}
+
+fn Trail.attempt(mut t: Trail, id: core.Submission, error: Option<core.ScreenError>) {
+    let struck = std.mem.replace(mut t.injected, .None)
+    if id.raw == 0 || t.last != id.raw.saturating_sub(1) || t.current.end != .Running { t.invalid = true }
+    t.last = id.raw
+    t.current.pending_since = 0
+    t.current.attempts += 1
+    if error.is_none() {
+        t.current.admitted += 1
+        if struck.is_some() { t.invalid = true }
+    } else if error == .Some(.Refused) && struck == .Some(id) {
+        t.current.end = .Injected
+    } else { t.current.end = .Failed }
+}
+
+fn Trail.shown(mut t: Trail, at_ns: u64) {
+    if t.current.end != .Running || at_ns <= t.current.last_ns || t.current.shown >= t.current.admitted { t.invalid = true }
+    if t.current.shown == 0 { t.current.first_ns = at_ns }
+    t.current.last_ns = at_ns
+    t.current.shown += 1
+}
+
+priv fn Passage.leg(p: Passage, cards: [Card], local: core.GpuId) -> wire.probe.Leg {
+    wire.probe.Leg {
+        route: route_kind(p.route), renderer: place(cards, source_of(p.route) ?? local), after_return: p.after_return
+        withheld: p.withheld, pending_since: p.pending_since, drawings: p.drawings, staged: p.staged, copies: p.copies, attempts: p.attempts, admitted: p.admitted
+        shown: p.shown, first_ns: p.first_ns, last_ns: p.last_ns, missing_queue_request: p.missing_queue_request, end: p.end
+    }
+}
+
+fn Run.history(r: Run, cards: [Card]) -> wire.probe.History {
+    let legs = [p.leg(cards, r.gpu) for p in r.trail.past]
+    legs.push(r.trail.current.leg(cards, r.gpu))
+    let missing = r.trail.invalid || r.trail.injected.is_some() || r.gone || r.flying.is_some() || r.early != 0 ||
+        r.strays != 0 || !r.accounted() || r.receipt.pending_copy() || r.copy_failures != 0 || r.draw_failures != 0
+    wire.probe.History { monitor: r.connector.clone(), output: r.output.raw, legs, stale: r.stale, unknowns: r.unknowns, incomplete: missing }
+}
+
+fn Record.strike(mut r: Record, output: core.OutputId, id: core.Submission) {
+    if r.inventory.is_empty() { return }
+    for run in mut r.runs {
+        if run.output == output {
+            if run.trail.injected.is_some() { run.trail.invalid = true }
+            run.trail.injected = .Some(id)
+        }
+    }
+}
+
+fn Record.recovery(r: Record, d: Detour, every: u64, cards: [Card], ending: core.Ending) -> wire.probe.Recovery {
+    wire.probe.Recovery {
+        fallback: wire.probe.Fallback { monitor: d.connector.clone(), renderer: d.pci.clone(), every }
+        stopped_ns: r.ended_ns ?? 0, switches: r.switches, timed_out: ending == .TimeUp
+        monitors: [run.told(cards) for run in r.runs]
+        histories: [run.history(cards) for run in r.runs]
+    }
+}
+
+fn Record.recovered(r: Record, report: wire.probe.Recovery) -> bool {
+    if report.histories.len() != r.runs.len() || report.monitors.len() != r.runs.len() { return false }
+    if !report.timed_out || report.stopped_ns == 0 || r.away || r.missing_calls || r.switches > 1 || r.runs.len() != r.inventory.len() { return false }
+    let request = report.fallback
+    if r.runs.count({ run => run.connector == request.monitor }) != 1 { return false }
+    for i in 0..r.runs.len() {
+        let run = r.runs[i]
+        let history = report.histories[i]
+        if r.inventory.count({ w => w.is(run) }) != 1 || r.runs.count({ x => x.output == run.output || x.connector == run.connector }) != 1 { return false }
+        if run.unknowns != 0 || history.unknowns != 0 || report.monitors[i].unknowns != .Some(0) { return false }
+        if run.rerouted != (run.connector == request.monitor) || history.incomplete || history.stale != 0 || run.frames < 2 || run.frames != run.commits { return false }
+        let final = run.trail.current
+        let drain: u64 = if final.pending_since == 0 { 0 } else { 1 }
+        if drain == 1 && final.pending_since < report.stopped_ns || final.withheld > r.switches ||
+            final.drawings != final.shown + final.withheld + drain || final.end != .Running { return false }
+        let targeted = run.connector == request.monitor
+        if !targeted {
+            if history.legs.len() != 1 || run.refused != 0 || run.route != .Own || run.drawings() != final.drawings ||
+                run.painters.len() != 1 || run.painters[0].0 != run.gpu || run.copies != 0 || run.staged != 0 { return false }
+        } else if !reached_local(history.legs, request, report.monitors[i], r.switches) { return false }
+    }
+    true
+}
+
+/// A return can interrupt one traversal. The restarted traversal must finish without skipping a route.
+priv fn reached_local(legs: [wire.probe.Leg], request: wire.probe.Fallback, monitor: wire.probe.Monitor, switches: u64) -> bool {
+    let order = [wire.probe.Route.Straight, .Copied, .Pulled, .Own]
+    let (next, refusals, restarts, frames, drawings): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for i in 0..legs.len() {
+        let p = legs[i]
+        if p.after_return {
+            if i == 0 || legs[i - 1].end != .Interrupted { return false }
+            restarts += 1
+            next = 0
+        }
+        if next >= 4 || p.route != order[next] || (if next == 3 { p.renderer != monitor.gpu } else { p.renderer != request.renderer }) { return false }
+        next += 1
+        if p.staged != (if p.route == .Copied { p.drawings } else { 0 }) || p.copies != (if p.route == .Pulled { p.drawings } else { 0 }) { return false }
+        if p.shown > p.admitted || p.drawings < p.attempts || p.drawings - p.attempts > 1 + switches { return false }
+        if p.withheld > switches || p.withheld > 0 && p.end != .Running && p.end != .Interrupted { return false }
+        if p.end != .Running && p.drawings != p.attempts + p.withheld + (if p.pending_since == 0 { 0u64 } else { 1u64 }) { return false }
+        if (p.end == .NoCopyQueue) != (p.missing_queue_request != 0) { return false }
+        frames += p.shown
+        drawings += p.drawings
+        if p.end == .Interrupted {
+            if i + 1 >= legs.len() || !legs[i + 1].after_return || p.shown != p.attempts || p.admitted != p.attempts { return false }
+            if p.route != .Own && p.attempts >= request.every { return false }
+        } else if p.route == .Own {
+            if p.end != .Running || p.shown < 2 || p.attempts != p.shown || p.admitted != p.shown { return false }
+        } else if p.end == .NoCopyQueue {
+            if request.every != 0 || p.route != .Copied || p.missing_queue_request == 0 || p.drawings != 0 || p.attempts != 0 || p.admitted != 0 { return false }
+        } else {
+            refusals += 1
+            if request.every == 0 {
+                if p.end != .DisplayRefused || p.attempts != 1 || p.admitted != 1 || p.shown != 0 { return false }
+            } else if p.end != .Injected || p.attempts != request.every || p.admitted != request.every - 1 || p.shown != p.admitted || p.drawings != p.attempts { return false }
+        }
+    }
+    next == 4 && restarts == switches && monitor.gpu != request.renderer && monitor.route == .Own &&
+        monitor.refused == refusals && monitor.frames == frames && monitor.drawings == drawings && monitor.drawn_by == "${request.renderer} and ${monitor.gpu}"
+}
