@@ -1,15 +1,81 @@
 namespace judge
 
-/// send_vblank_event holds the event lock with interrupts disabled
-/// across both records. Require the same task, CPU and interrupt context.
-priv fn delivery_context(t: Trace, e: Event) -> Option<str> {
+/// The ordinary trace reader also handles other formats. For an entry
+/// probe require the full ftrace task, CPU, irq-info and mono clock.
+@derive(Copy) priv struct TraceContext { cpu: u64, flags: u64 }
+
+/// Bound scratch by the x86 Linux CPU limit, never by a parsed index.
+priv const TRACE_CPUS: u64 = 8192
+
+priv fn one_of(c: u8, choices: str) -> bool {
+    for i in 0..choices.len() { if c == choices.byte(i) { return true } }
+    false
+}
+
+priv fn trace_context(t: Trace, e: Event) -> Option<TraceContext> {
     let text = t.text.view_of()
-    let cpu = text.find_byte(e.comm.1, e.name.0, '[')
-    let end = text.find_byte(cpu, e.name.0, ']')
-    if cpu + 1 >= end || end + 5 >= e.name.0 || text[end + 1] != ' ' || text[end + 2] != 'd' { return .None }
-    for c in text[cpu + 1..end] { if c < '0' || c > '9' { return .None } }
-    // The trace hooks themselves may have different preemption depths.
-    .Some(t.words((e.comm.0, end + 5)))
+    let pid = e.comm.1 + 1
+    let end = e.name.0
+    if e.comm.0 == e.comm.1 || pid + 8 >= end || !digit(text, pid) { return .None }
+    let (tid, stop) = whole(text, pid)
+    if tid >= 4_194_304 || stop >= pid + 8 || stop > pid + 1 && text[pid] == '0' { return .None }
+    for c in text[stop..pid + 8] { if c != ' ' { return .None } }
+    let open = pid + 8
+    if text[open] != '[' || !digit(text, open + 1) { return .None }
+    let (cpu, close) = whole(text, open + 1)
+    if cpu >= TRACE_CPUS.to_i64() || close - open != (if cpu < 1000 { 4u64 } else { 5 }) { return .None }
+    let f = close + 2
+    if f + 5 >= end || text[close] != ']' || text[close + 1] != ' ' || text[f + 5] != ' ' { return .None }
+    if !one_of(text[f], ".bdD") || !one_of(text[f + 1], ".BNLbnpl") || !one_of(text[f + 2], ".ZzHhs") { return .None }
+    for c in text[f + 3..f + 5] { if !one_of(c, ".123456789abcdef") { return .None } }
+    let secs = word(text, f + 5, end)
+    if !digit(text, secs) { return .None }
+    let (_, dot) = whole(text, secs)
+    if dot + 9 != end || text[dot] != '.' || text[end - 2] != ':' || text[end - 1] != ' ' { return .None }
+    // Accept compact seconds and the kernel's five-column padding.
+    if secs != f + 6 && dot != f + 11 { return .None }
+    if e.name.0 >= e.name.1 || text[end] <= ' ' { return .None }
+    if dot > secs + 1 && text[secs] == '0' { return .None }
+    for i in dot + 1..dot + 7 { if !digit(text, i) { return .None } }
+    .Some(TraceContext { cpu: cpu.to_u64(), flags: f })
+}
+
+/// Every stamp must have its own delivery. A later orphan anywhere
+/// invalidates the supplemental evidence even if a first value matched.
+/// Check the CPU clock through its last entry and on to the next
+/// delivery, including intervening tasks, regardless of other CPUs.
+priv fn ordered_stamps(t: Trace) -> bool {
+    if !t.whole() || !t.events.any({ e => t.is(e, "platelet_stamp") }) { return false }
+    let last = Vec.filled<i64>(TRACE_CPUS, 0)
+    let reversed = Vec.filled<bool>(TRACE_CPUS, false)
+    let pending = Vec.filled<bool>(TRACE_CPUS, false)
+    let text = t.text.view_of()
+    for i in 0..t.events.len() {
+        let e = t.events[i]
+        let .Some(c) = trace_context(t, e) else { return false }
+        let cpu = c.cpu
+        if e.at < last[cpu] {
+            if pending[cpu] { return false }
+            reversed[cpu] = true
+        }
+        last[cpu] = e.at
+        if t.is(e, "drm_vblank_event_delivered") { pending[cpu] = false }
+        if !t.is(e, "platelet_stamp") { continue }
+        if i == 0 || reversed[cpu] || !one_of(text[c.flags], "dD") { return false }
+        let d = t.events[i - 1]
+        if !t.is(d, "drm_vblank_event_delivered") || d.rest.1 + 1 != e.comm.1 - COMM { return false }
+        let .Some(prior) = trace_context(t, d) else { return false }
+        // The hooks can have different preemption depths.
+        if !std.bytes.eq(text[d.comm.1 - COMM..prior.flags + 3], text[e.comm.1 - COMM..c.flags + 3]) { return false }
+        pending[cpu] = true
+    }
+    true
+}
+
+priv fn symbol_number(field: str) -> Option<u64> {
+    if field.is_empty() || field.len() > 16 || field.len() > 1 && field.byte(0) == '0' { return .None }
+    for i in 0..field.len() { if !one_of(field.byte(i), "0123456789abcdef") { return .None } }
+    (try std.num.parse_u64_radix(field, 16)).ok()
 }
 
 /// Entry trace of drm_send_event_timestamp_locked, argument 3. DRM
@@ -23,24 +89,25 @@ priv fn source_time(data: str) -> Option<u64> {
     let end = if symbol.ends_with(" [drm]") { symbol.len() - 6 } else { symbol.len() }
     let address = symbol[..end].clone().split("/0x")
     if address.len() != 2 { return .None }
-    let offset = (try std.num.parse_u64_radix(address[0], 16)).ok()?
-    let size = (try std.num.parse_u64_radix(address[1], 16)).ok()?
+    let offset = symbol_number(address[0])?
+    let size = symbol_number(address[1])?
     let ns = (try std.num.parse_i64(parts[1])).ok()?
     if offset >= size || ns < 1000 || parts[1] != "$ns" { return .None }
     .Some(ns.to_u64() / 1000 * 1000)
 }
 
-/// Only a single immediate successor can witness this file, CRTC and
-/// counter. Never search forward for a timestamp that matches the claim.
-priv fn delivery_source(t: Trace, i: u64, crtc: i64, seq: i64) -> Source {
+/// Only the immediate entry can supply this file, CRTC and counter.
+priv fn delivery_source(t: Trace, i: u64, crtc: i64, seq: i64, ordered: bool) -> Source {
     if i + 1 >= t.events.len() || !t.is(t.events[i + 1], "platelet_stamp") { return .Absent }
-    if i + 2 < t.events.len() && t.is(t.events[i + 2], "platelet_stamp") { return .Invalid }
-    let (delivery, stamp) = (t.events[i], t.events[i + 1])
-    if !t.whole() || stamp.at < delivery.at || crtc < 0 || seq < 0 || seq >= COUNTS { return .Invalid }
-    let .Some(context) = delivery_context(t, delivery) else { return .Invalid }
-    if delivery_context(t, stamp) != .Some(context) { return .Invalid }
-    let .Some(file) = between(t.rest(delivery), "file=", ",") else { return .Invalid }
-    if !t.rest(delivery).eq(" file=$file, crtc=$crtc, seq=$seq") { return .Invalid }
+    if !ordered || crtc < 0 || crtc > 2_147_483_647 || seq < 0 || seq >= COUNTS { return .Invalid }
+    let rest = t.rest(t.events[i])
+    let .Some(file) = between(rest, "file=", ",") else { return .Invalid }
+    if file.len() != 12 && file.len() != 16 { return .Invalid }
+    for j in 0..file.len() { if !one_of(file.byte(j), "0123456789abcdef") { return .Invalid } }
+    if !rest.eq(" file=$file, crtc=$crtc, seq=$seq") { return .Invalid }
+    let stamp = t.events[i + 1]
+    // Two 16-digit symbol fields and a signed ktime fit in 101 bytes.
+    if stamp.rest.1 - stamp.rest.0 > 101 { return .Invalid }
     let .Some(ns) = source_time(t.words(stamp.rest)) else { return .Invalid }
     .Kernel { ns, traced: stamp.at }
 }
