@@ -115,7 +115,10 @@ struct Approval {
     sequence: u64, sequence_ns: u64, active: bool, error: i32
 }
 
+struct Replacement { custody: Custody, previous: Use, by: u64, clear_ns: u64 }
+
 struct Drawing {
+    replaced: Option<Replacement>
     custody: Custody, slot: PanelSlot, picture: Use, begin_ns: u64, done_ns: u64
 }
 
@@ -129,7 +132,7 @@ struct Exchange {
 struct PanelEvidence {
     opening: PacketRecord, prepared: PacketRecord, stopping: PacketRecord, packets: u64
     keeper: Keeper, open: PanelId, slabs: Vec<SealedSlab>, ready: PanelId
-    exchanges: Vec<Exchange>, stop: PanelId, packed_bytes: u64
+    unread: Vec<Drawing>, exchanges: Vec<Exchange>, stop: PanelId, packed_bytes: u64
 }
 
 /// A contract for the later independent byte judge. This is neither a grant
@@ -227,9 +230,7 @@ priv fn PanelEvidence.covers(e: PanelEvidence, plan: Trial, run: Run, report: st
         imported_ns = s.added_ns
         prior_ns = s.mapped_ns
     }
-    for f in frames {
-        if !e.slabs.any({ s => s.imported.fb.to_u64() == f.fb && s.imported.raw.to_u64() == f.raw }) { return false }
-    }
+    if !e.drawn(plan, frames, events, first.frame.step) { return false }
     let .Some(b) = plan.boundary(frames[warm].sequence, frames[warm].at_ns, events[warm]) else { return false }
     let .Some(z) = plan.boundary(frames[last].sequence, frames[last].at_ns, events[last]) else { return false }
     k.marks[1].ns > b.latest_ns + plan.error_ns &&
@@ -243,6 +244,52 @@ priv fn Confirmation.confirms(c: Confirmation, read: PanelRead, owner: Custody, 
         std.num.max(c.sequence_ns, flip) - std.num.min(c.sequence_ns, flip) <= owner.panel.error_ns
 }
 
+/// All presentations, including lighting and drain, consume one writer
+/// record. A slot becomes reusable only after its own successor replaced
+/// it, the physical clear arrived and any reader finished. trial_windows
+/// already proved the retirement chain and the exact interior read range.
+priv fn PanelEvidence.drawn(e: PanelEvidence, plan: Trial, frames: [Presentation], events: [Delivery], first: u64) -> bool {
+    let n = e.exchanges.len()
+    if first + n >= frames.len() || e.unread.len() != frames.len() - n { return false }
+    let error = plan.error_ns
+    let prior: [u64; 3] = [0; 3]
+    let done = e.keeper.marks[0].ns
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let d = if i < first { e.unread[i] } else if i < first + n {
+            e.exchanges[i - first].writer
+        } else { e.unread[i - n] }
+        let .Some(slot) = e.slabs.find_index({ s => s.imported == d.slot }) else { return false }
+        let identity = Use { storage: d.slot.storage, fb: d.slot.fb, raw: d.slot.raw, submission: f.submission, step: f.step.to_u32() }
+        if d.custody != e.keeper.origin.custody || d.picture != identity ||
+            d.slot.fb.to_u64() != f.fb || d.slot.raw.to_u64() != f.raw ||
+            d.begin_ns <= done + 2 * error || d.begin_ns <= e.slabs[slot].added_ns + 2 * error ||
+            d.done_ns > std.i64.MAX.to_u64() || d.begin_ns >= d.done_ns.saturating_sub(2 * error) ||
+            d.done_ns + 2 * error + 1000 >= std.num.min(f.at_ns, events[i].at_ns) { return false }
+        if i == first && d.begin_ns <= e.keeper.marks[2].ns + 2 * error { return false }
+        // prior stores one plus the previous step, hence the index of
+        // the replacement. There is no assumed round-robin slot order.
+        let next = prior[slot]
+        if next == 0 {
+            if d.replaced.is_some() { return false }
+        } else {
+            let .Some(r) = d.replaced else { return false }
+            let old = frames[next - 1]
+            let successor = frames[next]
+            let .Some(edge) = plan.boundary(successor.sequence, successor.at_ns, events[next]) else { return false }
+            if next >= i || r.custody != d.custody || r.previous != (Use { submission: old.submission, step: old.step.to_u32(), ..identity }) ||
+                r.by != successor.submission || old.retired_by != r.by ||
+                r.clear_ns <= events[next].at_ns + error + 1000 || r.clear_ns >= d.begin_ns.saturating_sub(2 * error) ||
+                d.begin_ns <= edge.latest_ns + error { return false }
+            if next > first && next <= first + n &&
+                d.begin_ns <= e.exchanges[next - 1 - first].times[3].saturating_add(2 * error) { return false }
+        }
+        prior[slot] = i + 1
+        done = d.done_ns
+    }
+    done + 2 * error < e.keeper.marks[e.keeper.written - 5].ns
+}
+
 /// Project one lossless serial journal onto ordered writes and a single
 /// outstanding reader. No sorting: each event consumes exactly one stamp.
 priv fn PanelEvidence.ordered(e: PanelEvidence) -> bool {
@@ -254,7 +301,7 @@ priv fn PanelEvidence.ordered(e: PanelEvidence) -> bool {
     for i in 3u64..3 + n * 5 {
         let m = e.keeper.marks[i]
         if m.kind == .WriterDone {
-            if written >= n || written > reads + 1 { return false }
+            if written >= n || written > reads + 2 { return false }
             let x = e.exchanges[written]
             if m.picture != .Some(x.issued.picture.use_id()) || m.ns != x.writer.done_ns { return false }
             written += 1
@@ -272,24 +319,44 @@ priv fn PanelEvidence.ordered(e: PanelEvidence) -> bool {
     written == n && reads == n
 }
 
-/// Compare cumulative clocks from the same peer and thread. A process
-/// can run on multiple CPUs. No cost estimate is issued by this judge.
+/// Sequential triples are not atomic. Compare like clocks directly;
+/// the process can run on several CPUs. No cost estimate is issued.
 priv fn Stamp.follows(now: Stamp, prior: Stamp) -> bool {
-    if now.ns <= prior.ns || now.process_ns < prior.process_ns || now.thread_ns < prior.thread_ns { return false }
-    let thread = now.thread_ns - prior.thread_ns
-    thread <= now.process_ns - prior.process_ns && thread <= now.ns - prior.ns
+    now.ns > prior.ns && now.process_ns >= prior.process_ns && now.thread_ns >= prior.thread_ns
+}
+
+/// Each triple finishes before the next starts, in either sampling
+/// order. Two thread samples can span at most the wall interval from
+/// the preceding triple to the following one. Use those same outer
+/// process readings only where both exist. Never invent a skew budget.
+priv fn SampleRecord.clocks(s: SampleRecord, begin: u64, finish: u64) -> bool {
+    for i in 0..7u64 {
+        let now = s.stamps[i]
+        if now.ns < begin || now.ns > finish || now.process_ns == 0 || now.thread_ns == 0 ||
+            now.process_ns > std.i64.MAX.to_u64() || now.thread_ns > finish ||
+            i > 0 && !now.follows(s.stamps[i - 1]) { return false }
+    }
+    for i in 0..7u64 {
+        let left = if i == 0 { begin } else { s.stamps[i - 1].ns }
+        for j in i..7u64 {
+            let right = if j == 6 { finish } else { s.stamps[j + 1].ns }
+            let elapsed = s.stamps[j].thread_ns - s.stamps[i].thread_ns
+            if elapsed > right - left { return false }
+            if j < 6 {
+                let process = s.stamps[j + 1].process_ns
+                if s.stamps[j].thread_ns > process ||
+                    i > 0 && elapsed > process - s.stamps[i - 1].process_ns { return false }
+            }
+        }
+    }
+    true
 }
 
 priv fn SampleRecord.observed(s: SampleRecord, owner: Custody, fd: i32, extended: u64, begin: u64, finish: u64) -> bool {
     if s.outcome != .Sample || !s.finished || s.start.fd != fd || s.start.flags != 1 || s.start.result != 0 ||
         s.end.fd != fd || s.end.flags != 5 || s.end.result != 0 || s.first_ns > s.last_ns ||
         s.first_ns < s.stamps[3].ns || s.last_ns > s.stamps[4].ns { return false }
-    for i in 0..7u64 {
-        let now = s.stamps[i]
-        if now.ns < begin || now.ns > finish || now.process_ns == 0 || now.thread_ns == 0 ||
-            now.thread_ns > now.process_ns || now.thread_ns > now.ns || now.process_ns > std.i64.MAX.to_u64() { return false }
-        if i > 0 && !now.follows(s.stamps[i - 1]) { return false }
-    }
+    if !s.clocks(begin, finish) { return false }
     for check in s.checks {
         if !check.confirms(s.read, owner, fd, extended) || check.sequence_ns != s.checks[0].sequence_ns { return false }
     }
@@ -317,19 +384,14 @@ priv fn Exchange.matches(x: Exchange, e: PanelEvidence, i: u64, windows: [Sample
         (f.at_ns + error + 1000).saturating_sub(read.received_ns.saturating_sub(error)) > p.lead_ns ||
         read.granted_ns <= p.after_ns.saturating_add(error) ||
         read.granted_ns >= read.deadline_ns.saturating_sub(error) { return false }
-    let d = x.writer
-    if d.custody != k.origin.custody || d.slot != f.slot || d.picture != f.use_id() ||
-        d.begin_ns >= d.done_ns.saturating_sub(2 * error) ||
-        d.done_ns + 2 * error + 1000 >= std.num.min(f.at_ns, w.delivered_ns) { return false }
-    // Only the immediately preceding display may overlap this draw.
-    // Its replacement has retired any earlier use of this destination.
-    if i == 0 {
-        if d.begin_ns <= k.marks[2].ns + 2 * error || d.slot == k.warm.slot { return false }
-    } else {
+    if i > 0 {
         let prior = e.exchanges[i - 1]
-        if d.slot == prior.issued.picture.slot || d.begin_ns <= windows[i - 1].after_ns + error ||
-            prior.times[3] + 2 * error >= read.granted_ns ||
+        if prior.times[3] + 2 * error >= read.granted_ns ||
             !x.sample.stamps[0].follows(prior.sample.stamps[6]) { return false }
+        let elapsed = x.sample.stamps[0].thread_ns.saturating_sub(prior.sample.stamps[6].thread_ns)
+        if prior.sample.stamps[6].thread_ns > x.sample.stamps[0].process_ns ||
+            elapsed > x.sample.stamps[1].ns.saturating_sub(prior.sample.stamps[5].ns) ||
+            elapsed > x.sample.stamps[1].process_ns.saturating_sub(prior.sample.stamps[5].process_ns) { return false }
     }
     if x.times[0] != read.granted_ns || x.times[3] + error >= read.deadline_ns ||
         x.times[2] + 2 * error >= x.times[3] { return false }
