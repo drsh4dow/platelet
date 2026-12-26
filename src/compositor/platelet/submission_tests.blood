@@ -1,0 +1,208 @@
+namespace platelet
+
+priv const PANEL_ID: core.OutputId = core.OutputId { raw: 0 }
+priv const A: core.Submission = core.Submission {}
+priv const B: core.Submission = core.Submission { raw: 4294967296 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn submit_frame(submission: core.Submission) needs { core.Screens } {
+    assert (try core.Screens.commit(PANEL_ID, core.Plan { submission, hardware_layers: [], vrr: false, tearing: false })).is_ok()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reply(waiting: view std.sync.Mutex<std.VecDeque<core.ScreenEvent>>, move e: core.ScreenEvent) needs { core.Screens } {
+    waiting.with { mut w => w.push_back(move e) }
+    assert core.Screens.next().is_some()
+}
+
+test "a repeated presentation during the next submission earns no display credit" {
+    let waiting = std.sync.Mutex.new(std.VecDeque.with_capacity<core.ScreenEvent>(8))
+    let record = std.sync.Mutex.new(Record.new())
+    record.with { mut r => r.on_screen(plugged(PANEL_ID, "panel", 100_000)) }
+    provide { std.sys.Clock.Test } { provide { SimScreens(waiting, 0) } { provide { NotedScreens(record) } {
+        submit_frame(A)
+        reply(waiting, .Flipped { output: PANEL_ID, submission: A, sequence: .Some(1), at_ns: 10 * MS })
+        submit_frame(B)
+        reply(waiting, .Cleared { output: PANEL_ID, submission: A })
+        reply(waiting, .Flipped { output: PANEL_ID, submission: A, sequence: .None, at_ns: 20 * MS })
+        record.with { mut r => { assert r.runs[0].frames == 1 && r.runs[0].counted } }
+        reply(waiting, .Failed { output: PANEL_ID, submission: .None, error: .Refused })
+        reply(waiting, .Failed { output: PANEL_ID, submission: .Some(A), error: .Busy })
+        reply(waiting, .Unknown { output: PANEL_ID, submission: B })
+        record.with { mut r => { assert r.runs[0].unresolved() && !r.runs[0].is_sure() } }
+        reply(waiting, .Flipped { output: PANEL_ID, submission: B, sequence: .Some(3), at_ns: 30 * MS })
+        reply(waiting, .Flipped { output: PANEL_ID, submission: B, sequence: .Some(3), at_ns: 30 * MS })
+    } } }
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    let r = std.sync.Mutex.into_inner(move record)
+    r.ends(29 * MS)
+    assert !r.runs[0].unresolved() && r.runs[0].unknowns == 1
+    assert r.runs[0].frames == 2 && r.runs[0].commits == 2 && r.runs[0].missed == 1
+    assert r.runs[0].refused == 0 && r.runs[0].early == 0 && r.runs[0].shared == 0
+}
+
+test "a lost output keeps its uncertain result while another output shows the same submission number" {
+    let other = core.OutputId { raw: 1 }
+    let r = Record.new()
+    let p = Proof.new()
+    p.wants(1, [Wanted { connector: "panel", card: gpu_id(1), drawn_by: gpu_id(1) }])
+    r.on_screen(plugged(PANEL_ID, "panel", 100_000))
+    r.on_screen(plugged(other, "other", 100_000))
+    r.submitted(PANEL_ID, A, .None, 0, 0)
+    r.on_screen(.Flipped { output: PANEL_ID, submission: A, sequence: .Some(1), at_ns: 10 * MS })
+    r.submitted(PANEL_ID, B, .None, 11 * MS, 11 * MS)
+    r.submitted(other, B, .None, 11 * MS, 11 * MS)
+    r.on_seat(.Paused)
+    r.on_seat(.Resumed)
+    r.on_screen(.Unknown { output: PANEL_ID, submission: B })
+    r.on_screen(.Gone { output: PANEL_ID })
+    let before = r.clone()
+    r.on_screen(.Flipped { output: PANEL_ID, submission: B, sequence: .Some(2), at_ns: 20 * MS })
+    r.on_screen(.Failed { output: PANEL_ID, submission: .Some(B), error: .Refused })
+    assert r == before
+    r.on_screen(.Flipped { output: other, submission: B, sequence: .Some(2), at_ns: 20 * MS })
+    r.ends(20 * MS)
+    let f = p.findings(r, [], .Ended(.TimeUp), Mark { at_ns: 20 * MS, cpu: .Some((1, 1)), wakeups: 1, frames: 2, allocating: 0, helpers_allocated: 0 }, .None, [])
+    assert !f.passed && f.problems.contains("panel: the last submission has no known outcome")
+    assert !f.monitors[0].certain && f.monitors[0].frames == 1 && f.monitors[0].sent == 2
+    assert f.monitors[1].certain && f.monitors[1].frames == 1 && f.monitors[1].sent == 1
+}
+/// Two submissions cover both orders of unequal answers, including an old answer
+/// during a replacement. The service admits one at a time per output generation.
+@derive(Copy, Eq, Hash, Show) priv struct Credit {
+    sent: u64 = 0
+    refused: u64 = 0
+    shown: u64 = 0
+    last: u32 = 0
+    pending: Option<core.Submission> = .None
+    unknown: bool = false
+    unknowns: u64 = 0
+    gone: bool = false
+}
+
+@derive(Copy, Eq, Show) priv enum DisplayNotice {
+    Send, Refuse, Show(core.Submission), Reject(core.Submission), LoseAnswer(core.Submission)
+    ImportFailed, Clear, Other, Lose, Idle, Recover
+}
+
+@derive(Copy) priv struct Accounting { forget: bool = false }
+
+priv fn Credit.next(s: Credit) -> core.Submission { if s.sent + s.refused == 0 { A } else { B } }
+
+impl verify.Model<Credit, DisplayNotice> for Accounting {
+    fn init(_m: Self, mut out: Vec<Credit>) { out.push(Credit {}) }
+    fn actions(_m: Self, _s: Credit, mut out: Vec<DisplayNotice>) {
+        for a in [DisplayNotice.Send, .Refuse, .Show(A), .Show(B), .Reject(A), .Reject(B), .LoseAnswer(A), .LoseAnswer(B),
+                  .ImportFailed, .Clear, .Other, .Lose, .Idle, .Recover] { out.push(a) }
+    }
+    fn step(m: Self, s: Credit, a: DisplayNotice) -> Option<Credit> {
+        if a == .Send || a == .Refuse {
+            if s.gone || s.pending.is_some() || s.sent + s.refused == 2 { return .None }
+            if a == .Refuse { return .Some(Credit { refused: s.refused + 1, ..s }) }
+            return .Some(Credit { sent: s.sent + 1, pending: .Some(s.next()), ..s })
+        }
+        if a == .Recover && (s.pending.is_none() || s.gone) { return .None }
+        if a == .Lose { return .Some(Credit { gone: true, ..s }) }
+        let .Some(id) = s.pending else { return .Some(s) }
+        if s.gone { return .Some(s) }
+        if a == .LoseAnswer(id) && !s.unknown { return .Some(Credit { unknown: true, unknowns: s.unknowns + 1, ..s }) }
+        if a == .Reject(id) { return .Some(Credit { pending: .None, unknown: false, sent: s.sent - 1, refused: s.refused + 1, ..s }) }
+        if a == .Show(id) || a == .Recover && !m.forget {
+            return .Some(Credit { pending: .None, unknown: false, shown: s.shown + 1, last: if id == A { 1 } else { 2 }, ..s })
+        }
+        .Some(s)
+    }
+    fn check(_m: Self, s: Credit, mut broken: Vec<verify.FailureId>) {
+        if s.sent != s.shown + (if s.pending.is_some() { 1 } else { 0 }) || s.unknown && s.pending.is_none() {
+            broken.push(verify.FailureId.invariant("credit", .Custom("unbalanced submissions")))
+        }
+    }
+}
+
+impl verify.Named<DisplayNotice> for Accounting { fn action_name(_m: Self, a: DisplayNotice) -> str { "$a" } }
+
+@derive(Copy, Eq) priv enum Debt { Waiting, Done }
+@derive(Copy, Eq) priv enum Service { Returns }
+
+/// Recovery supplies an exact answer eventually. A lost generation stays unresolved.
+impl verify.Temporal<Credit, DisplayNotice, Debt, Service> for Accounting {
+    fn holds(_m: Self, w: Debt, s: Credit) -> bool { (w == .Waiting) == (!s.gone && s.pending.is_some()) }
+    fn law(_m: Self, a: DisplayNotice) -> Option<Service> { if a == .Recover { .Some(.Returns) } else { .None } }
+    fn law_bit(_m: Self, _law: Service) -> u8 { 0 }
+}
+
+priv struct Book { r: Record, stale: bool }
+
+impl verify.Snapshot<Record> for Book {
+    fn save(c: Self) -> Record { c.r.clone() }
+    fn restore(mut c: Self, move saved: Record) { c.r = move saved }
+}
+
+impl verify.Sut<Credit, DisplayNotice> for Book {
+    fn reset(mut c: Self) {
+        c.r = Record.new()
+        c.r.on_screen(plugged(PANEL_ID, "panel", 100_000))
+    }
+    fn apply(mut c: Self, a: DisplayNotice) fails { verify.Refused } {
+        let s = c.observe()
+        let output = PANEL_ID
+        match a {
+            .Send | .Refuse => {
+                if s.gone || s.pending.is_some() || s.sent + s.refused >= 2 { fail verify.Refused {} }
+                c.r.submitted(output, s.next(), if a == .Refuse { .Some(.Refused) } else { .None }, 0, 0)
+            }
+            .Idle => {}
+            .Lose => c.r.on_screen(.Gone { output })
+            .Clear => c.r.on_screen(.Cleared { output, submission: A })
+            .Other => c.r.on_screen(.Flipped { output: core.OutputId { raw: 1 }, submission: B, sequence: .Some(2), at_ns: 20 * MS })
+            .ImportFailed => c.r.on_screen(.Failed { output, submission: .None, error: .Refused })
+            .Reject(id) => c.r.on_screen(.Failed { output, submission: .Some(id), error: .Refused })
+            .LoseAnswer(submission) => c.r.on_screen(.Unknown { output, submission })
+            .Recover => {
+                let .Some(id) = s.pending else { fail verify.Refused {} }
+                if s.gone { fail verify.Refused {} }
+                c.show(id)
+            }
+            .Show(id) => c.show(if c.stale && id == A && s.pending == .Some(B) { B } else { id })
+        }
+    }
+    fn observe(c: Self) -> Credit {
+        let r = c.r.runs[0]
+        Credit {
+            sent: r.commits, refused: r.refused, shown: r.frames, last: r.last.sequence, gone: r.gone
+            pending: r.flying.map { move f => f.submission }, unknown: r.flying is .Some(f) && f.unknown, unknowns: r.unknowns
+        }
+    }
+}
+
+priv fn Book.show(mut c: Book, submission: core.Submission) {
+    let n: u32 = if submission == A { 1 } else { 2 }
+    c.r.on_screen(.Flipped { output: PANEL_ID, submission, sequence: .Some(n), at_ns: n.to_u64() * 10 * MS })
+}
+
+priv fn credit(stale: bool) -> verify.Proof<DisplayNotice> needs { std.test.Asserts } {
+    let sp = verify.spec<Accounting, Credit, DisplayNotice>(Accounting {})
+    let code = Book { r: Record.new(), stale }
+    let space = sp.explore(.{ name: "credit" })
+    assert space.states_len() == 54
+    sp.try_refine_out(space, mut code, .{ name: "credit" }, { s: Credit => s }, { _s: Credit, _a: DisplayNotice, c: Book =>
+        let r = c.r.runs[0]
+        let text = c.r.report()
+        text.contains("  uncertain  the last submission has no known outcome") == (r.flying is .Some(f) && (f.unknown || r.gone)) &&
+            c.r.saw_one() == (r.frames != 0) && r.shared == 0 && r.missed == 0 && r.last.at_ns == r.last.sequence.to_u64() * 10 * MS
+    })
+}
+
+priv fn resolved(forget: bool) -> verify.Proof<DisplayNotice> needs { std.test.Asserts } {
+    let sp = verify.spec<Accounting, Credit, DisplayNotice>(Accounting { forget })
+    let props: Vec<verify.Property<Debt>> = [.LeadsTo { trigger: .Waiting, response: .Done }]
+    let fair: Vec<verify.Fairness<Service>> = [.Weak { law: .Returns }]
+    sp.try_liveness_of(sp.explore(.{ name: "credit" }), props, fair, .{ name: "credit" })
+}
+
+test "only an exact display answer can settle the record after an unknown result" {
+    credit(false).assert_proved()
+    resolved(false).assert_proved()
+    verify.breaks("stale", credit(true), .{}).assert_caught()
+    verify.breaks("lost", resolved(true), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+}
