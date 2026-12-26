@@ -19,6 +19,7 @@ pub linear struct Cards {
     priv changed: Vec<os.Device>
     priv rescues: Vec<Rescue>
     ids: u32
+    attempts: u64 = 0
     calls: Calls = Calls {}
 }
 
@@ -76,6 +77,8 @@ const EVENT_USER_DATA: u64 = 8
 const EVENT_SECONDS: u64 = 16
 const EVENT_MICROSECONDS: u64 = 20
 const EVENT_SEQUENCE: u64 = 24
+const EVENT_CRTC: u64 = 28
+const LAST_ATTEMPT: u64 = (1u64 << 56) - 1
 const FLIP_COMPLETE: u32 = 2
 
 /// What everything done with the cards takes, except waiting for them.
@@ -268,26 +271,32 @@ priv fn Cards.read(mut cs: Cards, card: u64) -> Result<(), Refusal> needs { std.
 }
 
 priv fn Cards.read_into(mut cs: Cards, card: u64, mut bytes: Vec<u8>) needs { std.sys.Clock, CardDriver } fails { Refusal } {
-    while true {
+    // Leave further reports readable for the next turn.
+    for _ in 0..8u8 {
         let count = cs.calls.timed(std.sys.Clock.now(), try CardDriver.reports(cs.cards.view_linear()[card].card, mut bytes))?
-        if count == 0 { return }
-        cs.on_events(bytes[..count], cs.cards.view_linear()[card].habits)
+        if count == 0 || count > bytes.len() { return }
+        cs.on_events(cs.cards.view_linear()[card].device, bytes[..count], cs.cards.view_linear()[card].habits)
     }
 }
 
-fn Cards.on_events(mut cs: Cards, bytes: [u8], habits: Habits) {
+fn Cards.on_events(mut cs: Cards, device: os.Device, bytes: [u8], habits: Habits) {
     let at: u64 = 0
     while at + EVENT_HEADER <= bytes.len() {
         let len = std.bytes.load_u32_le(bytes, at + 4).to_u64()
         if len < EVENT_HEADER || at + len > bytes.len() { return }
-        if std.bytes.load_u32_le(bytes, at) == FLIP_COMPLETE && len >= EVENT_LEN {
-            let output = core.OutputId { raw: std.bytes.load_u32_le(bytes, at + EVENT_USER_DATA) }
-            if cs.find(output) is .Some(i) {
+        if std.bytes.load_u32_le(bytes, at) == FLIP_COMPLETE && len == EVENT_LEN {
+            let attempt = Attempt {
+                cookie: Cookie { raw: std.bytes.load_u64_le(bytes, at + EVENT_USER_DATA) }
+                crtc: std.bytes.load_u32_le(bytes, at + EVENT_CRTC)
+            }
+            if cs.heads.find_index({ h => h.card == device && h.flight.stage == .Sent(attempt) }) is .Some(i) {
+                let output = cs.heads[i].id
                 let seconds = std.bytes.load_u32_le(bytes, at + EVENT_SECONDS).to_u64()
                 let microseconds = std.bytes.load_u32_le(bytes, at + EVENT_MICROSECONDS).to_u64()
+                if microseconds >= 1_000_000 { at += len; continue }
                 let sequence: Option<u32> = if habits.counts { .Some(std.bytes.load_u32_le(bytes, at + EVENT_SEQUENCE)) } else { .None }
                 let at_ns = seconds * 1_000_000_000 + microseconds * 1000
-                let landing = cs.heads[i].flight.reported(at_ns, if habits.early { cs.heads[i].route.refresh_ns() } else { 0 })
+                let landing = cs.heads[i].flight.reported(attempt, at_ns, if habits.early { cs.heads[i].route.refresh_ns() } else { 0 })
                 if landing.cleared_before { cs.events.push_back(.Cleared { output }) }
                 if landing.flipped { cs.events.push_back(.Flipped { output, sequence, at_ns }) }
                 if landing.cleared { cs.events.push_back(.Cleared { output }) }
@@ -324,7 +333,7 @@ pub fn Cards.release(mut cs: Cards, output: core.OutputId, fb: core.FbId) needs 
 fn Cards.lights(cs: Cards, output: core.OutputId) -> bool { if cs.find(output) is .Some(i) { cs.heads[i].state != .Lit } else { false } }
 
 /// Whether a card will report a frame.
-fn Cards.reports_soon(cs: Cards) -> bool { cs.heads.find_index({ h => h.flight.stage == .Sent }).is_some() }
+fn Cards.reports_soon(cs: Cards) -> bool { cs.heads.find_index({ h => h.flight.stage is .Sent(_) }).is_some() }
 
 /// Shows `fb` at the next refresh, once `fence` says that it is drawn. `next` tells what came of it. The
 /// frame waits while another terminal has the card, and until it is settled. It cannot be sent to tear
@@ -340,17 +349,22 @@ pub fn Cards.show(mut cs: Cards, output: core.OutputId, fb: core.FbId, move fenc
 priv fn Cards.send(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
     let device = cs.heads[i].card
     let .Some(frame) = cs.heads[i].flight.next(!cs.away.contains(device) && !cs.changed.contains(device)) else { return }
-    let refused: Option<core.ScreenError> = if (try cs.commit(i, frame)) is .Err(e) { .Some(e) } else { .None }
-    let failed = cs.heads[i].flight.sent(refused)
+    // Consume a number even on refusal. A permission retry is a fresh kernel attempt.
+    let exhausted = cs.attempts == LAST_ATTEMPT
+    if !exhausted { cs.attempts += 1 }
+    let prefix = (cs.heads[i].id.raw >> PLACE).to_u64() << 56
+    let attempt = Attempt { cookie: Cookie { raw: prefix | cs.attempts }, crtc: cs.heads[i].route.crtc }
+    let refused: Option<core.ScreenError> = if exhausted { .Some(.Gone) } else { (try cs.commit(i, frame, attempt.cookie)).err() }
+    let failed = cs.heads[i].flight.sent(attempt, refused)
     if cs.heads[i].flight.fence().is_none() { shut(frame.fence) }
     if failed is .Some(error) { cs.events.push_back(.Failed { output: cs.heads[i].id, error }) }
 }
 
-priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame) needs { std.sys.Clock, CardDriver } fails { core.ScreenError } {
+priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { core.ScreenError } {
     let .Some(card) = cs.at(cs.heads[i].card) else { fail .Gone }
     let output = cs.heads[i].id
     let .Some(at) = cs.images.find_index({ m => m.fb == frame.fb && m.output == output }) else { fail .Refused }
-    if (try cs.change(card, i, cs.images[at].raw, frame.fence)) is .Err(e) {
+    if (try cs.change(card, i, cs.images[at].raw, frame.fence, cookie)) is .Err(e) {
         if e.kind == .Refused {
             cs.heads[i].state = .Refused
             cs.search.add(cs.heads[i].card, [])
@@ -362,7 +376,7 @@ priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame) needs { std.sys.Clock,
     cs.heads[i].state = .Lit
 }
 
-priv fn Cards.change(mut cs: Cards, card: u64, i: u64, picture: u32, fence: Option<i32>) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+priv fn Cards.change(mut cs: Cards, card: u64, i: u64, picture: u32, fence: Option<i32>, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { Refusal } {
     let lighting = cs.heads[i].state != .Lit
     let beside: Vec<Setting> = if lighting { cs.make_way(card, i)? } else { [] }
     cs.batch.clear()
@@ -373,7 +387,7 @@ priv fn Cards.change(mut cs: Cards, card: u64, i: u64, picture: u32, fence: Opti
     }
     cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.picture_property, value: picture.to_u64() })
     if fence is .Some(fd) { cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.fence_property, value: fd.to_u64() }) }
-    cs.calls.timed(std.sys.Clock.now(), try CardDriver.commit(cs.cards.view_linear()[card].card, mut cs.batch, lighting, .Some(cs.heads[i].id)))?
+    cs.calls.timed(std.sys.Clock.now(), try CardDriver.commit(cs.cards.view_linear()[card].card, mut cs.batch, lighting, .Some(cookie)))?
 }
 
 /// Turns off what is in the way of lighting monitor `i`, and returns what has to go off along with it.
@@ -517,6 +531,8 @@ priv fn Cards.light(mut cs: Cards, card: u64, m: Plugged, way: Option<Way>, part
 }
 
 priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    // Never spill into another worker's range, even across repeated loans of one card.
+    if cs.ids % (1 << PLACE) == (1 << PLACE) - 1 { fail Refusal { kind: .Gone, reason: "no monitor numbers left" } }
     let timings = cs.calls.timed(std.sys.Clock.now(), try CardDriver.timings(cs.cards.view_linear()[card].card, r))?
     let id = core.OutputId { raw: cs.ids }
     cs.ids += 1
