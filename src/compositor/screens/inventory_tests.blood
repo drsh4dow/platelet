@@ -1,0 +1,180 @@
+namespace screens
+
+/// One primary number. All 64 bits are independent, except that a check
+/// already running for another number can keep this number waiting too.
+@derive(Copy, Eq, Hash, Show) priv struct Pending { draining: bool = false, busy: bool = false, current: bool = false, queued: bool = false }
+@derive(Copy, Eq, Show) priv enum ScanAct { Loss, Overflow, Empty, Change, Send, Blocked, Answer, Idle }
+@derive(Copy, Eq) priv enum ScanGoal { Due, Done }
+@derive(Copy, Eq) priv enum ScanLaw { Send, Answer, Empty }
+@derive(Copy) priv struct Scheduling { quiet: bool }
+
+impl verify.Model<Pending, ScanAct> for Scheduling {
+    fn init(_m: Self, mut out: Vec<Pending>) { out.push(Pending {}) }
+    fn actions(m: Self, s: Pending, mut out: Vec<ScanAct>) {
+        if !m.quiet || !s.busy && !s.queued { out.push(.Loss); out.push(.Change); out.push(.Overflow) }
+        for a in [ScanAct.Send, .Blocked, .Answer, .Empty, .Idle] { out.push(a) }
+    }
+    fn step(_m: Self, s: Pending, a: ScanAct) -> Option<Pending> {
+        match a {
+            .Overflow => .Some(Pending { draining: true, busy: s.busy, queued: true })
+            .Loss => .Some(Pending { draining: s.draining, busy: s.busy, queued: true })
+            .Empty => .Some(Pending { draining: false, ..s })
+            .Change if s.draining => .Some(s)
+            .Change => .Some(Pending { busy: s.busy })
+            .Send if s.queued && !s.busy && !s.draining => .Some(Pending { busy: true, current: true })
+            .Blocked if s.queued && !s.busy && !s.draining => .Some(s)
+            .Answer if s.busy && !s.draining => .Some(Pending { draining: s.draining, queued: s.queued })
+            .Idle => .Some(s)
+            _ => .None
+        }
+    }
+    fn check(_m: Self, _s: Pending, mut _broken: Vec<verify.FailureId>) {}
+}
+impl verify.Named<ScanAct> for Scheduling { fn action_name(_m: Self, a: ScanAct) -> str { std.text.show(a) } }
+impl verify.Temporal<Pending, ScanAct, ScanGoal, ScanLaw> for Scheduling {
+    fn holds(_m: Self, g: ScanGoal, s: Pending) -> bool { (s.busy || s.queued) == (g == .Due) }
+    fn law(_m: Self, a: ScanAct) -> Option<ScanLaw> {
+        match a { .Empty => .Some(.Empty), .Send => .Some(.Send), .Answer => .Some(.Answer), _ => .None }
+    }
+    fn law_bit(_m: Self, l: ScanLaw) -> u8 { match l { .Send => 0, .Answer => 1, .Empty => 2 } }
+    fn properties(m: Self, mut props: Vec<verify.Property<ScanGoal>>, mut fair: Vec<verify.Fairness<ScanLaw>>) {
+        if m.quiet { props.push(.LeadsTo { trigger: .Due, response: .Done }) }
+        fair.push(.Weak { law: .Empty })
+        fair.push(.Weak { law: .Send })
+        fair.push(.Weak { law: .Answer })
+    }
+}
+
+@derive(Copy, Eq) priv enum ScanBug { Clean, Revive, Drop }
+priv struct CheckingCode { checks: Checks = Checks {}, answer: Option<u64> = .None, bug: ScanBug }
+impl verify.Snapshot<Checks> for CheckingCode {
+    fn save(c: Self) -> Checks { c.checks }
+    fn restore(mut c: Self, move saved: Checks) { c.checks = saved; c.answer = .None }
+}
+impl verify.Sut<Pending, ScanAct> for CheckingCode {
+    fn reset(mut c: Self) { verify.Snapshot.restore(mut c, Checks {}) }
+    fn observe(c: Self) -> Pending {
+        Pending { draining: c.checks.draining, busy: c.checks.reading.is_some(), current: c.checks.reading == .Some(std.u64.MAX), queued: c.checks.pending == std.u64.MAX }
+    }
+    fn apply(mut c: Self, a: ScanAct) fails { verify.Refused } {
+        c.answer = .None
+        match a {
+            .Overflow => c.checks.overflow()
+            .Empty => c.checks.empty()
+            .Loss => if c.bug != .Drop || c.checks.reading.is_none() { c.checks.note(std.u64.MAX, 0) }
+            .Change => if c.bug != .Revive && c.checks.filter(.Changed { card: core.GpuId { raw: 0 }, address: .None }) is .Changed { .. } {
+                c.checks.note(0, std.u64.MAX)
+            }
+            .Send | .Blocked => {
+                let .Some(mask) = c.checks.start() else { fail verify.Refused {} }
+                if a == .Blocked { c.checks.unsent(mask) }
+            }
+            .Answer => {
+                c.answer = c.checks.finish()
+                if c.answer.is_none() { fail verify.Refused {} }
+            }
+            .Idle => {}
+        }
+    }
+}
+
+test "only the newest check counts, and a quiet line eventually delivers it" {
+    for quiet in [false, true] {
+        let sp = verify.spec<Scheduling, Pending, ScanAct>(Scheduling { quiet })
+        let space = sp.explore(.{ name: "check the primary nodes" })
+        if quiet { sp.liveness(space, .{ name: "check the primary nodes" }) }
+        for bug in [ScanBug.Clean, .Revive, .Drop] {
+            if quiet && bug != .Clean { continue }
+            let c = CheckingCode { bug }
+            let result = sp.try_refine_out(space, mut c, .{ name: "check the primary nodes" }, { s: Pending => s }, { s: Pending, a: ScanAct, code: CheckingCode =>
+                if a == .Answer && s.busy && !s.draining { code.answer == .Some(if s.current { std.u64.MAX } else { 0u64 }) } else { code.answer.is_none() }
+            })
+            match bug {
+                .Clean => result.assert_proved()
+                .Revive => verify.breaks("ignored a removal", result, .{}).assert_caught()
+                .Drop => verify.breaks("lost the next scan", result, .{}).assert_caught()
+            }
+        }
+    }
+}
+
+priv fn node(i: u64, dev: str, pci: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/sys/class/drm/card$i"
+    std.sys.Fs.make_dir_all("$dir/device")?
+    std.sys.write_text("$dir/dev", dev)?
+    std.sys.write_text("$dir/device/uevent", "PCI_CLASS=30000\nPCI_SLOT_NAME=$pci\n")?
+}
+
+test "a bad card cannot mask a good one or name a worker" {
+    provide { std.sys.MemFs } {
+        node(0, "226:0", "0000:01:00.0")?
+        node(1, "13:1", "0000:01:00.1")?
+        node(2, "226:2", "0000:01:00.8")?
+        node(3, "226:1", "0000:01:00.3")?
+        node(64, "226:64", "0000:04:00.0")?
+        let all = inventory(std.u64.MAX)
+        assert all.incomplete && all.found == [Found { card: core.GpuId { raw: 0 }, address: "0000:01:00.0" }]
+        assert !inventory(1).incomplete
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn no_reply(mut checks: Checks, mut h: os.Caller) -> bool needs { os.Waiting, std.os.Libc } {
+    checks.note(0, 0)
+    exchange(mut checks, mut h) is .Quiet
+}
+
+test "a stalled scan coalesces loss, honors newer events and wakes the caller exactly for the reply" {
+    provide { std.sys.MemFs, os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock.Test } { provide { os.Polling.Live } {
+        let before = open_now()
+        for i in 0..64u64 { node(i, "226:$i", "0000:01:00.0")? }
+        let caller = os.Caller.open()?
+        let h = std.sync.Mutex.new(os.Helper.of(caller))
+        defer { let _ = std.sync.Mutex.into_inner(move h) }
+        let checks = Checks {}
+        let listing = os.Listing.new()
+        checks.note(std.u64.MAX, 0)
+        assert exchange(mut checks, mut caller) is .Quiet
+        for _ in 0..300u64 { checks.note(std.u64.MAX, 0); assert exchange(mut checks, mut caller) is .Quiet }
+        for round in 0..2u64 {
+            listing.clear()
+            caller.list("check", mut listing)
+            assert !listing.has_news()?
+            provide { Checking(h) } { os.Sources.hear() }
+            assert listing.has_news()?
+            if round == 1 { checks.note(0, 1) }
+            let .Checked { found, incomplete } = exchange(mut checks, mut caller) else { assert false; return }
+            assert !incomplete && found.len() == (if round == 0 { 0u64 } else { 63u64 })
+            if round == 1 { assert found[0].card.raw == 1 && found[62].card.raw == 63 }
+        }
+        assert checks == Checks {}
+        assert no_reply(mut checks, mut caller)
+        h.with { mut line =>
+            let extra: Option<u64> = line.next()
+            assert extra.is_none()
+            line.stop("failed to wait")
+        }
+        assert exchange(mut checks, mut caller) is .Failed(why) && why == "failed to wait"
+        caller.close()
+        assert open_now() == before
+    } }
+}
+
+test "overflow ahead of a complete batch keeps the rescan runnable until the old tail is empty" {
+    provide { std.sys.Clock.Test, os.Waiting, std.os.Libc } { provide { os.Polling.Live } {
+        let scan = Scanner {}
+        let listing = os.Listing.new()
+        scan.checks.overflow()
+        for _ in 0..64u64 {
+            assert scan.checks.filter(.Changed { card: core.GpuId { raw: 1 }, address: .None }) is .Unrelated
+        }
+        scan.list(mut listing)
+        assert listing.has_news()? && scan.checks.start().is_none()
+        scan.checks.empty()
+        assert scan.checks.start() == .Some(std.u64.MAX)
+        assert scan.checks.filter(.Changed { card: core.GpuId { raw: 1 }, address: .None }) is .Changed { .. }
+        listing.clear()
+        scan.list(mut listing)
+        assert !listing.has_news()?
+    } }
+}

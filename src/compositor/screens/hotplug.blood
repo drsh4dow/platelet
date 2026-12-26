@@ -30,10 +30,10 @@ const HOTPLUG_BATCH: u64 = 64
 /// Where the kernel tells of every device that comes, goes or changes.
 pub linear struct Uevents { priv fd: std.os.Fd }
 
-pub fn Uevents.open() -> Uevents needs { Netlink, std.os.Libc } fails { std.os.Errno } {
+pub fn Uevents.open(group: u32 = FROM_KERNEL) -> Uevents needs { Netlink, std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.from_raw(std.os.Libc.socket(NETLINK, RAW_CLOSED_ON_EXEC, DEVICE_MESSAGES)?)
     errdefer std.os.close_quiet(move fd)
-    let _ = Netlink.bind(fd.borrow().raw_fd(), Sender { nl_groups: FROM_KERNEL }, SENDER_LEN)?
+    let _ = Netlink.bind(fd.borrow().raw_fd(), Sender { nl_groups: group }, SENDER_LEN)?
     Uevents { fd }
 }
 
@@ -97,4 +97,104 @@ priv fn said(message: [u8], name: [u8]) -> Option<[u8]> from { message } {
 priv fn number(message: [u8], name: [u8]) -> Option<u32> {
     let n = std.num.parse_u64(std.text.from_utf8_lossy(said(message, name)?)) ?? std.u64.MAX
     if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// The device manager has finished setting up a primary node, or has removed it.
+/// This socket survives every display thread, including the last one.
+pub service Discovery {
+    fn next() -> Option<DeviceNews>
+    fn reconcile(wanted: u64, changed: u64) -> Findings
+}
+
+pub enum DeviceNews {
+    Unrelated
+    Changed { card: core.GpuId, address: Option<str> }
+    Missing
+}
+
+priv const FROM_UDEV: u32 = 2
+
+pub layer Discovery.Live(socket: view Option<Uevents>): Discovery, os.Sources needs { CardThread, Netlink, os.Memory, os.Slots, os.Pairs, os.Sources, os.Threads, os.Waiting, std.os.Libc } {
+    let scans: std.sync.Mutex<Scanner> = scanner()
+    defer leave_scanner(move scans)
+    let read: std.sync.Mutex<u64> = none_read()
+    defer forget_read(move read)
+    fn reconcile(wanted: u64, changed: u64) -> Findings {
+        if socket.is_none() { return .Quiet }
+        scans.with { mut s => s.turn(wanted, changed) }
+    }
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        scans.with { mut s => s.list(mut into) }
+        if socket is .Some(u) { into.add("word of graphics cards", u.fd.borrow().raw_fd(), read.with { mut n => n }) }
+    }
+    fn hear() { os.Sources.hear() }
+    fn next() -> Option<DeviceNews> {
+        let .Some(u) = socket else { return .None }
+        let message: [u8; 8192] = [0; 8192]
+        let from = Sender {}
+        let size = SENDER_LEN
+        match try Netlink.receive(u.fd.borrow().raw_fd(), mut message, DONT_WAIT, mut from, mut size) {
+            .Ok(len) => {
+                read.with { mut n => { n += 1 } }
+                .Some(scans.with { mut s => s.checks.filter(announcement(from, size, message[..len.to_u64()])) })
+            }
+            .Err(e) if e.code == std.os.ENOBUFS => {
+                scans.with { mut s => s.checks.overflow() }
+                .Some(.Missing)
+            }
+            .Err(e) if e.code == std.os.EINTR => .Some(.Unrelated)
+            .Err(e) => {
+                scans.with { mut s => s.checks.empty() }
+                if e.code == std.os.EAGAIN { .None } else { .Some(.Missing) }
+            }
+        }
+    }
+}
+
+priv fn announcement(from: Sender, size: u32, bytes: [u8]) -> DeviceNews {
+    if size != SENDER_LEN || from.nl_family != 16 || from.nl_groups != FROM_UDEV || from.nl_pid == 0 { return .Unrelated }
+    if bytes.len() >= 8192 { return .Missing }
+    device_news(bytes) ?? .Unrelated
+}
+
+pub fn subscribe(enabled: bool) -> Option<Uevents> needs { Netlink, std.os.Libc } fails { core.SessionError } {
+    if !enabled { return .None }
+    .Some(Uevents.open(FROM_UDEV) catch { e => fail .Refused { reason: "cannot watch for graphics cards: ${e.message()}" } })
+}
+
+pub fn unsubscribe(move socket: Option<Uevents>) needs { std.os.Libc } { if move socket is .Some(u) { u.close() } }
+
+/// Linux restricts multicast on NETLINK_KOBJECT_UEVENT to privileged senders. Group
+/// two carries the udev header in native byte order except for the network-order magic.
+/// Only logind can give us a device; a multicast message can never grant access.
+priv fn device_news(message: [u8]) -> Option<DeviceNews> {
+    if message.len() < 40 || std.bytes.cmp(message[..8], b"libudev\0") != .Equal { return .None }
+    if std.bytes.load_u32_le(message, 8) != 0xfeca_edfe { return .None }
+    let header = std.bytes.load_u32_le(message, 12).to_u64()
+    let offset = std.bytes.load_u32_le(message, 16).to_u64()
+    let len = std.bytes.load_u32_le(message, 20).to_u64()
+    if header < 40 || offset < header || offset + len != message.len() || message[message.len() - 1] != 0 { return .None }
+    let fields = message[offset..]
+    if !said(fields, b"SUBSYSTEM=drm")?.is_empty() { return .None }
+    let added = said(fields, b"ACTION=add") is .Some(rest) && rest.is_empty()
+    if !added && !said(fields, b"ACTION=remove")?.is_empty() { return .None }
+    let minor = number(fields, b"MINOR=")?
+    if minor >= 64 || number(fields, b"MAJOR=")? != os.Device.graphics(minor).major { return .None }
+    let path = std.text.from_utf8_slice(said(fields, b"DEVPATH=")?) catch { std.Malformed { .. } => return .None }
+    if !path.starts_with("/devices/") || !path.ends_with("/drm/card$minor") { return .None }
+    let parts = path.split("/")
+    let pci = parts[parts.len() - 3]
+    if !pci_address(pci) { return .None }
+    .Some(.Changed { card: core.GpuId { raw: minor }, address: if added { .Some(pci.clone()) } else { .None } })
+}
+
+priv fn pci_address(pci: str) -> bool {
+    if pci.len() != 12 || pci.byte(4) != 58 || pci.byte(7) != 58 || pci.byte(10) != 46 { return false }
+    for i in 0..12u64 {
+        if i == 4 || i == 7 || i == 10 { continue }
+        let b = pci.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    pci.byte(8) <= 49 && pci.byte(11) <= 55
 }
