@@ -11,8 +11,8 @@ namespace core
     paused: bool = false
 }
 
-@derive(Copy, Eq, Show) priv enum Response { Busy, Invalid, Timeout, Shown, OldFailure, Pause, Resume, Remove, Deadline, Idle }
-@derive(Copy, Eq) priv enum RetryBug { None, Polls, Forgets, Frees, Sleeps }
+@derive(Copy, Eq, Show) priv enum Response { Busy, Invalid, Timeout, Shown, OldFailure, Pause, Resume, Remove, Deadline, RefuseNow, Idle }
+@derive(Copy, Eq) priv enum RetryBug { None, Polls, Forgets, Frees, Sleeps, Silent }
 @derive(Copy) priv struct RetryModel { bug: RetryBug = .None }
 
 priv fn Pressure.pending(s: Pressure) -> bool { s.stage == .Flying || s.stage == .Unknown }
@@ -28,7 +28,7 @@ priv fn Pressure.after(s: Pressure, a: Response) -> Pressure {
         }
         .Remove => return Pressure { stage: .Gone, paused: s.paused }
         .Timeout => if s.pending() { next.stage = .Unknown }
-        .Busy | .Invalid => if s.pending() {
+        .Busy | .Invalid | .RefuseNow => if (a != .RefuseNow && s.pending()) || (a == .RefuseNow && s.stage == .Resting && !s.paused) {
             next.count += 1
             next.stage = if next.count == 11 { .Stopped } else { .Resting }
         }
@@ -44,7 +44,7 @@ impl verify.Model<Pressure, Response> for RetryModel {
     fn actions(_m: Self, s: Pressure, mut out: Vec<Response>) {
         out.push(.Idle)
         if s.stage == .Gone || s.stage == .Shown { return }
-        for a in [Response.Busy, .Invalid, .Timeout, .Shown, .OldFailure, .Remove, .Deadline] { out.push(a) }
+        for a in [Response.Busy, .Invalid, .Timeout, .Shown, .OldFailure, .Remove, .Deadline, .RefuseNow] { out.push(a) }
         out.push(if s.paused { .Resume } else { .Pause })
     }
     fn step(m: Self, s: Pressure, a: Response) -> Option<Pressure> {
@@ -68,7 +68,7 @@ impl verify.Temporal<Pressure, Response, OwedRetry, Opportunity> for RetryModel 
         if w == .Rest { s.stage == .Resting } else { s.stage != .Resting }
     }
     fn law(_m: Self, a: Response) -> Option<Opportunity> {
-        match a { .Deadline => .Some(.Clock), .Resume => .Some(.Return), _ => .None }
+        match a { .Deadline | .RefuseNow => .Some(.Clock), .Resume => .Some(.Return), _ => .None }
     }
     fn law_bit(_m: Self, law: Opportunity) -> u8 { if law == .Clock { 0 } else { 1 } }
 }
@@ -81,7 +81,15 @@ priv fn retry_progress(bug: RetryBug) -> verify.Proof<Response> needs { std.test
 }
 
 @derive(Copy, Eq) priv struct RetrySave { output: Option<Output>, paused: bool }
+priv layer RetryNotices(said: view std.sync.Mutex<Vec<DisplayStop>>): Notices {
+    fn tell(notice: Notice) {
+        if notice is .StoppedMonitor { cause, .. } { said.with { mut log => log.push(cause) } }
+        else { assert false }
+    }
+}
+
 priv struct RetryTurns {
+    said: Vec<DisplayStop> = []
     c: Core
     bug: RetryBug
     sent: bool = false
@@ -95,6 +103,7 @@ impl verify.Snapshot<RetrySave> for RetryTurns {
     fn restore(mut t: Self, move saved: RetrySave) {
         t.c.paused = saved.paused
         t.c.outputs.clear()
+        t.said.clear()
         if saved.output is .Some(o) { t.c.outputs.push(o) }
         t.sent = false
         t.safe = true
@@ -116,6 +125,7 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
     fn apply(mut t: Self, a: Response) fails { verify.Refused } {
         t.safe = true
         t.sent = false
+        t.said.clear()
         if t.c.outputs.is_empty() { return }
         let o = t.c.outputs[0]
         let output = o.id
@@ -133,15 +143,22 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
             .Remove => log.screens.push(.Gone { output })
             .Pause => log.keys.push(.Paused)
             .Resume => if t.bug != .Forgets { log.keys.push(.Resumed) }
-            .Deadline => log.now = t.c.wake() ?? 0
+            .Deadline | .RefuseNow => { log.now = t.c.wake() ?? 0; if a == .RefuseNow { log.refusal = .Some(.Busy) } }
             .Idle => {}
         }
         let tape = std.sync.Mutex.new(move log)
         turn(mut t.c, tape)
+        let said = std.sync.Mutex.new(Vec.with_capacity<DisplayStop>(2))
+        provide { RetryNotices(said) } { t.c.report_stops(); t.c.report_stops() }
+        t.said = std.sync.Mutex.into_inner(move said)
+        if t.bug == .Silent { t.said.clear() }
         let end = std.sync.Mutex.into_inner(move tape)
         t.sent = end.tries == 1
         t.safe = end.torn == 0 && end.released.is_empty() && end.tries <= 1 && end.painted == end.tries
-        if t.sent { t.safe = t.safe && end.commits == [FbId { raw: 1 }] && end.submissions[0].raw == 3 }
+        if t.sent && a == .RefuseNow {
+            t.safe = t.safe && end.commits.is_empty() && t.c.outputs[0].submission.raw == 3
+            t.c.outputs[0].rests_until -= end.now
+        } else if t.sent { t.safe = t.safe && end.commits == [FbId { raw: 1 }] && end.submissions[0].raw == 3 }
         for now in mut t.c.outputs {
             if t.bug == .Polls { now.rejected = 0 }
             if t.bug == .Frees && now.card == .Unknown { let _ = now.images.failed() }
@@ -160,7 +177,12 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
 priv fn RetryTurns.matches(t: RetryTurns, before: Pressure, a: Response) -> bool {
     let after = before.after(a)
     let due: Option<u64> = if after.stage == .Resting && !after.paused { .Some(10_000_000u64 << (after.count - 1).to_u64()) } else { .None }
-    if !t.safe || t.sent != (!before.pending() && after.stage == .Flying) || t.c.wake() != due { return false }
+    let tried = (!before.pending() && after.stage == .Flying) || (a == .RefuseNow && before.stage == .Resting && !before.paused)
+    if !t.safe || t.sent != tried || t.c.wake() != due { return false }
+    let expected: Vec<DisplayStop> = []
+    if before.stage != .Unknown && after.stage == .Unknown { expected.push(.Pending) }
+    if before.stage != .Stopped && after.stage == .Stopped { expected.push(.Refused(if a == .Invalid { .Refused } else { .Busy })) }
+    if t.said != expected { return false }
     if after.stage == .Gone { return t.c.outputs.is_empty() }
     let o = t.c.outputs[0]
     let first: Place = if after.stage == .Shown { .Replaced(SECOND) } else { .Shown }
@@ -179,6 +201,53 @@ test "finite display retries survive a terminal switch and never retire an uncer
     assert verify.spec<RetryModel, Pressure, Response>(RetryModel {}).explore(.{ name: "retry" }).states_len() == 70
     retry_turns(.None).assert_proved()
     retry_progress(.None).assert_proved()
-    for bug in [RetryBug.Polls, .Forgets, .Frees] { verify.breaks("retry", retry_turns(bug), .{}).assert_caught() }
+    for bug in [RetryBug.Polls, .Forgets, .Frees, .Silent] { verify.breaks("retry", retry_turns(bug), .{}).assert_caught() }
     verify.breaks("retry", retry_progress(.Sleeps), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn collect(mut c: Core, log: view std.sync.Mutex<Vec<DisplayStop>>) {
+    provide { RetryNotices(log) } { c.report_stops() }
+}
+
+test "only unresolved displays speak, once, and a late refusal can still end the last attempt" {
+    for choice in 0..4u32 {
+        let tape = std.sync.Mutex.new(Tape.new(false))
+        let c = Core.new(settings.Settings {}, .Still)
+        let output = OutputId { raw: 0 }
+        tape.with { mut t => t.screens.push(.Connected { output, connector: "DP-1", gpu: GpuId { raw: 0 }, w: 80, h: 60, millihertz: 60000, layouts: [0], reads_on: false }) }
+        turn(mut c, tape)
+        let log = std.sync.Mutex.new(Vec.with_capacity<DisplayStop>(2))
+        let id = tape.with { mut t => t.submissions[0] }
+        let lost = ScreenEvent.Unknown { output, submission: id }
+        let shown = ScreenEvent.Flipped { output, submission: id, sequence: .None, at_ns: 1 }
+        if choice == 3 { c.outputs[0].rejected = 10 }
+        tape.with { mut t =>
+            // Tape delivers these in reverse order.
+            if choice == 0 { t.screens.push(.Gone { output }) }
+            if choice == 1 { t.screens.push(shown.clone()) }
+            t.screens.push(lost.clone())
+        }
+        turn(mut c, tape)
+        collect(mut c, log)
+        if choice > 1 {
+            assert log.with { mut l => l == [DisplayStop.Pending] }
+            tape.with { mut t => t.screens.push(lost.clone()) }
+            turn(mut c, tape)
+            collect(mut c, log)
+            assert c.wake().is_none() && c.outputs[0].card == .Unknown
+            tape.with { mut t =>
+                if choice == 2 { t.screens.push(shown.clone()) }
+                else { t.screens.push(.Failed { output, submission: .Some(id), error: .NoMemory }) }
+            }
+            turn(mut c, tape)
+            collect(mut c, log)
+        }
+        let said = std.sync.Mutex.into_inner(move log)
+        let t = std.sync.Mutex.into_inner(move tape)
+        assert t.tries == 1 && t.torn == 0 && c.wake().is_none()
+        if choice <= 1 { assert said.is_empty() }
+        if choice == 2 { assert said == [DisplayStop.Pending] }
+        if choice == 3 { assert said == [DisplayStop.Pending, .Refused(.NoMemory)] }
+    }
 }
