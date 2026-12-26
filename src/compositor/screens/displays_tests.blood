@@ -12,6 +12,25 @@ fn some_fd() -> events.Lent needs { std.os.Libc } { events.Lent.over(2) }
 
 priv fn plan(h: core.HardwareLayer) -> core.Plan { core.Plan { hardware_layers: [h], vrr: false, tearing: false } }
 
+/// Prepare the same first order as a live thread, with a test reading it.
+fn Displays.add(mut d: Displays, card: os.Device, move helper: os.Caller) needs { os.Memory, os.Slots, std.os.Libc } {
+    let side = d.prepare(card, move helper) catch { _ => { assert false; return } }
+    d.attach(move side)
+}
+
+test "an unsent output range refuses the worker and returns both lines" {
+    provide { os.Memory, os.Pairs, os.Slots, std.os.Libc } {
+        let before = open_now()
+        let d = Displays.new(1)
+        defer d.close()
+        let helper = os.Caller.open()?
+        let ballast = Ballast { text: "x".repeat(4000) }
+        while helper.order(ballast) {}
+        assert (try d.prepare(NVIDIA, move helper)) is .Err(e) && e.code == std.os.EAGAIN
+        assert d.workers == 0 && d.sides.is_empty() && open_now() == before
+    }
+}
+
 /// Displays with both cards, and the worker of each, all on this thread.
 fn two_sides() -> (Displays, Vec<Worker>) needs { Hardware, os.Pairs, os.Slots, os.Waiting } fails { std.os.Errno } {
     let d = Displays.new(2)
@@ -160,7 +179,9 @@ test "a monitor is lit and shows a frame, and its descriptors are closed on both
         assert sim.with { mut s => s.images == [12u32] }
         d.remove(NVIDIA)
         settle_down(mut d, mut w)
-        assert sim.with { mut s => s.images.is_empty() }
+        // The worker has no usable handles. The last scanout never had
+        // a matching displacement, so it received no explicit discard.
+        assert w.items[0].cards.images.is_empty() && sim.with { mut s => s.images == [12u32] }
         end(move d, move w)
         assert open_now() == before
     } }
@@ -1088,5 +1109,91 @@ test "an unreadable connector on return holds the unsent picture until the next 
             assert !d.sides[0].pictures[0].holds(a) && d.sides[0].pictures[0].holds(b)
             end(move d, move w)
         } }
+    }
+}
+
+test "a replacement on the same number can light while the old card is stuck" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let before = open_now()
+        let (d, w) = both_lent(sim)?
+        errdefer end(move d, move w)
+        settle_down(mut d, mut w)
+        assert hear_all(mut d) == "0 is DP-1"
+        let buffer = core.DmaBuf { fd: some_fd(), ..PICTURE_OF_1920 }
+        let fb = image(mut d, mut w, NVIDIA_FIRST, buffer)?
+        d.commit(NVIDIA_FIRST, plan(core.HardwareLayer { fb, ..PLAIN }))?
+        turn_once(mut w, 0)
+        assert sim.with { mut s => s.commits == 1 }
+        d.hear(0, .Event(.Flipped { output: NVIDIA_FIRST, submission: core.Submission {}, sequence: .None, at_ns: 1 }))
+        d.hear(0, .Event(.Cleared { output: NVIDIA_FIRST, submission: core.Submission {} }))
+        d.hear(0, .Event(.Failed { output: NVIDIA_FIRST, submission: .None, error: .Refused }))
+        d.hear(0, .Event(.Imported { output: NVIDIA_FIRST, fb }))
+        d.hear(0, .Trouble(.Card { card: NVIDIA, reason: "old loan" }))
+        d.retire(NVIDIA)
+        assert d.next() is .Some(.Gone { output }) && output == NVIDIA_FIRST && d.next().is_none()
+        assert (try d.import(NVIDIA_FIRST, buffer)) is .Err(.Gone)
+        assert d.room(NVIDIA)
+        d.add(NVIDIA, os.Caller.open()?)
+        assert !d.room(NVIDIA)
+        w.push_linear(Worker.open(os.Helper.of(d.sides[2].helper))?)
+        let fresh = os.shared_memory()?
+        let old = sim.with { mut s => std.mem.replace(mut s.fds[0], fresh) }
+        d.lend(NVIDIA, std.os.from_raw(fresh))
+        for _ in 0..12u8 { w.items[2].turn(); d.listen() }
+        let .Some(.Connected { output, .. }) = d.next() else { assert false; return }
+        assert output.raw == 2 << PLACE && d.next().is_none()
+        w.items[0].tell(.Trouble(.Card { card: NVIDIA, reason: "late failure" }))
+        w.items[0].tell(.Event(.Flipped { output: NVIDIA_FIRST, submission: core.Submission {}, sequence: .None, at_ns: 1 }))
+        d.listen()
+        assert d.news().is_none() && d.next().is_none()
+        d.import(output, buffer)?
+        w.items[2].turn()
+        d.listen()
+        assert d.next() is .Some(.Imported { output: id, .. }) && id == output
+        assert (try std.os.Libc.fcntl(old, 1, 0)).is_ok()
+        turn_once(mut w, 0)
+        assert w.items[0].retired && !w.items[0].cards.images.is_empty()
+        // Retirement did not close either loan's image. On teardown the
+        // idle import goes, but the old plane still owns its last picture.
+        assert sim.with { mut s => s.images == [11u32, 12] && s.closed.is_empty() }
+        sim.with { mut s => { s.fds[0] = old } }
+        end(move d, move w)
+        assert sim.with { mut s => s.images == [11u32] && s.closed == s.images }
+        assert open_now() == before
+    } }
+}
+
+test "a full line keeps cleanup ahead of retirement and a stopped worker never lends its output numbers" {
+    provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        let d = Displays.new(1)
+        defer d.close()
+        d.add(NVIDIA, os.Caller.open()?)
+        let h = os.Helper.of(d.sides[0].helper)
+        let first: Option<Order> = h.next()
+        assert first is .Some(.Begin { first: 0 })
+        d.hear(0, .Event(.Connected { output: NVIDIA_FIRST, connector: "DP-1", gpu: core.GpuId { raw: NVIDIA.minor }, layouts: [0], w: 1, h: 1, millihertz: 60000, reads_on: false }))
+        assert d.next() is .Some(.Connected { output, .. }) && output == NVIDIA_FIRST
+        fill_up(mut d)
+        d.release(NVIDIA_FIRST, ONE)
+        d.retire(NVIDIA)
+        assert d.sides[0].life == .Draining
+        for _ in 0..32u8 {
+            let skipped: Option<Order> = h.next()
+            assert skipped.is_none()
+        }
+        d.listen()
+        let release: Option<Order> = h.next()
+        let retired: Option<Order> = h.next()
+        assert release is .Some(.Release { fb, .. }) && fb == ONE && retired is .Some(.Retire)
+        h.stop("retired")
+        d.listen()
+        assert d.sides.is_empty() && d.news().is_none()
+        d.add(NVIDIA, os.Caller.open()?)
+        let fresh = os.Helper.of(d.sides[0].helper)
+        let begin: Option<Order> = fresh.next()
+        assert begin is .Some(.Begin { first: n }) && n == 1 << PLACE
+        d.sides[0].helper.close()
     }
 }
