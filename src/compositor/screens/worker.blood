@@ -23,6 +23,8 @@ namespace screens
     Follows { left: Option<u64> }
     /// It starts to look for monitors, which counts as an order that it gave itself. The driver may hang there.
     Looks
+    /// It can no longer wait for something.
+    Stalled { reason: str }
     /// It carried out its orders, and nothing else says so.
     Done
 }
@@ -57,7 +59,6 @@ fn Calls.timed<T>(mut calls: Calls, from_ns: u64, move answer: Result<T, Refusal
 linear struct Worker {
     cards: Cards
     helper: os.Helper
-    watched: os.Watched
     priv read: u64 = 0
     /// It said nothing since it read the last order.
     priv owes: bool = false
@@ -68,7 +69,7 @@ linear struct Worker {
 const PLACE: u32 = 24
 
 fn Worker.open(move helper: os.Helper) -> Worker needs { os.Memory } fails { std.os.Errno } {
-    Worker { cards: Cards.new(0)?, helper, watched: os.Watched.new() }
+    Worker { cards: Cards.new(0)?, helper }
 }
 
 fn Worker.close(move w: Worker) needs { Hardware } {
@@ -76,10 +77,10 @@ fn Worker.close(move w: Worker) needs { Hardware } {
     cards.close()
 }
 
-/// Carries out every order that waits, then reads what the cards report and takes one step to find
+/// Carries out a batch of orders, then reads what the cards report and takes one step to find
 /// monitors. It waits only for a driver, and for room to answer.
 fn Worker.turn(mut w: Worker) needs { Hardware, Hotplug, os.Slots, os.Waiting } {
-    while w.obey_next() {}
+    for _ in 0..os.ORDER_BATCH { if !w.obey_next() { break } }
     let start = std.sys.Clock.now()
     if w.cards.notice(start) { w.looks() }
     let _ = w.cards.listen(start)
@@ -108,16 +109,28 @@ fn Worker.obey_next(mut w: Worker) -> bool needs { Hardware, os.Slots, os.Waitin
     true
 }
 
-/// Sleeps until there is something for `turn`.
-fn Worker.sleep(mut w: Worker, news: Option<i32>) needs { os.Slots, os.Waiting, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
-    let now = std.sys.Clock.now()
-    let wait: i32 = if w.cards.wake(now) is .Some(at) { std.os.remaining_ms(at, now) } else { -1 }
-    w.helper.tell_allocated()
-    w.watched.clear()
-    w.helper.watch(mut w.watched)
-    if news is .Some(fd) { w.watched.add(fd) }
-    w.cards.watch(mut w.watched)
-    w.watched.sleep(wait)?
+/// Lists everything that has something for `turn`, except word of monitors, which `Hotplug` brings.
+fn Worker.watch(w: Worker, now_ns: u64, mut into: os.Listing) {
+    w.helper.list("its orders", mut into)
+    w.cards.watch("its card", mut into)
+    if w.cards.wake(now_ns) is .Some(at) {
+        if at <= now_ns { into.run_now() } else { into.wake_at("its monitors", at, 0) }
+    }
+}
+
+/// The work of a card's thread, for its event loop.
+layer Working(worker: view std.sync.Mutex<Worker>): os.Sources needs { Hotplug, Hardware, os.Sources, os.Slots, os.Waiting, std.sys.Clock } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        worker.with { mut w => {
+            w.helper.tell_allocated()
+            w.watch(std.sys.Clock.now(), mut into)
+        } }
+    }
+    fn hear() {
+        os.Sources.hear()
+        worker.with { mut w => w.turn() }
+    }
 }
 
 fn Worker.obey(mut w: Worker, move o: Order, now_ns: u64) -> Work needs { Hardware, os.Slots, os.Waiting } {
@@ -168,27 +181,34 @@ fn Worker.report(mut w: Worker, work: Work) needs { os.Slots } {
 /// The thread itself. `given` names the lines to and from the main thread.
 @c_fn("platelet_card_thread")
 pub fn card_thread(given: u64) -> u64 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, Drm, Netlink, os.Memory, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.Unsafe } { provide { CardDriver.Live } {
-        let stopped = try {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Drm, Netlink, os.Memory, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.Unsafe } { provide { CardDriver.Live, os.Polling.Live } {
+        let problem: str = try {
             let uevents = Uevents.open()?
             defer uevents.close()
-            provide { Hotplug.Live(uevents) } { serve(given, uevents.fd().raw_fd())? }
+            let worker = std.sync.Mutex.new(Worker.open(os.Helper.received(given))?)
+            defer close_worker(move worker)
+            worker.with { mut w => w.helper.begin() }
+            provide { Hotplug.Live(uevents), Working(worker) } { serve(worker)? }
+            ""
+        } catch {
+            std.os.Errno { code } => std.os.Errno { code }.message()
+            events.Sleepless { reason } => reason.clone()
         }
-        if stopped is .Err(e) {
+        if !problem.is_empty() {
             let helper = os.Helper.received(given)
-            helper.stop(e.message())
+            helper.stop(problem)
         }
     } }
     0
 }
 
-/// Runs until the process ends, or nobody can give it orders any more. `news` is where word of monitors comes from.
-priv fn serve(given: u64, news: i32) needs { Hardware, Hotplug, os.Slots, os.Threads, os.Waiting } fails { std.os.Errno } {
-    let w = Worker.open(os.Helper.received(given))?
-    defer w.close()
-    w.helper.begin()
-    while !w.helper.is_over() {
-        w.turn()
-        w.sleep(.Some(news))?
+fn close_worker(move worker: std.sync.Mutex<Worker>) needs { Hardware } { std.sync.Mutex.into_inner(move worker).close() }
+
+/// Runs until the process ends, or nobody can give it orders any more.
+fn serve(worker: view std.sync.Mutex<Worker>) needs { os.Polling, os.Sources, os.Waiting, std.os.Libc } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    while !worker.with({ mut w => w.helper.is_over() }) {
+        listing.turn(.None)?
+        while listing.stall() is .Some(s) { worker.with { mut w => w.tell(.Stalled { reason: s.text() }) } }
     }
 }

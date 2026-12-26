@@ -2,8 +2,42 @@ namespace platelet
 
 /// Asks rtkit to put the threads that send frames ahead of others when the machine is busy. It is the
 /// service that may do so for ordinary programs. Nothing here waits, and without rtkit everything goes
-/// on as it is. `bus` is empty without a system bus, and `asked` has the requests without an answer.
-linear struct Priority { priv bus: Vec<seat.Bus>, priv asked: Vec<u32> = [] }
+/// on as it is. `bus` is empty without a system bus, and `boosts` has the requests without an answer.
+linear struct Priority { priv bus: Vec<seat.Bus>, priv boosts: Boosts = Boosts {} }
+
+/// A silent service cannot keep its socket in the wait set forever. Each request gets
+/// the same five seconds as the session bus. No retry: normal priority is enough.
+priv const ANSWER_NS: u64 = 5_000_000_000
+
+@derive(Copy, Eq) struct Boost { serial: u32, thread: u64, until_ns: u64 }
+@derive(Eq) struct Boosts { waiting: Vec<Boost> = [] }
+
+fn Boosts.add(mut b: Boosts, serial: u32, thread: u64, now_ns: u64) {
+    b.waiting.push(Boost { serial, thread, until_ns: now_ns.saturating_add(ANSWER_NS) })
+}
+
+/// Requests are made in monotonic order and all get the same allowance.
+fn Boosts.deadline(b: Boosts) -> Option<u64> {
+    if b.waiting.is_empty() { .None } else { .Some(b.waiting[0].until_ns) }
+}
+
+/// Refuse unrelated, duplicate and late replies without disturbing another request.
+fn Boosts.answer(mut b: Boosts, m: wire.dbus.Message, mut reasons: Vec<str>) -> bool {
+    if m.kind != .Reply && m.kind != .Error { return false }
+    let .Some(i) = b.waiting.find_index({ q => q.serial == m.reply_to }) else { return false }
+    let _ = b.waiting.try_remove(i)
+    if m.kind == .Error { reasons.push(m.error.clone()) }
+    true
+}
+
+/// Heard replies take precedence over expiry on the same turn. Report the rest in
+/// request order, once each, even if several deadlines passed during a stall.
+fn Boosts.expire(mut b: Boosts, now_ns: u64, mut reasons: Vec<str>) {
+    while b.deadline() is .Some(at) && at <= now_ns {
+        let .Some(q) = b.waiting.try_remove(0) else { break }
+        reasons.push("no priority reply for thread ${q.thread}")
+    }
+}
 
 /// The nice level -15, the way a message holds it. rtkit allows no more. Its realtime priority would be
 /// stronger, but the kernel ends a program whose realtime thread computes for 200 ms, and one call to
@@ -25,37 +59,38 @@ fn Priority.close(move p: Priority) needs { seat.Host } {
 }
 
 /// Asks for the thread that the kernel calls `thread`. `listen` sends it.
-fn Priority.ask(mut p: Priority, thread: u64) {
+fn Priority.ask(mut p: Priority, thread: u64, now_ns: u64) {
     if p.bus.len_linear() == 0 { return }
     let m = wire.dbus.Message { kind: .Call, destination: RTKIT.clone(), path: "/org/freedesktop/RealtimeKit1", interface: RTKIT.clone(), member: "MakeThreadHighPriority", signature: "ti" }
     m.payload.push_u64_le(thread)
     m.payload.push_u32_le(AHEAD)
-    p.asked.push(p.bus.items[0].call(move m))
+    p.boosts.add(p.bus.items[0].call(move m), thread, now_ns)
 }
 
 /// Sends what is waiting and reads the answers. Returns why threads stay where they are, for each that
 /// does.
-fn Priority.listen(mut p: Priority) -> Vec<str> needs { seat.Host } {
+fn Priority.listen(mut p: Priority, now_ns: u64) -> Vec<str> needs { seat.Host } {
     let reasons: Vec<str> = []
     let m = wire.dbus.Message { kind: .Other }
-    while !p.asked.is_empty() {
+    for _ in 0..os.LINE_BATCH {
+        if p.boosts.waiting.is_empty() { break }
         match try p.bus.items[0].next(mut m) {
-            .Ok(true) => {
-                if m.kind != .Reply && m.kind != .Error { continue }
-                let .Some(i) = p.asked.find_index({ serial => serial == m.reply_to }) else { continue }
-                let _ = p.asked.try_remove(i)
-                if m.kind == .Error { reasons.push(m.error.clone()) }
-            }
+            .Ok(true) => { let _ = p.boosts.answer(m, mut reasons) }
             .Ok(false) => break
             .Err(e) => {
                 if p.bus.try_remove(0) is .Some(b) { b.close() }
-                p.asked.clear()
+                p.boosts.waiting.clear()
                 reasons.push(e.text())
             }
         }
     }
+    p.boosts.expire(now_ns, mut reasons)
     reasons
 }
 
 /// Lists the bus while an answer is due.
-fn Priority.watch(p: Priority, mut into: os.Listing) { if !p.asked.is_empty() { p.bus.view_linear()[0].watch("the priority service", mut into) } }
+fn Priority.watch(p: Priority, mut into: os.Listing) {
+    let .Some(at) = p.boosts.deadline() else { return }
+    p.bus.view_linear()[0].watch("the priority service", mut into)
+    into.wake_at("the priority service", at, 0)
+}
