@@ -73,6 +73,8 @@ struct Run {
     sent_ns: u64 = 0
     priv heard_ns: u64 = 0
     /// When the frame of this turn was sent that we did not hear of yet.
+    submission: core.Submission = core.Submission {}
+    priv sent_by: u64 = 0
     priv due_ns: Option<u64> = .None
     /// When the first one was sent that the card refused, if none was shown since then.
     refused_ns: Option<u64> = .None
@@ -109,6 +111,8 @@ struct Run {
     /// All turns before the last one, and that one until its last frame. `ticks` counts it if the driver does not.
     priv before: Turn = Turn {}
     priv turn: Turn = Turn {}
+    /// Ordered calls that kept a submitted frame waiting.
+    waits: Vec<wire.probe.Wait> = []
     /// The first of `missed`.
     misses: Vec<Miss>
     ticks: Ticks
@@ -478,9 +482,10 @@ fn Record.on_paint(mut r: Record, e: core.PaintEvent) {
 fn Record.on_import(mut r: Record, output: core.OutputId, fb: core.FbId) { for run in mut r.runs { if run.output == output { run.images[run.made] = Image { fb: .Some(fb) } } } }
 
 /// The card took this frame.
-fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) { for run in mut r.runs { if run.output == output { run.sends(plan) } } }
+fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) { for run in mut r.runs { if run.output == output && !run.gone { run.sends(plan) } } }
 
 priv fn Run.sends(mut run: Run, plan: core.Plan) {
+    run.submission = plan.submission
     let step: Option<u32> = .None
     for image in mut run.images { if plan.hardware_layers.len() == 1 && image.fb == .Some(plan.hardware_layers[0].fb) { step = std.mem.replace(mut image.step, .None) } }
     if step.is_none() || step == run.shown { run.stale += 1 }
@@ -500,9 +505,10 @@ fn Record.on_route(mut r: Record, output: core.OutputId, route: core.Route) {
 }
 
 fn Record.on_commit(mut r: Record, output: core.OutputId, refused: Option<core.ScreenError>, from_ns: u64, until_ns: u64) {
-    let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
+    let .Some(i) = r.runs.find_index({ run => run.output == output && !run.gone }) else { return }
     let lights = !r.runs[i].lit
     r.now_ns = std.num.max(r.now_ns, until_ns)
+    r.runs[i].sent_by = until_ns
     r.runs[i].sent_ns = from_ns
     if refused is .Some(error) { r.failed(i, error) } else {
         r.reached(output, SENT, until_ns)
@@ -521,10 +527,11 @@ fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
         .Connected { output, connector, gpu, w, h, millihertz, .. } => {
             let title = "$connector  ${w}x$h at ${std.text.fmt_f64_fixed(millihertz.to_f64() / 1000.0, 3)} Hz"
             if r.drawn.find_index({ d => d.gpu == gpu }).is_none() { r.drawn.push(Drawn { gpu }) }
-            r.runs.push(Run { output, gpu, title, connector: connector.clone(), w, h, millihertz, painters: Vec.with_capacity<(core.GpuId, u64)>(MAX_PAINTERS), ticks: Ticks.new(millihertz), misses: Vec.with_capacity<Miss>(MOST_MISSES) })
+            r.runs.push(Run { output, gpu, title, connector: connector.clone(), w, h, millihertz, painters: Vec.with_capacity<(core.GpuId, u64)>(MAX_PAINTERS), ticks: Ticks.new(millihertz), waits: Vec.with_capacity<wire.probe.Wait>(wire.probe.MAX_WAITS), misses: Vec.with_capacity<Miss>(MOST_MISSES) })
         }
-        .Flipped { output, sequence, at_ns, .. } => {
-            let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
+        .Flipped { output, sequence, at_ns, submission } => {
+            let .Some(i) = r.runs.find_index({ run => run.output == output && !run.gone }) else { return }
+            if r.runs[i].submission != submission || submission.raw > 0 && r.runs[i].flying == .None { return }
             r.runs[i].counted = sequence.is_some()
             for c in r.longest {
                 if c.span.on == .Display(r.runs[i].gpu) { r.runs[i].unreported_ns = std.num.min(c.span.took(), LONG_NS) }
@@ -533,7 +540,7 @@ fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
             r.runs[i].flipped(Flip { sequence: sequence ?? 0, at_ns }, r.away, r.now_ns, r.calls)
         }
         // Without a frame on its way, an image was refused.
-        .Failed { output, error, .. } => if r.runs.find_index({ run => run.output == output && run.flying != .None }) is .Some(i) {
+        .Failed { output, error, submission } => if r.runs.find_index({ run => run.output == output && !run.gone && run.flying != .None && submission == .Some(run.submission) }) is .Some(i) {
             r.runs[i].commits -= 1
             r.failed(i, error)
         }
@@ -596,18 +603,15 @@ fn Run.flipped(mut run: Run, flip: Flip, away: bool, now_ns: u64, calls: Calls) 
 priv fn Run.follows(mut run: Run, flip: Flip, calls: Calls) {
     let (last, period, lights) = (run.last.at_ns, run.ticks.period_ns, run.flying == .Lighting)
     let lasted = flip.at_ns.saturating_sub(last)
-    let delay = run.delay(flip.at_ns, flip.at_ns.saturating_sub(1), calls)
-    // The refresh that it takes is none that it missed: the one that shows it, or the last one before it set the mode.
-    let earlier = flip.at_ns - std.num.min(period, lasted)
-    let held_until = std.num.min(delay.had_ns + LONG_NS, if lights { earlier } else { std.num.max(delay.had_ns, earlier) })
     if run.counted {
         // The kernel may report the same refresh twice.
         let count = flip.sequence.wrapping_sub(run.last.sequence).to_u64().saturating_sub(1)
         run.turn.left = run.turn.left.plus(Left { least: count, most: count })
         let (refresh, every): (Option<u64>, u64) = if run.lit_by_last && lights { (.None, period) } else if lights { (.Some(last), period) } else { (.Some(flip.at_ns), if run.lit_by_last { period } else { std.num.max(lasted / (count + 1), 1) }) }
-        run.turn.held_up = run.turn.held_up.plus(refreshes(delay.without_ns, held_until, refresh, every))
+        if count > 0 { run.waits_for(flip, calls, refresh, every) }
     } else {
-        run.ticks.waited(delay.without_ns, held_until)
+        let delay = run.delay(flip.at_ns, flip.at_ns.saturating_sub(1), calls)
+        run.waits_for(flip, calls, .None, period)
         // One that sets the mode takes the last refresh before that.
         let sent = if lights { flip.at_ns.saturating_sub(period) } else { run.due_ns ?? last }
         let slack = if run.unreported_ns == 0 && lasted > period + period / PROMPT.to_u64() { LONG_NS } else { run.unreported_ns }
@@ -620,6 +624,38 @@ priv fn Run.follows(mut run: Run, flip: Flip, calls: Calls) {
     run.between_ns += lasted
     run.turn.lasted_ns += lasted
     run.followed += 1
+}
+
+/// Replay the display worker from the earliest possible enqueue. A free
+/// interval ends the chain. Each requested call has its own reserve and end.
+priv fn Run.waits_for(mut run: Run, flip: Flip, calls: Calls, refresh: Option<u64>, every: u64) {
+    let .Some(begin) = run.due_ns else { return }
+    if begin < run.last.at_ns || run.flying == .None || run.gone || run.sent_by < begin || run.sent_by >= flip.at_ns { return }
+    let available = begin
+    let first = run.waits.len()
+    let keep = first
+    for at in calls.count.saturating_sub(32)..calls.count {
+        let c = calls.last[at % 32]
+        if c.span.on != .Display(run.gpu) || c.span.took() < LONG_NS || c.span.until_ns <= run.sent_by { continue }
+        let w = wire.probe.Wait {
+            output: run.output.raw, picture: run.frames + 1, submission: run.submission.raw
+            previous_ns: run.last.at_ns, begin_ns: begin, sent_ns: run.sent_by, shown_ns: flip.at_ns
+            from_ns: c.span.from_ns, until_ns: c.span.until_ns
+        }
+        if !w.continues(available) || run.waits.len() == wire.probe.MAX_WAITS || run.waits.len() > first && w.from_ns < available { break }
+        run.waits.push(w)
+        available = w.until_ns
+        if !c.was_asked_for() { continue }
+        if run.counted {
+            let held = refreshes(w.reserve(), w.until_ns, refresh, every)
+            if held.most > 0 { keep = run.waits.len() }
+            run.turn.held_up = run.turn.held_up.plus(held)
+        } else {
+            if run.ticks.within(run.ticks.wait(w.reserve(), w.until_ns)).most > 0 { keep = run.waits.len() }
+            run.ticks.waited(w.reserve(), w.until_ns)
+        }
+    }
+    while run.waits.len() > keep { let _ = run.waits.try_remove(run.waits.len() - 1) }
 }
 
 /// How many refreshes there were after `from_ns` and until `until_ns`. One was at `refresh_ns`, if that is known.
@@ -735,6 +771,10 @@ fn Record.report(r: Record) -> str {
             out.push("  moving     $refreshes refreshes at $rate Hz, ${run.missed} missed, ${run.held_up} held up while a monitor was lit or looked for\n")
         }
         out.push(run.doubts())
+        if run.held_up > 0 {
+            out.push("  orders     output ${run.output.raw}, last submission ${run.submission.raw}\n")
+            for w in run.waits { out.push("${w.line()}\n") }
+        }
         let unlisted = run.missed
         for m in run.misses {
             out.push("  missed     ${m.count} after refresh ${m.after.sequence} at ${m.after.at_ns} ns\n")
