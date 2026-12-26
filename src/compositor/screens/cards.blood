@@ -1,0 +1,670 @@
+namespace screens
+
+/// The cards we show pictures on, and the monitors plugged into them. Trouble with one card or monitor
+/// never stops the others: it is told by `trouble`. Everything here belongs to one thread.
+pub linear struct Cards {
+    priv cards: Vec<Held>
+    priv heads: Vec<Head>
+    priv images: Vec<Image>
+    priv events: std.VecDeque<core.ScreenEvent>
+    priv troubles: std.VecDeque<Trouble>
+    /// How often a card had something to report.
+    priv read: u64 = 0
+    priv batch: Batch
+    /// Where a card's reports are read into.
+    priv reports: Vec<u8>
+    priv search: Search
+    /// The cards another terminal has now.
+    priv away: Vec<os.Device>
+    /// The cards that another program may have changed since they were last settled. No frame goes to
+    /// them until then.
+    priv changed: Vec<os.Device>
+    priv rescues: Vec<Rescue>
+    ids: u32
+    attempts: u64 = 0
+    calls: Calls = Calls {}
+}
+
+/// A card logind lent us.
+linear struct Held {
+    card: Card
+    device: os.Device
+    habits: Habits
+}
+
+/// One monitor we light.
+struct Head {
+    id: core.OutputId
+    card: os.Device
+    route: Route
+    /// The timings as the card's own object.
+    timings: u32
+    flight: Flight = Flight {}
+    submission: core.Submission = core.Submission {}
+    replacement: core.Submission = core.Submission {}
+    /// Check ownership independently of the main thread at the last point
+    /// before removing a framebuffer. Only this output can use these handles.
+    proposed: Option<core.FbId> = .None
+    current: Option<core.FbId> = .None
+    reading: Option<core.FbId> = .None
+    state: HeadState = .Unlit
+    /// The card refused the last image or frame, and that was told.
+    spurned: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show) enum HeadState {
+    /// The next frame sets everything.
+    Unlit
+    /// The card has every setting of `route`, so a frame need only name a picture.
+    Lit
+    /// The card refused a frame. What it can do has changed since the monitor was routed, so
+    /// `settle` finds out anew.
+    Refused
+}
+
+/// An image that core can show on `output`. `raw` is what the card calls it.
+@derive(Copy) struct Image { fb: core.FbId, output: core.OutputId, raw: u32 }
+
+@derive(bind.Pack) pub enum Trouble {
+    /// The card is let go, with all its monitors.
+    Card { card: os.Device, reason: str }
+    /// The card's driver has not answered for long. Told once each time.
+    Silent { card: os.Device }
+    Monitor { connector: str, reason: str }
+}
+
+/// What one commit changes, in the four lists the kernel reads, and room to hand them over in.
+/// Reused, so a frame allocates nothing.
+linear struct Batch { objects: Vec<u32>, counts: Vec<u32>, properties: Vec<u32>, values: Vec<u64>, request: os.Pinned }
+
+priv const REQUEST_BYTES: u64 = 65536
+/// At worst each setting has its own object, count, property and value (4 + 4 + 4 + 8 bytes).
+/// Leave room for 16-byte alignment between the four arrays in Pinned.
+priv const MOST_SETTINGS: u64 = (REQUEST_BYTES - 3 * 15) / 20
+
+const EVENT_LEN: u64 = 32
+/// The kind and the length, which every event starts with.
+const EVENT_HEADER: u64 = 8
+const EVENT_USER_DATA: u64 = 8
+const EVENT_SECONDS: u64 = 16
+const EVENT_MICROSECONDS: u64 = 20
+const EVENT_SEQUENCE: u64 = 24
+const EVENT_CRTC: u64 = 28
+const LAST_ATTEMPT: u64 = (1u64 << 56) - 1
+const FLIP_COMPLETE: u32 = 2
+
+/// What everything done with the cards takes, except waiting for them.
+pub bundle Hardware = { CardDriver, os.Memory, std.os.Libc, std.sys.Fs, std.sys.Clock }
+
+/// Numbers its monitors from `first` on.
+pub fn Cards.new(first: u32) -> Cards needs { os.Memory } fails { std.os.Errno } {
+    Cards {
+        cards: Vec.new_linear<Held>()
+        heads: []
+        images: Vec.with_capacity<Image>(32)
+        events: std.VecDeque.with_capacity<core.ScreenEvent>(64)
+        troubles: std.VecDeque.with_capacity<Trouble>(4)
+        batch: Batch.open()?
+        reports: Vec.filled<u8>(1024, 0)
+        search: Search.new()
+        away: []
+        changed: []
+        rescues: []
+        ids: first
+    }
+}
+
+pub fn Cards.close(move cs: Cards) needs { Hardware } {
+    while cs.heads.len() > 0 { cs.forget(0) }
+    let Cards { cards, batch, .. } = move cs
+    cards.drain_with { move h => Held.close(move h) }
+    batch.close()
+}
+
+/// Does what logind last said of a card. Nothing touches a new loan before the old one is let go of, and
+/// nothing touches a card that is not ours after this.
+fn Cards.follow(mut cs: Cards, device: os.Device, grant: Grant, now_ns: u64) needs { Hardware } {
+    if grant.loan != .Held { cs.remove(device) }
+    if grant.access != .Ours { cs.pause(device) }
+    if grant.unsent() is .Some(fd) { cs.add(device, std.os.from_raw(fd), now_ns) } else if grant.access == .Ours { cs.regain(device, now_ns) }
+}
+
+/// Takes a card logind gave us. If another terminal has it, `pause` it before. `listen` finds its monitors.
+pub fn Cards.add(mut cs: Cards, device: os.Device, move fd: std.os.Fd, now_ns: u64) needs { Hardware } {
+    match move (try Held.over(device, move fd, mut cs.calls)) {
+        .Ok(held) => {
+            cs.cards.push_linear(move held)
+            if !cs.away.contains(device) { cs.regain(device, now_ns) }
+        }
+        .Err(e) => cs.troubles.push_back(.Card { card: device, reason: e.reason.clone() })
+    }
+}
+
+/// Has the card back after another program used it, which may have changed anything. Everything its
+/// driver knows of is lit at once. `listen` finds out the rest, which has taken NVIDIA's 240 ms.
+pub fn Cards.regain(mut cs: Cards, device: os.Device, now_ns: u64) needs { Hardware } {
+    cs.away.retain { d => d != device }
+    let .Some(card) = cs.at(device) else { return }
+    if !cs.changed.contains(device) { cs.changed.push(device) }
+    cs.rescues.retain { r => r.card != device }
+    if (try cs.settle(card, now_ns)) is .Err(e) { cs.let_go(card, e) } else { cs.ask_all(card) }
+}
+
+/// Another terminal has the card until `regain`. Its frames wait.
+pub fn Cards.pause(mut cs: Cards, device: os.Device) { if !cs.away.contains(device) { cs.away.push(device) } }
+
+/// Lets go of a card that was taken away.
+pub fn Cards.remove(mut cs: Cards, device: os.Device) needs { Hardware } {
+    let i: u64 = 0
+    while i < cs.heads.len() {
+        if cs.heads[i].card == device { cs.forget(i) } else { i += 1 }
+    }
+    cs.changed.retain { d => d != device }
+    cs.away.retain { d => d != device }
+    cs.rescues.retain { r => r.card != device }
+    cs.search.forget(device)
+    let .Some(card) = cs.at(device) else { return }
+    if cs.cards.try_remove(card) is .Some(held) { held.close() }
+}
+
+/// What went wrong since the last call, one at a time.
+pub fn Cards.trouble(mut cs: Cards) -> Option<Trouble> { cs.troubles.pop_front() }
+
+/// Lists the cards for an event loop. `what` is as in `os.Listing.add`.
+pub fn Cards.watch(cs: Cards, what: str, mut into: os.Listing) { for h in cs.cards.view_linear() { into.add(what, h.card.raw(), cs.read) } }
+
+/// Reads what the kernel tells of monitors that came or went. Asks no driver, so it never waits. Returns
+/// whether `listen` will take a step to find and light them.
+pub fn Cards.notice(mut cs: Cards, now_ns: u64) -> bool needs { Hotplug, Hardware } {
+    cs.hear_all()
+    for r in mut cs.rescues { if !cs.away.contains(r.card) && r.wake(now_ns) { cs.search.add(r.card, []) } }
+    cs.searching()
+}
+
+/// Reads what the cards have to report, for `next`. Before that it takes the step that `notice` told of, if
+/// there is one, and that can take the driver many milliseconds. Otherwise it never waits. Returns whether
+/// it took one. `wake` tells when to call both again. Answer the frames that came meanwhile before that.
+pub fn Cards.listen(mut cs: Cards, now_ns: u64) -> bool needs { Hotplug, Hardware } {
+    let step = cs.search.next(cs.away)
+    if step is .Some(s) { cs.take(s, now_ns) }
+    if cs.rescues.find_index({ r => r.news == .Unclear }).is_some() {
+        cs.hear_all()
+        for r in mut cs.rescues { if r.news == .Unclear { r.news = .Quiet } }
+    }
+    cs.calls.before_reads = cs.calls.spans.len()
+    let i: u64 = 0
+    while i < cs.cards.len_linear() {
+        if cs.read(i) is .Err(e) { cs.let_go(i, e) } else { i += 1 }
+    }
+    for h in mut cs.heads {
+        if h.flight.clears(now_ns) {
+            h.reading = .None
+            cs.events.push_back(.Cleared { output: h.id, submission: h.replacement })
+        }
+    }
+    step.is_some()
+}
+
+/// Whether `listen` can find out more about monitors that came or went.
+fn Cards.searching(cs: Cards) -> bool { !cs.search.done(cs.away) }
+
+/// When there is something to do if nothing happens before: `now_ns` for at once.
+pub fn Cards.wake(cs: Cards, now_ns: u64) -> Option<u64> {
+    if !cs.events.is_empty() || !cs.troubles.is_empty() || cs.searching() { return .Some(now_ns) }
+    let first: Option<u64> = .None
+    for h in cs.heads {
+        if h.flight.clears_ns is .Some(at) && (first ?? at) >= at { first = .Some(at) }
+    }
+    for r in cs.rescues { if r.stage is .Resting { until_ns } && !cs.away.contains(r.card) && (first ?? until_ns) >= until_ns { first = .Some(until_ns) } }
+    first
+}
+
+pub fn Cards.next(mut cs: Cards) -> Option<core.ScreenEvent> { cs.events.pop_front() }
+
+priv fn Cards.hear_all(mut cs: Cards) needs { Hotplug, Hardware } {
+    for _ in 0..HOTPLUG_BATCH {
+        let .Some(changed) = Hotplug.next() else { break }
+        cs.hear(changed)
+    }
+}
+
+/// Nothing is asked of a card that another terminal has: `regain` asks everything.
+fn Cards.hear(mut cs: Cards, changed: Changed) needs { Hardware } {
+    for r in mut cs.rescues { r.hear(changed) }
+    let devices = [h.device for h in cs.cards.view_linear() if !cs.away.contains(h.device)]
+    for device in devices {
+        match changed {
+            .Connector { card, id } => if card == device { cs.search.add(device, [id]) }
+            .Card(card) if card != device => {}
+            _ => if cs.at(device) is .Some(i) { cs.ask_all(i) }
+        }
+    }
+}
+
+priv fn Cards.ask_all(mut cs: Cards, card: u64) needs { Hardware } {
+    match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.connectors(cs.cards.view_linear()[card].card)) {
+        .Ok(ids) => cs.search.add(cs.cards.view_linear()[card].device, ids)
+        .Err(e) => cs.let_go(card, e)
+    }
+}
+
+priv fn Cards.take(mut cs: Cards, step: Step, now_ns: u64) needs { Hardware } {
+    let .Some(card) = cs.at(step.card()) else { return }
+    let taken: Result<(), Refusal> = match step {
+        .Ask { connector, .. } => match move (try cs.cards.view_linear()[card].ask(connector, mut cs.calls)) {
+            .Ok(_) => .Ok(())
+            .Err(e) => cs.pass_over(step.card(), connector, move e)
+        }
+        .Settle(_) => try cs.settle(card, now_ns)
+    }
+    if taken is .Err(e) { cs.let_go(card, e) }
+}
+
+/// Asks what is on `connector`, unless the driver already noticed that nothing is. Intel's takes 670 ms
+/// to say so again where something is plugged in that does not answer.
+priv fn Held.ask(h: Held, connector: u32, mut calls: Calls) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    if h.habits.notices && calls.timed(std.sys.Clock.now(), try CardDriver.vacant(h.card, connector))? { return }
+    calls.timed(std.sys.Clock.now(), try CardDriver.ask(h.card, connector))?
+}
+
+/// Goes on without the monitor on `connector` of `device`. Only if the whole card is gone is that an error.
+priv fn Cards.pass_over(mut cs: Cards, device: os.Device, connector: u32, move e: Refusal) -> Result<(), Refusal> {
+    if e.kind == .Gone { return .Err(move e) }
+    let known = cs.heads.find_index({ h => h.card == device && h.route.connector == connector })
+    cs.complain(if known is .Some(i) { cs.heads[i].route.name.clone() } else { "connector $connector" }, e.reason)
+    .Ok(())
+}
+
+/// Core tries again for as long as a card refuses, so only the first refusal in a row is worth telling.
+priv fn Cards.spurn(mut cs: Cards, i: u64, reason: str) {
+    if !cs.heads[i].spurned { cs.complain(cs.heads[i].route.name, reason) }
+    cs.heads[i].spurned = true
+}
+
+fn Cards.complain(mut cs: Cards, connector: str, reason: str) { cs.troubles.push_back(.Monitor { connector: connector.clone(), reason: reason.clone() }) }
+
+priv fn Cards.read(mut cs: Cards, card: u64) -> Result<(), Refusal> needs { std.sys.Clock, CardDriver } {
+    let bytes = std.mem.replace(mut cs.reports, [])
+    let read = try cs.read_into(card, mut bytes)
+    cs.reports = bytes
+    read
+}
+
+priv fn Cards.read_into(mut cs: Cards, card: u64, mut bytes: Vec<u8>) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    // Leave further reports readable for the next turn.
+    for _ in 0..os.LINE_BATCH {
+        let count = cs.calls.timed(std.sys.Clock.now(), try CardDriver.reports(cs.cards.view_linear()[card].card, mut bytes))?
+        if count == 0 || count > bytes.len() { return }
+        cs.read += 1
+        cs.on_events(cs.cards.view_linear()[card].device, bytes[..count], cs.cards.view_linear()[card].habits, std.sys.Clock.now())
+    }
+}
+
+fn Cards.on_events(mut cs: Cards, device: os.Device, bytes: [u8], habits: Habits, received_ns: u64 = 0) {
+    let at: u64 = 0
+    while at + EVENT_HEADER <= bytes.len() {
+        let len = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        if len < EVENT_HEADER || at + len > bytes.len() { return }
+        if std.bytes.load_u32_le(bytes, at) == FLIP_COMPLETE && len == EVENT_LEN {
+            let attempt = Attempt {
+                cookie: Cookie { raw: std.bytes.load_u64_le(bytes, at + EVENT_USER_DATA) }
+                crtc: std.bytes.load_u32_le(bytes, at + EVENT_CRTC)
+            }
+            if cs.heads.find_index({ h => h.card == device && h.flight.stage == .Sent(attempt) }) is .Some(i) {
+                let output = cs.heads[i].id
+                let seconds = std.bytes.load_u32_le(bytes, at + EVENT_SECONDS).to_u64()
+                let microseconds = std.bytes.load_u32_le(bytes, at + EVENT_MICROSECONDS).to_u64()
+                if microseconds >= 1_000_000 { at += len; continue }
+                let sequence: Option<u32> = if habits.counts { .Some(std.bytes.load_u32_le(bytes, at + EVENT_SEQUENCE)) } else { .None }
+                let at_ns = seconds * 1_000_000_000 + microseconds * 1000
+                // An early or coarse driver timestamp cannot shorten the fixed
+                // refresh guard. Keep the driver's time separate for diagnostics.
+                let earliest = std.num.max(at_ns, received_ns)
+                let landing = cs.heads[i].flight.reported(attempt, earliest, if habits.early { cs.heads[i].route.refresh_ns() } else { 0 })
+                let submission = cs.heads[i].submission
+                if landing.cleared_before { cs.events.push_back(.Cleared { output, submission: cs.heads[i].replacement }) }
+                if landing.flipped {
+                    cs.heads[i].reading = if landing.cleared { .None } else { cs.heads[i].current }
+                    cs.heads[i].current = std.mem.replace(mut cs.heads[i].proposed, .None)
+                    cs.heads[i].replacement = submission
+                    cs.events.push_back(.Flipped { output, submission, sequence, at_ns })
+                }
+                if landing.cleared { cs.events.push_back(.Cleared { output, submission }) }
+            }
+        }
+        at += len
+    }
+}
+
+/// Makes `buffer` showable on `output` as `fb`. `next` tells whether the card took it.
+pub fn Cards.import(mut cs: Cards, output: core.OutputId, fb: core.FbId, buffer: core.DmaBuf) needs { std.sys.Clock, CardDriver } {
+    let .Some(i) = cs.find(output) else { return }
+    let .Some(card) = cs.at(cs.heads[i].card) else { return }
+    match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.import(cs.cards.view_linear()[card].card, buffer, cs.heads[i].route.layouts)) {
+        .Ok(raw) => {
+            cs.heads[i].spurned = false
+            cs.images.push(Image { fb, output, raw })
+            cs.events.push_back(.Imported { output, fb })
+        }
+        .Err(e) => {
+            cs.spurn(i, "its card does not take the picture: ${e.reason}")
+            cs.events.push_back(.Failed { output, submission: .None, error: e.kind })
+        }
+    }
+}
+
+/// Gives back an image that is neither on screen nor on its way there.
+pub fn Cards.release(mut cs: Cards, output: core.OutputId, fb: core.FbId) needs { std.sys.Clock, CardDriver } {
+    let .Some(i) = cs.find(output) else { return }
+    if cs.heads[i].proposed == .Some(fb) || cs.heads[i].current == .Some(fb) || cs.heads[i].reading == .Some(fb) { return }
+    while cs.images.find_index({ m => m.fb == fb && m.output == output }) is .Some(at) { cs.discard(at, cs.heads[i].card) }
+}
+
+/// Whether the next frame for `output` has to set everything on it, which can take a driver long.
+fn Cards.lights(cs: Cards, output: core.OutputId) -> bool { if cs.find(output) is .Some(i) { cs.heads[i].state != .Lit } else { false } }
+
+/// Whether a card will report a frame.
+fn Cards.reports_soon(cs: Cards) -> bool { cs.heads.find_index({ h => h.flight.stage is .Sent(_) }).is_some() }
+
+/// Shows `fb` at the next refresh, once `fence` says that it is drawn. `next` tells what came of it. The
+/// frame waits while another terminal has the card, and until it is settled. It cannot be sent to tear
+/// or with adaptive sync, because `Flight` would then say too early that a picture is free.
+pub fn Cards.show(mut cs: Cards, output: core.OutputId, fb: core.FbId, move fence: Option<std.os.Fd>, submission: core.Submission = core.Submission {}) needs { std.sys.Clock, CardDriver, std.os.Libc } fails { core.ScreenError } {
+    let raw: Option<i32> = match move fence { .Some(fd) => .Some(std.os.into_raw(move fd)), .None => .None }
+    let .Some(i) = cs.find(output) else { shut(raw); fail .Gone }
+    if !cs.heads[i].flight.take(Frame { fb, fence: raw }) { shut(raw); fail .Busy }
+    cs.heads[i].proposed = .Some(fb)
+    cs.heads[i].submission = submission
+    cs.send(i)
+}
+
+/// Sends the frame that waits for monitor `i`, if it can go now.
+priv fn Cards.send(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
+    let device = cs.heads[i].card
+    let .Some(frame) = cs.heads[i].flight.next(!cs.away.contains(device) && !cs.changed.contains(device)) else { return }
+    // Consume a number even on refusal. A permission retry is a fresh kernel attempt.
+    let exhausted = cs.attempts == LAST_ATTEMPT
+    if !exhausted { cs.attempts += 1 }
+    let prefix = (cs.heads[i].id.raw >> PLACE).to_u64() << 56
+    let attempt = Attempt { cookie: Cookie { raw: prefix | cs.attempts }, crtc: cs.heads[i].route.crtc }
+    let refused: Option<core.ScreenError> = if exhausted { .Some(.Gone) } else { (try cs.commit(i, frame, attempt.cookie)).err() }
+    let failed = cs.heads[i].flight.sent(attempt, refused)
+    if cs.heads[i].flight.fence().is_none() { shut(frame.fence) }
+    if failed is .Some(error) {
+        cs.heads[i].proposed = .None
+        cs.events.push_back(.Failed { output: cs.heads[i].id, submission: .Some(cs.heads[i].submission), error })
+    }
+}
+
+priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { core.ScreenError } {
+    assert !cs.away.contains(cs.heads[i].card)
+    assert !cs.changed.contains(cs.heads[i].card)
+    let .Some(card) = cs.at(cs.heads[i].card) else { fail .Gone }
+    let output = cs.heads[i].id
+    let .Some(at) = cs.images.find_index({ m => m.fb == frame.fb && m.output == output }) else { fail .Refused }
+    if (try cs.change(card, i, cs.images[at].raw, frame.fence, cookie)) is .Err(e) {
+        if e.uncertain {
+            // Keep the cookie live, even if this was first light. A later
+            // matching report can settle the picture. Another enable is safe.
+            cs.events.push_back(.Unknown { output, submission: cs.heads[i].submission })
+            return
+        }
+        if e.kind == .Refused {
+            cs.heads[i].state = .Refused
+            cs.search.add(cs.heads[i].card, [])
+            cs.spurn(i, "its card refused a frame: ${e.reason}")
+        }
+        fail e.kind
+    }
+    cs.heads[i].spurned = false
+    cs.heads[i].state = .Lit
+}
+
+priv fn Cards.change(mut cs: Cards, card: u64, i: u64, picture: u32, fence: Option<i32>, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    let lighting = cs.heads[i].state != .Lit
+    let beside: Vec<Setting> = if lighting { cs.make_way(card, i)? } else { [] }
+    cs.batch.clear()
+    if lighting {
+        cs.batch.add(Setting { object: cs.heads[i].route.crtc, property: cs.heads[i].route.timings_property, value: cs.heads[i].timings.to_u64() })?
+        for s in cs.heads[i].route.settings { cs.batch.add(s)? }
+        for s in beside { cs.batch.add(s)? }
+    }
+    cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.picture_property, value: picture.to_u64() })?
+    if fence is .Some(fd) { cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.fence_property, value: fd.to_u64() })? }
+    cs.batch.check()
+    cs.calls.timed(std.sys.Clock.now(), try CardDriver.commit(cs.cards.view_linear()[card].card, mut cs.batch, lighting, .Some(cookie)))?
+}
+
+/// Turns off what is in the way of lighting monitor `i`, and returns what has to go off along with it.
+/// Both are read now, because the other monitors may have been lit or pulled since this one was routed.
+priv fn Cards.make_way(mut cs: Cards, card: u64, i: u64) -> Vec<Setting> needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    let parts = cs.calls.timed(std.sys.Clock.now(), try CardDriver.parts(cs.cards.view_linear()[card].card))?
+    cs.turn_off(card, (try parts.elsewhere(cs.heads[i].route)).map_err({ move e => refusal(e) })?)?
+    (try parts.beside(cs.heads[i].route)).map_err({ move e => refusal(e) })?
+}
+
+/// A blocking disable has no presentation cookie. Even success can follow a
+/// driver timeout. Never translate it to Flipped, Cleared or permission to reuse.
+priv fn Cards.turn_off(mut cs: Cards, card: u64, settings: Vec<Setting>) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    if settings.is_empty() { return }
+    cs.batch.clear()
+    for s in settings { cs.batch.add(s)? }
+    cs.batch.check()
+    cs.calls.timed(std.sys.Clock.now(), try CardDriver.commit(cs.cards.view_linear()[card].card, mut cs.batch, true, .None))?
+}
+
+/// Turns off everything that drives a monitor that is gone, so that another one can have it.
+priv fn Cards.unplug(mut cs: Cards, card: u64, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
+    let dark = try cs.darken(card, cs.heads[i].route.connector)
+    // While another terminal has the display, that terminal's program does this.
+    if dark is .Err(e) && e.kind != .Paused { cs.complain(cs.heads[i].route.name, "it was unplugged, and its card would not turn it off: ${e.reason}") }
+    cs.forget(i)
+}
+
+priv fn Cards.darken(mut cs: Cards, card: u64, connector: u32) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    let parts = cs.calls.timed(std.sys.Clock.now(), try CardDriver.parts(cs.cards.view_linear()[card].card))?
+    cs.turn_off(card, (try parts.unplugging(connector)).map_err({ move e => refusal(e) })?)?
+}
+
+priv fn Cards.find(cs: Cards, output: core.OutputId) -> Option<u64> { cs.heads.find_index { h => h.id == output } }
+
+fn Cards.at(cs: Cards, device: os.Device) -> Option<u64> {
+    let cards = cs.cards.view_linear()
+    for i in 0..cards.len() {
+        if cards[i].device == device { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Cards.let_go(mut cs: Cards, card: u64, e: Refusal) needs { Hardware } {
+    let device = cs.cards.view_linear()[card].device
+    cs.remove(device)
+    cs.troubles.push_back(.Card { card: device, reason: e.reason.clone() })
+}
+
+/// Lights what is plugged into a card and turns off what is not, as far as its driver knows. Lit
+/// monitors are left alone, unless another program may have changed how the card drives them.
+priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } fails { Refusal } {
+    let device = cs.cards.view_linear()[card].device
+    let ours = !cs.changed.contains(device)
+    let monitors: Vec<Plugged> = []
+    let connectors = cs.calls.timed(std.sys.Clock.now(), try CardDriver.connectors(cs.cards.view_linear()[card].card))?
+    cs.rescues.retain { r => r.card != device || connectors.contains(r.connector) }
+    for connector in connectors {
+        match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.plugged(cs.cards.view_linear()[card].card, connector)) {
+            .Ok(.Some(m)) => { monitors.push(m); continue }
+            .Ok(.None) => {}
+            .Err(e) => if cs.pass_over(device, connector, move e) is .Err(gone) { fail gone.clone() }
+        }
+        cs.rescues.retain { r => r.card != device || r.connector != connector }
+    }
+    for m in monitors {
+        let .Some(i) = cs.rescues.find_index({ r => r.card == device && r.connector == m.id && r.dark() }) else { continue }
+        // Its link failed before it went dark, and the driver tells only now.
+        if m.cut_off() {
+            cs.rescues[i].news = .Unclear
+            if (try cs.darken(card, m.id)) is .Err(e) && e.kind != .Paused && cs.pass_over(device, m.id, e.clone()) is .Err(gone) { fail gone.clone() }
+        } else if cs.rescues[i].news == .Told { let _ = cs.rescues.try_remove(i) }
+    }
+    let lit: Vec<Way> = []
+    let i: u64 = 0
+    while i < cs.heads.len() {
+        if cs.heads[i].card == device {
+            let .Some(m) = monitors.find_index({ m => cs.heads[i].shows(m, ours) }) else {
+                let failed = ours && cs.heads[i].state == .Lit && monitors.find_index({ m => m.id == cs.heads[i].route.connector && m.cut_off() }).is_some()
+                if failed { cs.link_failed(i, now_ns) }
+                cs.unplug(card, i)
+                continue
+            }
+            if ours && cs.heads[i].state != .Refused {
+                lit.push(cs.heads[i].route.way())
+                let _ = monitors.try_remove(m)
+            }
+        }
+        i += 1
+    }
+    monitors.retain { m => cs.rescues.find_index({ r => r.card == device && r.connector == m.id && r.dark() }).is_none() }
+    if !monitors.is_empty() {
+        let parts = cs.calls.timed(std.sys.Clock.now(), try CardDriver.parts(cs.cards.view_linear()[card].card))?
+        // One at a time, so that what one can't use is left for the next.
+        while !monitors.is_empty() {
+            let ways = parts.ways(monitors, lit)
+            let next = ways.find_index({ w => w.is_some() }) ?? 0
+            let .Some(m) = monitors.try_remove(next) else { break }
+            if cs.light(card, m, ways[next], parts) && ways[next] is .Some(way) { lit.push(way) }
+        }
+    }
+    cs.changed.retain { d => d != device }
+    for h in 0..cs.heads.len() { cs.send(h) }
+}
+
+/// DisplayPort gave up sending to monitor `i`.
+priv fn Cards.link_failed(mut cs: Cards, i: u64, now_ns: u64) {
+    let (card, connector) = (cs.heads[i].card, cs.heads[i].route.connector)
+    let known = cs.rescues.find_index({ r => r.card == card && r.connector == connector })
+    if known.is_none() { cs.rescues.push(Rescue { card, connector, stage: .Trying { since_ns: now_ns } }) }
+    let at = known ?? cs.rescues.len() - 1
+    cs.rescues[at].failed(now_ns)
+    if cs.rescues[at].stage == .GivenUp { cs.complain(cs.heads[i].route.name, "its connection keeps failing. Check the cable, then plug it in again") }
+}
+
+/// Whether the monitor is still `m`, at the best it can show. If the card was `ours` all along, it also
+/// has to drive it the way it was lit.
+priv fn Head.shows(h: Head, m: Plugged, ours: bool) -> bool {
+    let driven = !ours || h.state != .Lit || m.crtc == h.route.crtc && !m.cut_off()
+    m.id == h.route.connector && driven && mode(h.route.timings) == mode(m.modes[native(m.modes)])
+}
+
+/// Has the monitor `m` lit on its `way` by its next frame. False if that can't be done.
+priv fn Cards.light(mut cs: Cards, card: u64, m: Plugged, way: Option<Way>, parts: Parts) -> bool needs { std.sys.Clock, CardDriver, std.os.Libc } {
+    let device = cs.cards.view_linear()[card].device
+    let known = cs.heads.find_index({ h => h.card == device && h.route.connector == m.id })
+    let route: Result<Route, Refusal> = if way is .Some(w) { (try parts.route(m, w)).map_err({ move e => refusal(e) }) } else {
+        .Err(Refusal { kind: .Refused, reason: "its graphics card cannot drive another monitor" })
+    }
+    let failed: Option<Refusal> = match route {
+        .Ok(r) => if known is .Some(i) {
+            cs.heads[i].route = r.clone()
+            cs.heads[i].state = .Unlit
+            .None
+        } else { (try cs.plug_in(card, r)).err() }
+        .Err(e) => {
+            if known is .Some(i) { cs.unplug(card, i) }
+            .Some(e.clone())
+        }
+    }
+    if failed is .Some(e) { cs.complain(m.name, e.reason) }
+    failed.is_none()
+}
+
+priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    // Never spill into another worker's range, even across repeated loans of one card.
+    if cs.ids % (1 << PLACE) == (1 << PLACE) - 1 { fail Refusal { kind: .Gone, reason: "no monitor numbers left" } }
+    let timings = cs.calls.timed(std.sys.Clock.now(), try CardDriver.timings(cs.cards.view_linear()[card].card, r))?
+    let id = core.OutputId { raw: cs.ids }
+    cs.ids += 1
+    let device = cs.cards.view_linear()[card].device
+    cs.heads.push(Head { id, card: device, route: r.clone(), timings })
+    let m = mode(r.timings)
+    let layouts: Vec<u64> = if r.layouts.is_empty() { [0] } else { r.layouts.clone() }
+    cs.events.push_back(.Connected { output: id, connector: r.name.clone(), gpu: core.GpuId { raw: device.minor }, layouts, w: m.width.to_i32(), h: m.height.to_i32(), millihertz: m.refresh_millihertz, reads_on: cs.cards.view_linear()[card].habits.early })
+}
+
+priv fn Cards.forget(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
+    let .Some(h) = cs.heads.try_remove(i) else { return }
+    shut(h.flight.end())
+    cs.events.push_back(.Gone { output: h.id })
+    while cs.images.find_index({ m => m.output == h.id }) is .Some(at) { cs.discard(at, h.card) }
+    let .Some(card) = cs.at(h.card) else { return }
+    let discarded = cs.calls.timed(std.sys.Clock.now(), try CardDriver.discard(cs.cards.view_linear()[card].card, .Timings, h.timings))
+    cs.freed(h.route.name, discarded)
+}
+
+/// Gives image `at` back to its card.
+priv fn Cards.discard(mut cs: Cards, at: u64, device: os.Device) needs { std.sys.Clock, CardDriver } {
+    let .Some(m) = cs.images.try_remove(at) else { return }
+    let .Some(card) = cs.at(device) else { return }
+    let discarded = cs.calls.timed(std.sys.Clock.now(), try CardDriver.discard(cs.cards.view_linear()[card].card, .Image, m.raw))
+    cs.freed("a picture", discarded)
+}
+
+/// A card that was unplugged took everything with it.
+priv fn Cards.freed(mut cs: Cards, what: str, freed: Result<(), Refusal>) {
+    if freed is .Err(e) && e.kind != .Gone { cs.complain(what, "its card did not free it: ${e.reason}") }
+}
+
+priv fn shut(fence: Option<i32>) needs { std.os.Libc } { if fence is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+/// Takes over an open card, and closes it if this fails.
+fn Held.over(device: os.Device, move fd: std.os.Fd, mut calls: Calls) -> Held needs { CardDriver, os.Memory, std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let card = (try Card.over(move fd)).map_err({ move e => refusal(e) })?
+    errdefer card.close()
+    let habits = calls.timed(std.sys.Clock.now(), try CardDriver.prepare(card))?
+    Held { card, device, habits }
+}
+
+priv fn Held.close(move h: Held) needs { std.sys.Fs, os.Memory } {
+    let Held { card, .. } = move h
+    card.close()
+}
+
+fn Batch.open() -> Batch needs { os.Memory } fails { std.os.Errno } {
+    Batch {
+        objects: Vec.with_capacity<u32>(MOST_SETTINGS), counts: Vec.with_capacity<u32>(MOST_SETTINGS), properties: Vec.with_capacity<u32>(MOST_SETTINGS), values: Vec.with_capacity<u64>(MOST_SETTINGS)
+        request: os.Pinned.open(REQUEST_BYTES)?
+    }
+}
+
+fn Batch.close(move b: Batch) needs { os.Memory } {
+    let Batch { request, .. } = move b
+    request.close()
+}
+
+fn Batch.clear(mut b: Batch) {
+    b.objects.clear()
+    b.counts.clear()
+    b.properties.clear()
+    b.values.clear()
+}
+
+/// Settings of the same object take less room when they follow each other.
+fn Batch.add(mut b: Batch, s: Setting) fails { Refusal } {
+    if b.properties.len() >= MOST_SETTINGS { fail Refusal { kind: .Refused, reason: "too many settings" } }
+    let last = b.objects.len()
+    if last > 0 && b.objects[last - 1] == s.object { b.counts[last - 1] += 1 } else {
+        b.objects.push(s.object)
+        b.counts.push(1)
+    }
+    b.properties.push(s.property)
+    b.values.push(s.value)
+    assert b.values.len() == b.properties.len()
+}
+
+/// A wrong count lets the kernel read another object's properties or read past the arrays.
+fn Batch.check(b: Batch) {
+    assert b.objects.len() == b.counts.len()
+    let total: u64 = 0
+    for count in b.counts { total += count.to_u64() }
+    assert total == b.properties.len()
+    assert total == b.values.len()
+}

@@ -1,0 +1,247 @@
+namespace platelet
+
+const W: u32 = 1920
+const H: u32 = 1200
+priv const DRAWING_LIMIT_MS: u64 = 2000
+
+/// `platelet test-frame [PCI-ADDRESS]...` draws off screen on each GPU, or only the ones named,
+/// and checks every pixel. Then it tells how the pictures of each get to the others. Returns the exit status: 0
+/// only if every GPU drew correctly and the offscreen checks passed. `--routes [--json]`
+/// skips the single-GPU stress tests and requires a pair.
+fn test_frame(addresses: [str]) -> u8 needs { OwnerThread, os.Threads, os.Polling, os.Exits, std.sys.ProcSys, painter.Driver, screens.Drm, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if addresses.len() == 2 && addresses[0] == "--draw" {
+        let address = addresses[1]
+        if !pci_address(address) { std.sys.Stdio.eprintln("platelet: expected a PCI address"); return 2 }
+        let problem = try { draw_on(address)? } catch {
+            std.sys.IoError { path, kind } => .Some("cannot read $path: $kind")
+            std.Malformed { at } => .Some("cannot read /proc/self/smaps_rollup at byte $at")
+            e => .Some(e.explain())
+        }
+        if problem is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
+        return 0
+    }
+    if addresses.len() == 2 && addresses[0] == "--cross" {
+        let .Some(request) = TrialRoute.parse(addresses[1]) else { std.sys.Stdio.eprintln("platelet: cannot read which route to try"); return 2 }
+        watch_owner() catch { e => { std.sys.Stdio.eprintln("platelet: cannot watch trial owner: ${e.message()}"); return 1 } }
+        let known = screens.addresses() ?? []
+        if !known.contains(request.from) || !known.contains(request.to) { std.sys.Stdio.eprintln("platelet: unknown GPU"); return 2 }
+        return request.run()
+    }
+    let routes_only = addresses.len() == 1 && addresses[0] == "--routes"
+    let json = addresses.len() == 2 && addresses[0] == "--routes" && addresses[1] == "--json"
+    if !routes_only && !json && !unique_addresses(addresses) {
+        std.sys.Stdio.eprintln("usage: platelet test-frame [PCI-ADDRESS]... | --routes [--json]")
+        return 2
+    }
+    let gpus = if addresses.is_empty() || routes_only || json { screens.addresses() ?? [] } else { [a.clone() for a in addresses] }
+    if gpus.is_empty() || !unique_addresses(gpus) { std.sys.Stdio.eprintln("platelet: no unambiguous GPU list"); return 1 }
+    if (routes_only || json) && gpus.len() < 2 { std.sys.Stdio.eprintln("platelet: need two GPUs to test a transfer"); return 1 }
+    let ok = true
+    if !routes_only && !json {
+        for address in gpus {
+            match trial(["test-frame", "--draw", address.clone()]) {
+                .Ok(out) => std.sys.Stdio.eprintln(out.stderr.trim())
+                .Err(why) => { std.sys.Stdio.eprintln("$address: FAILED: $why"); ok = false }
+            }
+        }
+    }
+    let pairs = crossings(gpus, false, { cmd => route_worker(cmd) })
+    if routes_only || json {
+        std.sys.Stdio.write_out(route_report(pairs, json)) catch { std.sys.IoError { .. } => return 1 }
+    } else {
+        for c in pairs { std.sys.Stdio.eprintln(c.as_text()) }
+    }
+    if ok && !pairs.any({ c => !c.verified() }) { 0 } else { 1 }
+}
+
+const TRIAL_SECONDS: u64 = 30
+
+/// Single-GPU checks only. Route trials also need the child's partial output.
+fn trial(move args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = move args
+    cmd.timeout_ns = TRIAL_SECONDS * 1_000_000_000
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Err("off-screen test timed out after $TRIAL_SECONDS s")
+        std.sys.IoError { kind, .. } => return .Err("cannot run off-screen test: ${kind.message()}")
+    }
+    if trial_problem(output) is .Some(why) { return .Err(why.clone()) }
+    .Ok(output)
+}
+
+fn trial_problem(output: std.sys.Output) -> Option<str> {
+    if output.timed_out { return .Some("off-screen test timed out") }
+    match output.status {
+        .Code { code: 0 } => .None
+        .Code { code } => .Some("off-screen test exited $code: ${output.stderr.trim()}")
+        .Signal { number } => .Some("off-screen test killed by signal $number")
+        .Unknown => .Some("off-screen test ended without a result")
+    }
+}
+
+/// `platelet compile-shaders PCI-ADDRESS` fills the cache a GPU is opened with. It is its own
+/// process so that the compositor never holds the memory a driver compiles in.
+fn compile_shaders(args: [str]) -> u8 needs { painter.Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: platelet compile-shaders PCI-ADDRESS")
+        return 2
+    }
+    let address = args[0]
+    try { painter.compile_shaders(address)?; 0 } catch { e => { std.sys.Stdio.eprintln("$address: ${e.explain()}"); 1 } }
+}
+
+priv const FRAMES: u64 = 1000
+/// How many times over the slow frame is drawn.
+priv const TIMES: u32 = 500
+
+/// What went wrong, or `.None`.
+priv fn draw_on(address: str) -> Option<str> needs { painter.Driver, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { painter.DriverError, std.sys.IoError, std.Malformed } {
+    let before = Footprint.now()?
+    let start = std.sys.Clock.now()
+    let gpu = painter.Gpu.open(address, .Elsewhere)?
+    defer gpu.close()
+    let opened_ns = std.sys.Clock.now() - start
+    let opened = Footprint.now()?
+    // The compositor asks for the layouts before every image too.
+    let made = std.sys.Clock.now()
+    let layouts = gpu.modifiers(W, H)
+    let preferred = gpu.frame(0, W, H, layouts, 1, .Own)?
+    let made_ns = std.sys.Clock.now() - made
+    defer gpu.free(move preferred)
+    let linear = gpu.frame(1, W, H, [painter.LINEAR], 1, .Own)?
+    defer gpu.free(move linear)
+    let slow = gpu.frame(1, W, H, layouts, TIMES, .Own)?
+    defer gpu.free(move slow)
+    std.sys.Stdio.eprintln("$address")
+    std.sys.Stdio.eprintln("  calls   driver opened in ${ms(opened_ns)} ms, ${ms(gpu.compiling_ns)} ms of it waiting for its shaders to compile, first frame made in ${ms(made_ns)} ms")
+    for b in [preferred.buffer, linear.buffer] { std.sys.Stdio.eprintln("  frame   ${b.w}x${b.h} XR24, modifier ${hex(b.modifier)}, stride ${b.stride}, offset ${b.offset}") }
+    if keep_drawing(mut gpu, mut preferred) is .Some(why) { return .Some(why) }
+    if keep_drawing(mut gpu, mut linear) is .Some(why) { return .Some(why) }
+    let (alone, shared) = beside_slow_work(mut gpu, mut preferred, mut slow)
+    std.sys.Stdio.eprintln("  slow    beside slow work of ${ms(shared.slow)} ms for another monitor, a frame is done after ${ms(shared.fast)} ms, and ${ms(alone)} ms alone")
+    let drawn = Footprint.now()?
+    std.sys.Stdio.eprintln("  memory  driver open: ${opened.since(before)}")
+    std.sys.Stdio.eprintln("          frames drawn: ${drawn.since(before)}")
+    for (turn, step) in [(settings.Turn.Upright, 0u32), (.Quarter, 17), (.Half, 479), (.ThreeQuarters, 5000)] {
+        let seen = painter.look(painter.short("HDMI-A-1"), W, H, turn, step)
+        draw(mut gpu, mut preferred, seen)
+        draw(mut gpu, mut linear, seen)
+        for buffer in [preferred.buffer, linear.buffer] {
+            let original = gpu.original(buffer)?
+            defer gpu.forget(move original)
+            read_back(mut gpu, original)
+            if first_wrong(original.pixels(), seen) is .Some(at) { return .Some("wrong pixel at ${at % W.to_u64()},${at / W.to_u64()} with the picture turned: $turn") }
+        }
+    }
+    std.sys.Stdio.eprintln("  pixels  all ${W * H} match in both frames, for all four turns")
+    .None
+}
+
+/// Draws a moving picture as fast as the GPU can, and reports what that costs this thread.
+priv fn keep_drawing(mut gpu: painter.Gpu, mut frame: painter.Frame) -> Option<str> needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let (longest, longest_at, over, sum, drawing) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let allocated = std.perf.heap_allocs()
+    for step in 0..FRAMES {
+        let seen = painter.look([0; 12], W, H, .Upright, step.to_u32())
+        let start = std.sys.Clock.now()
+        submit(mut gpu, mut frame, seen)
+        let called = std.sys.Clock.now()
+        if called - start > longest { longest = called - start; longest_at = step }
+        if called - start > 1_000_000 { over += 1 }
+        sum += called - start
+        finishes(gpu, mut frame)
+        drawing += std.sys.Clock.now() - start
+    }
+    let allocations = std.perf.heap_allocs() - allocated
+    std.sys.Stdio.eprintln("  moving  $FRAMES frames, one call ${ms(sum / FRAMES)} ms on average and ${ms(longest)} ms at most (frame $longest_at, $over over 1 ms), done after ${ms(drawing / FRAMES)} ms on average, $allocations heap allocations")
+    if allocations > 0 { .Some("drawing allocates memory") } else { .None }
+}
+
+@derive(Copy) priv struct Beside { slow: u64, fast: u64 }
+
+/// How long a frame takes alone, and at most while the GPU is busy with another monitor's.
+priv fn beside_slow_work(mut gpu: painter.Gpu, mut frame: painter.Frame, mut other: painter.Frame) -> (u64, Beside) needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let seen = painter.look([0; 12], W, H, .Upright, 0)
+    let took = std.sys.Clock.now()
+    draw(mut gpu, mut frame, seen)
+    let alone = std.sys.Clock.now() - took
+    let start = std.sys.Clock.now()
+    submit(mut gpu, mut other, seen)
+    let fast: u64 = 0
+    for _ in 0..5u32 {
+        let asked = std.sys.Clock.now()
+        draw(mut gpu, mut frame, seen)
+        fast = std.num.max(fast, std.sys.Clock.now() - asked)
+    }
+    finishes(gpu, mut other)
+    (alone, Beside { slow: std.sys.Clock.now() - start, fast })
+}
+
+@derive(Copy, Eq) enum Progress { Continue, Wait, Exit }
+
+fn progress(status: Result<bool, painter.DriverError>, expired: bool) -> Progress {
+    match status {
+        .Ok(true) => .Continue
+        .Ok(false) if !expired => .Wait
+        _ => .Exit
+    }
+}
+
+/// Goes on after `call` only if the driver took it. Even a call that failed may have left the GPU at work: a picture is
+/// drawn although its copy was refused. So `stop` must not return, and must not free anything.
+fn accepted(call: Result<(), painter.DriverError>, stop: str -> () fails E) fails E { if call is .Err(e) { stop(e.explain())? } }
+
+/// Goes on once the GPU has finished, which can take `DRAWING_LIMIT_MS`. After that, or if the driver cannot tell,
+/// it calls `stop`, for which the same holds.
+fn completed(finished: () -> Result<bool, painter.DriverError>, stop: str -> () fails E) needs { std.sys.Clock } fails E {
+    let deadline = std.sys.Clock.now() + DRAWING_LIMIT_MS * 1_000_000
+    while true {
+        let status = finished()
+        match progress(status, std.sys.Clock.now() >= deadline) {
+            .Continue => return
+            .Wait => std.sys.Clock.sleep(std.time.nanos(50_000))
+            .Exit => {
+                stop(if status is .Err(e) { e.explain() } else { "the GPU did not finish within $DRAWING_LIMIT_MS ms" })?
+                return
+            }
+        }
+    }
+}
+
+/// Ends this process, which is only for one trial, and leaves all that the GPU may still use to the kernel.
+priv fn leave(why: str) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln(why)
+    std.os.exit(1)
+}
+
+priv fn submit(mut gpu: painter.Gpu, mut frame: painter.Frame, seen: painter.Look) needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    accepted(try gpu.draw(mut frame, seen)) { why => leave(why) }
+}
+
+fn read_back(mut gpu: painter.Gpu, original: painter.Original) needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Stdio } {
+    accepted(try gpu.take_copy(original)) { why => leave(why) }
+}
+
+priv fn finishes(gpu: painter.Gpu, mut frame: painter.Frame) needs { painter.Driver, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    completed({ => try gpu.finished(mut frame) }, { why => leave(why) })
+}
+
+fn draw(mut gpu: painter.Gpu, mut frame: painter.Frame, seen: painter.Look) needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    submit(mut gpu, mut frame, seen)
+    finishes(gpu, mut frame)
+}
+
+fn first_wrong(pixels: [u32], seen: painter.Look) -> Option<u64> {
+    let count = W.to_u64() * H.to_u64()
+    if pixels.len() != count { return .Some(std.num.min(pixels.len(), count)) }
+    for i in 0..pixels.len() {
+        if pixels[i] & 0xFF_FF_FF != seen.held((i % W.to_u64()).to_u32(), (i / W.to_u64()).to_u32()) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn hex(value: u64) -> str {
+    let text = std.text.Builder.from_str("0x")
+    text.push_hex(value, 16, .Lower)
+    text.finish()
+}

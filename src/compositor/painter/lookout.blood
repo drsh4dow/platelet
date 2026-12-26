@@ -1,0 +1,437 @@
+namespace painter
+
+/// Goes up with every piece of work that one of the GPU's queues finishes. `sent` is where it will be once
+/// all of it is done.
+@derive(Copy) struct Counter { semaphore: u64 = 0, sent: u64 = 0 }
+
+/// Work that is done once counter number `counter` has come to `value`.
+@derive(Copy, Eq, Show, bind.Pack) struct Mark { counter: u32 = 0, value: u64 = 0 }
+
+/// The counter of the queue that copies. Those before it belong to the lanes.
+const COPIES: u32 = 4
+
+/// What the lookout knows of its GPU: how far each counter has to go, and how far it was when it last looked.
+///
+/// NVIDIA's driver can make a file that turns readable when a drawing is over, but whoever asks for one waits while
+/// any other program leaves the GPU. Its own way to wait has no such trouble, and blocks a thread. So every GPU has a
+/// thread, its lookout, that only waits, and tells the one that draws.
+@derive(Copy, Eq, Hash, Show) struct Lookout { sent: [u64; 5] = [0; 5], seen: [u64; 5] = [0; 5] }
+
+/// What it does next: tell that something is over, sleep until it hears of work, or wait for the GPU.
+@derive(Copy, Eq, Hash, Show) enum Turn { Tell, Rest, Wait }
+
+/// The drawing thread waits for `m`.
+fn Lookout.expect(mut l: Lookout, m: Mark) requires m.counter <= COPIES {
+    let i = m.counter.to_u64()
+    l.sent[i] = std.num.max(l.sent[i], m.value)
+}
+
+/// Takes in where the counters are. It rests when all it heard of is over, because NVIDIA's driver wakes up about
+/// every 8 ms while it waits.
+fn Lookout.look(mut l: Lookout, counters: [u64; 5]) -> Turn {
+    let (news, all) = (false, true)
+    for i in 0..5u64 {
+        if counters[i] > l.seen[i] { l.seen[i] = counters[i]; news = true }
+        if l.seen[i] < l.sent[i] { all = false }
+    }
+    if news { .Tell } else if all { .Rest } else { .Wait }
+}
+
+/// Where a counter has to come to end the wait. One is enough, and that includes work sent while it waits, so nobody
+/// ever has to interrupt it.
+fn Lookout.next(l: Lookout) -> [u64; 5] {
+    let next = l.seen
+    for i in 0..5u64 { next[i] = next[i].saturating_add(1) }
+    next
+}
+
+/// What the drawing thread tells the lookout.
+@derive(Copy, bind.Pack) enum Watch {
+    /// The device and two of its driver's functions. This comes first, and then each of its counters.
+    Over { device: u64, wait: u64, counted: u64 }
+    Counts { counter: u32, semaphore: u64, inherited: u64 }
+    Expect(Mark)
+    End
+}
+
+/// Progress and Replay both wake the worker. Unchanged means a wait returned success without
+/// any counter moving. Only an explicit driver error establishes loss.
+@derive(Copy, bind.Pack) enum Sighting { Progress, Replay, Unchanged, QueryFailed, Ended { lost: bool } }
+
+/// Work kept while the line is full. Only its latest point per queue matters, because each advances in order.
+@derive(Copy, Eq) struct Backlog { values: [u64; 5] = [0; 5], first: u64 = 0 }
+
+fn Backlog.keep(mut q: Backlog, m: Mark) requires m.counter <= COPIES {
+    let i = m.counter.to_u64()
+    q.values[i] = std.num.max(q.values[i], m.value)
+}
+
+fn Backlog.next(q: Backlog) -> Option<Mark> {
+    for offset in 0..5u64 {
+        let i = (q.first + offset) % 5
+        if q.values[i] > 0 { return .Some(Mark { counter: i.to_u32(), value: q.values[i] }) }
+    }
+    .None
+}
+
+fn Backlog.sent(mut q: Backlog, m: Mark) requires m.counter <= COPIES && q.values[m.counter.to_u64()] == m.value {
+    q.values[m.counter.to_u64()] = 0
+    // Even if only one order fits each time, a busy lane cannot keep taking that place.
+    q.first = (m.counter.to_u64() + 1) % 5
+}
+
+/// The drawing thread's end of it.
+struct Bell {
+    lookout: os.Caller
+    priv watched: os.Watched
+    priv pending: Backlog = Backlog {}
+    priv stop_pending: bool = false
+    priv ended: bool = false
+    priv lost: bool = false
+    priv unchanged: bool = false
+    priv fresh: bool = false
+    priv query_failed: bool = false
+}
+
+/// How long a lookout may take to end. By then it rests, or its GPU is lost and the driver has to return.
+priv const ENDS_IN_MS: i32 = 1000
+/// Allow for room to send End, startup, progress and acknowledgement.
+priv const LAST_WORDS: u64 = 4
+/// Check the GPU even when more orders keep coming.
+priv const ORDERS_PER_LOOK: u64 = 512
+/// Wait a little over a tenth of a second between attempts under memory pressure.
+priv const TRIES_AGAIN_IN_MS: i32 = 110
+/// Give a continuing outage a longer grace period on the replacement.
+priv const RECOVERY_PAUSE_MS: i32 = 330
+priv const WAIT_TIMEOUT: i32 = 2
+/// A failed syncobj query can return VK_ERROR_UNKNOWN without losing the device.
+priv const UNKNOWN_ERROR: i32 = -13
+
+/// The thread's own function, by its name in C.
+pub extern service LookoutThread {
+    @c_symbol("platelet_lookout") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// What it takes to have a lookout.
+pub bundle Post = { LookoutThread, os.Memory, os.Slots, os.Pairs, os.Threads, os.Waiting, std.os.Libc }
+
+/// Without its thread, for a test to be the other side.
+fn Bell.over(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { os.Memory, os.Slots, os.Pairs, std.os.Libc } fails { std.os.Errno } {
+    let b = Bell { lookout: os.Caller.open()?, watched: os.Watched.new() }
+    errdefer b.lookout.close()
+    if !b.lookout.order(Watch.Over { device, wait: calls.wait, counted: calls.counted }) { fail std.os.Errno { code: std.os.EAGAIN } }
+    for i in 0..5u32 {
+        if !b.lookout.order(Watch.Counts { counter: i, semaphore: counters[i.to_u64()].semaphore, inherited: counters[i.to_u64()].sent }) { fail std.os.Errno { code: std.os.EAGAIN } }
+    }
+    b
+}
+
+fn Bell.hang(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { Post } fails { std.os.Errno } {
+    let b = Bell.over(device, calls, counters)?
+    errdefer b.lookout.close()
+    b.lookout.start(LookoutThread.body())?
+    b
+}
+
+/// A fast drawing can finish and its image be reused before the lookout even reads its order.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Bell.expect(mut b: Bell, m: Mark) needs { std.os.Libc } requires m.counter <= COPIES {
+    if b.ended || b.stop_pending || b.lookout.order(Watch.Expect(m)) { return }
+    b.pending.keep(m)
+}
+
+/// Once the line has room, forward everything still owed. An end supersedes all pending orders.
+priv fn Bell.retry(mut b: Bell) needs { os.Waiting, std.os.Libc } {
+    if b.ended || !b.lookout.caught_up() { return }
+    if b.stop_pending { b.leave(); return }
+    for _ in 0..5u64 {
+        let .Some(m) = b.pending.next() else { return }
+        if !b.lookout.order(Watch.Expect(m)) { return }
+        b.pending.sent(m)
+    }
+}
+
+/// Takes in all that the lookout said, and returns the kernel's number for its thread, once. Ask how far the GPU is
+/// after that and not before, or something can be over that nobody hears of.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Bell.hear(mut b: Bell) -> Option<u64> needs { os.Waiting, std.os.Libc } {
+    if b.ended { return .None }
+    let number: Option<u64> = .None
+    for _ in 0..ORDERS_PER_LOOK {
+        let heard: Option<os.Heard<Sighting>> = b.lookout.hear()
+        match move heard {
+            .Some(.Started { thread }) => { number = .Some(thread) }
+            .Some(.Word(.Progress)) => { b.fresh = true }
+            .Some(.Word(.Replay)) => {}
+            .Some(.Word(.QueryFailed)) => { b.ended = true; b.query_failed = true; break }
+            .Some(.Word(.Unchanged)) => { b.ended = true; b.unchanged = true; break }
+            .Some(.Word(.Ended { lost })) => { b.ended = true; b.lost = lost; break }
+            .Some(.Stopped { .. }) => break
+            .None => break
+        }
+    }
+    b.retry()
+    number
+}
+
+/// Wakes the loop when it rang.
+fn Bell.watch(b: Bell, mut w: os.Watched) { if !b.ended { b.lookout.watch(mut w) } }
+
+/// The same readiness and room for retries, with progress for the drawing loop.
+fn Bell.list(b: Bell, mut into: os.Listing) { if !b.ended { b.lookout.list("the lookout", mut into) } }
+
+/// Whether the driver told the lookout that the GPU is lost.
+fn Bell.tells_loss(b: Bell) -> bool { b.lost }
+
+/// An interrupted line is not an acknowledgement that the driver returned.
+fn Bell.unavailable(b: Bell) -> bool { b.ended || b.lookout.has_given_up() }
+
+/// Has the lookout end once it rests, and waits for nothing.
+fn Bell.leave(mut b: Bell) needs { std.os.Libc } {
+    if b.ended { return }
+    b.stop_pending = !b.lookout.order(Watch.End)
+}
+
+/// Ends the lookout and waits for that. The GPU must be done or lost. False if it still hangs in the driver, and then
+/// nothing that it uses may be let go.
+fn Bell.take_down(mut b: Bell) -> bool needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    b.leave()
+    let _ = b.hear()
+    for _ in 0..LAST_WORDS {
+        if b.unavailable() { break }
+        b.watched.clear()
+        b.watch(mut b.watched)
+        if (try b.watched.sleep(ENDS_IN_MS)).is_err() || !b.watched.any_ready() { break }
+        let _ = b.hear()
+    }
+    if b.ended { b.lookout.close() }
+    b.ended
+}
+
+/// The thread itself. `given` names its lines.
+@c_fn("platelet_lookout")
+pub fn lookout_thread(given: u64) -> u64 {
+    provide { std.Unsafe } { provide { Vk, os.Memory, os.Slots, os.Threads, os.Waiting, std.os.Libc } {
+        let h = os.Helper.received(given)
+        h.begin()
+        // Startup can fail before the first driver call. It proves only that
+        // the thread has stopped, even when there are outstanding submissions.
+        let last: Sighting = match try keep_watch(mut h) {
+            .Ok(word) => word
+            .Err(_) => .Ended { lost: false }
+        }
+        h.tell(last)
+    } }
+    0
+}
+
+/// Release the scratch page before acknowledging the end of all driver calls.
+priv fn keep_watch(mut h: os.Helper) -> Sighting needs { Vk, os.Memory, os.Waiting, std.Unsafe, std.os.Libc } fails { DriverError } {
+    let k = Keeper { scratch: map(4096)?, watched: os.Watched.new() }
+    defer k.close()
+    while true {
+        if k.turn(mut h) is .Some(lost) {
+            if k.unchanged { return .Unchanged }
+            if k.query_failed && !lost { return .QueryFailed }
+            return .Ended { lost }
+        }
+    }
+    .Ended { lost: false }
+}
+
+/// The lookout's own things: how to ask the driver, and where to put what it reads.
+linear struct Keeper {
+    scratch: os.Pinned
+    watched: os.Watched
+    l: Lookout = Lookout {}
+    device: u64 = 0
+    wait: u64 = 0
+    counted: u64 = 0
+    semaphores: [u64; 5] = [0; 5]
+    inherited: [u64; 5] = [0; 5]
+    configured: u32 = 0
+    shortage: Shortage = Shortage {}
+    woke: bool = false
+    unchanged: bool = false
+    query_failed: bool = false
+}
+
+/// Only a point accepted after this lookout started can restore a replacement.
+/// The first scan may rediscover an entire device's worth of old completions.
+fn Lookout.fresh(l: Lookout, inherited: [u64; 5]) -> bool {
+    for i in 0..5u64 { if l.seen[i] > inherited[i] { return true } }
+    false
+}
+
+fn Keeper.close(move k: Keeper) needs { os.Memory } { let Keeper { scratch, .. } = move k; scratch.close() }
+
+/// Reads its orders, looks at the counters, and then tells, rests or waits. Returns whether the GPU is lost once it is
+/// time to end.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Keeper.turn(mut k: Keeper, mut h: os.Helper) -> Option<bool> needs { Vk, os.Waiting, std.Unsafe, std.os.Libc } {
+    if k.ends(mut h) { return .Some(false) }
+    // A signal may have interrupted a read partway through setup.
+    if k.configured < 5 { return k.sleep(h) }
+    let counters: [u64; 5] = [0; 5]
+    for i in 0..5u64 {
+        let code = Vk.counted(k.counted, k.device, k.semaphores[i], mut counters[i])
+        if code != 0 {
+            let end = k.failed(code)
+            k.query_failed = end.is_some()
+            return end
+        }
+    }
+    let woke = std.mem.replace(mut k.woke, false)
+    match k.l.look(counters) {
+        .Tell => {
+            k.shortage = Shortage {}
+            let word: Sighting = if k.l.fresh(k.inherited) { .Progress } else { .Replay }
+            h.tell(word)
+            .None
+        }
+        .Rest => k.sleep(h)
+        // A successful wait without a counter advance gives no evidence of retirement.
+        .Wait if woke => { k.unchanged = true; .Some(false) }
+        .Wait => {
+            k.scratch.clear()
+            let code = Vk.wait(k.wait, k.device, WaitInfo { count: 5, semaphores: k.scratch.put_all(k.semaphores), values: k.scratch.put_all(k.l.next()) }, std.u64.MAX)
+            k.woke = code == 0
+            if code == 0 { .None } else { k.failed(code) }
+        }
+    }
+}
+
+/// Reads every order that waits, and returns whether one is to end.
+priv fn Keeper.ends(mut k: Keeper, mut h: os.Helper) -> bool needs { std.os.Libc } {
+    for _ in 0..ORDERS_PER_LOOK {
+        let order: Option<Watch> = h.next()
+        match move order {
+            .Some(.Over { device, wait, counted }) => {
+                k.device = device
+                k.wait = wait
+                k.counted = counted
+            }
+            .Some(.Counts { counter, semaphore, inherited }) => {
+                let i = counter.to_u64()
+                k.semaphores[i] = semaphore
+                // Restore even a draw whose copy was refused, regardless of
+                // which orders the old lookout managed to read.
+                k.inherited[i] = inherited
+                k.l.sent[i] = inherited
+                k.configured += 1
+            }
+            .Some(.Expect(m)) => k.l.expect(m)
+            .Some(.End) => return true
+            .None => return h.is_over()
+        }
+    }
+    false
+}
+
+/// Only progress starts a new series of attempts. A new order can
+/// neither shorten a pause nor replenish this allowance.
+@derive(Copy, Eq) struct Shortage { pauses: u8 = 0 }
+@derive(Copy, Eq) enum AfterError { Pause, Stop, Lost }
+
+fn Shortage.after(mut s: Shortage, code: i32) -> AfterError {
+    if code == DEVICE_LOST { return .Lost }
+    if code != OUT_OF_HOST_MEMORY && code != OUT_OF_DEVICE_MEMORY && code != WAIT_TIMEOUT && code != UNKNOWN_ERROR { return .Stop }
+    if s.pauses == 2 { return .Stop }
+    s.pauses += 1
+    .Pause
+}
+
+priv fn Keeper.failed(mut k: Keeper, code: i32) -> Option<bool> needs { os.Waiting } {
+    match k.shortage.after(code) {
+        .Stop => return .Some(false)
+        .Lost => return .Some(true)
+        .Pause => {}
+    }
+    // Leave orders queued until the deadline. A stop waits at most one pause.
+    // An interrupted pause ends this attempt rather than retrying early.
+    let pause = if k.inherited != [0; 5] && !k.l.fresh(k.inherited) { RECOVERY_PAUSE_MS } else { TRIES_AGAIN_IN_MS }
+    let none = [std.os.PollFd { fd: -1, events: 0, revents: 0 }]
+    if (try os.Waiting.poll(mut none, std.ffi.CNfds.from_u64(0), pause)) is .Ok(0) { .None } else { .Some(false) }
+}
+
+/// Sleeps until there is an order.
+priv fn Keeper.sleep(mut k: Keeper, h: os.Helper) -> Option<bool> needs { os.Waiting } {
+    k.watched.clear()
+    h.watch(mut k.watched)
+    if (try k.watched.sleep(-1)).is_err() { .Some(false) } else { .None }
+}
+
+/// Only an acknowledgement lets us close the old lines. Losing contact does
+/// not establish that the lookout has stopped using the device.
+@derive(Copy, Eq, Show) enum WatchState { Running, Disconnected, Ended, Unchanged, Lost }
+@derive(Copy, Eq, Show) enum Repair { Leave, Replace, Check, CheckOnly, Lost }
+/// One immediate replacement and one delayed start while the GPU makes
+/// no progress. Keep the deadline on the device, even if no thread started.
+@derive(Copy, Eq) enum Retry { Available, At(u64), Spent }
+@derive(Copy, Eq) struct Recovery { used: bool = false, retry: Retry = .Available, asked: bool = false }
+const RETRY_AFTER_NS: u64 = 1_000_000_000
+
+fn Bell.state(b: Bell) -> WatchState {
+    if !b.ended { return if b.lookout.has_given_up() { .Disconnected } else { .Running } }
+    if b.lost { .Lost } else if b.unchanged { .Unchanged } else { .Ended }
+}
+
+fn Recovery.confirm(mut r: Recovery) { r = Recovery {} }
+
+/// A successful read can contradict a failed read, but tells us nothing
+/// about a failed wait. A demand start spends its own chance before any
+/// acquisition. Reading old points never restores the automatic starts.
+fn Recovery.can_ask(r: Recovery, state: WatchState, query_failed: bool) -> bool {
+    query_failed && state == .Ended && r.retry == .Spent && !r.asked
+}
+
+fn Recovery.ask(mut r: Recovery, state: WatchState, query_failed: bool, caught_up: bool) -> bool {
+    if !caught_up || !r.can_ask(state, query_failed) { return false }
+    r.asked = true
+    true
+}
+
+/// A submitted frame can finish after the last lookout went away. Allow
+/// that observation to end a permanent stop, but keep any scheduled start
+/// at its original time. Rechecking an idle frame conveys no progress.
+fn Recovery.retired(mut r: Recovery, state: WatchState, pending: bool) {
+    if pending && state == .Ended && r.retry == .Spent { r.confirm() }
+}
+
+/// A refused acquisition has no thread to wake the owner. Orders cannot
+/// advance the deadline, put it off, or rearm a spent retry.
+fn Recovery.later(mut r: Recovery, now: u64) {
+    if r.retry != .Available { return }
+    // If the clock failed, spend this one retry promptly. Never arm an
+    // unreachable deadline that would wake the worker every second.
+    r.retry = .At(if now == std.u64.MAX { 0 } else { now.saturating_add(RETRY_AFTER_NS) })
+}
+
+/// The worker may have retired a previously uncertain submission after
+/// hearing the last word. In that case run the next turn without sleeping.
+fn Recovery.deadline(r: Recovery, state: WatchState) -> Option<u64> {
+    if state != .Ended { return .None }
+    if !r.used { return .Some(0) }
+    if r.retry is .At(at) { return .Some(at) }
+    .None
+}
+
+/// Charge each attempt before allocating. Replaying old observations never
+/// renews either attempt. A repeated false success gets only its loss check.
+fn Recovery.decide(mut r: Recovery, state: WatchState, regained: bool, now: u64) -> Repair {
+    if regained { r.confirm() }
+    match state {
+        .Running | .Disconnected => .Leave
+        .Lost => .Lost
+        .Ended | .Unchanged => {
+            if !r.used {
+                r.used = true
+                return if state == .Unchanged { .Check } else { .Replace }
+            }
+            if state == .Unchanged { r.retry = .Spent; return .CheckOnly }
+            r.later(now)
+            if r.retry is .At(at) && now >= at { r.retry = .Spent; return .Replace }
+            .Leave
+        }
+    }
+}

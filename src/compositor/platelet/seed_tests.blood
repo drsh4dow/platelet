@@ -1,0 +1,487 @@
+namespace platelet
+
+/// The first eight seeds are shared with the desktop simulation. The same adversarial
+/// prefix ends twice: either every display recovers or one stops answering.
+priv const RECOVERY_NS: u64 = 16 * REFRESH
+priv const LEAVE_NS: u64 = RECOVERY_NS + 16 * REFRESH
+
+@derive(Copy, Eq, Show) priv enum Scenario { Normal, Reverse, Pressure, Refusal, Rebuild, Overlap }
+
+priv fn Scenario.split_ns(s: Scenario) -> u64 { if s == .Overlap { FLOOD_NS + 4 * MS } else { RECOVERY_NS } }
+
+priv struct Trial { scenario: Scenario, frozen_card: u32 = 0, cards: Vec<core.GpuId>, backdrop: core.Backdrop, faults: u64, first: core.Route, script: Vec<(u64, Happening)> }
+
+priv fn Trial.of(seed: u64, backdrop: core.Backdrop, scenario: Scenario) -> Trial {
+    if scenario == .Overlap {
+        // Offset the third monitor's submission numbers from the first.
+        return Trial {
+            scenario, cards: [gpu_id(0), gpu_id(1), gpu_id(2)], backdrop, faults: 1, first: .Own
+            script: [(0, .Card(0)), (0, .Card(1)), (32 * MS, .Card(2)), (68 * MS, .Leaves), (82 * MS, .Back)]
+        }
+    }
+    if scenario == .Rebuild {
+        return Trial {
+            scenario, cards: [gpu_id(0), gpu_id(1), gpu_id(2)], backdrop, faults: 1, first: .Own
+            script: [(0, .Card(0)), (0, .Card(1)), (0, .Card(2)), (68 * MS, .Leaves), (82 * MS, .Back), (140 * MS, .Worker(.LoseAndRefuse(2)))]
+        }
+    }
+    if scenario == .Refusal {
+        // No pause, resume or fresh input can rescue this monitor after refusal.
+        return Trial {
+            scenario, cards: [gpu_id(0), gpu_id(1)], backdrop, faults: 1, first: .Own
+            script: [(0, .Card(0)), (0, .Card(1)), (68 * MS, .Leaves), (82 * MS, .Back), (163 * MS, .Rejects(0))]
+        }
+    }
+    if scenario == .Pressure {
+        let script: Vec<(u64, Happening)> = [
+            (0, .Card(0)), (0, .Card(1)), (86 * MS, .Press(97)), (86 * MS, .Leaves),
+            (100 * MS, .Back), (101 * MS, .Press(46)), (102 * MS, .Release(46)),
+            (136 * MS, .Delays(0)), (185 * MS, .Refuses(2))
+        ]
+        if backdrop == .Moving { script.push((163 * MS, .Rejects(0))) }
+        if backdrop == .Still { script.push((RECOVERY_NS - 3 * MS, .Leaves)); script.push((RECOVERY_NS + MS, .Back)) }
+        return Trial { scenario, cards: [gpu_id(0), gpu_id(1)], backdrop, faults: 4, first: .Straight(gpu_id(1)), script }
+    }
+    let r = std.rand.seeded(seed)
+    let count = 2 + r.below(2)
+    let first: core.Route = match r.below(4) {
+        0 => .Straight(gpu_id(1))
+        1 => .Copied(gpu_id(1))
+        2 => .Pulled(gpu_id(1))
+        _ => .Own
+    }
+    let faults = r.below(4)
+    let script: Vec<(u64, Happening)> = []
+    for i in 0..count { script.push((r.below(3) * MS, .Card(i.to_u32()))) }
+    // A lost release while away must not turn the first C on return into Ctrl+C.
+    let away = (64 + r.below(48)) * MS
+    script.push((away, .Press(97)))
+    script.push((away, .Leaves))
+    script.push((away + 14 * MS, .Back))
+    script.push((away + 15 * MS, .Press(46)))
+    script.push((away + 16 * MS, .Release(46)))
+    if backdrop == .Still {
+        // One last change: relight every monitor after the switch. No new demand follows.
+        script.push((RECOVERY_NS - 3 * MS, .Leaves))
+        script.push((RECOVERY_NS + MS, .Back))
+    }
+    if faults > 0 {
+        if count == 3 && backdrop == .Moving { script.push(((160 + r.below(40)) * MS, .Breaks(2))) }
+        script.push((r.below(60) * MS, .Rejects(0)))
+        script.push(((40 + r.below(100)) * MS, .Skips(1)))
+        script.push(((40 + r.below(100)) * MS, .Delays(0)))
+        script.push(((80 + r.below(80)) * MS, .Refuses(faults)))
+    }
+    let reverse = scenario == .Reverse
+    Trial { scenario, frozen_card: if reverse { 1 } else { 0 }, cards: [gpu_id(i.to_u32()) for i in 0..count], backdrop, faults, first: if reverse { .Own } else { first }, script }
+}
+
+@derive(Eq, Show) priv struct History {
+    events: Vec<(u64, Happening)>
+    visible: Vec<(u32, u64)>
+    turns: u64
+    elapsed_ns: u64
+}
+
+@derive(Copy, Eq, Show) priv enum Ending { Recover, Before, After }
+
+priv fn Trial.play(t: Trial, ending: Ending, reports: UnknownReports, m: view std.sync.Mutex<Sim>, record: view std.sync.Mutex<Record>, listing: view std.sync.Mutex<os.Listing>) -> History needs { core.Outside, std.sys.Clock.TestControl } {
+    let frozen = ending != .Recover
+    listing.with { mut l => l = os.Listing.new() }
+    std.sys.Clock.Test.reset()
+    m.with { mut machine =>
+        machine = Sim.new(t.script)
+        machine.recording = true
+        for card in t.cards {
+            let period_ns = if t.scenario == .Rebuild || card.raw != t.frozen_card && card.raw < 2 { REFRESH / 2 } else { REFRESH }
+            machine.samples.push(Samples {})
+            machine.panels.push(Panel {
+                reports, overlap: t.scenario == .Overlap, period_ns
+                accepted: ending == .After, moving: t.backdrop == .Moving, reads_ns: if card.raw == t.frozen_card { 4 * MS } else { 0 }
+                pressure: t.faults == 4 && card.raw == 0, faults: t.faults > 0, lose: t.faults == 3 && card.raw == 1, refuse_image: t.faults == 2 && card.raw == 0
+            })
+        }
+        if frozen {
+            machine.at(t.scenario.split_ns(), .Hangs(t.frozen_card))
+        }
+        if t.scenario == .Rebuild && !frozen { machine.at(LEAVE_NS - MS, .Worker(.StopAnswering(2))) }
+        machine.at(FLOOD_NS + 4 * MS, .Press(30))
+        machine.at(FLOOD_NS + 5 * MS, .Release(30))
+        machine.at(LEAVE_NS, .Press(29))
+        machine.at(LEAVE_NS, .Press(46))
+    }
+    record.with { mut r => r = Record.new() }
+    let c = core.Core.new(settings.Settings {}, t.backdrop)
+    c.detour(core.Detour { connector: SIM_CONNECTORS[0].clone(), route: t.first })
+    let session = core.Session.new(move c, t.cards)
+    let result: Option<core.Ending> = try session.run(.Some(LEAVE_NS + REFRESH))
+    ended(session, record)
+    m.with { mut after => record.with { mut counts => t.check(after, counts, result, ending, reports) } }
+}
+
+priv fn Trial.check(t: Trial, after: Sim, counts: Record, result: Option<core.Ending>, ending: Ending, reports: UnknownReports) -> History {
+    let frozen = ending != .Recover
+    assert result == .Some(.Left) && counts.ended_ns == .Some(LEAVE_NS)
+    assert after.now <= LEAVE_NS + 100 * MS
+    if frozen && t.backdrop == .Moving { assert after.now <= LEAVE_NS + 2 * REFRESH }
+    after.check_images()
+    assert !counts.missing_calls
+    if t.scenario == .Rebuild { after.rebuilt(!frozen) }
+    after.burst()
+    if t.scenario == .Overlap { after.check_overlap(frozen, reports) }
+    let pauses: u64 = if t.backdrop == .Still { 2 } else { 1 }
+    assert after.let_go.len() == pauses * t.cards.len() && after.late.is_empty() && counts.switches == pauses
+    assert counts.runs.len() == t.cards.len()
+    for run in counts.runs {
+        let id = run.output.raw
+        let actual = after.frames.count { f => f.0 == id }
+        assert run.frames == actual
+        after.check_unknowns(run, reports)
+        assert run.strays == 0 && run.frames > 0
+        let panel = after.panels[id.to_u64()]
+        assert run.gone == !after.ours[id.to_u64()]
+        assert !run.receipt.bad && run.copies == run.pulled
+        let completed = after.history.count { e => e.1 is .Observed(.Copied(ticket, true)) && ticket.output == run.output }
+        assert run.copies == completed && (completed == 0 || run.copied_by == .Some(gpu_id(id)))
+        assert run.gone == panel.disconnected
+        if run.gone { continue }
+        if t.scenario == .Refusal && id == 0 {
+            assert run.refused == 1
+            assert after.frames.any({ f => f.0 == 0 && f.1 > 176 * MS && f.1 <= 208 * MS })
+        }
+        if panel.pressure {
+            let routes: Vec<core.Route> = []
+            for (_, what) in after.history {
+                if what is .Observed(.Route(output, route)) && output == run.output { routes.push(route) }
+            }
+            let g = gpu_id(1)
+            let expected: Vec<core.Route> = [core.Route.Straight(g), .Copied(g), .Pulled(g), .Own, .Straight(g)]
+            if t.backdrop == .Moving { expected.push(.Copied(g)) }
+            assert routes == expected
+            if t.backdrop == .Moving {
+                assert after.frames.any({ f => f.0 == 0 && f.1 > 180 * MS && f.1 < RECOVERY_NS })
+            }
+            assert panel.full && panel.retry.is_none() && run.copy_failures == 1
+        }
+        if frozen && id == t.frozen_card && t.backdrop == .Moving {
+            let .Some(loss) = panel.loss else { assert false; continue }
+            assert run.commits == run.frames + 1 && panel.unknown == panel.pending && panel.pending.is_some()
+            assert panel.reads(loss.previous) && panel.reads(loss.submitted)
+            assert panel.physical == .Some(if ending == .Before { loss.previous } else { loss.submitted })
+        }
+        if t.backdrop == .Still {
+            let fresh = after.frames.count { f => f.0 == id && f.1 > RECOVERY_NS }
+            if frozen && id == t.frozen_card { assert fresh == 0; continue }
+            assert fresh == 1 && panel.visible.is_some() && panel.proposal.is_none() && panel.reading.is_none()
+            assert panel.phase == .Idle && panel.importing.is_none()
+            assert [image for image in panel.images if image.is_some()].len() == (if panel.reads_ns > 0 || panel.route != .Own { 3u64 } else { 2 })
+            assert !after.history.any({ e => e.0 > RECOVERY_NS + 12 * REFRESH && e.0 < LEAVE_NS })
+            continue
+        }
+        // Three refusals cost at most 10+20+40 ms. Even a fresh three-image ring
+        // (3 x 4 ms), a draw (2 ms) and two missed opportunities fit in 11 refreshes.
+        let period = panel.period_ns
+        for tick in (12 * REFRESH / period)..(16 * REFRESH / period) {
+            assert after.frames.contains((id, RECOVERY_NS + tick * period)) == !(frozen && id == t.frozen_card)
+        }
+    }
+    History { events: after.history.clone(), visible: after.frames.clone(), turns: after.sleeps, elapsed_ns: after.now }
+}
+
+/// No further resume comes to restart the output. Loss costs a 10 ms
+/// backoff, the refused import a further 20 ms, then two imports and a draw.
+priv fn Sim.rebuilt(m: Sim, wait: bool) {
+    let output = core.OutputId { raw: 2 }
+    let panel = m.panels[2]
+    let .Some(lost) = m.history.find_index({ e => e.1 == .Observed(.Lost(output)) }) else { assert false; return }
+    let .Some(refused) = m.history.find_index({ e => e.1 == .Observed(.RefusedReplacement(output)) }) else { assert false; return }
+    let retry = m.history[refused].0
+    assert m.history[lost].0 >= 140 * MS && retry >= m.history[lost].0 + 10 * MS
+    assert m.frames.any({ f => f.0 == 2 && f.1 >= retry + 20 * MS && f.1 <= 208 * MS })
+    if !wait { return }
+    // The worker never answers the last submission. An old Unknown cannot
+    // shorten the wait, and an unanswered frame cannot extend it.
+    let .Some(current) = panel.pending else { assert false; return }
+    let .Some(old) = panel.reported else { assert false; return }
+    assert old.submission != current && panel.unknown.is_none() && panel.proposal.is_some()
+    assert m.history.contains((LEAVE_NS - MS, Happening.Observed(.OldUnknown(old.submission, current))))
+    assert m.now == LEAVE_NS + 100 * MS
+}
+
+/// Every live moving monitor gets a fresh picture at each refresh during the
+/// burst. The first one may already be in flight, so also follow the drawings
+/// started under load to their own refreshes.
+priv fn Sim.burst(m: Sim) {
+    assert m.flushed == REQUESTS
+    // The client also lists itself. Inspect the session's own wake before
+    // that independent source can hide a forgotten runnable batch.
+    let batches: u32 = 0
+    let owes = false
+    for (_, action) in m.history {
+        if action is .Observed(.Rejected(n)) && n < REQUESTS {
+            batches += 1
+            assert !owes && n == batches * 64
+            owes = true
+        }
+        if owes && action is .Observed(.Turn(until)) {
+            assert until == .Some(0)
+            owes = false
+        }
+    }
+    assert !owes && batches * 64 + 1 == REQUESTS
+    let drained = m.history[m.history.find_index({ e => e.1 == .Observed(.Rejected(REQUESTS)) }) ?? 0].0
+    assert drained > FLOOD_NS && drained <= FLOOD_NS + 25 * MS
+    for down in [true, false] {
+        let at = FLOOD_NS + (if down { 4 } else { 5 }) * MS
+        assert m.history.any({ e => e.0 >= at && e.0 <= at + 100_000 && e.1 == .Observed(.Key(30, down)) })
+    }
+    for i in 0..m.panels.len() {
+        let panel = m.panels[i]
+        if !m.ours[i] || m.hangs[i] || !panel.moving { continue }
+        let id = i.to_u32()
+        let period = panel.period_ns
+        let first = (FLOOD_NS / period + 1) * period
+        assert first < drained
+        for tick in (first / period)..=((drained - 1) / period) {
+            let at = tick * period
+            assert m.frames.contains((id, at))
+            m.submitted(id, at, drained, at + period)
+            // The 8 ms monitor can show a new drawing before drain. A 16 ms
+            // monitor next refreshes at 320 ms, just after the last batch.
+            let due = at + (if panel.route == .Own { 1 } else { 2 }) * period
+            if at == first && period == REFRESH / 2 { assert due < drained }
+            m.fresh_picture(id, at, drained, due)
+        }
+    }
+}
+
+/// Every refresh frees a submission slot. Match the next physical refresh to
+/// the accepted submission, even when that picture was drawn before the burst.
+priv fn Sim.submitted(m: Sim, id: u32, at: u64, drained: u64, next: u64) {
+    for (now, action) in m.history {
+        if now < at || now >= next { continue }
+        if action is .Observed(.Commit(output, fb, submission, .None)) && output.raw == id {
+            assert now < drained
+            assert m.history.contains((next, Happening.Shows { output: id, submission }))
+            assert m.history.any({ e => e.0 == next && e.1 is .Observed(.Visible(o, shown, _)) && o == output && shown == fb })
+            return
+        }
+    }
+    assert false
+}
+
+/// A foreign route submits the waiting picture first. Core must still read
+/// the new draw's answer under load, then submit it when that slot opens.
+priv fn Sim.fresh_picture(m: Sim, id: u32, at: u64, drained: u64, due: u64) {
+    let period = m.panels[id.to_u64()].period_ns
+    let asked: Option<Job> = .None
+    let finished: Option<core.FbId> = .None
+    let heard = false
+    let committed = false
+    let visible = false
+    for (now, action) in m.history {
+        if now < at || now > due { continue }
+        match action {
+            .Observed(.Request(job)) if job.step.is_some() && job.ticket.output.raw == id && asked.is_none() => {
+                assert now < drained && now < at + period
+                asked = .Some(job)
+            }
+            .Observed(.Finished(job, fb)) if asked is .Some(start) && start.ticket == job.ticket => {
+                assert now < drained && now < at + period
+                finished = .Some(fb)
+            }
+            .Observed(.Heard(output, slot)) if finished.is_some() && asked is .Some(start) && start.ticket.output == output && start.ticket.slot == slot => {
+                assert now < drained && now < at + period
+                heard = true
+            }
+            .Observed(.Commit(output, fb, _, .None)) if output.raw == id && finished == .Some(fb) => {
+                assert heard && now < due
+                committed = true
+            }
+            .Observed(.Visible(output, fb, step)) if output.raw == id && committed && finished == .Some(fb) => {
+                assert now == due && asked is .Some(job) && job.step == .Some(step)
+                visible = true
+            }
+            _ => {}
+        }
+    }
+    assert asked.is_some() && finished.is_some() && committed && visible
+}
+
+/// Run the fixed trials by default. The optional selector only changes which
+/// seeds run. Both delivery modes replay every chosen trial and check
+/// coverage separately. The simulated world never sees the build label.
+test "fixed seeds: a frozen display leaves the other monitors and keyboard responsive" {
+    let (selector, build) = provide { std.sys.Host } {
+        (std.sys.Env.var("PLATELET_REPLAY_SEED") ?? "", std.sys.Env.var("PLATELET_REPLAY_BUILD") ?? "working-tree")
+    }
+    let single: Option<u64> = try std.num.parse_u64(selector)
+    let start: u64 = if selector == "more" { 16 } else { single ?? 0 }
+    let count: u64 = if selector == "more" { 256 } else if single.is_some() { 1 } else { 16 }
+    for reports in [UnknownReports.Single, .Repeated] {
+        let coverage = Coverage {}
+        for offset in 0..count {
+            let seed = start + offset
+            let m = std.sync.Mutex.new(Sim.new([]))
+            let listing = std.sync.Mutex.new(os.Listing.new())
+            let record = std.sync.Mutex.new(Record.new())
+            provide {
+                std.sys.Clock.Test, SimKernel(m), SimTime, SimSignals(m), SimLogin(m), SimCards(m), SimDrawing(m)
+                SimNotices(m), SimPainters(m), SimDisplays(m), SeedClients(m), NotedCalls(record), SeedScreens(m)
+                SeedDrawing(m), SeedEchoes(m), NotedScreens(record), SeedUnknowns(m, record), NotedSeat(record), SeedInput(m), NotedPainter(record), SimRest(listing), SeedRest(m)
+            } {
+                for scenario in [Scenario.Normal, .Reverse, .Pressure, .Refusal, .Rebuild, .Overlap] {
+                    if seed != 0 && scenario != .Normal { continue }
+                    for backdrop in [core.Backdrop.Moving, .Still] {
+                        if (scenario == .Refusal || scenario == .Rebuild || scenario == .Overlap) && backdrop == .Still { continue }
+                        provide { std.sys.Host } {
+                            std.sys.Stdio.eprintln("seed $seed $backdrop $scenario build $build $reports: PLATELET_REPLAY_SEED=$seed BLOOD_NO_VERDICT_CACHE=1 blood test src/compositor/platelet/seed_tests.blood --show-output")
+                        }
+                        let t = Trial.of(seed, backdrop, scenario)
+                        let full = t.play(.Recover, reports, m, record, listing)
+                        let partial = t.play(.Before, reports, m, record, listing)
+                        coverage.add(full)
+                        coverage.add(partial)
+                        assert full == Trial.of(seed, backdrop, scenario).play(.Recover, reports, m, record, listing)
+                        assert partial == Trial.of(seed, backdrop, scenario).play(.Before, reports, m, record, listing)
+                        if backdrop == .Moving {
+                            let after = t.play(.After, reports, m, record, listing)
+                            coverage.add(after)
+                            assert after == partial && after == Trial.of(seed, backdrop, scenario).play(.After, reports, m, record, listing)
+                        }
+                        let split = scenario.split_ns()
+                        assert full.events.filter({ e => e.0 < split }) == partial.events.filter({ e => e.0 < split })
+                    }
+                }
+            }
+            let _ = std.sync.Mutex.into_inner(move m)
+            let _ = std.sync.Mutex.into_inner(move listing)
+            let _ = std.sync.Mutex.into_inner(move record)
+        }
+        provide { std.sys.Host } {
+            let pairs = [p for p in coverage.pairs if p].len()
+            std.sys.Stdio.eprintln("$reports: ${coverage.turns} turns, ${coverage.elapsed_ns.to_f64() / 3.6e12} simulated hours, $pairs ordered pairs")
+            for i in 0..KINDS.len() {
+                std.sys.Stdio.eprintln("${KINDS[i]}: ${coverage.hits[i]}")
+                if count == 16 { assert coverage.hits[i] > 0 }
+            }
+        }
+    }
+}
+
+/// M1 rejects every client message. Keep the source runnable through several
+/// refreshes and check one refusal per sender while the other sources run.
+priv const FLOOD_NS: u64 = 300 * MS
+priv const REQUESTS: u32 = 64 * 200 + 1
+
+priv layer SeedClients(m: view std.sync.Mutex<Sim>): core.Clients, os.Sources needs { os.Sources } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        m.with { mut s =>
+            if s.dropped < REQUESTS { into.wake_at("clients", FLOOD_NS, s.dropped.to_u64()) }
+        }
+    }
+    fn hear() { os.Sources.hear() }
+    fn next(mut message: core.Message) -> bool {
+        m.with { mut s =>
+            assert s.input_flushed && s.typed.is_empty()
+            if s.now < FLOOD_NS || s.offered == REQUESTS { return false }
+            assert s.offered == s.dropped
+            s.offered += 1
+            message.client = core.ClientId { raw: s.offered }
+            message.object = 1
+            true
+        }
+    }
+    fn drop(client: core.ClientId, code: u32, reason: str) {
+        m.with { mut s =>
+            assert client.raw == s.dropped + 1 && client.raw == s.offered && code == 0 && !reason.is_empty()
+            s.dropped += 1
+        }
+    }
+    fn send(client: core.ClientId, object: u32, opcode: u16, words: [u32], fds: [events.Lent]) {
+        let _ = (client, object, opcode, words.len(), fds.len())
+        assert false
+    }
+    fn flush() {
+        m.with { mut s =>
+            s.input_flushed = true
+            assert s.dropped - s.flushed <= 64
+            if s.flushed < s.dropped { s.note(.Observed(.Rejected(s.dropped))) }
+            s.flushed = s.dropped
+        }
+    }
+}
+
+/// Count exercised boundaries, including ordered pairs, only after the observed
+/// action happened. Scheduling a fault alone doesn't count as seeing one.
+priv const KINDS: [str; 27] = [
+    "request", "stale", "bind", "pull", "answer", "busy", "refused", "submit",
+    "visible", "retire", "release", "device lost", "unplug", "pause", "resume", "late", "client batch",
+    "permission retry", "stale submission", "same image", "unknown", "late resolution",
+    "capacity", "capacity retry", "copy", "copy refused", "key during burst"
+]
+
+priv fn observed(at: u64, what: Happening) -> Option<u64> {
+    match what {
+        .Observed(.Request(_)) => .Some(0)
+        .Observed(.Answer(.Ignore)) => .Some(1)
+        .Observed(.Answer(.Bind(_))) => .Some(2)
+        .Observed(.Answer(.Pull(_))) => .Some(3)
+        .Observed(.Answer(.Answer)) | .Observed(.Answer(.Withdraw)) => .Some(4)
+        .Observed(.Commit(_, _, _, .Some(.Busy))) => .Some(5)
+        .Worker(.Reject(_)) => .Some(6)
+        .Observed(.Commit(_, _, _, .None)) => .Some(7)
+        .Observed(.Visible(_, _, _)) => .Some(8)
+        .Worker(.Retire(_)) => .Some(9)
+        .Observed(.Release(_, _)) => .Some(10)
+        .Observed(.Lost(_)) => .Some(11)
+        .Breaks(_) => .Some(12)
+        .Leaves => .Some(13)
+        .Back => .Some(14)
+        .Worker(.Report { at_ns, .. }) if at > at_ns => .Some(15)
+        .Observed(.Rejected(_)) => .Some(16)
+        .Worker(.Retry(_)) => .Some(17)
+        .Observed(.Stale(false)) => .Some(18)
+        .Observed(.Stale(true)) => .Some(19)
+        .Worker(.Unknown(_)) => .Some(20)
+        .Observed(.Resolved(_)) => .Some(21)
+        .Observed(.Full(_)) => .Some(22)
+        .Observed(.Retried(_)) => .Some(23)
+        .Observed(.Copied(_, true)) => .Some(24)
+        .Observed(.Copied(_, false)) => .Some(25)
+        .Observed(.Key(30, _)) => .Some(26)
+        _ => .None
+    }
+}
+
+priv struct Coverage { hits: [u64; 27] = [0; 27], pairs: [bool; 729] = [false; 729], elapsed_ns: u64 = 0, turns: u64 = 0 }
+
+priv fn Coverage.add(mut c: Coverage, h: History) {
+    let last: Option<u64> = .None
+    for (at, what) in h.events {
+        let .Some(i) = observed(at, what) else { continue }
+        c.hits[i] += 1
+        if last is .Some(j) { c.pairs[j * KINDS.len() + i] = true }
+        last = .Some(i)
+    }
+    c.elapsed_ns += h.elapsed_ns
+    c.turns += h.turns
+}
+
+/// Check order at the service boundary, including on a turn with a ready
+/// monitor and a full batch of client requests.
+priv layer SeedInput(m: view std.sync.Mutex<Sim>): core.Seat needs { core.Seat } {
+    fn next() -> Option<core.SeatEvent> {
+        let event = core.Seat.next()
+        if event is .Some(.Key { code, down, at_ns }) {
+            m.with { mut s =>
+                assert !s.input_flushed && s.now >= at_ns && s.now <= at_ns + 100_000
+                s.note(.Observed(.Key(code, down)))
+                if code == 30 { assert s.dropped > 0 && s.dropped < REQUESTS }
+            }
+        }
+        event
+    }
+    ..
+}

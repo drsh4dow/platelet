@@ -1,0 +1,251 @@
+namespace judge
+
+/// One invocation. The harness reads the monotonic clock around the whole process,
+/// independently of the helper's own timestamps inside its output.
+@derive(std.Json)
+pub struct Workload {
+    pub command: str
+    pub seconds: i64
+    pub before: i64
+    pub after: i64
+    pub code: i64
+    pub text: str
+    /// Independent process identities for the measured load only.
+    pub worker: i64 = 0
+    pub compositor: i64 = 0
+    pub worker_life: Option<UnitLife> = .None
+    pub compositor_life: Option<UnitLife> = .None
+}
+
+@derive(Copy) priv struct Trial { seconds: i64, limit: i64, attempts: u64, measured: bool = false }
+
+priv fn trial(stage: str) -> Option<Trial> {
+    match stage {
+        "neighbour" => .Some(Trial { seconds: 1, limit: 8, attempts: 3 })
+        "panel-straight-busy" | "panel-copied-busy" | "panel-pulled-busy" => .Some(Trial { seconds: 15, limit: 22, attempts: 1 })
+        "probe-busy" => .Some(Trial { seconds: 64, limit: 68, attempts: 1, measured: true })
+        "panel60-busy" => .Some(Trial { seconds: 60, limit: 68, attempts: 1 })
+        _ => .None
+    }
+}
+
+priv fn build_id(id: str) -> bool {
+    if id.len() != 105 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if i == 40 {
+            if b != ':' { return false }
+        } else if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// Require one uninterrupted kernel stream across both requested endpoints.
+/// In particular the neighbour must exit while all three monitors still move.
+priv fn displayed(s: Shown, first: i64, last: i64, until: i64) -> bool {
+    if s.runs.len() != 1 { return false }
+    let flips = s.runs[0].view_of()
+    if flips.is_empty() || flips[0].at < 0 || flips[0].at > first { return false }
+    for i in 1..flips.len() {
+        let at = flips[i].at
+        let previous = flips[i - 1].at
+        if at <= previous || at - previous > DARK { return false }
+    }
+    flips.any { f => f.at >= last && f.at <= until }
+}
+
+/// Match the successful runner steps to the raw receipts in launch order.
+priv fn matching_steps(run: Run) -> bool {
+    let i: u64 = 0
+    for step in run.steps {
+        if !step.what.starts_with("neighbour-v1 ") { continue }
+        if i >= run.workloads.len() || !step.done { return false }
+        let text = run.workloads[i].text
+        if text.len() > RECEIPT_BYTES { return false }
+        let lines = text.trim().split("\n")
+        if lines.is_empty() || lines[lines.len() - 1] != step.what { return false }
+        i += 1
+    }
+    i == run.workloads.len()
+}
+
+fn judge_workloads(run: Run, timeline: Option<[Shown]>, ending: Option<Span>) -> Vec<Finding> {
+    let .Some(plan) = trial(run.stage) else {
+        return if run.workloads.is_empty() && run.workload_id.is_empty() { [] } else { [right_if(false, "unexpected GPU workload for ${run.stage}")] }
+    }
+    if !build_id(run.workload_id) || run.workloads.len() != plan.attempts {
+        return [right_if(false, "${run.stage} needs a workload build and ${plan.attempts} receipts")]
+    }
+    if plan.measured != run.expect.problems.is_some() || plan.measured && !busy_probe(run) {
+        return [right_if(false, "only probe-busy can qualify a full probe under GPU load")]
+    }
+    let uninterrupted = run.away.is_empty() && run.stopped.is_empty() && run.pulls.is_empty()
+    let healthy = run.expect.moving && run.expect.refreshes && run.expect.exit == "exited 0" && run.expect.slow.is_none()
+    if !healthy || (run.stage == "neighbour" && run.expect.may_miss) || !uninterrupted || run.monitors.len() != 3 {
+        return [right_if(false, "GPU workload needs three moving monitors throughout the stage")]
+    }
+    let lit = [d.at for d in run.displays if d.moment is .Shown]
+    let gone = [d.at for d in run.displays if d.moment is .After]
+    if lit.len() != 1 || gone.len() != 1 || run.switched <= 0 || lit[0] < run.switched || gone[0] <= lit[0] {
+        return [right_if(false, "missing or inconsistent display times for the GPU workload")]
+    }
+    if plan.measured { return probe_launch(run, plan, lit[0], gone[0], timeline.is_some(), ending) }
+    let until = if timeline.is_some() && ending is .Some(e) { std.num.min(gone[0], e.from) } else { gone[0] }
+    let all: Vec<Finding> = [right_if(matching_steps(run), "the same compositor must survive each recorded GPU workload")]
+    let previous = lit[0]
+    for i in 0..plan.attempts {
+        let w = run.workloads[i]
+        let ordered = w.before >= previous && w.after <= until
+        let what = "${run.stage} workload ${i + 1} of ${plan.attempts}"
+        if !ordered || !receipt(w, plan, run.workload_id) {
+            all.push(right_if(false, "$what: invalid process window or GPU progress receipt"))
+        } else {
+            all.push(right_if(true, "$what: ${w.command} completed ${plan.seconds} s"))
+        }
+        previous = w.after
+    }
+    // The trace verdict already records lost events. They cannot establish a
+    // missing monitor or a shutdown time, but independent receipt faults stand.
+    let .Some(shown) = timeline else {
+        all.push(unproven("the incomplete trace cannot prove GPU workload overlap"))
+        return all
+    }
+    if shown.len() != 3 {
+        all.push(right_if(false, "GPU workload needs three moving monitors throughout the stage"))
+        return all
+    }
+    let first = run.workloads[0].before
+    for name in ["DP-1", "HDMI-A-1", "eDP-2"] {
+        let covered = shown.any { s => s.monitor == name && displayed(s, first, previous, until) }
+        all.push(right_if(covered, "$name: kernel flips must span GPU workload processes from $first to $previous ns"))
+    }
+    all
+}
+
+priv const STALL_NS: i64 = 250_000_000
+priv const RECEIPT_BYTES: u64 = 65_536
+
+/// Canonical positive decimal only. Zero signals a malformed field.
+priv fn positive(field: str) -> i64 {
+    let n = std.num.parse_i64(field) ?? 0
+    if n > 0 && field == "$n" { n } else { 0 }
+}
+
+/// Bind the independently observed Linux PIDs (below PID_MAX_LIMIT) to the
+/// probe main thread and a separate helper process.
+priv fn busy_probe(run: Run) -> bool {
+    if run.workloads.len() != 1 { return false }
+    let .Some(wanted) = run.expect.problems else { return false }
+    let w = run.workloads[0]
+    wanted.is_empty() && run.expect.lasts == 60 && run.expect.quick && !run.expect.may_miss &&
+        run.expect.proves.contains(.Memory) && run.expect.proves.contains(.Unbroken) &&
+        !run.threads.is_empty() && w.compositor == run.threads[0] && w.compositor > 1 && w.compositor < 4_194_304 &&
+        w.worker > 1 && w.worker < 4_194_304 && !run.threads.contains(w.worker)
+}
+
+/// Use the probe's own decoded common interval. Process setup and teardown
+/// bracket the trial but cannot establish any of its drawing progress.
+fn measured_load(run: Run, p: wire.probe.Report) -> Finding {
+    let .Some(plan) = trial(run.stage) else { return right_if(false, "no workload plan") }
+    if !plan.measured || !build_id(run.workload_id) || !busy_probe(run) {
+        return right_if(false, "probe needs one identified GPU worker")
+    }
+    let .Some(active) = verified_work(run.workloads[0], plan, run.workload_id) else {
+        return right_if(false, "probe lacks confirmed GPU completions")
+    }
+    let w = run.workloads[0]
+    let (.Some(worker), .Some(main)) = (w.worker_life, w.compositor_life) else { return unproven("missing process observations") }
+    let covers = worker.seen_ns > 0 && worker.seen_ns.to_u64() <= p.from_ns &&
+        main.exit_us > 0 && p.charged_until_ns <= main.exit_us.to_u64().saturating_mul(1000) &&
+        p.until_ns.saturating_sub(p.from_ns) >= 60_000_000_000 &&
+        active.from.to_u64() <= p.from_ns && active.to.to_u64() >= p.until_ns
+    right_if(covers, "GPU completions from ${active.from} to ${active.to} ns must span probe ${p.from_ns} to ${p.until_ns} ns")
+}
+
+priv fn receipt(w: Workload, plan: Trial, id: str) -> bool { verified_work(w, plan, id).is_some() }
+
+priv fn verified_work(w: Workload, plan: Trial, id: str) -> Option<Span> {
+    let command = if plan.seconds == 1 { "pace" } else { "try-load" }
+    if w.code != 0 || w.command != command || w.seconds != plan.seconds { return .None }
+    if w.before <= 0 || w.after <= w.before || w.after - w.before > plan.limit * A_SECOND { return .None }
+    if w.text.is_empty() || w.text.len() > RECEIPT_BYTES { return .None }
+    let lines = w.text.split("\n")
+    if w.text.ends_with("\n") { let _ = lines.pop() ?? "" }
+    if lines.len() < 2 || lines.len() > 801 { return .None }
+    let summary = lines.pop() ?? ""
+    let fields = summary.split(" ")
+    if fields.len() < 9 || !summary.starts_with("neighbour-v1 $id $command ${plan.seconds} ") { return .None }
+    let (start, end) = (positive(fields[4]), positive(fields[5]))
+    if start < w.before || end <= start || end > w.after { return .None }
+    let wanted = plan.seconds * A_SECOND
+    if end - start < wanted || end - start > wanted + STALL_NS { return .None }
+    let first = start
+    if plan.measured {
+        if lines.len() != 2 || w.worker <= 1 { return .None }
+        let .Some(worker) = w.worker_life else { return .None }
+        if !unit_life(worker, w.worker) || worker.start_us * 1000 < w.before || worker.start_us > start / 1000 ||
+            worker.seen_ns < w.before || worker.exit_us * 1000 < end || worker.exit_us > w.after / 1000 { return .None }
+        let marker = lines[0].split("=")
+        if marker.len() != 2 { return .None }
+        first = positive(marker[1])
+        if first <= start || first >= end || lines[0] != "worker ${w.worker} first_completion_ns=$first" { return .None }
+    } else if w.worker != 0 || w.compositor != 0 || w.worker_life.is_some() || w.compositor_life.is_some() { return .None }
+    if command == "pace" {
+        if !paced(lines, fields, start, end) { return .None }
+    } else {
+        if !plan.measured && lines.len() != 1 { return .None }
+        if !loaded(lines[lines.len() - 1], fields, start, end, plan.seconds.to_u64(), first - start) { return .None }
+    }
+    .Some(Span { from: first, to: end })
+}
+
+priv fn loaded(line: str, fields: [str], start: i64, end: i64, seconds: u64, first: i64) -> bool {
+    if fields.len() != 9 + seconds || fields[8] != "bins" { return false }
+    let count = positive(fields[6].replace("nvidia:LOAD=", ""))
+    let gap = positive(fields[7].replace("max_gap_ns=", ""))
+    if fields[6] != "nvidia:LOAD=$count" || fields[7] != "max_gap_ns=$gap" { return false }
+    if count == 0 || count > 1_200_000 || gap == 0 || gap > STALL_NS || first > gap { return false }
+    if line != "busy from $start to $end, $count frames" { return false }
+    // Bound the latest possible completion after each bin. A surplus of frames
+    // early on cannot hide a later stall. Only the last bin includes the draw
+    // crossing the deadline, and that draw must be the first to cross it.
+    let (total, latest): (i64, i64) = (0, first)
+    for i in 0..seconds {
+        let n = positive(fields[9 + i])
+        if n == 0 || n > count - total { return false }
+        total += n
+        // A recorded first completion already consumed one draw in bin zero.
+        let reserved: i64 = if i == 0 && first > 0 || i + 1 == seconds { 1 } else { 0 }
+        let boundary = (i.to_i64() + 1) * A_SECOND
+        latest = std.num.min(boundary - 1, latest + (n - reserved) * gap)
+        if latest + gap < boundary { return false }
+    }
+    total == count && latest + gap >= end - start
+}
+
+priv fn paced(lines: [str], fields: [str], start: i64, end: i64) -> bool {
+    if fields.len() != 9 || lines.len() % 2 != 0 { return false }
+    let periods: [i64; 3] = [13_333_333, 6_944_444, 6_060_606]
+    let last = [start; 3]
+    let due: [i64; 3] = [0; 3]
+    let counts: [u64; 3] = [0; 3]
+    let previous = start
+    for i in 0..(lines.len() / 2) {
+        let call = lines[2 * i].split(" ")
+        let ask = lines[2 * i + 1].split(" ")
+        if call.len() != 5 || ask.len() != 5 { return false }
+        let lane = std.num.parse_u64(call[1]) ?? 3
+        if lane >= 3 { return false }
+        let (sent, returned, done) = (positive(call[2]), positive(call[3]), positive(ask[3]))
+        if lines[2 * i] != "call $lane $sent $returned true" || lines[2 * i + 1] != "ask $lane $sent $done true" { return false }
+        if sent < last[lane] || sent - start < due[lane] || sent >= start + A_SECOND || returned < sent || done < returned || done > end { return false }
+        if done < previous || done - last[lane] > STALL_NS { return false }
+        previous = done
+        last[lane] = done
+        counts[lane] += 1
+        let period = periods[lane]
+        due[lane] = ((sent - start) / period + 1) * period
+    }
+    for i in 0..3u64 { if last[i] < start + A_SECOND - STALL_NS { return false } }
+    fields[6] == "nvidia:0=${counts[0]}" && fields[7] == "nvidia:1=${counts[1]}" && fields[8] == "intel:2=${counts[2]}"
+}

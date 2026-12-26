@@ -1,0 +1,328 @@
+namespace seat
+
+/// Two calls besides Hello suffice to append while the first is half out. The Outbox proof
+/// varies every cut relative to each piece. Here the kernel chooses a real short write.
+/// A message can arrive on an independently busy read side with a descriptor on each half.
+@derive(Copy, Eq, Hash, Show) priv enum Inbound { Greeting, Ready, First, Both, Closed }
+@derive(Copy, Eq, Hash, Show) priv struct Connection {
+    input: Inbound = .Greeting
+    calls: u64 = 0
+    sent: u64 = 0
+    wrong: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show) priv enum Turn {
+    Call, Write, Exchange, Welcome, Reject, First, Last, Take(u64), Drop, Blocked, Idle, Lose, Close
+}
+
+@derive(Copy, Eq, Show) priv enum Faulty { None, NoWrite, NoRead, NoRelease, KeepsRefused, Early }
+@derive(Copy) priv struct Duplex { window: u64, hello: u64, call: u64, bug: Faulty = .None }
+
+priv const IDENTITY: str = "\0AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\n"
+
+priv fn Duplex.end(d: Duplex, s: Connection) -> u64 {
+    if s.input == .Greeting { IDENTITY.len() } else { d.hello + s.calls * d.call }
+}
+
+impl verify.Model<Connection, Turn> for Duplex {
+    fn init(_d: Self, mut out: Vec<Connection>) { out.push(Connection {}) }
+    fn actions(_d: Self, _s: Connection, mut out: Vec<Turn>) {
+        for a in [Turn.Call, .Write, .Exchange, .Welcome, .Reject, .First, .Last, .Take(0), .Take(1), .Take(2), .Drop, .Blocked, .Idle, .Lose, .Close] { out.push(a) }
+    }
+
+    fn step(d: Self, s: Connection, a: Turn) -> Option<Connection> {
+        if a == .Idle { return .Some(s) }
+        if s.input == .Closed { return .None }
+        let t = s
+        match a {
+            .Call => {
+                if s.calls == 2 { return .None }
+                t.calls += 1
+            }
+            .Write | .Exchange => {
+                if a == .Exchange && s.input != .Ready && s.input != .Both { return .None }
+                if s.sent == d.end(s) { return .None }
+                if d.bug != .NoWrite { t.sent = std.num.min(d.end(s), s.sent + d.window) }
+                if d.bug == .Early && s.input == .Greeting { t.sent += 1 }
+                if a == .Exchange { t.input = .First } else if s.input == .Both { t.input = .Ready }
+            }
+            .Welcome | .Reject => {
+                if s.input != .Greeting || s.sent != IDENTITY.len() { return .None }
+                if a == .Reject { return .Some(Connection { input: .Closed }) }
+                t.input = .Ready
+            }
+            .First => {
+                if s.input != .Ready && s.input != .Both { return .None }
+                t.input = .First
+            }
+            .Last => {
+                if s.input != .First { return .None }
+                if d.bug != .NoRead { t.input = .Both }
+            }
+            .Take(_) | .Drop => {
+                if s.input == .First { return .None }
+                if d.bug == .KeepsRefused && a == .Take(2) { return .Some(s) }
+                if s.input == .Both && !(a == .Drop && d.bug == .NoRelease) { t.input = .Ready }
+            }
+            .Blocked => if s.input == .Both { t.input = .Ready }
+            .Lose | .Close => return .Some(Connection { input: .Closed })
+            .Idle => {}
+        }
+        .Some(t)
+    }
+
+    fn check(d: Self, s: Connection, mut broken: Vec<verify.FailureId>) {
+        if s.input != .Closed && s.sent > d.end(s) { broken.push(verify.FailureId.invariant("connection", .Custom("before BEGIN"))) }
+    }
+}
+
+impl verify.Named<Turn> for Duplex { fn action_name(_d: Self, a: Turn) -> str { "$a" } }
+
+@derive(Copy, Eq) priv enum Due { Sending, Sent, Reading, Read, Held, Released }
+@derive(Copy, Eq) priv enum Service { Writes, Greeting, Reads, Release }
+
+/// Each continuously possible service eventually happens, independently. Neither idle turns,
+/// EAGAIN, nor an endless series of incoming messages count as service of a pending write.
+impl verify.Temporal<Connection, Turn, Due, Service> for Duplex {
+    fn holds(d: Self, w: Due, s: Connection) -> bool {
+        let sent = s.input == .Closed || s.input != .Greeting && s.sent == d.end(s)
+        match w {
+            .Sending => !sent, .Sent => sent
+            .Reading => s.input == .First, .Read => s.input != .First
+            .Held => s.input == .Both, .Released => s.input != .Both
+        }
+    }
+    fn law(_d: Self, a: Turn) -> Option<Service> {
+        match a { .Write | .Exchange => .Some(.Writes), .Welcome => .Some(.Greeting), .Last => .Some(.Reads), .Drop => .Some(.Release), _ => .None }
+    }
+    fn law_bit(_d: Self, t: Service) -> u8 { match t { .Writes => 0, .Greeting => 1, .Reads => 2, .Release => 3 } }
+}
+
+priv fn Duplex.progress(d: Duplex) -> verify.Proof<Turn> {
+    let sp = verify.spec<Duplex, Connection, Turn>(d)
+    let found = sp.try_explore(.{ name: "connection" })
+    if !(found.verdict is .Proved { .. }) { return found.verdict }
+    let fair: Vec<verify.Fairness<Service>> = [.Weak { law: .Writes }, .Weak { law: .Greeting }, .Weak { law: .Reads }, .Weak { law: .Release }]
+    let props: Vec<verify.Property<Due>> = [
+        .LeadsTo { trigger: .Sending, response: .Sent }
+        .LeadsTo { trigger: .Reading, response: .Read }
+        .LeadsTo { trigger: .Held, response: .Released }
+    ]
+    sp.try_liveness_of(found.space, props, fair, .{ name: "connection" })
+}
+
+priv fn request(n: u64, size: u64) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Call, serial: n.to_u32(), path: "/", member: "Request$n" }
+    m.push_text("x".repeat(size))
+    m
+}
+
+priv fn narrow(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.setsockopt(fd, 1, 7, std.os.SockOpt { value: 1024 }, 4)?
+}
+
+/// Measure the empty socket's capacity independently. Linux rounds SO_SNDBUF up.
+/// A full socket refuses writes even on turns when the other direction has work.
+priv fn capacity() -> u64 needs { Host } fails { std.os.Errno } {
+    let (near, peer) = pair()?
+    defer peer.close()
+    let stream = os.UnixStream.over(move near)?
+    defer stream.close()
+    narrow(stream.fd().raw_fd())?
+    stream.send(std.bytes.of_str("x".repeat(os.MAX_BYTES)), [])?
+}
+
+priv struct Traffic { model: Duplex, bytes: Vec<u8>, filler: Vec<u8>, message: Vec<u8> }
+
+priv fn traffic(window: u64) -> Traffic {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(IDENTITY)
+    bytes.push_str("BEGIN\r\n")
+    bytes.push_bytes(wire.dbus.Message { kind: .Call, serial: 1, destination: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "Hello" }.encode())
+    let hello = bytes.len()
+    let call = request(2, window).encode().len()
+    for n in 2..4u64 { bytes.push_bytes(request(n, window).encode()) }
+    Traffic {
+        model: Duplex { window, hello, call }
+        bytes: bytes.into_vec()
+        filler: std.bytes.of_str("x".repeat(os.MAX_BYTES))
+        message: wire.dbus.Message { kind: .Call, serial: 1, path: "/", member: "Parcel", descriptors: 2 }.encode().into_vec()
+    }
+}
+
+/// No data is sent over a passed socket. An open peer blocks, a closed one yields EOF.
+priv fn connected_as(mut peer: os.UnixStream, open: bool) -> bool needs { Host } {
+    match try heard(mut peer) {
+        .Ok(bytes) => !open && bytes.is_empty()
+        .Err(e) => open && e.code == std.os.EAGAIN
+    }
+}
+
+/// Each far end identifies a particular transfer, even when the kernel recycles a number.
+/// After take, only the requested peer may still be connected, until its new owner closes it.
+priv fn owns(mut ends: Vec<os.UnixStream>, count: u64) -> bool needs { Host } {
+    for i in 0..ends.len_linear() {
+        if !connected_as(mut ends.items[i], i + count >= ends.len_linear()) { return false }
+    }
+    count <= ends.len_linear()
+}
+
+priv fn selected(mut b: Bus, mut ends: Vec<os.UnixStream>, index: u64, both: bool) -> bool needs { Host } {
+    let got = b.take(index)
+    defer close_if_any(move got)
+    let taken = both && index < 2
+    if got.is_some() != taken { return false }
+    for i in 0..ends.len_linear() {
+        if !connected_as(mut ends.items[i], taken && i + 2 == ends.len_linear() + index) { return false }
+    }
+    true
+}
+
+/// Check exact queue contents even after a refusal or a turn that writes nothing.
+priv fn Traffic.queued(t: Traffic, b: Bus, s: Connection) -> bool {
+    let end = t.model.end(s)
+    let all = t.model.hello + s.calls * t.model.call
+    if s.sent > end || b.outbox.ready.view_of() != t.bytes[s.sent..end] || b.outbox.held.view_of() != t.bytes[end..all] { return false }
+    if b.outbox.serial.to_u64() != 1 + s.calls || b.outbox.greeted() != (s.input != .Greeting) { return false }
+    true
+}
+
+priv fn Traffic.agrees(t: Traffic, b: Bus, s: Connection) -> bool needs { os.Polling } fails { events.Sleepless } {
+    if !t.queued(b, s) { return false }
+    let size = if s.input == .First { CUT } else { 0 }
+    let reading = if size == 0 { NEXT_MESSAGE } else { Reading.Rest { have: size, size: t.message.len() } }
+    if b.incoming.view_of() != t.message[0..size] || b.reading != reading { return false }
+    let list = os.Listing.new()
+    b.watch("bus", mut list)
+    list.has_news()? == (s.sent < t.model.end(s))
+}
+
+/// Refusal is a result of a real operation, never a guard in the replay driver.
+/// In particular Take(2) fails but must still dispose of both descriptors.
+priv fn Traffic.turn(t: Traffic, mut b: Bus, mut peer: os.UnixStream, mut ends: Vec<os.UnixStream>, mut s: Connection, a: Turn) needs { Host } fails { std.os.Errno } {
+    match a {
+        .Call => {
+            s.calls += 1
+            let call = request(s.calls + 1, t.model.window)
+            call.serial = 0
+            if b.call(move call).to_u64() != s.calls + 1 { s.wrong = true }
+            return
+        }
+        .Take(i) => {
+            if !selected(mut b, mut ends, i, s.input == .Both) { s.wrong = true }
+            if s.input == .Both { s.input = .Ready }
+            return
+        }
+        .Drop => {
+            b.close_descriptors()
+            if s.input == .Both { s.input = .Ready }
+            return
+        }
+        .Idle | .Close | .Lose => return
+        .Welcome => say_with(mut peer, std.bytes.of_str(WELCOME), 1, mut ends)?
+        .Reject => say_with(mut peer, std.bytes.of_str("REJECTED EXTERNAL\r\n"), 1, mut ends)?
+        .First | .Exchange => say_with(mut peer, t.message[0..CUT], 1, mut ends)?
+        .Last => say_with(mut peer, t.message[CUT..], 1, mut ends)?
+        .Blocked | .Write => {}
+    }
+    let blocked = a != .Write && a != .Exchange
+    if blocked && b.stream.send(t.filler, [])? != t.model.window { s.wrong = true }
+    let m = wire.dbus.Message { kind: .Other }
+    let result = try b.next(mut m)
+    if blocked {
+        if heard(mut peer)?.view_of() != t.filler[0..t.model.window] { s.wrong = true }
+    } else {
+        let sent = heard(mut peer)?
+        if !t.bytes[s.sent..].starts_with(sent.view_of()) { s.wrong = true }
+        s.sent += sent.len()
+    }
+    if a == .Reject {
+        if !(result is .Err(.Refused)) || !t.queued(b, s) { s.wrong = true }
+        s.input = .Closed
+    } else {
+        if !(result is .Ok(came) && came == (a == .Last)) { s.wrong = true }
+        if a == .Last && m.encode().view_of() != t.message.view_of() { s.wrong = true }
+        s.input = if !b.outbox.greeted() { .Greeting } else if !b.incoming.is_empty() { .First } else if b.descriptors.len_linear() == 2 { .Both } else { .Ready }
+    }
+}
+
+priv fn Connection.count(s: Connection) -> u64 { match s.input { .First => 1, .Both => 2, _ => 0 } }
+
+/// Absolute activity totals never affect Bus decisions. Compare their change on every
+/// edge so a missed byte cannot disappear when Replay merges two paths.
+priv fn Traffic.received(t: Traffic, a: Turn) -> u64 {
+    match a {
+        .Welcome => WELCOME.len()
+        .Reject => "REJECTED EXTERNAL\r\n".len()
+        .First | .Exchange => CUT
+        .Last => t.message.len() - CUT
+        _ => 0
+    }
+}
+
+priv fn Traffic.play(t: Traffic, script: [Turn]) -> Played<Connection, Turn> needs { Host, os.Polling } fails { std.os.Errno, BusError, events.Sleepless, NotFound } {
+    let (near, far) = pair()?
+    let peers = Vec.new_linear<os.UnixStream>()
+    peers.push_linear(move far)
+    defer peers.drain_with { move peer => peer.close() }
+    let b = Bus.over(move near)?
+    errdefer b.close()
+    narrow(b.fd().raw_fd())?
+    let ends = Vec.new_linear<os.UnixStream>()
+    defer ends.drain_with { move e => e.close() }
+    let s = Connection {}
+    if b.moved != 0 || !t.agrees(b, s)? { s.wrong = true }
+    for a in script {
+        if s.input == .Closed { continue }
+        let moved = b.moved
+        let sent = s.sent
+        if a == .Lose {
+            peers.pop_linear()?.close()
+            let m = wire.dbus.Message { kind: .Other }
+            if !((try b.next(mut m)) is .Err(.Closed)) || !t.queued(b, s) { s.wrong = true }
+            if s.input == .Both { s.input = .Ready }
+        } else {
+            t.turn(mut b, mut peers.items[0], mut ends, mut s, a)?
+            if !connected_as(mut peers.items[0], true) { s.wrong = true }
+            if s.input != .Closed && !t.agrees(b, s)? { s.wrong = true }
+        }
+        if b.moved != moved + t.received(a) + (s.sent - sent) { s.wrong = true }
+        if b.descriptors.len_linear() != s.count() || !owns(mut ends, s.count()) { s.wrong = true }
+        if a == .Close || a == .Lose || a == .Reject { s = Connection { input: .Closed, wrong: s.wrong } }
+        if s.wrong { break }
+    }
+    b.close()
+    if !owns(mut ends, 0) || peers.len_linear() > 0 && !connected_as(mut peers.items[0], false) { s.wrong = true }
+    Played { state: s, rest: [] }
+}
+
+test "a busy reader cannot strand calls behind BEGIN or lose descriptors on a short write, refusal or disconnect" {
+    provide { Host, os.Waiting, std.sys.Clock.Fixed } { provide { os.Polling.Live } {
+        let t = traffic(capacity()?)
+        let d = t.model
+        assert d.window > d.hello && d.hello + 2 * d.call < os.MAX_BYTES
+        let sp = verify.spec<Duplex, Connection, Turn>(d)
+        let found = sp.try_explore(.{ name: "connection" })
+        assert found.verdict is .Proved { .. }
+        assert found.space.states_len() == 55
+        let live = d.progress()
+        live.assert_proved()
+        assert live is .Proved { .. }
+        let code = Replay<Duplex, Connection, Turn> { model: d }
+        while code.unplayed() is .Some(script) { code.add(script.clone(), t.play(script)?) }
+        let runs = code.seen.clone()
+        let kept = sp.try_refine(found.space, mut code, .{ name: "connection" }) { i: u64 => runs[i].state }
+        kept.assert_proved()
+        assert kept is .Proved { .. }
+        assert runs.len() == found.space.states_len()
+        // A denied take still closes the others. Compare the same concrete edges
+        // with a model that wrongly treats that refusal as having no effect.
+        let forgetful = verify.spec<Duplex, Connection, Turn>(Duplex { bug: .KeepsRefused, ..d })
+        let bad = forgetful.try_refine(forgetful.explore(.{ name: "connection" }), mut code, .{ name: "connection" }) { i: u64 => runs[i].state }
+        verify.breaks("refused take", bad, kind: .Some(.ConformDrift)).assert_caught()
+        for bug in [Faulty.NoWrite, .NoRead, .NoRelease] {
+            verify.breaks("$bug", Duplex { bug, ..d }.progress(), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+        }
+        verify.breaks("early", Duplex { bug: .Early, ..d }.progress(), kind: .Some(.Custom("before BEGIN"))).assert_caught()
+    } }
+}

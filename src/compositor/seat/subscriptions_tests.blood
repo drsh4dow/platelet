@@ -1,0 +1,255 @@
+namespace seat
+
+/// The bus installs rules on a connection. Changing the service owner or pausing a card
+/// doesn't open another connection. Closing it cancels both requests, even unanswered ones.
+/// Two addresses suffice to distinguish the current sender from a stale one.
+@derive(Copy, Eq, Hash, Show) priv struct Watches {
+    waiting: [bool; 2] = [true, true]
+    /// Keep histories after a denial and a pause distinct even when no call is left.
+    denied: [bool; 2] = [false, false]
+    paused: bool = false
+    second: bool = false
+    wrong: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show) priv enum Delivery {
+    Answer { rule: u64, deny: bool, forged: bool }
+    Replace
+    Pause(bool)
+    Locks(bool)
+    Reconnect
+    Idle
+}
+
+@derive(Copy) priv struct Subscriptions { repeat: bool = false, stable: bool = false }
+
+impl Fixture<Watches, Delivery> for Subscriptions {
+    fn offers(_m: Self, _s: Watches, _a: Delivery) -> bool { true }
+}
+
+impl verify.Model<Watches, Delivery> for Subscriptions {
+    fn init(_m: Self, mut out: Vec<Watches>) { out.push(Watches {}) }
+
+    fn actions(_m: Self, _s: Watches, mut out: Vec<Delivery>) {
+        for other in [false, true] {
+            for rule in 0..2u64 {
+                for deny in [false, true] { out.push(.Answer { rule, deny, forged: other }) }
+            }
+            out.push(.Pause(other))
+            out.push(.Locks(other))
+        }
+        for a in [Delivery.Replace, .Reconnect, .Idle] { out.push(a) }
+    }
+
+    fn step(m: Self, s: Watches, a: Delivery) -> Option<Watches> {
+        let next = s
+        match a {
+            .Answer { rule, forged, deny } => {
+                if forged || !s.waiting[rule] { return .None }
+                next.waiting[rule] = m.repeat
+                next.denied[rule] = deny
+            }
+            .Replace => { next.second = !s.second }
+            .Pause(true) | .Locks(true) => return .None
+            .Pause(false) => { next.paused = true }
+            .Locks(false) => {}
+            .Reconnect => return if m.stable { .None } else { .Some(Watches {}) }
+            .Idle => {}
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Watches, mut broken: Vec<verify.FailureId>) {
+        if s.wrong { broken.push(verify.FailureId.invariant("subscriptions", .Custom("unexpected effect"))) }
+    }
+}
+
+impl verify.Named<Delivery> for Subscriptions {
+    fn action_name(_m: Self, a: Delivery) -> str { std.text.show(a) }
+}
+
+priv const OWNER_RULE: str = "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.login1'"
+priv const LOCK_RULE: str = "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.DBus.Properties'"
+priv const DENIED: str = "org.freedesktop.DBus.Error.AccessDenied"
+
+/// Decode the calls as the peer sees them. Check the entire argument, including trailing bytes.
+fn subscriptions(calls: [wire.dbus.Message]) -> Vec<str> fails { wire.dbus.Fault } {
+    let rules: Vec<str> = []
+    for m in calls {
+        if m.member != "AddMatch" { continue }
+        if m.kind != .Call || m.destination != "org.freedesktop.DBus" || m.interface != "org.freedesktop.DBus" || m.path != "/org/freedesktop/DBus" { fail .BadValue }
+        let c = m.arguments("s")?
+        rules.push(c.text()?)
+        if c.before(m.payload.len())? { fail .BadLength }
+    }
+    rules
+}
+
+/// Leave the two AddMatch replies outstanding while the session becomes known.
+priv fn subscribe() -> (Logind, os.UnixStream) needs { Host } fails { std.os.Errno, BusError, wire.dbus.Fault, std.Malformed } {
+    let (near, peer) = pair()?
+    errdefer peer.close()
+    let l = Logind.over(Bus.over(move near)?)
+    errdefer l.close()
+    l.watch_locks()
+    if l.next()?.is_some() { fail wire.dbus.Fault.BadValue }
+    say_bytes(mut peer, WELCOME)?
+    if l.next()?.is_some() { fail wire.dbus.Fault.BadValue }
+    let sent = heard(mut peer)?
+    let greeting = GREETING.len() + "BEGIN\r\n".len()
+    if sent.len() < greeting { fail wire.dbus.Fault.Truncated }
+    let open = calls_in(sent.view_of()[greeting..])?
+    if [m.member.clone() for m in open] != ["Hello", "AddMatch", "GetNameOwner", "AddMatch"] { fail wire.dbus.Fault.BadValue }
+    assert [m.serial for m in open] == [1, 2, 3, 4]
+    let rules = subscriptions(open)?
+    assert rules.len() == 2
+    assert rules[0] == OWNER_RULE
+    assert rules[1] == LOCK_RULE
+    let owner = wire.dbus.Message { kind: .Reply, serial: 1, reply_to: 3, sender: BUS_NAME }
+    owner.push_text(OWNER)
+    say(mut peer, owner, [])?
+    l.find_session("self")
+    if l.next()?.is_some() { fail wire.dbus.Fault.BadValue }
+    say(mut peer, path_reply(5), [])?
+    if l.next()?.is_some() { fail wire.dbus.Fault.BadValue }
+    say(mut peer, session_reply(6)?, [])?
+    if !(l.next()? is .Some(.Session(_))) { fail wire.dbus.Fault.BadValue }
+    if [m.member.clone() for m in asked(mut peer)?] != ["GetSession", "GetAll"] { fail wire.dbus.Fault.BadValue }
+    (move l, move peer)
+}
+
+priv fn observed(l: Logind) -> Watches {
+    let s = Watches { waiting: [false, false], second: l.talk.owner == SECOND }
+    s.wrong = (!s.second && l.talk.owner != OWNER) || l.talk.session_path != SESSION_PATH || l.talk.seat_path != "/org/freedesktop/login1/seat/seat0"
+    for p in l.talk.pending {
+        let i = if p.serial == 2 { 0u64 } else { 1 }
+        if p.request != .Watch || (i == 1 && p.serial != 4) || s.waiting[i] { s.wrong = true }
+        s.waiting[i] = true
+    }
+    s
+}
+
+priv fn send_delivery(mut peer: os.UnixStream, second: bool, a: Delivery) needs { Host } fails { std.os.Errno } {
+    let owner = if second { SECOND } else { OWNER }
+    let other = if second { OWNER } else { SECOND }
+    match a {
+        .Answer { rule, deny, forged } => {
+            let m = wire.dbus.Message {
+                kind: if deny { .Error } else { .Reply }
+                serial: 11
+                sender: if forged { owner.clone() } else { BUS_NAME.clone() }
+                reply_to: if rule == 0 { 2 } else { 4 }
+                error: if deny { DENIED.clone() } else { "" }
+            }
+            say(mut peer, m, [])?
+        }
+        .Replace => replace(mut peer, owner, other)?
+        .Pause(stale) => say(mut peer, wire.dbus.Message { sender: if stale { other.clone() } else { owner.clone() }, ..paused("pause") }, [])?
+        .Locks(stale) => say(mut peer, locks_changed(if stale { other } else { owner }), [])?
+        .Idle | .Reconnect => {}
+    }
+}
+
+@derive(Copy, Eq) priv enum Effect { Silent, Denied, Restarted, Paused, Changed, Wrong }
+
+priv fn effect(move event: Option<LogindEvent>) -> Effect {
+    match move event {
+        .None => .Silent
+        .Some(.Failed { request: .Watch, name, message }) if name == DENIED && message.is_empty() => .Denied
+        .Some(.Restarted) => .Restarted
+        .Some(.Paused { device, asks: true }) if device == CARD => .Paused
+        .Some(.LocksChanged) => .Changed
+        _ => .Wrong
+    }
+}
+
+/// A silent successful answer still consumes its own request. A refusal consumes nothing,
+/// reports nothing, leaves no descriptor and sends nothing, including on the next idle turn.
+priv fn deliver(mut l: Logind, mut peer: os.UnixStream, last: Watches, a: Delivery) -> Played<Watches, Delivery> needs { Host } fails { std.os.Errno, BusError } {
+    let before = observed(l)
+    send_delivery(mut peer, before.second, a)?
+    let got = effect(l.next()?)
+    let extra = l.handed.is_some() || l.sleep_lock.is_some() || l.wants_write() || l.next()?.is_some()
+    let after = observed(l)
+    let refused = a != .Idle && got == .Silent && before == after
+    let expected: Effect = match a {
+        .Answer { deny: true, .. } => .Denied
+        .Replace => .Restarted
+        .Pause(_) => .Paused
+        .Locks(_) => .Changed
+        _ => .Silent
+    }
+    if !refused && got != expected { after.wrong = true }
+    if extra || l.handed.is_some() || l.sleep_lock.is_some() || l.wants_write() { after.wrong = true }
+    if !((try heard(mut peer)) is .Err(e) && e.code == std.os.EAGAIN) { after.wrong = true }
+    after.paused = last.paused || got == .Paused
+    after.denied = last.denied
+    if got == .Denied && a is .Answer { rule, .. } { after.denied[rule] = true }
+    Played { state: after, rest: [], refused }
+}
+
+/// Each reconnect discards a real socket and opens a new one. All state and serials start
+/// afresh, so reconnecting twice is equivalent to reconnecting once.
+priv fn listen_for_changes(script: [Delivery]) -> Played<Watches, Delivery> needs { Host } fails { std.os.Errno, BusError, wire.dbus.Fault, std.Malformed } {
+    let at: u64 = 0
+    while true {
+        let (l, peer) = subscribe()?
+        defer peer.close()
+        defer l.close()
+        let result: Played<Watches, Delivery> = Played { state: observed(l), rest: [] }
+        while at < script.len() && script[at] != .Reconnect {
+            result = deliver(mut l, mut peer, result.state, script[at])?
+            at += 1
+            if result.refused || result.state.wrong { return result }
+        }
+        if at == script.len() { return result }
+        at += 1
+    }
+    Played { state: Watches { wrong: true }, rest: [] }
+}
+
+@derive(Copy, Eq) priv enum WatchWish { Pending, Done }
+@derive(Copy, Eq) priv enum WatchTrust { Answers }
+
+/// Progress on a connection that stays open. Every accepted answer retires one
+/// request. Reopening cancels those still waiting, so track progress separately.
+impl verify.Temporal<Watches, Delivery, WatchWish, WatchTrust> for Subscriptions {
+    fn holds(_m: Self, w: WatchWish, s: Watches) -> bool { (s.waiting[0] || s.waiting[1]) == (w == .Pending) }
+    fn law(_m: Self, a: Delivery) -> Option<WatchTrust> { if a is .Answer { .. } { .Some(.Answers) } else { .None } }
+    fn law_bit(_m: Self, _t: WatchTrust) -> u8 { 0 }
+}
+
+priv fn watch_progress(repeat: bool) -> verify.Proof<Delivery> {
+    let sp = verify.spec<Subscriptions, Watches, Delivery>(Subscriptions { repeat, stable: true })
+    let props: Vec<verify.Property<WatchWish>> = [.LeadsTo { trigger: .Pending, response: .Done }]
+    let fair: Vec<verify.Fairness<WatchTrust>> = [.Weak { law: .Answers }]
+    sp.try_liveness_of(sp.try_explore(.{ name: "subscriptions" }).space, props, fair, .{ name: "subscriptions" })
+}
+
+test "the bus hears both rules once per connection and only its first answer counts" {
+    provide { Host } {
+        let sp = verify.spec<Subscriptions, Watches, Delivery>(Subscriptions {})
+        let space = sp.explore(.{ name: "subscriptions" })
+        assert space.states_len() == 36
+        let code = Replay<Subscriptions, Watches, Delivery> { model: Subscriptions {} }
+        while code.attempt() is .Some(script) { code.add(script.clone(), listen_for_changes(script)?) }
+        let runs = code.seen.clone()
+        sp.refine(space, mut code, .{ name: "subscriptions" }) { i: u64 => runs[i].state }
+        // A snapshot has to restore the concrete run, including which of the
+        // two requests is still open after refusal and reconnect.
+        for i in 0..code.seen.len() {
+            verify.Snapshot.restore(mut code, i)
+            assert verify.Snapshot.save(code) == i
+            let saved = verify.Snapshot.save(code)
+            verify.Sut.apply(mut code, Delivery.Reconnect)?
+            assert verify.Sut.observe(code) == 0
+            verify.Snapshot.restore(mut code, saved)
+            assert verify.Sut.observe(code) == i
+        }
+        // Each state refuses four forged answers and two stale signals. For each
+        // rule 24 states also refuse both possible duplicate answers.
+        assert code.seen.len() == 36 && code.refusals == 36 * 6 + 2 * 24 * 2
+        watch_progress(false).assert_proved()
+        verify.breaks("unanswered", watch_progress(true), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+    }
+}
