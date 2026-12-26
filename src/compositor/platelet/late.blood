@@ -7,9 +7,14 @@ namespace platelet
     priv connector: str = ""
     priv by_ns: u64 = 0
     priv output: Option<core.OutputId> = .None
+    /// One handoff may overlap. Further matches run normally until they reconnect.
+    priv successor: Option<core.OutputId> = .None
     priv kept: Option<Kept> = .None
     /// The card is done with the picture before the one whose news was passed on late.
-    priv cleared: Option<core.Submission> = .None
+    priv cleared: Option<(core.OutputId, core.Submission)> = .None
+    /// A full batch left the underlying source unchecked.
+    priv more: bool = false
+    priv batches: u64 = 0
 }
 
 @derive(Copy, Eq, Show) priv struct Kept { submission: core.Submission, output: core.OutputId, sequence: Option<u32>, at_ns: u64, until_ns: u64, cleared: bool = false }
@@ -23,19 +28,25 @@ fn Late.parse(text: str) -> Option<Late> {
     .Some(Late { connector: parts[0].clone(), by_ns: ms * 1_000_000 })
 }
 
-/// When `due` has something, if nothing else happens.
-fn Late.wake(l: Late) -> Option<u64> { if l.kept is .Some(k) { .Some(k.until_ns) } else { .None } }
+/// When the loop must ask again even without new service events.
+fn Late.wake(l: Late) -> Option<u64> {
+    if l.cleared.is_some() || l.more { return .Some(0) }
+    if l.kept is .Some(k) { .Some(k.until_ns) } else { .None }
+}
 
 fn Late.due(mut l: Late, now: u64) -> Option<core.ScreenEvent> {
-    if l.cleared is .Some(submission) && l.output is .Some(output) {
+    if l.cleared is .Some((output, submission)) {
         l.cleared = .None
         return .Some(.Cleared { output, submission })
     }
-    let .Some(k) = l.kept else { return .None }
-    if now < k.until_ns { return .None }
-    l.kept = .None
-    l.cleared = if k.cleared { .Some(k.submission) } else { .None }
-    .Some(.Flipped { output: k.output, submission: k.submission, sequence: k.sequence, at_ns: k.at_ns })
+    if l.kept is .Some(k) && now >= k.until_ns {
+        l.kept = .None
+        l.cleared = if k.cleared { .Some((k.output, k.submission)) } else { .None }
+        .Some(.Flipped { output: k.output, submission: k.submission, sequence: k.sequence, at_ns: k.at_ns })
+    } else {
+        l.more = false
+        .None
+    }
 }
 
 /// Core sent the next frame to `output`. It does so before it heard of the last one only if it started
@@ -43,15 +54,23 @@ fn Late.due(mut l: Late, now: u64) -> Option<core.ScreenEvent> {
 fn Late.sent(mut l: Late, output: core.OutputId) { if l.output == .Some(output) { l.kept = .None } }
 
 /// Passes `e` on, or keeps it for later.
-fn Late.pass(mut l: Late, move e: core.ScreenEvent, now: u64) -> Option<core.ScreenEvent> {
+fn Late.pass(mut l: Late, move e: core.ScreenEvent, now: u64) -> Option<core.ScreenEvent>
+    ensures { _ => l.output.is_some() || l.kept.is_none() && l.cleared.is_none() && l.successor.is_none() } {
     match e {
-        .Connected { output, connector, .. } => if connector == l.connector { l.output = .Some(output) }
-        .Gone { output } => if l.output == .Some(output) { l.output = .None; l.kept = .None; l.cleared = .None }
+        .Connected { output, connector, .. } => if !l.connector.is_empty() && connector == l.connector {
+            if l.output.is_none() { l.output = .Some(output) }
+            else if l.output != .Some(output) && l.successor.is_none() { l.successor = .Some(output) }
+        }
+        .Gone { output } => if l.output == .Some(output) {
+            l.output = std.mem.replace(mut l.successor, .None)
+            l.kept = .None
+            l.cleared = .None
+        } else if l.successor == .Some(output) { l.successor = .None }
         .Flipped { output, submission, sequence, at_ns } => if l.output == .Some(output) {
-            l.kept = .Some(Kept { output, submission, sequence, at_ns, until_ns: now + l.by_ns })
+            if l.kept.is_none() { l.kept = .Some(Kept { output, submission, sequence, at_ns, until_ns: now.saturating_add(l.by_ns) }) }
             return .None
         }
-        .Cleared { output, submission } => if l.output == .Some(output) && l.kept is .Some(k) && k.submission == submission {
+        .Cleared { output, submission } => if l.output == .Some(output) && l.kept is .Some(k) && k.output == output && k.submission == submission {
             l.kept = .Some(Kept { cleared: true, ..k })
             return .None
         }
@@ -60,20 +79,32 @@ fn Late.pass(mut l: Late, move e: core.ScreenEvent, now: u64) -> Option<core.Scr
     .Some(move e)
 }
 
+/// One flip and its clear can be kept. The third read normally returns news or
+/// an empty queue. Yield to the other sources even if the service repeats itself.
+priv const LATE_READS: u64 = 3
+
+fn Late.yielded(mut l: Late) ensures { _ => l.more && l.wake().is_some() } {
+    l.more = true
+    l.batches = l.batches.wrapping_add(1)
+}
+
 layer LateScreens(late: view std.sync.Mutex<Late>): core.Screens, os.Sources needs { core.Screens, os.Sources, std.sys.Clock } {
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
-        if late.with({ mut l => l.wake() }) is .Some(at) { into.wake_at("the monitor made slow", at, 0) }
+        let (wake, batches) = late.with { mut l => (l.wake(), l.batches) }
+        if wake is .Some(at) { into.wake_at("the monitor made slow", at, batches) }
     }
     fn hear() { os.Sources.hear() }
     fn next() -> Option<core.ScreenEvent> {
         let now = std.sys.Clock.now()
         let due = late.with { mut l => l.due(now) }
         if due.is_some() { return due }
-        while core.Screens.next() is .Some(e) {
+        for _ in 0..LATE_READS {
+            let .Some(e) = core.Screens.next() else { return .None }
             let passed = late.with { mut l => l.pass(move e, now) }
             if passed.is_some() { return passed }
         }
+        late.with { mut l => l.yielded() }
         .None
     }
     fn import(output: core.OutputId, buffer: core.DmaBuf) fails { core.ScreenError } { core.Screens.import(output, buffer)? }
