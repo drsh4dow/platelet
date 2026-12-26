@@ -166,10 +166,46 @@ priv fn since(at: u64, now: u64) -> u8 { std.num.min((now - at) / EACH, LONGEST.
 
 priv fn Task.work(t: Task) -> Work { match t { .Looks | .Settles => .Monitors, .Lights(i) | .Again(i) => .Lighting(i.to_u64()), .TakesImage(i) => .Image(i.to_u64()), _ => .Cards } }
 
+/// One set of buffers per exploration. The verifier borrows its model for
+/// each step, so only the step holding the mutex can use the buffers.
+priv struct ToldWalk { model: ToldModel, storage: view std.sync.Mutex<ToldBuffers> }
+
+/// Keep only empty vectors. Both runs and the record are built anew from the key.
+priv struct ToldBuffers {
+    runs: Vec<Run> = Vec.with_capacity<Run>(2)
+    steady: Vec<Call> = []
+    longest: Vec<Call> = []
+    misses: [Vec<Miss>; 2] = [[], []]
+    slow: Vec<Call> = []
+}
+
+@inline(always)
+priv fn ToldBuffers.reclaim(mut b: ToldBuffers, move r: Record) {
+    for i in 0..2u64 {
+        r.runs[i].misses.clear()
+        b.misses[i] = std.mem.replace(mut r.runs[i].misses, [])
+    }
+    r.runs.clear()
+    r.steady.clear()
+    r.longest.clear()
+    r.slow.clear()
+    b.runs = move r.runs
+    b.steady = move r.steady
+    b.longest = move r.longest
+    b.slow = move r.slow
+}
+
 /// The real `Record` in the state that `s` says.
 @inline(always)
-priv fn ToldModel.record(m: ToldModel, s: ToldState) -> Record {
-    let r = Record { runs: Vec.with_capacity<Run>(2), steady: [], wakeups: 0, now_ns: TODAY, allocating: 0, allocated_at: .None, allocated_for: .Rest, allocations: 0, away: s.knows, slow: [], unlisted: 0, drawn: [], longest: [] }
+priv fn ToldModel.record(m: ToldModel, s: ToldState, mut b: ToldBuffers) -> Record {
+    assert b.runs.is_empty() && b.steady.is_empty() && b.longest.is_empty()
+    assert b.slow.is_empty() && b.misses[0].is_empty() && b.misses[1].is_empty()
+    let r = Record {
+        runs: std.mem.replace(mut b.runs, []), steady: std.mem.replace(mut b.steady, [])
+        slow: std.mem.replace(mut b.slow, []), longest: std.mem.replace(mut b.longest, [])
+        wakeups: 0, now_ns: TODAY, allocating: 0, allocated_at: .None, allocated_for: .Rest
+        allocations: 0, away: s.knows, unlisted: 0, drawn: []
+    }
     for i in 0..2u64 {
         let k = s.runs[i]
         r.runs.push(Run {
@@ -178,7 +214,7 @@ priv fn ToldModel.record(m: ToldModel, s: ToldState) -> Record {
             // Just after a refresh.
             left_ns: k.left.map { move at => ago(at) + 1 }
             sent_ns: if k.flying == 0 { 0 } else { ago(k.sent) }, due_ns: if k.due { .Some(ago(k.sent)) } else { .None }, refused_ns: k.refused.map { move at => ago(at) }
-            last: Flip { sequence: 1000 - k.last.to_u32(), at_ns: ago(k.last) }, heard_ns: ago(k.last), misses: [], ticks: Ticks { period_ns: EACH }
+            last: Flip { sequence: 1000 - k.last.to_u32(), at_ns: ago(k.last) }, heard_ns: ago(k.last), misses: std.mem.replace(mut b.misses[i], []), ticks: Ticks { period_ns: EACH }
         })
     }
     for c in s.calls { if c is .Some(h) {
@@ -316,10 +352,70 @@ priv fn ToldState.switches(mut next: ToldState, mut r: Record, m: ToldModel, awa
     next.waits(r.runs[m.watched], m.watched)
 }
 
-impl verify.Model<ToldKey, ToldAct> for ToldModel {
-    fn init(m: Self, mut out: Vec<ToldKey>) { out.push(ToldState { runs: [Known { gone: true }, Known { gone: true }] }.key(m)) }
+priv fn ToldWalk.advance(walk: ToldWalk, s: ToldState, a: ToldAct) -> ToldKey {
+    walk.storage.with { mut b => walk.model.tell(s, a, mut b) }
+}
 
-    fn actions(m: Self, key: ToldKey, mut out: Vec<ToldAct>) {
+priv fn ToldModel.tell(m: ToldModel, s: ToldState, a: ToldAct, mut b: ToldBuffers) -> ToldKey {
+    let next = s
+    let r = m.record(s, mut b)
+    let now = TODAY
+    match a {
+        .Plug(_) | .Refuse(_) => {}
+        .Unplug(i) => {
+            r.hears(TODAY + 1)
+            r.on_screen(.Gone { output: core.OutputId { raw: i.to_u32() } })
+            if i.to_u64() == m.watched { next.waits(r.runs[m.watched], m.watched) }
+            next.world[i.to_u64()] = Shows {}
+        }
+        .Leave | .Return => {
+            next.switches(mut r, m, a == .Leave)
+        }
+        .Send { monitor, refused } => {
+            let i = monitor.to_u64()
+            r.on_commit(core.OutputId { raw: monitor.to_u32() }, refused, now, now)
+            if refused == .Some(.Refused) { next.world[i].refused = true }
+            if refused.is_none() { next.sent(i, r.runs[i], m) }
+        }
+        .Early(i) => { r.on_screen(.Failed { submission: .Some(core.Submission {}), output: core.OutputId { raw: i.to_u32() }, error: .Busy }); next.world[i.to_u64()].fails() }
+        .Hear => next.hears(mut r, m)
+        .Refresh { task, shown } => {
+            now += EACH
+            r.is_busy(task)
+            r.hears(now)
+            let recovers = m.recovers(next)
+            for i in 0..2u64 { if next.world[i].sent is .Some(f) && m.card(i) == 1 && (task == .Looks || task == .Lights(i.to_u8())) { next.world[i].sent = .Some(Sent { asked: true, ..f }) } }
+            next.hears(mut r, m)
+            for i in 0..2u64 {
+                if shown[i] {
+                    next.shows(mut r, i, i == m.watched)
+                    if i != m.watched { next.world[i] = Shows { here: true, row: next.world[i].row } }
+                    continue
+                }
+                let asked = m.card(i) == 1 && (task is .Looks | .Lends | .Lights(_))
+                let free = m.card(i) == 2 || task == .Nothing
+                let held = next.world[i].sent is .Some(f) && f.waits && asked
+                if free && next.world[i].sent is .Some(f) { next.world[i].sent = .Some(Sent { waits: false, ..f }) }
+                if next.world[i].row != .Counts || i != m.watched { if next.world[i].row == .Leaves { next.world[i].row = .Dark; next.world[i].free = 0; next.world[i].busy = 0 }; continue }
+                if held { next.world[i].busy += 1 } else { next.world[i].free += 1 }
+                if asked && recovers { next.world[i].unclear = true }
+                next.waits(r.runs[i], i)
+            }
+        }
+    }
+    // The other one matters only by its refusals.
+    let other = 1 - m.watched
+    if next.world[other].sent is .Some(f) { next.world[other].sent = .Some(Sent { waits: true, ..f }) }
+    next.know(r, now, m.watched)
+    b.reclaim(move r)
+    next.key(m)
+}
+
+impl verify.Model<ToldKey, ToldAct> for ToldWalk {
+    fn init(walk: Self, mut out: Vec<ToldKey>) { out.push(ToldState { runs: [Known { gone: true }, Known { gone: true }] }.key(walk.model)) }
+
+    fn actions(walk: Self, key: ToldKey, mut out: Vec<ToldAct>) {
+        let m = walk.model
         let s = key.state()
         out.push(if s.away { .Return } else { .Leave })
         for i in 0..2u8 {
@@ -336,83 +432,44 @@ impl verify.Model<ToldKey, ToldAct> for ToldModel {
         }
     }
 
-    fn step(m: Self, key: ToldKey, a: ToldAct) -> Option<ToldKey> {
+    fn step(walk: Self, key: ToldKey, a: ToldAct) -> Option<ToldKey> {
+        let m = walk.model
         let s = key.state()
         if s.broken.is_some() { return .None }
-        let next = s
         if a is .Plug(i) {
+            let next = s
             next.world[i.to_u64()] = Shows { here: true }
             next.runs[i.to_u64()] = Known {}
             return .Some(next.key(m))
         }
         if a is .Refuse(i) {
             let .Some(f) = s.world[i.to_u64()].sent else { return .None }
+            let next = s
             next.world[i.to_u64()].sent = .Some(Sent { lost: true, ..f })
             return .Some(next.key(m))
         }
         // Nothing below shortens a gap that a refresh without a frame makes too long, so `Record` need not hear of it.
         if a is .Refresh { shown, .. } && !shown[m.watched] && s.world[m.watched].row == .Counts && s.world[m.watched].free + s.world[m.watched].busy >= m.longest() { return .None }
-        let r = m.record(s)
-        let now = TODAY
-        match a {
-            .Plug(_) | .Refuse(_) => {}
-            .Unplug(i) => {
-                r.hears(TODAY + 1)
-                r.on_screen(.Gone { output: core.OutputId { raw: i.to_u32() } })
-                if i.to_u64() == m.watched { next.waits(r.runs[m.watched], m.watched) }
-                next.world[i.to_u64()] = Shows {}
-            }
-            .Leave | .Return => {
-                next.switches(mut r, m, a == .Leave)
-            }
-            .Send { monitor, refused } => {
-                let i = monitor.to_u64()
-                r.on_commit(core.OutputId { raw: monitor.to_u32() }, refused, now, now)
-                if refused == .Some(.Refused) { next.world[i].refused = true }
-                if refused.is_none() { next.sent(i, r.runs[i], m) }
-            }
-            .Early(i) => { r.on_screen(.Failed { submission: .Some(core.Submission {}), output: core.OutputId { raw: i.to_u32() }, error: .Busy }); next.world[i.to_u64()].fails() }
-            .Hear => next.hears(mut r, m)
-            .Refresh { task, shown } => {
-                now += EACH
-                r.is_busy(task)
-                r.hears(now)
-                let recovers = m.recovers(next)
-                for i in 0..2u64 { if next.world[i].sent is .Some(f) && m.card(i) == 1 && (task == .Looks || task == .Lights(i.to_u8())) { next.world[i].sent = .Some(Sent { asked: true, ..f }) } }
-                next.hears(mut r, m)
-                for i in 0..2u64 {
-                    if shown[i] {
-                        next.shows(mut r, i, i == m.watched)
-                        if i != m.watched { next.world[i] = Shows { here: true, row: next.world[i].row } }
-                        continue
-                    }
-                    let asked = m.card(i) == 1 && (task is .Looks | .Lends | .Lights(_))
-                    let free = m.card(i) == 2 || task == .Nothing
-                    let held = next.world[i].sent is .Some(f) && f.waits && asked
-                    if free && next.world[i].sent is .Some(f) { next.world[i].sent = .Some(Sent { waits: false, ..f }) }
-                    if next.world[i].row != .Counts || i != m.watched { if next.world[i].row == .Leaves { next.world[i].row = .Dark; next.world[i].free = 0; next.world[i].busy = 0 }; continue }
-                    if held { next.world[i].busy += 1 } else { next.world[i].free += 1 }
-                    if asked && recovers { next.world[i].unclear = true }
-                    next.waits(r.runs[i], i)
-                }
-            }
-        }
-        // The other one matters only by its refusals.
-        let other = 1 - m.watched
-        if next.world[other].sent is .Some(f) { next.world[other].sent = .Some(Sent { waits: true, ..f }) }
-        next.know(r, now, m.watched)
-        .Some(next.key(m))
+        .Some(walk.advance(s, a))
     }
 
     fn check(_m: Self, s: ToldKey, mut broken: Vec<verify.FailureId>) { if s.broken is .Some(rule) { broken.push(verify.FailureId.invariant("told", .Custom(std.text.show(rule)))) } }
 }
 
-impl verify.Named<ToldAct> for ToldModel {
+impl verify.Named<ToldAct> for ToldWalk {
     fn action_name(_m: Self, a: ToldAct) -> str { match a { .Plug(_) => "plug", .Unplug(_) => "unplug", .Leave => "leave", .Return => "return", .Send { .. } => "send", .Refuse(_) => "refuse", .Hear => "hear", .Early(_) => "early", .Refresh { .. } => "refresh" } }
 }
 
+priv fn ToldModel.explore(m: ToldModel, max_states: Option<u64> = .None) -> verify.Explored<ToldKey, ToldAct, verify.Exact<ToldWalk, ToldKey>> {
+    let storage = std.sync.Mutex.new(ToldBuffers {})
+    let walk = ToldWalk { model: m, storage }
+    let found = verify.spec<ToldWalk, ToldKey, ToldAct>(move walk).try_explore(.{ name: "told", max_states })
+    let _ = std.sync.Mutex.into_inner(move storage)
+    found
+}
+
 priv fn ToldModel.prove(m: ToldModel, states: u64, transitions: u64) needs { std.test.Asserts } {
-    let proof = verify.spec<ToldModel, ToldKey, ToldAct>(m).try_explore(.{ name: "told", max_states: .Some(600_000) })
+    let proof = m.explore(.Some(600_000))
     proof.verdict.assert_proved()
     assert proof.space.states_len() == states && proof.space.generated_edges() == transitions
 }
@@ -424,16 +481,30 @@ test "a refused frame on one card leaves the counts of another card alone" { Tol
 test "calls on another card explain no missed refresh" { ToldModel { apart: true, watched: 1 }.prove(74133, 1075426) }
 
 test "the proof about counting catches a `Record` that forgets why its card looked for monitors" {
-    let found = verify.spec<ToldModel, ToldKey, ToldAct>(ToldModel { forgets_refusal: true }).try_explore(.{ name: "told" })
+    let found = ToldModel { forgets_refusal: true }.explore()
     verify.breaks("forgets a refusal", found.verdict, op: .Some("told"), kind: .Some(.Custom("ToldRule.HidesAMiss"))).assert_caught()
 }
 
 test "a frame can wait behind another monitor's order even if the reply comes first" {
-    let found = verify.spec<ToldModel, ToldKey, ToldAct>(ToldModel { forgets_order: true }).try_explore(.{ name: "told" })
+    let found = ToldModel { forgets_order: true }.explore()
     verify.breaks("forgets an order", found.verdict, op: .Some("told"), kind: .Some(.Custom("ToldRule.OverlooksOrder"))).assert_caught()
 }
 
 test "a key that forgets a call cannot prove the count" {
-    let found = verify.spec<ToldModel, ToldKey, ToldAct>(ToldModel { loses_call: true }).try_explore(.{ name: "told" })
+    let found = ToldModel { loses_call: true }.explore()
     verify.breaks("forgets a call", found.verdict, op: .Some("told"), kind: .Some(.Custom("ToldRule.LosesState"))).assert_caught()
+}
+
+test "a new counting history has no calls or missed refreshes from the previous step" {
+    let buffers = ToldBuffers {}
+    let model = ToldModel {}
+    let old = model.record(ToldState {}, mut buffers)
+    old.steady.push(Call {})
+    old.longest.push(Call {})
+    old.slow.push(Call {})
+    for i in 0..2u64 { old.runs[i].misses.push(Miss { after: Flip {}, count: i + 1 }) }
+    buffers.reclaim(move old)
+    let fresh = model.record(ToldState {}, mut buffers)
+    assert fresh.runs.len() == 2 && fresh.runs[0].misses.is_empty() && fresh.runs[1].misses.is_empty()
+    assert fresh.steady.is_empty() && fresh.longest.is_empty() && fresh.slow.is_empty()
 }
