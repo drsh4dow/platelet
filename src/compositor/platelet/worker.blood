@@ -1,40 +1,78 @@
 namespace platelet
 
 /// Capture stdout while it is produced. Process.run_status discards it on timeout.
-/// Only the typed stdout protocol is evidence; do not buffer the driver's stderr.
+/// Only stdout carries observations. A diagnostic can explain an exit, never prove a stage.
 fn route_worker(cmd: std.sys.Command) -> Result<std.sys.Output, str> needs { std.sys.Process, std.sys.Clock } {
     let limit_ns = cmd.timeout_ns
     let start = std.sys.Clock.now()
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     // One deadline for all reads and the exit, then a separate bounded shutdown.
     let launch = std.sys.Command { timeout_ns: 0, ..cmd.clone() }
     let child = std.sys.spawn_io(launch, options) catch {
         e => return .Err("cannot start offscreen trial: ${e.kind.message()}")
     }
     let bytes = std.bytes.Bytes.new()
-    let result = try capture(mut child, mut bytes, start, limit_ns)
+    let reason = std.bytes.Bytes.new()
+    let result = try capture(mut child, mut bytes, mut reason, start, limit_ns)
     stop_worker(move child)
     let text = bytes.to_str() catch {
         std.Malformed { .. } => return .Ok(std.sys.Output {
             status: .Unknown, stdout: std.text.from_utf8_lossy(bytes.view_of()), stderr: "invalid offscreen output encoding"
         })
     }
+    let stderr = diagnostic(reason)
     match result {
-        .Ok(status) => .Ok(std.sys.Output { status, stdout: text, stderr: "" })
-        .Err(e) => .Ok(std.sys.Output { status: .Unknown, stdout: text, stderr: e.kind.message(), timed_out: e.kind == .TimedOut })
+        .Ok(status) => .Ok(std.sys.Output { status, stdout: text, stderr })
+        .Err(e) => {
+            let timed_out = e.kind == .TimedOut
+            if !timed_out && stderr.is_empty() { stderr = e.kind.message() }
+            .Ok(std.sys.Output { status: .Unknown, stdout: text, stderr, timed_out })
+        }
     }
 }
 
-priv fn capture(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, start: u64, limit_ns: u64) -> std.sys.Exit needs { std.sys.Clock } fails { std.sys.IoError } {
-    while bytes.len() <= MAX_TRIAL_BYTES {
-        let elapsed = std.sys.Clock.now() - start
-        if elapsed >= limit_ns { fail std.sys.IoError { kind: .TimedOut, path: "offscreen" } }
-        if child.read_stdout_within(mut bytes, limit_ns - elapsed)? > 0 { continue }
-        let left = limit_ns.saturating_sub(std.sys.Clock.now() - start)
-        if left > 0 && child.wait_within(left)? is .Some(status) && std.sys.Clock.now() - start < limit_ns { return status }
-        fail std.sys.IoError { kind: .TimedOut, path: "offscreen" }
+priv const REASON_BYTES: u64 = 512
+priv const DRAIN_INTERVAL_NS: u64 = 5_000_000
+
+/// Keep the first line only. Invalid driver text must not invalidate stdout or inject a table row.
+priv fn diagnostic(prefix: std.bytes.Bytes) -> str {
+    let line = ""
+    for c in std.text.from_utf8_lossy(prefix.view_of()).trim().chars() {
+        if c is 10 | 11 | 12 | 13 | 0x85 | 0x2028 | 0x2029 { break }
+        if c < 32 || (c >= 127 && c < 160) { line.push(" ") }
+        else { std.text.push_char(mut line, c) }
     }
-    fail std.sys.IoError { kind: .Invalid, path: "oversized offscreen report" }
+    line[0..line.floor_char_boundary(std.num.min(line.len(), REASON_BYTES))].trim().clone()
+}
+
+/// IoChild buffers the sibling pipe during a read. Limit each stdout wait while both
+/// pipes are open so a noisy driver cannot accumulate diagnostics for the whole trial.
+priv fn capture(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, mut reason: std.bytes.Bytes, start: u64, limit_ns: u64) -> std.sys.Exit needs { std.sys.Clock } fails { std.sys.IoError } {
+    let stdout = true
+    let stderr = true
+    while stdout || stderr {
+        let left = limit_ns.saturating_sub(std.sys.Clock.now() - start)
+        if left == 0 { fail std.sys.IoError { kind: .TimedOut, path: "offscreen" } }
+        if stdout {
+            let wait = if stderr { std.num.min(left, DRAIN_INTERVAL_NS) } else { left }
+            stdout = try { child.read_stdout_within(mut bytes, wait)? > 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true
+                e => fail e
+            }
+            if bytes.len() > MAX_TRIAL_BYTES { fail std.sys.IoError { kind: .Invalid, path: "oversized offscreen report" } }
+        }
+        if stderr {
+            let wait = if stdout { 0u64 } else { limit_ns.saturating_sub(std.sys.Clock.now() - start) }
+            stderr = try { child.read_stderr_within(mut reason, wait)? > 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true
+                e => fail e
+            }
+            reason.truncate(REASON_BYTES)
+        }
+    }
+    let left = limit_ns.saturating_sub(std.sys.Clock.now() - start)
+    if left > 0 && child.wait_within(left)? is .Some(status) && std.sys.Clock.now() - start < limit_ns { return status }
+    fail std.sys.IoError { kind: .TimedOut, path: "offscreen" }
 }
 
 /// `abort` closes the pipes and kills helpers in the child's process group, even
