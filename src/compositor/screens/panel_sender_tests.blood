@@ -1,0 +1,410 @@
+namespace screens
+
+priv const TRIAL: wire.panel.Trial = wire.panel.Trial {
+    trial: 1, group: 2, loan: 3, file: 4, output: 5, display: 0, crtc: 7, index: 0, plane: 9
+    route: .Copied, source: 1, width: 1920, height: 1200, period_ns: 1_000_000_000, divisor: 165
+    error_ns: 10, portion: .Centers, count: 2, slots: 2
+}
+
+priv layer PanelPoll: os.Polling needs { os.Waiting } {
+    fn now() -> u64 { 1 }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        assert limit_ns == .Some(0)
+        let _ = os.Waiting.poll(mut fds, std.ffi.CNfds.from_u64(fds.len()), 0) catch { e => fail .Failed(e.message()) }
+    }
+}
+
+priv linear struct Fixture {
+    pins: Vec<std.os.Fd>
+    slots: Vec<wire.panel.Slot>
+    sender: PanelSender
+    peer: os.Packet
+    bytes: Vec<u8>
+}
+
+priv fn Fixture.close(move f: Fixture) needs { os.Memory, std.os.Libc } {
+    let Fixture { pins, sender, peer, .. } = move f
+    sender.close()
+    peer.close()
+    pins.drain_with { move fd => std.os.close_quiet(move fd) }
+}
+
+priv fn fixture(t: wire.panel.Trial, size: u64 = wire.panel.FRAME_BYTES) -> Fixture needs { os.Shm, os.Pairs, os.Memory, std.os.Libc } fails { std.os.Errno } {
+    let pins = Vec.new_linear<std.os.Fd>()
+    errdefer pins.drain_with { move fd => std.os.close_quiet(move fd) }
+    let slots: Vec<wire.panel.Slot> = []
+    for i in 0..t.slots.to_u64() {
+        pins.push_linear(std.os.from_raw(os.shared_memory()?))
+        let file = pins.view_linear()[i].borrow()
+        assert file.pwrite([i.to_u8()], 9_215_999)? == 1
+        let st = file.fstat()?
+        slots.push(wire.panel.Slot {
+            trial: t, storage: i + 1, fb: (2 * i + 2).to_u32(), raw: (3 * i + 99).to_u32()
+            format: 0x34325258, modifier: 0, pitch_bytes: 7680, offset_bytes: 0, extent_bytes: 9_216_000
+            dev: std.sys.stat_dev(st), inode: std.sys.stat_ino(st)
+        })
+    }
+    let (endpoint, peer) = os.Packet.pair(size)?
+    Fixture { pins, slots, sender: PanelSender.new(move endpoint), peer, bytes: Vec.with_capacity<u8>(wire.panel.FRAME_BYTES) }
+}
+
+priv fn Fixture.grant(f: Fixture, i: u32) -> wire.panel.Read {
+    let at = 1000 + i.to_u64() * 6_060_606
+    wire.panel.Read {
+        slot: f.slots[i.to_u64() % f.slots.len()], submission: i.to_u64() + 2, attempt: i.to_u64() + 8
+        step: 71 + i, sequence: if i == 0 { std.u32.MAX } else { i - 1 }
+        at_ns: at, received_ns: at + 100, granted_ns: at + 120, deadline_ns: at + 5_000_000
+    }
+}
+
+priv fn Fixture.say(mut f: Fixture, message: wire.panel.Message) -> bool needs { os.SocketSys } {
+    message.encode(mut f.bytes) && f.peer.send(f.bytes)
+}
+
+priv fn Fixture.expect(mut f: Fixture, expected: wire.panel.Message) -> bool needs { os.SocketSys, std.os.Libc } {
+    let .Ok(pair) = move (try f.peer.receive(wire.panel.decode)) else { return false }
+    let (actual, file) = move pair
+    if move file is .Some(fd) {
+        defer std.os.close_quiet(move fd)
+        let .Slot(slot) = expected else { return false }
+        let .Ok(st) = try fd.borrow().fstat() else { return false }
+        return actual == expected && std.sys.stat_ino(st) == slot.inode && std.sys.stat_dev(st) == slot.dev && std.sys.stat_size(st) == 9_216_000
+    }
+    actual == expected && !(expected is .Slot(_))
+}
+
+priv fn Fixture.quiet(mut f: Fixture) -> bool needs { os.SocketSys, std.os.Libc } {
+    match move (try f.peer.receive(wire.panel.decode)) {
+        .Err(e) => e == .Empty
+        .Ok(pair) => {
+            let (_, extra) = move pair
+            if move extra is .Some(fd) { std.os.close_quiet(move fd) }
+            false
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn Fixture.offer(mut f: Fixture) -> bool needs { os.SocketSys, std.os.Libc } {
+    let t = f.slots[0].trial
+    if !f.sender.open(t, f.slots) || !f.expect(.Open(t)) { return false }
+    for i in 0..f.slots.len() {
+        let slot = f.slots[i]
+        if !f.sender.slot(slot, events.Lent.of(f.pins.view_linear()[i])) || !f.expect(.Slot(slot)) { return false }
+    }
+    f.sender.hear(1) == .Empty
+}
+
+priv fn Fixture.start(mut f: Fixture) -> bool needs { os.SocketSys, std.os.Libc } {
+    f.offer() && f.say(.Ready(f.slots[0].trial)) && f.sender.hear(2) == .Ready
+}
+
+priv fn panel_news(s: PanelSender, mut l: os.Listing) -> bool needs { os.Polling } {
+    l.clear()
+    s.list(mut l)
+    l.has_news() ?? false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn exchange_read(mut f: Fixture, mut listing: os.Listing, i: u32) -> bool needs { os.SocketSys, std.os.Libc, os.Polling } {
+    let r = f.grant(i)
+    if !f.sender.read(r, r.granted_ns) || !f.expect(.Read(r)) || f.sender.hear(r.granted_ns) != .Empty { return false }
+    if panel_news(f.sender, mut listing) || !f.say(.End { read: r, status: .Observed }) || !panel_news(f.sender, mut listing) { return false }
+    f.sender.hear(r.deadline_ns - 1) == .End { read: r, status: .Observed } && !f.sender.failed()
+}
+
+test "the private owner sends only sealed files once and counts consecutive reads through sequence wrap" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc, PanelPoll, os.Waiting } {
+        for t in [TRIAL, wire.panel.Trial { slots: 3, count: 16384, ..TRIAL }, wire.panel.Trial { portion: .Whole, count: 1, ..TRIAL }] {
+            let f = fixture(t)?
+            defer f.close()
+            let listing = os.Listing.new()
+            assert f.offer() && !panel_news(f.sender, mut listing)
+            assert f.say(.Ready(t)) && panel_news(f.sender, mut listing) && f.sender.hear(2) == .Ready
+            for i in 0..t.count { assert exchange_read(mut f, mut listing, i) }
+            assert f.sender.stop() && f.expect(.Stop(t))
+            assert f.say(.Ready(t)) && !panel_news(f.sender, mut listing)
+            assert !f.sender.stop() && f.quiet()
+        }
+    }
+}
+
+test "a changed or aliased manifest cannot disclose even the first file" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for i in 0..8u64 {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            let a = f.slots[0]
+            let b = f.slots[1]
+            f.slots[1] = match i {
+                0 => wire.panel.Slot { storage: a.storage, ..b }
+                1 => wire.panel.Slot { fb: a.fb, ..b }
+                2 => wire.panel.Slot { raw: a.raw, ..b }
+                3 => wire.panel.Slot { inode: a.inode, ..b }
+                4 => wire.panel.Slot { trial: wire.panel.Trial { file: 5, ..TRIAL }, ..b }
+                5 => wire.panel.Slot { modifier: 1, ..b }
+                6 => wire.panel.Slot { pitch_bytes: 7681, extent_bytes: 10_000_000, ..b }
+                _ => wire.panel.Slot { offset_bytes: 1, extent_bytes: 10_000_000, ..b }
+            }
+            assert !f.sender.open(TRIAL, f.slots) && f.sender.failed() && f.quiet()
+        }
+    }
+}
+
+test "a substituted file, changed size, out of order slot or duplicate handoff is terminal" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for i in 0..5u64 {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            assert f.sender.open(TRIAL, f.slots) && f.expect(.Open(TRIAL))
+            let first = events.Lent.of(f.pins.view_linear()[0])
+            let second = events.Lent.of(f.pins.view_linear()[1])
+            if i == 1 { assert f.pins.view_linear()[0].borrow().pwrite([0], 9_216_000)? == 1 }
+            if i == 3 { assert f.sender.slot(f.slots[0], first) && f.expect(.Slot(f.slots[0])) }
+            let file = if i == 0 || i == 2 { second } else if i == 4 { events.Lent.made_up(9) } else { first }
+            assert !f.sender.slot(f.slots[if i == 2 { 1u64 } else { 0u64 }], file)
+            assert !f.sender.slot(f.slots[0], first) && f.sender.failed() && f.quiet()
+        }
+    }
+}
+
+test "only a matching end is returned, including failed observation and late cleanup" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc, PanelPoll, os.Waiting } {
+        for status in [wire.panel.Status.Observed, .Failed, .NoAccess, .Uncertain] {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            let r = f.grant(0)
+            assert f.start() && f.sender.read(r, r.granted_ns) && f.expect(.Read(r))
+            assert f.say(.End { read: r, status })
+            let at = if status == .Observed { r.deadline_ns } else { r.granted_ns + 1 }
+            assert f.sender.hear(at) == .End { read: r, status } && f.sender.failed()
+            let listing = os.Listing.new()
+            assert f.say(.End { read: r, status: .Observed }) && !panel_news(f.sender, mut listing)
+            assert f.sender.hear(at) == .Failed && !f.sender.stop() && f.quiet()
+        }
+    }
+}
+
+test "premature, repeated, substituted and unsolicited answers cannot authorize a read or end" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for i in 0..9u64 {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            let r = f.grant(0)
+            if i == 0 {
+                assert f.say(.Ready(TRIAL)) && !f.sender.open(TRIAL, f.slots)
+            } else if i == 1 {
+                assert f.offer() && f.say(.Ready(wire.panel.Trial { group: 9, ..TRIAL })) && f.sender.hear(5) == .Failed
+            } else {
+                assert f.start()
+                if i == 2 {
+                    assert f.say(.Ready(TRIAL)) && !f.sender.read(r, r.granted_ns)
+                } else if i == 3 {
+                    assert f.say(.End { read: r, status: .Observed }) && !f.sender.read(r, r.granted_ns)
+                } else {
+                    assert f.sender.read(r, r.granted_ns) && f.expect(.Read(r))
+                    if i == 4 {
+                        let next = f.grant(1)
+                        assert !f.sender.read(next, next.granted_ns)
+                    }
+                    if i == 5 { assert !f.sender.stop() }
+                    if i == 6 {
+                        let wrong = wire.panel.Read { granted_ns: r.granted_ns + 1, ..r }
+                        assert f.say(.End { read: wrong, status: .Observed }) && f.sender.hear(1500) == .Failed
+                    }
+                    if i == 7 {
+                        assert wire.panel.Message.Slot(r.slot).encode(mut f.bytes)
+                        assert f.peer.attach(f.bytes, f.pins.view_linear()[0].borrow()) && f.sender.hear(1500) == .Failed
+                    }
+                    if i == 8 {
+                        assert f.say(.End { read: r, status: .Observed }) && f.sender.hear(1500) is .End { .. }
+                        assert f.say(.End { read: r, status: .Observed }) && f.sender.hear(1501) == .Failed
+                    }
+                }
+            }
+            assert f.sender.failed() && !f.sender.read(r, r.granted_ns) && f.quiet()
+        }
+    }
+}
+
+test "a read cannot replay an earlier submission or move outside the sealed grant" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for i in 0..8u64 {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            let r = f.grant(0)
+            assert f.start() && f.sender.read(r, r.granted_ns) && f.expect(.Read(r))
+            assert f.say(.End { read: r, status: .Observed }) && f.sender.hear(1500) is .End { .. }
+            let n = f.grant(1)
+            match i {
+                0 => n.submission = r.submission
+                1 => n.attempt = r.attempt
+                2 => n.slot.inode += 1
+                3 => n.slot.trial.output = 66
+                4 => n.sequence = 1
+                5 => n.step = 71
+                6 => n.granted_ns = n.at_ns + 10
+                _ => {}
+            }
+            let at = if i == 7 { n.deadline_ns } else { n.granted_ns }
+            assert !f.sender.read(n, at) && f.sender.failed() && f.quiet()
+        }
+    }
+}
+
+test "a mismatched packet size and a disconnected reader leave the trial stopped" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for size in [255u64, 257] {
+            let f = fixture(TRIAL, size)?
+            defer f.close()
+            assert f.sender.failed() && !f.sender.open(TRIAL, f.slots) && f.quiet()
+        }
+        let f = fixture(TRIAL)?
+        let started = f.start()
+        let r = f.grant(0)
+        let Fixture { sender, peer, pins, .. } = move f
+        defer sender.close()
+        defer pins.drain_with { move fd => std.os.close_quiet(move fd) }
+        peer.close()
+        assert started && !sender.read(r, r.granted_ns) && sender.failed()
+        assert sender.hear(2000) == .Failed
+    }
+}
+
+test "a missing end at the deadline cannot be replaced by a later answer" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        let f = fixture(TRIAL)?
+        defer f.close()
+        let r = f.grant(0)
+        assert f.start() && f.sender.read(r, r.granted_ns) && f.expect(.Read(r))
+        assert f.sender.hear(r.deadline_ns - 1) == .Empty
+        assert f.sender.hear(r.deadline_ns) == .Failed && f.sender.failed()
+        assert f.say(.End { read: r, status: .Observed }) && f.sender.hear(r.deadline_ns + 1) == .Failed
+        assert !f.sender.stop() && f.quiet()
+    }
+}
+
+test "a full packet queue refuses the grant immediately without a writable watch" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc, PanelPoll, os.Waiting } {
+        let f = fixture(TRIAL)?
+        defer f.close()
+        let r = f.grant(0)
+        assert f.start()
+        let listing = os.Listing.new()
+        assert !panel_news(f.sender, mut listing)
+        assert wire.panel.Message.Stop(TRIAL).encode(mut f.bytes)
+        let filled: u64 = 0
+        let full = false
+        for _ in 0..4096 {
+            let out = try std.os.Libc.write(f.sender.packet.fd().raw_fd(), f.bytes.view_of())
+            if out is .Err(e) { full = e.code == std.os.EAGAIN; break }
+            filled += 1
+        }
+        assert full && filled > 0 && !f.sender.read(r, r.granted_ns) && f.sender.failed()
+        for _ in 0..filled { assert f.expect(.Stop(TRIAL)) }
+        assert !f.sender.read(r, r.granted_ns) && !f.sender.stop() && f.quiet()
+        assert f.say(.End { read: r, status: .Observed }) && !panel_news(f.sender, mut listing)
+        assert f.sender.hear(r.granted_ns + 1) == .Failed
+    }
+}
+
+test "the next grant and send cannot predate the preceding end, even if the packet arrives later" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for (grant, sent) in [(1020u64, 6000u64), (1020, 1030), (5000, 4999), (4999, 5000), (5000, 5000), (5001, 6000)] {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            let first = wire.panel.Read { received_ns: 1005, ..f.grant(0) }
+            assert f.start() && f.sender.read(first, first.granted_ns) && f.expect(.Read(first))
+            assert f.say(.End { read: first, status: .Observed })
+            assert f.sender.hear(5000) is .End { .. } && !f.sender.failed()
+            let next = wire.panel.Read { at_ns: 1001, received_ns: 1010, granted_ns: grant, deadline_ns: 9000, ..f.grant(1) }
+            let accepted = f.sender.read(next, sent)
+            assert accepted == (grant >= 5000 && sent >= grant)
+            if accepted { assert f.expect(.Read(next)) } else {
+                assert f.sender.failed() && f.quiet()
+                let retry = f.grant(1)
+                assert !f.sender.read(retry, 9_000_000) && f.quiet()
+            }
+        }
+    }
+}
+
+test "a backwards clock ends the trial on ready, empty, grant or final receipt" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for i in 0..8u64 {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            let r = f.grant(0)
+            assert f.offer() && f.sender.hear(3) == .Empty
+            if i == 0 {
+                assert f.say(.Ready(TRIAL)) && f.sender.hear(2) == .Failed
+            } else if i == 1 {
+                assert f.sender.hear(2) == .Failed
+            } else if i == 2 {
+                assert f.say(.Ready(TRIAL)) && f.sender.hear(1300) == .Ready
+                assert !f.sender.read(r, 1400)
+            } else {
+                assert f.say(.Ready(TRIAL)) && f.sender.hear(3) == .Ready
+                if i == 3 {
+                    assert f.sender.hear(1200) == .Empty && !f.sender.read(r, 1300)
+                } else {
+                    assert f.sender.read(r, 1200) && f.expect(.Read(r))
+                    if i == 4 { assert f.sender.hear(1199) == .Failed }
+                    if i == 5 { assert f.sender.hear(1400) == .Empty && f.sender.hear(1399) == .Failed }
+                    if i >= 6 {
+                        if i == 7 { assert f.sender.hear(1400) == .Empty }
+                        assert f.say(.End { read: r, status: .Observed })
+                        let at: u64 = if i == 6 { 1199 } else { 1399 }
+                        assert f.sender.hear(at) == .End { read: r, status: .Observed }
+                        assert f.sender.hear(1500) == .Failed
+                    }
+                }
+            }
+            assert f.sender.failed() && f.quiet()
+        }
+    }
+}
+
+test "strict margins and increasing flip times hold independently of the reply counter" {
+    provide { os.Shm, os.Pairs, os.Memory, os.SocketSys, std.os.Libc } {
+        for i in 0..8u64 {
+            let f = fixture(TRIAL)?
+            defer f.close()
+            let r = f.grant(0)
+            assert f.start() && f.sender.moved == 1
+            assert f.sender.read(r, r.granted_ns) && f.expect(.Read(r))
+            assert f.sender.hear(1400) == .Empty && f.sender.moved == 1
+            assert f.say(.End { read: r, status: .Observed }) && f.sender.hear(1500) is .End { .. }
+            assert f.sender.moved == 2 && !f.sender.failed()
+            let n = f.grant(1)
+            let at = n.granted_ns
+            match i {
+                0 | 1 => {
+                    n.received_ns = n.at_ns + 5
+                    n.granted_ns = n.at_ns + TRIAL.error_ns + i
+                    at = n.granted_ns
+                }
+                2 => at = n.deadline_ns - TRIAL.error_ns
+                3 => at = n.deadline_ns - TRIAL.error_ns - 1
+                4 | 5 => {
+                    n.at_ns = if i == 4 { r.at_ns } else { r.at_ns - 1 }
+                    n.received_ns = 1600
+                    n.deadline_ns = r.deadline_ns
+                    n.granted_ns = 2000
+                    at = 2000
+                }
+                6 => {
+                    n.at_ns = 2000
+                    n.received_ns = r.received_ns - 1
+                    n.granted_ns = 3000
+                    n.deadline_ns = 4000
+                    at = n.granted_ns
+                }
+                _ => at = n.granted_ns - 1
+            }
+            let sent = f.sender.read(n, at)
+            assert sent == (i == 1 || i == 3)
+            if sent { assert f.expect(.Read(n)) } else { assert f.sender.failed() && f.quiet() }
+        }
+    }
+}

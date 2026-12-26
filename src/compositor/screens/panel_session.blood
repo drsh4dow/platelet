@@ -1,0 +1,350 @@
+namespace screens
+
+/// Keep this counter outside Displays, including across worker restarts.
+/// The trial runner owns the high-water mark for its entire lifetime.
+struct PanelTrials { last: u64 = 0 }
+
+fn PanelTrials.claim(mut trials: PanelTrials, trial: PanelTrial) -> bool {
+    if trial.panel.trial <= trials.last { return false }
+    trials.last = trial.panel.trial
+    true
+}
+
+/// External observations taken after draining control and peer messages.
+/// A detach or producer change between turns must call stop immediately.
+@derive(Copy) struct PanelAccess {
+    producer: Option<PanelTrial>
+    peer: Option<PanelTrial>
+    now_ns: u64
+}
+
+/// Last access to both legs, including the actual source for a transfer.
+/// The painter supplies these observations from the same submission.
+@derive(Copy) struct PanelWork {
+    trial: PanelTrial
+    frame: PanelFrame
+    destination: PanelImage
+    drawn: PanelImage
+    draw_done: bool
+    transfer_done_on: Option<os.Device>
+}
+
+fn PanelWork.matches(work: PanelWork, trial: PanelTrial, image: PanelImage) -> bool {
+    if work.trial != trial || work.destination != image || !work.draw_done { return false }
+    let distinct = work.drawn.dev != image.dev || work.drawn.inode != image.inode
+    match trial.route {
+        .Straight(_) => work.drawn == image && work.transfer_done_on.is_none()
+        .Copied(g) => distinct && work.drawn.fits() && work.transfer_done_on == .Some(os.Device.graphics(g.raw))
+        .Pulled(_) => distinct && work.drawn.fits() && work.transfer_done_on == .Some(trial.card)
+        .Own => false
+    }
+}
+
+/// Serialize painter handoffs. A busy line leaves exactly that completed
+/// frame eligible for retry. A stop requires independent producer shutdown.
+@derive(Copy, Eq) enum PanelWriter { Free, Painting(PanelFrame), Ready(PanelFrame), Stopped }
+
+fn PanelWriter.start(mut w: PanelWriter, frame: PanelFrame, available: bool) -> bool {
+    if w != .Free || !available { return false }
+    w = .Painting(frame)
+    true
+}
+
+fn PanelWriter.finish(mut w: PanelWriter, frame: PanelFrame, matched: bool) -> bool {
+    if !matched || w != .Painting(frame) { w = .Stopped; return false }
+    w = .Ready(frame)
+    true
+}
+
+fn PanelWriter.sent(mut w: PanelWriter, frame: PanelFrame, admitted: bool) -> bool {
+    if w != .Ready(frame) { w = .Stopped; return false }
+    if admitted { w = .Free }
+    true
+}
+
+/// One connection, one warm-up and at most one queue. Its storage is
+/// allocated before the first order. No caller supplies a window at release.
+linear struct PanelSession {
+    priv pins: PanelPins
+    priv writer: PanelWriter = .Free
+    priv source: Option<PanelImage> = .None
+    priv disabled: bool = false
+    priv last_ns: u64 = 0
+    priv feed: PanelFeed
+}
+
+struct PanelFeed {
+    trial: PanelTrial
+    failed: bool = false
+    priv queue: Vec<ReadQueue> = Vec.with_capacity<ReadQueue>(1)
+    priv warm: Option<PanelFrame> = .None
+    priv primary: Option<Primary> = .None
+    priv flipped: bool = false
+    priv cleared: bool = false
+}
+
+fn PanelSession.new(mut trials: PanelTrials, trial: PanelTrial) -> PanelSession {
+    let s = PanelSession { pins: PanelPins.new(trial), feed: PanelFeed { trial } }
+    if !trials.claim(trial) { s.stop(.Evidence) }
+    move s
+}
+
+fn PanelSession.stop(mut s: PanelSession, why: ReadFailure) {
+    s.source = .None
+    s.writer = .Stopped
+    s.pins.state.stop()
+    if !s.feed.queue.is_empty() { s.feed.queue.items[0].stop(why) }
+}
+
+/// Test actual pin authority again after every operation that can revoke
+/// it. Conservatively withhold all target clears once the binding is lost.
+priv fn PanelSession.check(mut s: PanelSession, d: Displays, a: PanelAccess) -> Option<Panel> {
+    let t = s.pins.trial
+    if a.now_ns < s.last_ns || a.producer != .Some(t) || d.witness != .Some(t.panel.output) { s.stop(.Evidence) }
+    s.last_ns = a.now_ns
+    if a.peer != .Some(t) { s.stop(.Peer) }
+    if d.missing.is_some() { s.stop(.Evidence) }
+    if s.feed.queue.is_empty() {
+        if (s.pins.state != .Building && s.pins.state != .Waiting) || !s.pins.ready(d) { s.stop(.Evidence) }
+    } else {
+        let valid = s.pins.valid(d, a.producer)
+        s.feed.queue.items[0].check(d, if valid { .Some(t.panel) } else { .None }, a.now_ns)
+        if s.feed.queue[0].window.failure is .Some(why) { s.stop(why) }
+    }
+    if s.writer == .Stopped { .None } else { .Some(t.panel) }
+}
+
+fn PanelSession.import(mut s: PanelSession, mut d: Displays, a: PanelAccess, b: core.DmaBuf) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } fails { core.ScreenError } {
+    s.dispatch(mut d, a)
+    errdefer s.stop(.Evidence)
+    if s.check(d, a).is_none() || s.writer != .Free || s.feed.warm.is_some() { fail .Refused }
+    s.pins.import(mut d, b)?
+}
+
+fn PanelSession.answer(mut s: PanelSession, d: Displays, a: PanelAccess, receipt: Option<PanelImport>, e: core.ScreenEvent) -> bool {
+    if !s.pins.answer(d, receipt, e) { s.stop(.Evidence); return false }
+    s.check(d, a).is_some()
+}
+
+priv fn PanelSession.available(mut s: PanelSession, d: Displays, a: PanelAccess, frame: PanelFrame) -> bool {
+    let pins = s.check(d, a)
+    if pins != .Some(frame.panel) || frame.submission.raw == 0 { return false }
+    if s.feed.queue.is_empty() {
+        return !d.panel_events(frame.panel.output) && s.pins.state == .Building && s.feed.warm.is_none() && s.pins.slots.len() >= 2 && s.pins.slots.contains(frame.slot)
+    }
+    let display = s.feed.queue[0].window.display
+    let pending: Option<core.Submission> = match display.pending { .Some(p) => .Some(p.submission), .None => .None }
+    let clearing: Option<core.Submission> = match display.displaced { .Some(old) => .Some(old.replaced_by), .None => .None }
+    if d.panel_events(frame.panel.output, pending, clearing) { return false }
+    if display.last is .Some(last) && frame.submission.raw <= last.raw { return false }
+    s.feed.queue.items[0].writable(d, pins, frame.slot, a.now_ns)
+}
+
+fn PanelSession.start(mut s: PanelSession, mut d: Displays, a: PanelAccess, frame: PanelFrame, source: PanelImage) -> bool needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    s.dispatch(mut d, a)
+    let available = s.available(d, a, frame)
+    if !s.writer.start(frame, available) { return false }
+    let straight = s.pins.trial.route is .Straight(_)
+    let same = source == s.pins.images[frame.slot.storage - 1]
+    let alias = s.pins.images.any { i => i.dev == source.dev && i.inode == source.inode }
+    if !source.fits() || (if straight { !same } else { alias }) { s.stop(.Evidence); return false }
+    s.source = .Some(source)
+    true
+}
+
+fn PanelSession.finish(mut s: PanelSession, d: Displays, a: PanelAccess, work: PanelWork) -> bool {
+    let f = work.frame
+    if !s.available(d, a, f) { s.stop(.Evidence); return false }
+    let image = s.pins.images[f.slot.storage - 1]
+    if !s.writer.finish(f, s.source == .Some(work.drawn) && work.matches(s.pins.trial, image)) { s.stop(.Evidence); return false }
+    true
+}
+
+/// Scheduling hint after servicing the session. Only next consumes the
+/// physical clear. A deferred Core clear does not hold up other slots.
+fn PanelSession.can_submit(s: PanelSession, f: PanelFrame) -> bool {
+    if s.writer != .Ready(f) { return false }
+    if s.feed.queue.is_empty() { return s.feed.warm.is_none() }
+    let display = s.feed.queue[0].window.display
+    display.pending.is_none() && display.displaced.is_none()
+}
+
+fn PanelSession.commit(mut s: PanelSession, mut d: Displays, a: PanelAccess, f: PanelFrame, plan: core.Plan, sample: Option<ScanBounds>) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } fails { core.ScreenError } {
+    s.dispatch(mut d, a)
+    if !s.available(d, a, f) || s.writer != .Ready(f) || plan.submission != f.submission ||
+        plan.hardware_layers.len() != 1 || plan.hardware_layers[0].fb != f.slot.fb {
+        s.stop(.Evidence)
+        fail .Refused
+    }
+    let warming = s.feed.queue.is_empty()
+    if sample is .Some(b) && (warming || b.frame != f || b.before_ns <= a.now_ns) { s.stop(.Evidence); fail .Refused }
+    if !s.can_submit(f) { fail .Busy }
+    let result = if warming { try d.commit(f.panel.output, plan) } else {
+        try s.feed.queue.items[0].commit(mut d, .Some(f.panel), f, plan, sample, a.now_ns)
+    }
+    if result is .Err(e) {
+        if e == .Busy { let _ = s.writer.sent(f, false) } else { s.stop(.Hardware) }
+        fail e
+    }
+    if warming { s.feed.warm = .Some(f) }
+    s.source = .None
+    let _ = s.writer.sent(f, true)
+}
+
+/// Check the witness on the ordered line, before Displays can discard a
+/// duplicate or separate the assignment from its completion.
+impl DisplayFeed for PanelFeed {
+    fn observing(feed: Self) -> bool { let _ = feed; true }
+    fn timing(mut s: Self, card: os.Device, work: Work, room: bool) {
+        let t = s.trial
+        let h = PanelHold { trial: t }
+        match work {
+            .Missing if h.involves(card) => s.failed = true
+            .Primary(p) if p.output == t.panel.output => {
+                if card != t.card || !room { s.failed = true }
+                if s.queue.is_empty() {
+                    let .Some(f) = s.warm else { s.failed = true; return }
+                    if s.primary.is_some() || p.fb != f.slot.fb || p.raw != f.slot.raw || p.submission != f.submission ||
+                        !p.lighting || p.answer != .Accepted || p.attempt == 0 || p.crtc != t.panel.crtc || p.plane != t.panel.plane {
+                        s.failed = true
+                    }
+                    s.primary = .Some(p)
+                } else if p.lighting { s.failed = true }
+            }
+            _ => {}
+        }
+        if !s.queue.is_empty() { s.queue.items[0].timing(card, work, room) }
+    }
+    fn heard(mut s: Self, card: os.Device, pictures: [Presentation], word: Word, now_ns: u64) {
+        let t = s.trial
+        if card != t.card {
+            match word {
+                .Event(.Flipped { output, .. }) | .Event(.Cleared { output, .. }) if output == t.panel.output => s.failed = true
+                _ => {}
+            }
+            let h = PanelHold { trial: t }
+            if !h.involves(card) { return }
+        }
+        match word {
+            .Trouble(_) | .Follows { left: .Some(_) } => s.failed = true
+            .Event(.Flipped { output, submission, .. }) if output == t.panel.output && s.queue.is_empty() => {
+                if card != t.card || s.flipped || !(s.primary is .Some(p) && p.submission == submission) { s.failed = true }
+                s.flipped = true
+            }
+            .Event(.Cleared { output, submission }) if output == t.panel.output && s.queue.is_empty() => {
+                if card != t.card || s.cleared || !s.flipped || !(s.primary is .Some(p) && p.submission == submission) { s.failed = true }
+                s.cleared = true
+            }
+            .Event(.Gone { output }) | .Event(.Failed { output, .. }) | .Event(.Unknown { output, .. }) if output == t.panel.output => s.failed = true
+            _ => {}
+        }
+        if !s.queue.is_empty() { s.queue.items[0].heard(card, pictures, word, now_ns) }
+    }
+}
+
+/// Consume queued worker loss and check the existing patience clocks before
+/// dispatch, including a retry in the same turn. This schedules no wake.
+priv fn PanelSession.dispatch(mut s: PanelSession, mut d: Displays, a: PanelAccess) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    s.listen(mut d, a)
+    let _ = s.wake(mut d, a)
+}
+
+fn PanelSession.listen(mut s: PanelSession, mut d: Displays, a: PanelAccess) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    d.listen_with(mut s.feed, a.now_ns)
+    if s.feed.failed { s.stop(.Evidence) }
+    let _ = s.check(d, a)
+}
+
+fn PanelSession.next(mut s: PanelSession, mut d: Displays, a: PanelAccess) -> Option<PanelDelivery> {
+    let pins = s.check(d, a)
+    if s.feed.queue.is_empty() {
+        let .Some(e) = d.next() else { return .None }
+        return .Some(PanelDelivery { physical: move e, to_core: true })
+    }
+    let event = s.feed.queue.items[0].next(mut d, pins, a.now_ns)
+    let _ = s.check(d, a)
+    move event
+}
+
+fn PanelSession.seal(mut s: PanelSession, mut d: Displays, a: PanelAccess) -> bool needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    s.dispatch(mut d, a)
+    if s.check(d, a).is_none() || !s.feed.queue.is_empty() || !s.feed.cleared { s.stop(.Evidence); return false }
+    let .Some(p) = s.feed.primary else { s.stop(.Evidence); return false }
+    let t = s.pins.trial
+    let .Some(q) = ReadQueue.open(d, t.card, t.panel, s.pins.slots, p) else { s.stop(.Evidence); return false }
+    if !s.pins.seal(d) { s.stop(.Evidence); return false }
+    s.feed.queue.push(q)
+    true
+}
+
+fn PanelSession.wake(mut s: PanelSession, mut d: Displays, a: PanelAccess) -> Option<u64> {
+    let display = d.wake(a.now_ns)
+    let _ = s.check(d, a)
+    if s.feed.queue.is_empty() { display } else { events.sooner(display, s.feed.queue[0].deadline()) }
+}
+
+/// A lent file identifies storage; only a matching grant permits access.
+fn PanelSession.borrow(mut s: PanelSession, mut d: Displays, a: PanelAccess, slot: PanelSlot) -> Option<(PanelImage, events.Lent)> needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    s.dispatch(mut d, a)
+    if s.check(d, a).is_none() || s.feed.queue.is_empty() { return .None }
+    let result = s.pins.borrow(d, a.producer, slot)
+    if result.is_none() { s.stop(.Evidence) }
+    result
+}
+
+fn PanelSession.grant(mut s: PanelSession, mut d: Displays, a: PanelAccess, scan: Option<ActiveScan>) -> Option<PanelRead> needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    s.dispatch(mut d, a)
+    let pins = s.check(d, a)
+    if pins.is_none() || s.feed.queue.is_empty() || !d.calls.is_empty() || d.missing.is_some() { return .None }
+    if s.feed.queue[0].alarm is .Some(alarm) && s.pins.borrow(d, a.producer, alarm.frame.slot).is_none() { s.stop(.Evidence); return .None }
+    let read = s.feed.queue.items[0].grant(d, pins, scan, a.now_ns)
+    let _ = s.check(d, a)
+    read
+}
+
+/// Only the return value goes to Core. The recorder already saw the
+/// physical clear in next, even if a failed trial never forwards it.
+fn PanelSession.end_read(mut s: PanelSession, mut d: Displays, a: PanelAccess, read: PanelRead, status: ReadEnd) -> Option<core.ScreenEvent> needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    s.dispatch(mut d, a)
+    let pins = s.check(d, a)
+    if s.feed.queue.is_empty() { s.stop(.Evidence); return .None }
+    let event = s.feed.queue.items[0].end_read(d, pins, read, status, a.now_ns)
+    let _ = s.check(d, a)
+    move event
+}
+
+fn PanelSession.release(mut s: PanelSession, mut d: Displays, output: core.OutputId, fb: core.FbId) needs { std.os.Libc } {
+    if output == s.pins.trial.panel.output { s.stop(.Teardown); let _ = d.revoke_held(output, fb); return }
+    d.release(output, fb)
+}
+
+/// Only independent confirmation of disable with no later possible latch.
+fn PanelSession.disable(mut s: PanelSession, trial: PanelTrial) {
+    s.stop(.Teardown)
+    if trial != s.pins.trial { return }
+    s.disabled = true
+    if !s.feed.queue.is_empty() { s.feed.queue.items[0].disabled(trial.panel) }
+}
+
+/// Each receipt closes future admission and all earlier uses, including
+/// unanswered imports, source storage, peer access and synchronization.
+struct PanelShutdown {
+    producer: Option<PanelTrial>
+    worker: Option<PanelTrial>
+    peer: Option<PanelTrial>
+}
+
+fn PanelSession.shutdown(mut s: PanelSession, mut d: Displays, done: PanelShutdown) -> bool needs { std.os.Libc } {
+    s.stop(.Teardown)
+    let t = s.pins.trial
+    if !s.disabled || done.producer != .Some(t) || done.worker != .Some(t) || done.peer != .Some(t) { return false }
+    let window: Option<ReadWindow> = if s.feed.queue.is_empty() { .None } else { .Some(s.feed.queue[0].window) }
+    if !s.pins.release(mut d, .Some(t), window) { return false }
+    for id in s.pins.ids { if id != 0 { d.release(t.panel.output, core.FbId { raw: id }) } }
+    true
+}
+
+fn PanelSession.close(move s: PanelSession) needs { std.os.Libc } requires s.pins.state == .Released {
+    let PanelSession { pins, .. } = move s
+    pins.close()
+}

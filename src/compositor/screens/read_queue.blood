@@ -1,0 +1,331 @@
+namespace screens
+
+/// Confirmed by the recorder at admission, before that slot's scene advances.
+@derive(Copy, Eq) struct PanelFrame {
+    panel: Panel
+    slot: PanelSlot
+    submission: core.Submission
+    step: u32
+}
+
+/// Supplied only for an independently qualified counted mode. Both ends
+/// exclude clock uncertainty. A nominal period cannot provide these bounds.
+@derive(Copy, Eq) struct ScanBounds {
+    frame: PanelFrame
+    sequence: u32
+    max_lead_ns: u64
+    after_ns: u64
+    before_ns: u64
+}
+
+/// A fresh, independent active scan observation, including the pin owner.
+@derive(Copy, Eq) struct ActiveScan {
+    frame: PanelFrame
+    attempt: u64
+    sequence: u32
+    at_ns: u64
+    observed_ns: u64
+}
+
+struct PanelDelivery { physical: core.ScreenEvent, to_core: bool }
+
+/// The alarm grants no access. The display still owns this picture. Any
+/// replacement before the alarm invalidates it without creating a reader.
+@derive(Copy, Eq) struct ReadAlarm {
+    frame: PanelFrame
+    primary: Primary
+    sequence: u32
+    at_ns: u64
+    received_ns: u64
+    due_ns: u64
+    until_ns: u64
+}
+
+@derive(Copy, Eq) struct ReadQueue {
+    window: ReadWindow
+    card: os.Device
+    pins_lost: bool = false
+    bounds: Option<ScanBounds> = .None
+    received_ns: Option<u64> = .None
+    alarm: Option<ReadAlarm> = .None
+}
+
+/// Look through the shared queues without moving any event past another.
+/// In particular, a neighbouring flip can precede a target loss.
+/// During painting only, allow the exact ordered completion of the
+/// previous submission. Keep both slots held until next delivers it.
+fn Displays.panel_events(d: Displays, target: core.OutputId, pending: Option<core.Submission> = .None, displaced: Option<core.Submission> = .None) -> bool {
+    let flip = pending
+    let clear = displaced
+    for i in 0..d.events.len() {
+        let .Some(e) = d.events.get(i) else { return true }
+        let id = match e {
+            .Connected { output, .. } | .Gone { output } | .Imported { output, .. } | .Failed { output, .. }
+            | .Unknown { output, .. } | .Flipped { output, .. } | .Cleared { output, .. } => output
+        }
+        if id != target { continue }
+        match e {
+            .Flipped { submission, .. } if flip == .Some(submission) => { flip = .None; clear = .Some(submission) }
+            .Cleared { submission, .. } if clear == .Some(submission) => clear = .None
+            _ => return true
+        }
+    }
+    false
+}
+
+priv fn Displays.panel_calls(d: Displays, target: core.OutputId) -> bool {
+    if d.missing.is_some() { return true }
+    for i in 0..d.calls.len() {
+        let .Some(call) = d.calls.get(i) else { return true }
+        match call.work {
+            .Missing => return true
+            .Primary(p) => if p.output == target { return true }
+            .Image(id) | .Lighting(id) | .Frame(id) => if id == target { return true }
+            .Cards | .Monitors | .News => {}
+        }
+    }
+    false
+}
+
+/// Called with the target warm-up reports drained and the
+/// witnessed warm-up assignment joined with the qualified route.
+fn ReadQueue.open(d: Displays, card: os.Device, panel: Panel, slots: [PanelSlot], warm: Primary) -> Option<ReadQueue> {
+    let .Some(w) = ReadWindow.open(panel, slots) else { return .None }
+    let .Some(i) = d.with(panel.output) else { return .None }
+    if d.witness != .Some(panel.output) || d.sides[i].card != card || d.sides[i].briefing.grant != (Grant { loan: .Held }) { return .None }
+    if d.panel_events(panel.output) || d.panel_calls(panel.output) { return .None }
+    if d.sides[i].spent.any({ o => o is .Release { output, .. } && output == panel.output }) { return .None }
+    let .Some(j) = d.sides[i].pictures.find_index({ p => p.output == panel.output }) else { return .None }
+    let p = d.sides[i].pictures[j]
+    if p.w != 1920 || p.h != 1200 || p.pending.is_some() || p.displaced.is_some() { return .None }
+    if warm.output != panel.output || warm.plane != panel.plane || warm.crtc != panel.crtc || warm.answer != .Accepted { return .None }
+    if warm.attempt == 0 || warm.submission.raw == 0 || p.last != .Some(warm.submission) { return .None }
+    if p.current != .Some(Picture { submission: warm.submission, fb: warm.fb }) { return .None }
+    if !slots.any({ s => s.fb == warm.fb && s.raw == warm.raw }) { return .None }
+    w.display = p
+    w.last_attempt = warm.attempt
+    .Some(ReadQueue { window: w, card })
+}
+
+fn ReadQueue.stop(mut q: ReadQueue, why: ReadFailure) {
+    q.window.stop(why)
+    q.bounds = .None
+    q.alarm = .None
+}
+
+fn ReadQueue.expire(mut q: ReadQueue, now_ns: u64) {
+    q.window.expire(now_ns)
+    if q.window.failure is .Some(why) { q.stop(why); return }
+    if q.bounds is .Some(b) && now_ns >= b.before_ns { q.stop(.Timeout) }
+    if q.alarm is .Some(a) && now_ns >= a.until_ns { q.stop(.Timeout) }
+}
+
+/// The validated physical clear can settle a use after pause while the
+/// sealed group is still identified. Losing that binding is irreversible.
+fn ReadQueue.check_pins(mut q: ReadQueue, pins: Option<Panel>) {
+    if pins != .Some(q.window.panel) {
+        q.pins_lost = true
+        q.stop(.Evidence)
+    }
+}
+
+fn ReadQueue.clear_for_core(mut q: ReadQueue, event: core.ScreenEvent) -> bool {
+    if q.pins_lost { return false }
+    let panel = q.window.panel
+    let action = q.window.cleared(panel, event)
+    if action == .Rejected { q.stop(.Evidence) }
+    action == .Forward
+}
+
+/// Stop before every pause/remove, even if immediately regained. Supply
+/// the original group only while the pin owner can still identify it.
+fn ReadQueue.check(mut q: ReadQueue, d: Displays, pins: Option<Panel>, now_ns: u64) {
+    q.expire(now_ns)
+    let id = q.window.panel.output
+    q.check_pins(pins)
+    if d.witness != .Some(id) { q.stop(.Evidence) }
+    let .Some(i) = d.with(id) else { q.stop(.Gone); return }
+    if d.sides[i].card != q.card || d.sides[i].briefing.grant != (Grant { loan: .Held }) { q.stop(.Pause) }
+}
+
+/// Every painter handoff must pass this check. Keep all sealed imports until
+/// whole-group teardown, even if Core disconnects or asks for an early release.
+fn ReadQueue.writable(mut q: ReadQueue, d: Displays, pins: Option<Panel>, slot: PanelSlot, now_ns: u64) -> bool {
+    q.check(d, pins, now_ns)
+    q.window.writable(q.window.panel, slot)
+}
+
+/// Only the measured output uses this path. A refusal publishes no use.
+fn ReadQueue.commit(mut q: ReadQueue, mut d: Displays, pins: Option<Panel>, frame: PanelFrame, plan: core.Plan, sample: Option<ScanBounds>, now_ns: u64) needs { std.os.Libc } fails { core.ScreenError } {
+    q.check(d, pins, now_ns)
+    if frame.panel != q.window.panel || frame.submission != plan.submission || plan.hardware_layers.len() != 1 ||
+        frame.slot.fb != plan.hardware_layers[0].fb || q.window.slot(frame.slot.fb) != .Some(frame.slot) ||
+        sample is .Some(b) && (b.frame != frame || b.before_ns <= now_ns) {
+        q.stop(.Evidence)
+        fail .Refused
+    }
+    let staged = q.window
+    if !staged.reserve(frame.panel, frame.slot, frame.submission, frame.step) { fail .Refused }
+    d.commit(frame.panel.output, plan)?
+    q.window = staged
+    q.bounds = sample
+}
+
+/// The primary assignment and completion are ordered on the worker line,
+/// then split into two independent queues. A later call cannot fill a gap.
+impl DisplayFeed for ReadQueue {
+    fn observing(feed: Self) -> bool { let _ = feed; true }
+    fn timing(mut feed: Self, card: os.Device, work: Work, room: bool) {
+        if feed.card != card { return }
+        if work == .Missing { feed.stop(.Hardware) }
+        if work is .Primary(p) && p.output == feed.window.panel.output {
+            if !room { feed.stop(.Evidence) }
+            let panel = feed.window.panel
+            feed.window.attempt(panel, p)
+        }
+    }
+    fn heard(mut feed: Self, card: os.Device, pictures: [Presentation], word: Word, now_ns: u64) {
+        if feed.card != card { return }
+        let panel = feed.window.panel
+        match word {
+            .Trouble(_) => feed.stop(.Hardware)
+            .Follows { left: .Some(_) } => feed.stop(.Pause)
+            // Displays silently drops stale clears. The trial must also
+            // invalidate its evidence, including two clears in one batch.
+            .Event(.Cleared { output, submission }) if output == panel.output => {
+                if !pictures.any({ p => p.output == output && p.displaced is .Some(old) && old.replaced_by == submission }) {
+                    feed.stop(.Evidence)
+                }
+            }
+            .Event(.Flipped { output, submission, .. }) if output == panel.output => {
+                // One completion per proposal. Even identical repeats lack
+                // an attempt cookie and cannot attest the original use.
+                if !(feed.window.display.pending is .Some(p) && p.submission == submission) ||
+                    feed.received_ns.is_some() || feed.window.accepted.is_none() {
+                    feed.stop(.Evidence)
+                    return
+                }
+                feed.received_ns = .Some(now_ns)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ReadQueue.listen(mut q: ReadQueue, mut d: Displays, pins: Option<Panel>, now_ns: u64) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    d.listen_with(mut q, now_ns)
+    q.check(d, pins, now_ns)
+}
+
+fn ReadQueue.landed(mut q: ReadQueue, event: core.ScreenEvent, now_ns: u64) {
+    if q.alarm.is_some() { q.stop(.Evidence) }
+    let panel = q.window.panel
+    let accepted = q.window.accepted
+    let received = std.mem.replace(mut q.received_ns, .None)
+    let bounds = std.mem.replace(mut q.bounds, .None)
+    let _ = q.window.flipped(panel, event, now_ns, .None)
+    if q.window.failure.is_some() { return }
+    let .Some(received_ns) = received else { q.stop(.Evidence); return }
+    let .Some(b) = bounds else { return }
+    let .Some(p) = accepted else { q.stop(.Evidence); return }
+    let .Flipped { submission, sequence, at_ns, .. } = event else { q.stop(.Evidence); return }
+    let .Some(slot) = q.window.slot(p.fb) else { q.stop(.Evidence); return }
+    if p.lighting || submission != b.frame.submission || sequence != .Some(b.sequence) || at_ns == 0 || now_ns < received_ns ||
+        b.max_lead_ns > READ_NS || at_ns > received_ns.saturating_add(b.max_lead_ns) || b.after_ns < at_ns ||
+        b.before_ns <= b.after_ns || b.before_ns - at_ns > READ_NS || b.after_ns + 1 >= b.before_ns {
+        q.stop(.Evidence)
+        return
+    }
+    if now_ns >= b.before_ns { q.stop(.Timeout); return }
+    let frame = PanelFrame { panel, slot, submission, step: q.window.step }
+    if frame != b.frame { q.stop(.Evidence); return }
+    q.alarm = .Some(ReadAlarm {
+        frame, primary: p, sequence: b.sequence, at_ns, received_ns, due_ns: b.after_ns + 1, until_ns: b.before_ns
+    })
+}
+
+/// Record each physical event once. Only to_core may reach Core. A held
+/// event still consumes a queue entry; the caller continues draining.
+fn ReadQueue.next(mut q: ReadQueue, mut d: Displays, pins: Option<Panel>, now_ns: u64) -> Option<PanelDelivery> {
+    q.check(d, pins, now_ns)
+    let .Some(e) = d.next() else { return .None }
+    let panel = q.window.panel
+    let to_core = true
+    match e {
+        .Flipped { output, .. } if output == panel.output => q.landed(e, now_ns)
+        .Cleared { output, .. } if output == panel.output => to_core = q.clear_for_core(e)
+        .Gone { output } | .Unknown { output, .. } | .Failed { output, .. } if output == panel.output => {
+            q.window.lost(panel, e)
+            q.alarm = .None
+        }
+        .Imported { output, .. } | .Connected { output, .. } if output == panel.output => q.stop(.Evidence)
+        _ => {}
+    }
+    .Some(PanelDelivery { physical: move e, to_core })
+}
+
+fn ReadQueue.wake(mut q: ReadQueue, mut d: Displays, pins: Option<Panel>, now_ns: u64) -> Option<u64> {
+    let display = d.wake(now_ns)
+    q.check(d, pins, now_ns)
+    events.sooner(display, q.deadline())
+}
+
+fn ReadQueue.deadline(q: ReadQueue) -> Option<u64> {
+    if q.window.failure.is_some() { return .None }
+    let due: Option<u64> = if q.alarm is .Some(a) { .Some(a.due_ns) } else { .None }
+    let pending: Option<u64> = if q.bounds is .Some(b) { .Some(b.before_ns) } else { .None }
+    events.sooner(q.window.wake(), events.sooner(pending, due))
+}
+
+/// Drain all display reports and apply revocations first. A due alarm gets
+/// one opportunity. Missing active evidence fails the trial without polling.
+fn ReadQueue.grant(mut q: ReadQueue, d: Displays, pins: Option<Panel>, active: Option<ActiveScan>, now_ns: u64) -> Option<PanelRead> {
+    q.check(d, pins, now_ns)
+    if !d.events.is_empty() { return .None }
+    q.authorize(active, now_ns)
+}
+
+fn ReadQueue.authorize(mut q: ReadQueue, active: Option<ActiveScan>, now_ns: u64) -> Option<PanelRead> {
+    let .Some(a) = q.alarm else { return .None }
+    if now_ns < a.due_ns { return .None }
+    q.alarm = .None
+    if now_ns >= a.until_ns { q.stop(.Timeout); return .None }
+    let .Some(scan) = active else { q.stop(.Evidence); return .None }
+    if now_ns < a.received_ns || scan.frame != a.frame || scan.attempt != a.primary.attempt || scan.sequence != a.sequence || scan.at_ns != a.at_ns || scan.observed_ns != now_ns ||
+        q.window.reader.is_some() || q.window.display.current != .Some(Picture { submission: a.frame.submission, fb: a.frame.slot.fb }) {
+        q.stop(.Evidence)
+        return .None
+    }
+    if q.window.failure.is_some() { return .None }
+    let read = PanelRead {
+        panel: a.frame.panel, slot: a.frame.slot, primary: a.primary, step: a.frame.step
+        sequence: a.sequence, at_ns: a.at_ns, received_ns: a.received_ns, granted_ns: now_ns, deadline_ns: a.until_ns
+    }
+    q.window.begin(read)
+}
+
+@derive(Copy, Eq) enum ReadEnd { Complete, InvalidSample, Uncertain }
+
+/// Returned events go only to Core. Failed send, peer loss and uncertain
+/// synchronization leave the reader charged, even beyond disable.
+fn ReadQueue.end_read(mut q: ReadQueue, d: Displays, pins: Option<Panel>, read: PanelRead, status: ReadEnd, now_ns: u64) -> Option<core.ScreenEvent> {
+    q.check(d, pins, now_ns)
+    if status != .Complete { q.stop(.Peer) }
+    if status == .Uncertain { return .None }
+    q.window.ended(read, now_ns)
+}
+
+/// A sealed group cannot shed individual slots. Stop before any retirement
+/// request and retain the imports until the pin owner confirms shutdown.
+fn ReadQueue.release(mut q: ReadQueue, mut d: Displays, output: core.OutputId, fb: core.FbId) needs { std.os.Libc } {
+    if output == q.window.panel.output { q.stop(.Teardown); let _ = d.revoke_held(output, fb); return }
+    d.release(output, fb)
+}
+
+fn ReadQueue.disabled(mut q: ReadQueue, panel: Panel) {
+    q.window.confirm_disable(panel)
+    q.alarm = .None
+    q.bounds = .None
+}
+
+fn ReadQueue.drained(q: ReadQueue, panel: Panel) -> bool { q.window.can_unpin(panel) }
