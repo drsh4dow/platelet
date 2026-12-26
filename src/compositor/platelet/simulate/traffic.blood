@@ -1,0 +1,114 @@
+namespace platelet.simulate
+
+/// Three peers exhaust the turn before any exhausts its share.
+fn compete(mut steps: Vec<Step>, rate: u32) {
+    // The primary refresh clock starts at zero. Submit four milliseconds
+    // before a refresh, then start the peers two milliseconds before it.
+    let now = START_NS
+    for step in steps { now += step.wait_ns }
+    let period = 1_000_000_000_000u64 / rate.to_u64()
+    let refresh = (now + 6 * MS + period - 1) / period * period
+    steps.push(Step { wait_ns: refresh - 4 * MS - now, event: .Draw { app: 0, from: 0, to: 15 } })
+    steps.push(Step { wait_ns: 2 * MS, event: .Burst })
+    for _ in 0..2u8 { steps.push(Step { event: .Burst }) }
+    steps.push(Step { wait_ns: MS, event: .Key { code: 34, down: true } })
+    steps.push(Step { event: .Key { code: 34, down: false } })
+    steps.push(Step { wait_ns: 60 * MS, event: .Idle })
+}
+
+/// Events crossing Clients.next, including arrivals and departures. Only requests
+/// carry a wire header and body and count against an individual connection.
+@derive(Copy) struct Traffic { events: u64 = 0, bytes: u64 = 0 }
+
+/// Synthetic prices, not measured latency: wake, dispatch and byte copying.
+fn Traffic.cost_ns(t: Traffic) -> u64 { 50_000 + 25_000 * t.events + t.bytes }
+
+/// The keyboard probe is sent after the first full turn. Expect both edges at the app.
+@derive(Copy, Eq) struct KeyProbe { at_ns: u64, down: bool = true }
+
+/// At most 64 events of 4096 bytes between calls to Session.next.
+priv const LONGEST_NS: u64 = 1_912_144
+
+fn World.busy(w: World) -> bool { w.street.lines.any { l => l.peer == .Burst && !l.progress.ended } }
+
+fn World.start_turn(mut w: World, start: u64) {
+    if w.busy() {
+        let elapsed = w.now - start
+        w.must(elapsed == 50_000 + 25_000 * w.traffic.events + w.traffic.bytes && elapsed <= LONGEST_NS, .UnfairTurn) { => "backlog waited $elapsed ns" }
+        for i in 0..w.monitors.len() {
+            if w.monitors[i].flying.is_some() && w.monitors[i].flip_ns <= w.now {
+                let late = w.now - w.monitors[i].flip_ns
+                w.must(late <= LONGEST_NS, .UnfairTurn) { => "refresh late by $late ns" }
+            }
+        }
+    }
+    w.traffic = Traffic {}
+    for l in mut w.street.lines { l.requests = 0 }
+}
+
+fn World.served(mut w: World, event: core.ClientEvent, body_bytes: u64) {
+    w.traffic.events += 1
+    let count = w.traffic.events
+    w.must(count <= 64, .UnfairTurn) { => "$count client events in one turn" }
+    if count == 64 { w.hit(.FullTurn) }
+    let .Request { client } = event else { return }
+    let .Some(i) = w.street.lines.find_index({ l => l.key == .Some(client.raw.to_u64()) }) else {
+        w.must(false, .UnfairTurn) { => "unknown request from $client" }
+        return
+    }
+    let size = body_bytes + 8
+    w.traffic.bytes += size
+    w.street.lines[i].requests += 1
+    let n = w.street.lines[i].requests
+    w.must(!w.street.lines[i].left && n <= 32 && size <= 4096, .UnfairTurn) { => "$client request $n of $size bytes" }
+    if n == 32 { w.hit(.FullShare) }
+}
+
+/// The peer sent all syncs at once, followed by a bad header. Even the last
+/// of three fits at least once per turn until the header ends it.
+@derive(Copy, Eq) struct Progress { answered: u64 = 0, ended: bool = false }
+
+fn Progress.advance(p: Progress, requests: u64, delivered_bytes: u64, left: bool) -> Option<Progress> {
+    if p.ended || requests > 32 { return .None }
+    let answered = p.answered + requests
+    if answered > BURST.to_u64() || delivered_bytes != answered * 24 { return .None }
+    if left && answered != BURST.to_u64() || !left && requests == 0 { return .None }
+    .Some(Progress { answered, ended: left })
+}
+
+fn World.check_service(mut w: World) {
+    let (count, bytes, ns) = (w.traffic.events, w.traffic.bytes, w.traffic.cost_ns())
+    w.tell("service $count events $bytes bytes $ns ns")
+    w.must(w.seat.is_empty() && w.key.is_none() && w.screens.is_empty(), .UnfairTurn) { => "ready input or display event skipped" }
+    for i in 0..w.street.lines.len() {
+        if w.street.lines[i].peer != .Burst || w.street.lines[i].progress.ended { continue }
+        // 288 syncs and three joins and departures fit in five
+        // turns of 64. Allow the bad header one further turn after a full share.
+        let elapsed = w.now - w.street.lines[i].began_ns + ns
+        let (requests, sent, left) = (w.street.lines[i].requests, w.street.lines[i].sent, w.street.lines[i].left)
+        let .Some(next) = w.street.lines[i].progress.advance(requests, sent, left) else {
+            w.must(false, .UnfairTurn) { => "peer $i served $requests, delivered $sent bytes, left $left" }
+            return
+        }
+        w.must(elapsed <= 6 * LONGEST_NS, .UnfairTurn) { => "peer $i busy for $elapsed ns" }
+        w.street.lines[i].progress = next
+    }
+    if w.probe_key is .Some(key) {
+        w.must(w.now <= key.at_ns + 700_000 + LONGEST_NS && w.busy(), .UnfairTurn) { => "key missing from app inbox" }
+    }
+    if w.coverage.reached.contains(.BusyKey) && !w.busy() {
+        w.must(w.coverage.reached.contains(.BusyFrame), .UnfairTurn) { => "no primary refresh during burst" }
+    }
+    if w.busy() && w.phase == .Over { w.must(false, .UnfairTurn) { => "stopped with requests pending" } }
+}
+
+/// Read the actual app inbox after socket delivery, allowing its delay and one busy turn.
+fn World.read_key(mut w: World, a: u64, e: [u8]) {
+    let ms = e.load_u32_le(12).to_u64()
+    let down = e.load_u32_le(20) == 1
+    let .Some(key) = w.probe_key.take() else { w.must(false, .UnfairTurn) { => "unexpected key" }; return }
+    let age = w.now - key.at_ns
+    w.must(w.busy() && key.down == down && ms == key.at_ns / MS && age <= 700_000 + LONGEST_NS && a + 1 == w.apps.len(), .UnfairTurn) { => "key for app $a read after $age ns" }
+    w.note("app read key", a, ms)
+    if down { w.probe_key = .Some(KeyProbe { at_ns: key.at_ns, down: false }) } else { w.hit(.BusyKey) }
+}
