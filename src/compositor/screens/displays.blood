@@ -11,6 +11,7 @@ linear struct Displays {
     priv calls: std.VecDeque<Took>
     priv left: std.VecDeque<Left>
     priv fbs: u32 = 0
+    priv workers: u32 = 0
 }
 
 /// One card, as logind has it, and the monitors plugged into it.
@@ -18,6 +19,9 @@ struct CardSide {
     card: os.Device
     helper: os.Caller
     priv ledger: os.Ledger
+    /// Lower bound for the next connection from this worker incarnation.
+    next_output: u32
+    priv pictures: Vec<Presentation> = []
     priv thread: Option<u64> = .None
     briefing: Briefing = Briefing {}
     /// Images to give back as soon as the card is ours and its thread has room for the order.
@@ -51,6 +55,7 @@ fn Displays.new() -> Displays {
 }
 
 priv fn Displays.start(mut d: Displays, card: os.Device) needs { os.Pairs, os.Threads, CardThread, std.os.Libc } fails { std.os.Errno } {
+    if d.workers >= 256 { fail std.os.Errno { code: std.os.ENOBUFS } }
     let helper = os.Caller.open()?
     errdefer helper.close()
     helper.start(CardThread.body())?
@@ -59,9 +64,10 @@ priv fn Displays.start(mut d: Displays, card: os.Device) needs { os.Pairs, os.Th
 
 /// Looks after `card` with `helper`.
 fn Displays.add(mut d: Displays, card: os.Device, move helper: os.Caller) needs { std.os.Libc } {
-    d.sides.push(CardSide { card, helper: move helper, ledger: os.Ledger.new(), spent: Vec.with_capacity<Order>(8) })
+    d.sides.push(CardSide { card, helper: move helper, next_output: d.workers << PLACE, ledger: os.Ledger.new(), spent: Vec.with_capacity<Order>(64) })
     let i = d.sides.len() - 1
-    let _ = d.order(i, .Begin { first: i.to_u32() << PLACE })
+    let _ = d.order(i, .Begin { first: d.workers << PLACE })
+    d.workers += 1
 }
 
 /// For the end of the program. The threads are left alone, because a driver may never answer: the process
@@ -154,6 +160,11 @@ fn Displays.allocated(d: Displays) -> u64 {
 fn Displays.wake(mut d: Displays, now_ns: u64) -> Option<u64> {
     let first: Option<u64> = .None
     for i in 0..d.sides.len() {
+        for p in mut d.sides[i].pictures {
+            if p.wake(now_ns) is .Some(until) {
+                if now_ns < until { first = events.sooner(first, .Some(until)) } else if p.unknown() is .Some(e) { d.events.push_back(e) }
+            }
+        }
         if d.sides[i].briefing.grant.loan == .None { continue }
         if d.sides[i].patience.runs_out(now_ns) { d.troubles.push_back(.Silent { card: d.sides[i].card }) }
         first = events.sooner(first, d.sides[i].patience.wake())
@@ -170,13 +181,15 @@ fn Displays.watch(mut d: Displays, now_ns: u64, mut into: os.Listing) {
 fn Displays.import(mut d: Displays, output: core.OutputId, buffer: core.DmaBuf) needs { std.os.Libc } fails { core.ScreenError } {
     let .Some(i) = d.with(output) else { fail .Gone }
     if d.sides[i].briefing.grant.access != .Ours { fail .Paused }
-    d.fbs = d.fbs.wrapping_add(1)
+    if d.fbs == std.u32.MAX { fail .Refused }
+    d.fbs += 1
     let kept = keep(buffer.fd)?
     d.ask(i, output, .Import { output, fb: core.FbId { raw: d.fbs }, buffer: core.DmaBuf { fd: events.Lent.over(kept), ..buffer } }, .Some(kept))?
 }
 
 fn Displays.release(mut d: Displays, output: core.OutputId, fb: core.FbId) needs { std.os.Libc } {
     let .Some(i) = d.with(output) else { return }
+    if d.sides[i].spent.any({ o => o is .Release { output: id, fb: image } && id == output && image == fb }) { return }
     d.sides[i].spent.push(.Release { output, fb })
     d.send_waiting(i)
 }
@@ -186,8 +199,14 @@ fn Displays.commit(mut d: Displays, output: core.OutputId, plan: core.Plan) need
     if plan.hardware_layers.len() != 1 || plan.vrr || plan.tearing { fail .Refused }
     let h = plan.hardware_layers[0]
     let .Some(i) = d.with(output) else { fail .Gone }
+    let .Some(at) = d.sides[i].pictures.find_index({ p => p.output == output }) else { fail .Gone }
+    let reserved = d.sides[i].pictures[at]
+    // No cursor plane or partial update can stand in for a primary flip.
+    if h.to.x != 0 || h.to.y != 0 || h.to.w != reserved.w || h.to.h != reserved.h { fail .Refused }
+    reserved.reserve(plan.submission, h.fb)?
     let fence: Option<i32> = if h.ready is .Some(fd) { .Some(keep(fd)?) } else { .None }
-    d.ask(i, output, .Show { output, fb: h.fb, fence }, fence)?
+    d.ask(i, output, .Show { output, submission: plan.submission, fb: h.fb, fence }, fence)?
+    d.sides[i].pictures[at] = reserved
 }
 
 priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_index { s => s.card == card } }
@@ -196,7 +215,7 @@ priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_
 priv fn Displays.with(d: Displays, output: core.OutputId) -> Option<u64> { d.sides.find_index { s => s.ledger.knows(output.raw) } }
 
 priv fn keep(lent: events.Lent) -> i32 needs { std.os.Libc } fails { core.ScreenError } {
-    let kept = lent.keep() catch { _ => fail .Refused }
+    let kept = os.keep(lent) catch { _ => fail .Refused }
     std.os.into_raw(move kept)
 }
 
@@ -226,14 +245,61 @@ priv fn Displays.change(mut d: Displays, i: u64, grant: Grant) needs { std.os.Li
 /// Sends the thread of card `i` what waits for it, as far as that can go now.
 priv fn Displays.send_waiting(mut d: Displays, i: u64) needs { std.os.Libc } {
     if d.sides[i].briefing.next() is .Some(grant) && d.order(i, .Follow { card: d.sides[i].card, grant }) { d.sides[i].briefing.sent() }
-    while !d.sides[i].briefing.changed && d.sides[i].briefing.grant.access == .Ours && d.sides[i].spent.len() > 0 && d.order(i, d.sides[i].spent[0]) { let _ = d.sides[i].spent.try_remove(0) }
+    if d.sides[i].briefing.changed || d.sides[i].briefing.grant.access != .Ours { return }
+    let at: u64 = 0
+    while at < d.sides[i].spent.len() {
+        let order = d.sides[i].spent[at]
+        if order is .Release { output, fb } && d.sides[i].pictures.any({ p => p.output == output && p.holds(fb) }) {
+            at += 1
+            continue
+        }
+        if !d.order(i, order) { break }
+        let _ = d.sides[i].spent.try_remove(at)
+    }
 }
 
-priv fn Displays.lose_monitors(mut d: Displays, i: u64) { while d.sides[i].ledger.take() is .Some(raw) { d.events.push_back(.Gone { output: core.OutputId { raw } }) } }
+priv fn Displays.lose_monitors(mut d: Displays, i: u64) {
+    while d.sides[i].ledger.take() is .Some(raw) { d.event(i, .Gone { output: core.OutputId { raw } }) }
+}
+
+/// Check the worker's identity and proposal before answering the ledger or
+/// passing anything to the counter and Core.
+priv fn Displays.event(mut d: Displays, i: u64, move e: core.ScreenEvent) {
+    let id = match e {
+        .Connected { output, .. } | .Gone { output } | .Flipped { output, .. } | .Cleared { output, .. }
+        | .Unknown { output, .. } | .Imported { output, .. } | .Failed { output, .. } => output
+    }
+    let index = d.sides[i].pictures.find_index { p => p.output == id }
+    if e is .Connected { w, h, .. } {
+        let first = d.sides[i].next_output
+        if id.raw < first || id.raw >> PLACE != first >> PLACE || id.raw % (1 << PLACE) == (1 << PLACE) - 1 { return }
+        d.sides[i].next_output = id.raw + 1
+        d.sides[i].pictures.push(Presentation { output: id, w, h })
+    } else {
+        let .Some(at) = index else { return }
+        match e {
+            .Gone { .. } => {
+                if d.sides[i].pictures[at].unknown() is .Some(lost) { d.events.push_back(lost) }
+                let _ = d.sides[i].pictures.try_remove(at)
+            }
+            .Flipped { submission, .. } => if !d.sides[i].pictures[at].report(submission, true) { return }
+            .Cleared { submission, .. } => if !d.sides[i].pictures[at].clear(submission) { return }
+            .Failed { submission: .Some(submission), .. } => if !d.sides[i].pictures[at].report(submission, false) { return }
+            .Imported { .. } | .Failed { submission: .None, .. } => if d.sides[i].pictures[at].pending.is_some() { return }
+            .Unknown { submission, .. } => {
+                if d.sides[i].pictures[at].last != .Some(submission) { return }
+                if d.sides[i].pictures[at].unknown().is_none() { return }
+            }
+            .Connected { .. } => return
+        }
+    }
+    note(mut d.sides[i].ledger, e)
+    d.events.push_back(move e)
+}
 
 priv fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
     match move w {
-        .Event(e) => { note(mut d.sides[i].ledger, e); d.events.push_back(move e) }
+        .Event(e) => d.event(i, move e)
         .Trouble(t) => {
             if t is .Card { .. } {
                 if d.sides[i].briefing.grant.loan != .Held { return }
@@ -286,6 +352,6 @@ fn note(mut l: os.Ledger, e: core.ScreenEvent) {
         .Connected { output, .. } => l.add(output.raw)
         .Gone { output } => l.drop(output.raw)
         .Flipped { output, .. } | .Failed { output, .. } | .Imported { output, .. } => l.answered(output.raw)
-        .Cleared { .. } => {}
+        .Unknown { .. } | .Cleared { .. } => {}
     }
 }
