@@ -1,14 +1,12 @@
 namespace judge
 
-/// A hold is a definite loss. The shutdown allowance and the guesses about
-/// lighting used for incomplete traces are not evidence of a blocked worker.
+/// Reserve ordinary losses first, including when no call held up a frame.
+/// Neither a shutdown allowance nor a lighting guess can explain a hold.
 priv fn supported_holds(p: ProbeReport, m: Measured, s: Shown, run: Run, node: str, log: str, period: u64) -> bool {
-    let problems = [why.clone() for why in p.problems if why.starts_with("${m.name}: it missed ")]
-    if m.held_up == 0 { return !problems.any({ why => why.contains("of them while") }) }
-    let reason = ", ${m.held_up} of them while a monitor was lit or looked for"
-    if problems.len() != 1 || !problems[0].ends_with(reason) || s.runs.len() != 1 || node.is_empty() { return false }
-    let .Some(misses) = listed_misses(log, m) else { return false }
-    if !misses.is_empty() && !problems[0].ends_with(", the first after ${misses[0].at} ns$reason") { return false }
+    let .Some(losses) = listed_misses(log, m) else { return false }
+    if !loss_reason(losses, p, m) { return false }
+    if m.held_up == 0 { return accounted(losses, m, s, run, [], period) }
+    if s.runs.len() != 1 || node.is_empty() { return false }
     let calls = read_calls(log)
     let worker: Vec<Span> = []
     for c in calls {
@@ -19,52 +17,63 @@ priv fn supported_holds(p: ProbeReport, m: Measured, s: Shown, run: Run, node: s
         worker.push(Span { from: c.from, to: c.to })
     }
     if worker.is_empty() { return false }
-    let flips = s.runs[0]
+    accounted(losses, m, s, run, worker, period)
+}
+
+/// A kernel sequence identifies the picture even where vblank ends just
+/// after delivery. Time-derived ordinals count previous gaps as well as
+/// frames. In both cases the listed picture must be the one before the gap.
+priv fn matches_picture(entry: MissedAfter, flip: Flip, ordinal: u64, counted: bool, period: u64) -> bool {
+    let sequence = if counted { flip.refresh.to_u64() } else { ordinal % 4_294_967_296 }
+    if entry.sequence != sequence || entry.at % 1000 != 0 { return false }
+    if entry.at > flip.at { return counted && (entry.at - flip.at).to_u64() <= period / 10 }
+    (flip.at - entry.at).to_u64() <= period / 10
+}
+
+priv fn accounted(losses: Losses, m: Measured, s: Shown, run: Run, worker: [Span], period: u64) -> bool {
+    if m.missed == 0 && m.held_up == 0 { return s.gaps.is_empty() }
+    let flips = s.flips()
+    if m.frames == 0 || m.frames > flips.len() { return false }
     let (i, listed, held, lost) = (0u64, 0u64, 0u64, 0u64)
     for g in s.gaps {
-        while i < flips.len() && flips[i].at < g.from { i += 1 }
-        if i + 1 >= m.frames || i + 1 >= flips.len() || flips[i].at != g.from || flips[i + 1].at != g.to { return false }
-        if s.counted && ((flips[i + 1].refresh - flips[i].refresh) & 4_294_967_295).to_u64() != g.count + 1 { return false }
-        let sequence = if s.counted { flips[i].refresh.to_u64() } else { (i + 1 + lost) % 4_294_967_296 }
+        while i < m.frames && flips[i].at < g.from { i += 1 }
+        if i >= m.frames || flips[i].at != g.from { return false }
+        let next = i + 1 < m.frames && flips[i + 1].at == g.to
+        if !next && !run.away.any({ a => a.from == g.to }) { return false }
+        if next && s.counted && ((flips[i + 1].refresh - flips[i].refresh) & 4_294_967_295).to_u64() != g.count + 1 { return false }
         let ordinary: u64 = 0
-        if listed < misses.len() {
-            let entry = misses[listed]
-            if entry.sequence == sequence && g.from >= entry.at && (g.from - entry.at).to_u64() <= period / 10 {
+        if listed < losses.entries.len() {
+            let entry = losses.entries[listed]
+            if matches_picture(entry, flips[i], i + 1 + lost, s.counted, period) {
+                if i == 0 && entry.at.to_u64() != m.first_ns { return false }
+                let cutoff = m.certain_until_ns
+                let last_sure = g.from.to_u64() >= cutoff && (i == 0 || flips[i - 1].at.to_u64() < cutoff)
+                if !m.certain && last_sure && entry.at.to_u64() != cutoff { return false }
                 ordinary = entry.count
                 listed += 1
             }
+        } else if losses.more > 0 {
+            // Only ordinary losses may have a remainder. Each subsequent
+            // gap still has to be present and the total has to be exact.
+            ordinary = g.count
         }
         if ordinary > g.count { return false }
         let need = g.count - ordinary
-        if need > 0 && !blocked(g, worker, period, need) { return false }
+        if need > 0 && (!next || !blocked(g, worker, period, need)) { return false }
         held += need
         lost += g.count
         i += 1
     }
-    listed == misses.len() && held == m.held_up
-}
-
-/// Reserve the losses which Record attributes to no call. When the list is
-/// truncated we cannot tell which of the remaining gaps the calls explain.
-priv struct MissedAfter { count: u64, sequence: u64, at: i64 }
-
-priv fn listed_misses(log: str, m: Measured) -> Option<Vec<MissedAfter>> {
-    let all: Vec<MissedAfter> = []
-    let remaining = m.missed
-    for b in blocks(log) {
-        if !b.head.starts_with("${m.name}  ") { continue }
-        for line in b.lines {
-            if !line.starts_with("  missed") { continue }
-            let count = number(line, "  missed     ")?
-            let sequence = number(line, "after refresh ")?
-            let at = number(line, " at ")?
-            if count <= 0 || count.to_u64() > remaining || sequence < 0 || at < 0 { return .None }
-            if line != "  missed     $count after refresh $sequence at $at ns" { return .None }
-            all.push(MissedAfter { count: count.to_u64(), sequence: sequence.to_u64(), at })
-            remaining -= count.to_u64()
-        }
-    }
-    if remaining == 0 { .Some(all) } else { .None }
+    if held != m.held_up || lost - held < losses.known { return false }
+    if listed == losses.entries.len() { return lost - held == m.missed || losses.more > 0 }
+    // Record may count a possible loss after the last certain picture
+    // without another delivery proving a gap. Never spend this allowance
+    // on an ordinary loss, a different picture or a second list entry.
+    if m.certain || s.counted || listed + 1 != losses.entries.len() { return false }
+    let tail = losses.entries[listed]
+    if tail.at.to_u64() != m.certain_until_ns || tail.count != m.missed.saturating_sub(lost - held) { return false }
+    while i < m.frames && flips[i].at < tail.at { i += 1 }
+    i < m.frames && matches_picture(tail, flips[i], i + 1 + lost, false, period)
 }
 
 priv fn requested(c: Call, run: Run, node: str) -> bool {
