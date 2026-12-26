@@ -49,14 +49,14 @@ fn Lookout.next(l: Lookout) -> [u64; 5] {
 @derive(Copy, bind.Pack) enum Watch {
     /// The device and two of its driver's functions. This comes first, and then each of its counters.
     Over { device: u64, wait: u64, counted: u64 }
-    Counts { counter: u32, semaphore: u64 }
+    Counts { counter: u32, semaphore: u64, inherited: u64 }
     Expect(Mark)
     End
 }
 
-/// Only Progress is nonterminal. Unchanged means a wait returned success without
+/// Progress and Replay both wake the worker. Unchanged means a wait returned success without
 /// any counter moving. Only an explicit driver error establishes loss.
-@derive(Copy, bind.Pack) enum Sighting { Progress, Unchanged, Ended { lost: bool } }
+@derive(Copy, bind.Pack) enum Sighting { Progress, Replay, Unchanged, Ended { lost: bool } }
 
 /// Work kept while the line is full. Only its latest point per queue matters, because each advances in order.
 @derive(Copy, Eq) struct Backlog { values: [u64; 5] = [0; 5], first: u64 = 0 }
@@ -89,6 +89,7 @@ struct Bell {
     priv ended: bool = false
     priv lost: bool = false
     priv unchanged: bool = false
+    priv fresh: bool = false
 }
 
 /// How long a lookout may take to end. By then it rests, or its GPU is lost and the driver has to return.
@@ -99,6 +100,8 @@ priv const LAST_WORDS: u64 = 4
 priv const ORDERS_PER_LOOK: u64 = 512
 /// Wait a little over a tenth of a second between attempts under memory pressure.
 priv const TRIES_AGAIN_IN_MS: i32 = 110
+/// Give a continuing outage a longer grace period on the replacement.
+priv const RECOVERY_PAUSE_MS: i32 = 330
 priv const WAIT_TIMEOUT: i32 = 2
 
 /// The thread's own function, by its name in C.
@@ -115,7 +118,7 @@ fn Bell.over(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { 
     errdefer b.lookout.close()
     if !b.lookout.order(Watch.Over { device, wait: calls.wait, counted: calls.counted }) { fail std.os.Errno { code: std.os.EAGAIN } }
     for i in 0..5u32 {
-        if !b.lookout.order(Watch.Counts { counter: i, semaphore: counters[i.to_u64()].semaphore }) { fail std.os.Errno { code: std.os.EAGAIN } }
+        if !b.lookout.order(Watch.Counts { counter: i, semaphore: counters[i.to_u64()].semaphore, inherited: counters[i.to_u64()].sent }) { fail std.os.Errno { code: std.os.EAGAIN } }
     }
     b
 }
@@ -123,11 +126,6 @@ fn Bell.over(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { 
 fn Bell.hang(device: u64, calls: Calls, counters: [Counter; 5]) -> Bell needs { Post } fails { std.os.Errno } {
     let b = Bell.over(device, calls, counters)?
     errdefer b.lookout.close()
-    // Replay the device's accepted work, including a draw whose copy was refused.
-    // The old line could have held any prefix of these orders, or none at all.
-    for i in 0..5u64 {
-        if counters[i].sent > 0 { b.expect(Mark { counter: i.to_u32(), value: counters[i].sent }) }
-    }
     b.lookout.start(LookoutThread.body())?
     b
 }
@@ -159,7 +157,8 @@ fn Bell.hear(mut b: Bell) -> Option<u64> needs { os.Waiting, std.os.Libc } {
         let heard: Option<os.Heard<Sighting>> = b.lookout.hear()
         match move heard {
             .Some(.Started { thread }) => { number = .Some(thread) }
-            .Some(.Word(.Progress)) => {}
+            .Some(.Word(.Progress)) => { b.fresh = true }
+            .Some(.Word(.Replay)) => {}
             .Some(.Word(.Unchanged)) => { b.ended = true; b.unchanged = true; break }
             .Some(.Word(.Ended { lost })) => { b.ended = true; b.lost = lost; break }
             .Some(.Stopped { .. }) => break
@@ -207,7 +206,12 @@ pub fn lookout_thread(given: u64) -> u64 {
     provide { std.Unsafe } { provide { Vk, os.Memory, os.Threads, os.Waiting, std.os.Libc } {
         let h = os.Helper.received(given)
         h.begin()
-        let last = keep_watch(mut h) catch { _ => Sighting.Ended { lost: false } }
+        // Startup can fail before the first driver call. It proves only that
+        // the thread has stopped, even when there are outstanding submissions.
+        let last: Sighting = match try keep_watch(mut h) {
+            .Ok(word) => word
+            .Err(_) => .Ended { lost: false }
+        }
         h.tell(last)
     } }
     0
@@ -227,7 +231,27 @@ priv fn keep_watch(mut h: os.Helper) -> Sighting needs { Vk, os.Memory, os.Waiti
 }
 
 /// The lookout's own things: how to ask the driver, and where to put what it reads.
-linear struct Keeper { scratch: os.Pinned, watched: os.Watched, l: Lookout = Lookout {}, device: u64 = 0, wait: u64 = 0, counted: u64 = 0, semaphores: [u64; 5] = [0; 5], configured: u32 = 0, failures: u8 = 0, woke: bool = false, unchanged: bool = false }
+linear struct Keeper {
+    scratch: os.Pinned
+    watched: os.Watched
+    l: Lookout = Lookout {}
+    device: u64 = 0
+    wait: u64 = 0
+    counted: u64 = 0
+    semaphores: [u64; 5] = [0; 5]
+    inherited: [u64; 5] = [0; 5]
+    configured: u32 = 0
+    shortage: Shortage = Shortage {}
+    woke: bool = false
+    unchanged: bool = false
+}
+
+/// Only a point accepted after this lookout started can restore a replacement.
+/// The first scan may rediscover an entire device's worth of old completions.
+fn Lookout.fresh(l: Lookout, inherited: [u64; 5]) -> bool {
+    for i in 0..5u64 { if l.seen[i] > inherited[i] { return true } }
+    false
+}
 
 fn Keeper.close(move k: Keeper) needs { os.Memory } { let Keeper { scratch, .. } = move k; scratch.close() }
 
@@ -245,7 +269,12 @@ fn Keeper.turn(mut k: Keeper, mut h: os.Helper) -> Option<bool> needs { Vk, os.W
     }
     let woke = std.mem.replace(mut k.woke, false)
     match k.l.look(counters) {
-        .Tell => { k.failures = 0; h.tell(Sighting.Progress); .None }
+        .Tell => {
+            k.shortage = Shortage {}
+            let word: Sighting = if k.l.fresh(k.inherited) { .Progress } else { .Replay }
+            h.tell(word)
+            .None
+        }
         .Rest => k.sleep(h)
         // A successful wait without a counter advance gives no evidence of retirement.
         .Wait if woke => { k.unchanged = true; .Some(false) }
@@ -268,7 +297,15 @@ priv fn Keeper.ends(mut k: Keeper, mut h: os.Helper) -> bool needs { std.os.Libc
                 k.wait = wait
                 k.counted = counted
             }
-            .Some(.Counts { counter, semaphore }) => { k.semaphores[counter.to_u64()] = semaphore; k.configured += 1 }
+            .Some(.Counts { counter, semaphore, inherited }) => {
+                let i = counter.to_u64()
+                k.semaphores[i] = semaphore
+                // Restore even a draw whose copy was refused, regardless of
+                // which orders the old lookout managed to read.
+                k.inherited[i] = inherited
+                k.l.sent[i] = inherited
+                k.configured += 1
+            }
             .Some(.Expect(m)) => k.l.expect(m)
             .Some(.End) => return true
             .None => return h.is_over()
@@ -277,16 +314,30 @@ priv fn Keeper.ends(mut k: Keeper, mut h: os.Helper) -> bool needs { std.os.Libc
     false
 }
 
-/// Memory pressure or an unexpected timeout gets two retries. Only explicit loss permits retirement.
+/// Only progress starts a new series of attempts. A new order can
+/// neither shorten a pause nor replenish this allowance.
+@derive(Copy, Eq) struct Shortage { pauses: u8 = 0 }
+@derive(Copy, Eq) enum AfterError { Pause, Stop, Lost }
+
+fn Shortage.after(mut s: Shortage, code: i32) -> AfterError {
+    if code == DEVICE_LOST { return .Lost }
+    if code != OUT_OF_HOST_MEMORY && code != OUT_OF_DEVICE_MEMORY && code != WAIT_TIMEOUT { return .Stop }
+    if s.pauses == 2 { return .Stop }
+    s.pauses += 1
+    .Pause
+}
+
 priv fn Keeper.failed(mut k: Keeper, code: i32) -> Option<bool> needs { os.Waiting } {
-    if code == DEVICE_LOST { return .Some(true) }
-    if code != OUT_OF_HOST_MEMORY && code != OUT_OF_DEVICE_MEMORY && code != WAIT_TIMEOUT { return .Some(false) }
-    if k.failures >= 2 { return .Some(false) }
-    k.failures += 1
+    match k.shortage.after(code) {
+        .Stop => return .Some(false)
+        .Lost => return .Some(true)
+        .Pause => {}
+    }
     // Leave orders queued until the deadline. A stop waits at most one pause.
     // An interrupted pause ends this attempt rather than retrying early.
+    let pause = if k.inherited != [0; 5] && !k.l.fresh(k.inherited) { RECOVERY_PAUSE_MS } else { TRIES_AGAIN_IN_MS }
     let none = [std.os.PollFd { fd: -1, events: 0, revents: 0 }]
-    if (try os.Waiting.poll(mut none, std.ffi.CNfds.from_u64(0), TRIES_AGAIN_IN_MS)) is .Ok(0) { .None } else { .Some(false) }
+    if (try os.Waiting.poll(mut none, std.ffi.CNfds.from_u64(0), pause)) is .Ok(0) { .None } else { .Some(false) }
 }
 
 /// Sleeps until there is an order.
@@ -306,6 +357,8 @@ fn Bell.state(b: Bell) -> WatchState {
     if !b.ended { return if b.lookout.has_given_up() { .Disconnected } else { .Running } }
     if b.lost { .Lost } else if b.unchanged { .Unchanged } else { .Ended }
 }
+
+fn Recovery.confirm(mut r: Recovery) { r.used = false }
 
 /// Charge the attempt before allocating. A second failure cannot start a
 /// loop, even if the replacement reports old progress before failing.
