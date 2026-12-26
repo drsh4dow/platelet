@@ -1,0 +1,149 @@
+namespace platelet
+
+/// More than 99 seconds at 165 Hz. Keep the prefix and mark any loss.
+priv const MOST_PICTURES: u64 = 16_384
+
+@derive(Eq) struct Witness {
+    connector: str = ""
+    display: core.GpuId = core.GpuId { raw: 0 }
+    route: core.Route = .Own
+    output: Option<core.OutputId> = .None
+    slot: u32 = 0
+    draw: Option<Draw> = .None
+    draws: [Option<Draw>; 4] = [.None; 4]
+    frames: Vec<Witnessed> = []
+    current: Option<u64> = .None
+    invalid: bool = false
+    overflow: bool = false
+}
+
+@derive(Copy, Eq) struct Draw { gpu: core.GpuId, request: u64 }
+
+@derive(Eq) struct Witnessed {
+    draw: Option<Draw>
+    step: Option<u32>
+    submission: core.Submission
+    fb: core.FbId
+    primary: Option<screens.Primary> = .None
+    unknown: bool = false
+    result: Presentation = .Pending
+    previous: Option<u64> = .None
+    cleared: bool = false
+    retired_by: Option<core.Submission> = .None
+}
+
+@derive(Copy, Eq) enum Presentation { Pending, Failed, Flipped { sequence: Option<u32>, at_ns: u64 } }
+
+fn Witness.enabled(t: Witness) -> bool { t.route != .Own }
+
+fn Record.witness(mut r: Record, wanted: [Wanted]) fails { Broken } {
+    let .Some(i) = wanted.find_index({ w => w.requested.is_some() }) else { fail Broken { reason: "no route to witness" } }
+    let route = wanted[i].requested ?? .Own
+    if wanted[i + 1..].any({ w => w.requested.is_some() }) || route == .Own || wanted[i].drawn_by == wanted[i].card {
+        fail Broken { reason: "witness needs one foreign route" }
+    }
+    r.trace = Witness {
+        connector: wanted[i].connector.clone(), display: wanted[i].card, route
+        frames: Vec.with_capacity<Witnessed>(MOST_PICTURES)
+    }
+}
+
+/// Read the step before Run.sends consumes it. Another slot may already contain
+/// a later drawing. Only a validated source receipt supplies the drawing GPU.
+fn Witness.sent(mut t: Witness, run: Run, plan: core.Plan) {
+    if t.frames.len() == MOST_PICTURES { t.overflow = true; return }
+    if plan.hardware_layers.len() != 1 || run.gone || run.route != t.route { t.invalid = true; return }
+    if !t.frames.is_empty() {
+        let last = t.frames.len() - 1
+        if t.frames[last].submission.raw >= plan.submission.raw || t.frames[last].result == .Pending { t.invalid = true; return }
+    }
+    let fb = plan.hardware_layers[0].fb
+    let step: Option<u32> = .None
+    let draw: Option<Draw> = .None
+    for i in 0..4u64 {
+        if run.images[i].fb != .Some(fb) { continue }
+        step = run.images[i].step
+        draw = std.mem.replace(mut t.draws[i], .None)
+    }
+    let source = match t.route { .Straight(g) | .Copied(g) | .Pulled(g) => g, .Own => t.display }
+    if run.receipt.bad || step.is_none() || !(draw is .Some(d) && d.gpu == source && d.gpu != t.display) { t.invalid = true }
+    t.frames.push(Witnessed { draw, step, submission: plan.submission, fb })
+    assert t.frames.len() <= MOST_PICTURES
+}
+
+fn Witness.primary(mut t: Witness, card: u32, p: screens.Primary) {
+    if t.output != .Some(p.output) || t.frames.is_empty() || t.overflow { return }
+    let i = t.frames.len() - 1
+    if t.frames[i].submission != p.submission || t.frames[i].result != .Pending { return }
+    if t.display.raw != card || t.frames[i].fb != p.fb || p.raw == 0 || p.attempt == 0 { t.invalid = true; return }
+    if t.frames[i].primary is .Some(before) {
+        if before.answer != .Refused(.Paused) || before.attempt >= p.attempt { t.invalid = true; return }
+    }
+    if p.answer == .Uncertain { t.frames[i].unknown = true }
+    t.frames[i].primary = .Some(p)
+}
+
+fn Witness.screen(mut t: Witness, e: core.ScreenEvent) {
+    if e is .Connected { output, connector, gpu, reads_on, .. } {
+        if connector == t.connector && gpu == t.display {
+            if t.output.is_some() || reads_on { t.invalid = true }
+            if t.output.is_none() { t.output = .Some(output) }
+        }
+        return
+    }
+    let .Some(id) = t.output else { return }
+    if e is .Gone { output } && output == id { t.invalid = true; return }
+    if t.invalid || t.overflow || t.frames.is_empty() { return }
+    let i = t.frames.len() - 1
+    let pending = t.frames[i].submission
+    if e is .Cleared { output, submission } && output == id {
+        let .Some(at) = t.current else { return }
+        if t.frames[at].submission != submission || t.frames[at].cleared { return }
+        t.frames[at].cleared = true
+        if t.frames[at].previous is .Some(old) { t.frames[old].retired_by = .Some(submission) }
+        return
+    }
+    if t.frames[i].result != .Pending { return }
+    match e {
+        .Unknown { output, submission } if output == id && submission == pending => t.frames[i].unknown = true
+        .Failed { output, submission: .Some(s), .. } if output == id && s == pending => t.frames[i].result = .Failed
+        .Flipped { output, submission, sequence, at_ns } if output == id && submission == pending => {
+            if !(t.frames[i].primary is .Some(p) && !(p.answer is .Refused(_))) { t.invalid = true; return }
+            if t.current is .Some(old) {
+                if !t.frames[old].cleared { t.invalid = true; return }
+            }
+            t.frames[i].previous = t.current
+            t.frames[i].result = .Flipped { sequence, at_ns }
+            t.current = .Some(i)
+        }
+        _ => {}
+    }
+}
+
+priv fn witness_bit(b: bool) -> u32 { if b { 1 } else { 0 } }
+priv fn witnessed_number(n: Option<u32>) -> str { if n is .Some(value) { "$value" } else { "-" } }
+
+fn Witness.write(t: Witness, mut out: str, missing: bool) {
+    if !t.enabled() { return }
+    let route = match t.route { .Straight(_) => "Straight", .Copied(_) => "Copied", .Pulled(_) => "Pulled", .Own => "Own" }
+    if t.output is .Some(id) {
+        for f in t.frames {
+            out.push("witness frame output=${id.raw} display=${t.display.raw} route=$route")
+            if f.draw is .Some(d) { out.push(" drawing=${d.gpu.raw} step=${witnessed_number(f.step)} request=${d.request}") }
+            else { out.push(" drawing=- step=${witnessed_number(f.step)} request=-") }
+            out.push(" submission=${f.submission.raw} fb=${f.fb.raw}")
+            if f.primary is .Some(p) {
+                out.push(" raw=${p.raw} attempt=${p.attempt} crtc=${p.crtc} plane=${p.plane} lighting=${witness_bit(p.lighting)}")
+            } else { out.push(" raw=- attempt=- crtc=- plane=- lighting=-") }
+            out.push(" unknown=${witness_bit(f.unknown)}")
+            match f.result {
+                .Pending => out.push(" result=Pending sequence=- at_ns=-")
+                .Failed => out.push(" result=Failed sequence=- at_ns=-")
+                .Flipped { sequence, at_ns } => out.push(" result=Flipped sequence=${witnessed_number(sequence)} at_ns=$at_ns")
+            }
+            out.push(" cleared=${witness_bit(f.cleared)} retired_by=")
+            if f.retired_by is .Some(s) { out.push("${s.raw}\n") } else { out.push("-\n") }
+        }
+    }
+    out.push("witness end frames=${t.frames.len()} invalid=${witness_bit(t.invalid || missing || t.frames.is_empty())} overflow=${witness_bit(t.overflow)}\n")
+}
