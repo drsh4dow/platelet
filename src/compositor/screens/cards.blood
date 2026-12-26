@@ -40,6 +40,11 @@ struct Head {
     flight: Flight = Flight {}
     submission: core.Submission = core.Submission {}
     replacement: core.Submission = core.Submission {}
+    /// Check ownership independently of the main thread at the last point
+    /// before removing a framebuffer. Only this output can use these handles.
+    proposed: Option<core.FbId> = .None
+    current: Option<core.FbId> = .None
+    reading: Option<core.FbId> = .None
     state: HeadState = .Unlit
     /// The card refused the last image or frame, and that was told.
     spurned: bool = false
@@ -187,7 +192,10 @@ pub fn Cards.listen(mut cs: Cards, now_ns: u64) -> bool needs { Hotplug, Hardwar
         if cs.read(i) is .Err(e) { cs.let_go(i, e) } else { i += 1 }
     }
     for h in mut cs.heads {
-        if h.flight.clears(now_ns) { cs.events.push_back(.Cleared { output: h.id, submission: h.replacement }) }
+        if h.flight.clears(now_ns) {
+            h.reading = .None
+            cs.events.push_back(.Cleared { output: h.id, submission: h.replacement })
+        }
     }
     step.is_some()
 }
@@ -277,11 +285,11 @@ priv fn Cards.read_into(mut cs: Cards, card: u64, mut bytes: Vec<u8>) needs { st
     for _ in 0..8u8 {
         let count = cs.calls.timed(std.sys.Clock.now(), try CardDriver.reports(cs.cards.view_linear()[card].card, mut bytes))?
         if count == 0 || count > bytes.len() { return }
-        cs.on_events(cs.cards.view_linear()[card].device, bytes[..count], cs.cards.view_linear()[card].habits)
+        cs.on_events(cs.cards.view_linear()[card].device, bytes[..count], cs.cards.view_linear()[card].habits, std.sys.Clock.now())
     }
 }
 
-fn Cards.on_events(mut cs: Cards, device: os.Device, bytes: [u8], habits: Habits) {
+fn Cards.on_events(mut cs: Cards, device: os.Device, bytes: [u8], habits: Habits, received_ns: u64 = 0) {
     let at: u64 = 0
     while at + EVENT_HEADER <= bytes.len() {
         let len = std.bytes.load_u32_le(bytes, at + 4).to_u64()
@@ -298,10 +306,15 @@ fn Cards.on_events(mut cs: Cards, device: os.Device, bytes: [u8], habits: Habits
                 if microseconds >= 1_000_000 { at += len; continue }
                 let sequence: Option<u32> = if habits.counts { .Some(std.bytes.load_u32_le(bytes, at + EVENT_SEQUENCE)) } else { .None }
                 let at_ns = seconds * 1_000_000_000 + microseconds * 1000
-                let landing = cs.heads[i].flight.reported(attempt, at_ns, if habits.early { cs.heads[i].route.refresh_ns() } else { 0 })
+                // An early or coarse driver timestamp cannot shorten the fixed
+                // refresh guard. Keep the driver's time separate for diagnostics.
+                let earliest = std.num.max(at_ns, received_ns)
+                let landing = cs.heads[i].flight.reported(attempt, earliest, if habits.early { cs.heads[i].route.refresh_ns() } else { 0 })
                 let submission = cs.heads[i].submission
                 if landing.cleared_before { cs.events.push_back(.Cleared { output, submission: cs.heads[i].replacement }) }
                 if landing.flipped {
+                    cs.heads[i].reading = if landing.cleared { .None } else { cs.heads[i].current }
+                    cs.heads[i].current = std.mem.replace(mut cs.heads[i].proposed, .None)
                     cs.heads[i].replacement = submission
                     cs.events.push_back(.Flipped { output, submission, sequence, at_ns })
                 }
@@ -332,6 +345,7 @@ pub fn Cards.import(mut cs: Cards, output: core.OutputId, fb: core.FbId, buffer:
 /// Gives back an image that is neither on screen nor on its way there.
 pub fn Cards.release(mut cs: Cards, output: core.OutputId, fb: core.FbId) needs { std.sys.Clock, CardDriver } {
     let .Some(i) = cs.find(output) else { return }
+    if cs.heads[i].proposed == .Some(fb) || cs.heads[i].current == .Some(fb) || cs.heads[i].reading == .Some(fb) { return }
     while cs.images.find_index({ m => m.fb == fb && m.output == output }) is .Some(at) { cs.discard(at, cs.heads[i].card) }
 }
 
@@ -348,6 +362,7 @@ pub fn Cards.show(mut cs: Cards, output: core.OutputId, fb: core.FbId, move fenc
     let raw: Option<i32> = match move fence { .Some(fd) => .Some(std.os.into_raw(move fd)), .None => .None }
     let .Some(i) = cs.find(output) else { shut(raw); fail .Gone }
     if !cs.heads[i].flight.take(Frame { fb, fence: raw }) { shut(raw); fail .Busy }
+    cs.heads[i].proposed = .Some(fb)
     cs.heads[i].submission = submission
     cs.send(i)
 }
@@ -364,7 +379,10 @@ priv fn Cards.send(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std
     let refused: Option<core.ScreenError> = if exhausted { .Some(.Gone) } else { (try cs.commit(i, frame, attempt.cookie)).err() }
     let failed = cs.heads[i].flight.sent(attempt, refused)
     if cs.heads[i].flight.fence().is_none() { shut(frame.fence) }
-    if failed is .Some(error) { cs.events.push_back(.Failed { output: cs.heads[i].id, submission: .Some(cs.heads[i].submission), error }) }
+    if failed is .Some(error) {
+        cs.heads[i].proposed = .None
+        cs.events.push_back(.Failed { output: cs.heads[i].id, submission: .Some(cs.heads[i].submission), error })
+    }
 }
 
 priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { core.ScreenError } {
@@ -372,6 +390,12 @@ priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame, cookie: Cookie) needs 
     let output = cs.heads[i].id
     let .Some(at) = cs.images.find_index({ m => m.fb == frame.fb && m.output == output }) else { fail .Refused }
     if (try cs.change(card, i, cs.images[at].raw, frame.fence, cookie)) is .Err(e) {
+        if e.uncertain {
+            // Keep the cookie live, even if this was first light. A later
+            // matching report can settle the picture. Another enable is safe.
+            cs.events.push_back(.Unknown { output, submission: cs.heads[i].submission })
+            return
+        }
         if e.kind == .Refused {
             cs.heads[i].state = .Refused
             cs.search.add(cs.heads[i].card, [])
@@ -405,7 +429,8 @@ priv fn Cards.make_way(mut cs: Cards, card: u64, i: u64) -> Vec<Setting> needs {
     (try parts.beside(cs.heads[i].route)).map_err({ move e => refusal(e) })?
 }
 
-/// Waits until it is done, and for any frame that is still on its way there.
+/// A blocking disable has no presentation cookie. Even success can follow a
+/// driver timeout. Never translate it to Flipped, Cleared or permission to reuse.
 priv fn Cards.turn_off(mut cs: Cards, card: u64, settings: Vec<Setting>) needs { std.sys.Clock, CardDriver } fails { Refusal } {
     if settings.is_empty() { return }
     cs.batch.clear()

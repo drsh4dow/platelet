@@ -59,3 +59,7 @@ _Avoid_: Path, PRIME, offload
 **Drawing ahead**:
 Drawing a monitor's next picture while the one before it is still on its way to the screen. It gives a slow GPU a second refresh of time, and shows every picture one refresh later.
 _Avoid_: Triple buffering, prerendering
+
+**Display submission**:
+One request from the **compositor** to show a picture on a particular monitor. Showing the same image again is a new submission, even if the monitor reports the same refresh number.
+_Avoid_: Flip, refresh, kernel attempt
