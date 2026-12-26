@@ -1,0 +1,169 @@
+namespace judge
+
+/// Keep the mode period as a fraction until locating each slot.
+@derive(Copy, Eq) priv struct RefreshPeriod { numerator: u64, denominator: u64 }
+
+priv fn refresh_period(run: Run, m: wire.probe.Monitor) -> Option<RefreshPeriod> {
+    let rate = m.millihertz.to_u64()
+    if rate == 0 { return .None }
+    let found: Option<RefreshPeriod> = .None
+    for display in run.displays {
+        if !(display.moment is .Shown) { continue }
+        for lit in display.lit {
+            if lit.monitor != m.name { continue }
+            if !((lit.hz * 1000.0 - rate.to_f64()).abs() <= 0.5) { return .None }
+            // A named mode alone gives only the nominal rate. DRM_MODE_FMT
+            // also gives the pixel clock in kHz and the two totals.
+            let fields = lit.mode.split(" ")
+            if fields.len() == 1 { continue }
+            if fields.len() != 13 || !fields[12].starts_with("0x") { return .None }
+            let flags = std.num.parse_u64_radix(fields[12][2..], 16) ?? std.u64.MAX
+            if flags & 0x30 != 0 { return .None }
+            let clock = std.num.parse_u64(fields[2]) ?? 0
+            if clock == 0 || clock > 2_147_483_647 { return .None }
+            let pixels: Vec<u64> = []
+            for i in 3..11u64 {
+                let n = std.num.parse_u64(fields[i]) ?? 0
+                if n == 0 || n > 65_535 || i != 3 && i != 7 && n < pixels[i - 4] { return .None }
+                pixels.push(n)
+            }
+            if pixels[0].to_i64() != m.width.to_i64() || pixels[4].to_i64() != m.height.to_i64() { return .None }
+            let total = pixels[3] * pixels[7]
+            if (clock * 1_000_000 + total / 2) / total != rate { return .None }
+            let timing = RefreshPeriod { numerator: total * 1_000_000, denominator: clock }
+            if found is .Some(previous) && previous != timing { return .None }
+            found = .Some(timing)
+        }
+    }
+    if found.is_some() { return found }
+    .Some(RefreshPeriod { numerator: 1_000_000_000_000, denominator: rate })
+}
+
+priv fn RefreshPeriod.elapsed(c: RefreshPeriod, slot: u64) -> Option<u64> {
+    let whole = slot.saturating_mul(c.numerator / c.denominator)
+    let fraction = slot.saturating_mul(c.numerator % c.denominator)
+    if fraction == std.u64.MAX { return .None }
+    .Some(whole.saturating_add(fraction / c.denominator))
+}
+
+/// Lighting can fall between refreshes. For each later picture subtract
+/// its cumulative mode offset. The earliest origin rules out shifts from
+/// late reports on the time-derived path. Counted pictures use their
+/// own local source interval instead.
+@derive(Copy) priv struct RefreshClock { timing: RefreshPeriod, zero: u64, through: u64, lighting: u64 }
+
+priv fn refresh_clock(timing: RefreshPeriod, m: wire.probe.Monitor, heard: [Flip], s: Shown, losses: Losses, period: u64) -> Option<RefreshClock> {
+    if heard.len() < 2 || m.first_ns >= m.certain_until_ns || m.certain_until_ns > std.i64.MAX.to_u64() { return .None }
+    let end = m.certain_until_ns.to_i64()
+    let last = heard.len() - 1
+    if !m.certain {
+        last = 0
+        while last < heard.len() && heard[last].at < end { last += 1 }
+        if last == 0 || last == heard.len() || (heard[last].at - end).to_u64() > period / 10 { return .None }
+    }
+    let (gap, lost, listed) = (0u64, 0u64, 0u64)
+    let (source, delivery, offset) = (std.u64.MAX, std.u64.MAX, 0u64)
+    for i in 0..=last {
+        if gap < s.gaps.len() && s.gaps[gap].to == heard[i].at {
+            lost = lost.saturating_add(s.gaps[gap].count)
+            gap += 1
+        }
+        let slot = i.saturating_add(lost)
+        if slot == std.u64.MAX { return .None }
+        let reported = i == last
+        let stamp = if reported { end } else { heard[i].at }
+        if gap < s.gaps.len() && i < last && heard[i + 1].at == s.gaps[gap].to &&
+            listed < losses.entries.len() && matches_picture(losses.entries[listed], heard[i], slot + 1, s.counted, period) {
+            stamp = losses.entries[listed].at
+            reported = true
+            listed += 1
+        }
+        // A wait supplies the source pair, even when the trace delivery
+        // was late. Do not use an unconfirmed successor as an anchor.
+        for w in m.waits {
+            if w.picture > last + 1 || w.picture != i + 1 && w.picture != i + 2 { continue }
+            let exact = if w.picture == i + 1 { w.shown_ns } else { w.previous_ns }
+            if reported && stamp.to_u64() != exact { return .None }
+            stamp = exact.to_i64()
+            reported = true
+        }
+        if i == 0 { continue }
+        let elapsed = timing.elapsed(slot)?
+        if stamp < 0 || elapsed > stamp.to_u64() { return .None }
+        let origin = stamp.to_u64() - elapsed
+        if reported || stamp % 1000 != 0 {
+            source = std.num.min(source, origin)
+        } else if origin < delivery {
+            delivery = origin
+            offset = elapsed
+        }
+    }
+    // Trace text drops the last three digits. Preserve the exact report
+    // if its predicted pictures fit every recorded microsecond or earlier.
+    let zero = source
+    if delivery < source && (source + offset) / 1000 > (delivery + offset) / 1000 { zero = delivery }
+    .Some(RefreshClock { timing, zero, through: last + lost, lighting: m.first_ns })
+}
+
+/// Subtract cumulative offsets, keeping the fractional carry at both
+/// ends. Rounding the distance back from the last picture can lose 1 ns.
+priv fn RefreshClock.at(c: RefreshClock, slot: u64) -> Option<i64> {
+    if slot == 0 { return .Some(c.lighting.to_i64()) }
+    if slot > c.through { return .None }
+    let offset = c.timing.elapsed(slot)?
+    .Some((c.zero + offset).to_i64())
+}
+
+/// A kernel sequence fixes the number of missing slots. Run.follows
+/// steps back from closing scanout, using the mode period after lighting.
+@derive(Copy) priv struct CountedSlots { count: u64, step: u64 }
+
+priv fn counted_slots(w: wire.probe.Wait, count: u64, period: u64) -> Option<CountedSlots> {
+    if count == 0 { return .None }
+    let span = w.shown_ns - w.previous_ns
+    let step = if w.picture == 2 { period } else { span / (count + 1) }
+    if step == 0 || step > period + period / 10 || step < period - period / 10 || step > (span - 1) / count { return .None }
+    .Some(CountedSlots { count, step })
+}
+
+/// Slot k is shown - k * step, for k in 1..=count. Count slots strictly
+/// after the reserve, then exclude those strictly after the worker ends.
+/// This takes constant work even for a large sequence jump.
+priv fn CountedSlots.after(s: CountedSlots, shown: u64, at: u64) -> u64 {
+    std.num.min(s.count, (shown - 1).saturating_sub(at) / s.step)
+}
+
+priv fn covered_slots(s: CountedSlots, w: wire.probe.Wait) -> u64 {
+    s.after(w.shown_ns, w.reserve()).saturating_sub(s.after(w.shown_ns, w.until_ns))
+}
+
+/// Counted receipts were checked against each actual call in pending.
+/// A time-derived receipt gives a lower bound: its claimed slots must
+/// fit the confirmed clock, but some of the slots may still be uncertain.
+priv fn blocked(g: Gap, waits: [wire.probe.Wait], schedule: Option<RefreshClock>, previous: u64, period: u64, need: u64) -> bool {
+    if waits.is_empty() || g.count == 0 { return false }
+    let first = waits[0]
+    let next = first.shown_ns
+    if schedule is .Some(clock) {
+        let .Some(after) = clock.at(previous + g.count + 1) else { return false }
+        let .Some(before) = clock.at(previous) else { return false }
+        if !near_picture(first.previous_ns, before, period) || !near_picture(next, after, period) { return false }
+        next = std.num.min(next, after.to_u64())
+    }
+    let remaining = need
+    for w in waits {
+        if w.held == 0 { continue }
+        if w.held > remaining || w.until_ns >= next { return false }
+        if schedule is .Some(clock) {
+            let reached = 0u64
+            for k in 1..=g.count {
+                let .Some(slot) = clock.at(previous + k) else { return false }
+                let at = slot.to_u64()
+                if at > first.previous_ns && w.reserve() < at && w.until_ns >= at { reached += 1 }
+            }
+            if w.held > reached { return false }
+        }
+        remaining -= w.held
+    }
+    remaining == 0
+}
