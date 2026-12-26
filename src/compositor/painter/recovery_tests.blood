@@ -1,32 +1,50 @@
 namespace painter
 
-/// The two finite decisions are independent. Explore their full product,
-/// including interleavings that an actual worker cannot produce.
-/// One replacement per open, fresh completion or regain. The worker sees terminal messages in
-/// order. A failed start leaves the same acknowledgement to retry on regain.
-/// A disconnected worker never acknowledges, and only driver loss can
-/// justify freeing the entire device. Idle and repeated orders are unbounded.
-@derive(Copy, Eq, Hash) priv struct Cover { spare: bool = true, left: u8 = 2 }
-@derive(Copy, Eq, Show) priv enum Incident { Turn(WatchState, bool), Error(i32), Progress(bool), Idle }
-@derive(Copy) priv struct Repairs {}
+/// Demand is one more choice after exhaustion. Model the result of a
+/// scan as exact or not: neither a mismatch nor a read error can start a
+/// lookout. Test all five real comparisons separately below.
+/// The clock only matters before or at one deadline. Set the origin to
+/// zero at each new stop. Assume a running worker eventually gets a turn
+/// at a pending deadline. The GPU itself may stay silent forever.
+@derive(Copy, Eq, Hash) priv enum Chance { Immediate, Started, Waiting, Exhausted, Asked }
+@derive(Copy, Eq, Hash) priv struct Cover { chance: Chance = .Immediate, left: u8 = 2 }
+@derive(Copy, Eq, Show) priv enum Incident { Turn(WatchState, bool), Error(i32), Progress(bool), Retired(WatchState, bool), Demand(WatchState, bool, bool), Refused, Due, Idle }
+@derive(Copy) priv struct Repairs { missed: bool = false }
 
 impl verify.Model<Cover, Incident> for Repairs {
     fn init(_m: Self, mut out: Vec<Cover>) { out.push(Cover {}) }
-    fn actions(_m: Self, _s: Cover, mut out: Vec<Incident>) {
+    fn actions(_m: Self, s: Cover, mut out: Vec<Incident>) {
+        if s.chance == .Waiting { out.push(.Due) }
+        if s.chance == .Started || s.chance == .Exhausted || s.chance == .Asked { out.push(.Refused) }
         out.push(.Idle)
         out.push(.Progress(false))
         out.push(.Progress(true))
-        for code in [OUT_OF_HOST_MEMORY, OUT_OF_DEVICE_MEMORY, WAIT_TIMEOUT, DEVICE_LOST, -99] { out.push(.Error(code)) }
+        for code in [OUT_OF_HOST_MEMORY, OUT_OF_DEVICE_MEMORY, WAIT_TIMEOUT, UNKNOWN_ERROR, DEVICE_LOST, -99] { out.push(.Error(code)) }
         for state in [WatchState.Running, .Ended, .Unchanged, .Disconnected, .Lost] {
+            for query_failed in [false, true] {
+                for exact in [false, true] { out.push(.Demand(state, query_failed, exact)) }
+            }
+            for pending in [false, true] { out.push(.Retired(state, pending)) }
             for regained in [false, true] { out.push(.Turn(state, regained)) }
         }
     }
-    fn step(_m: Self, s: Cover, a: Incident) -> Option<Cover> {
+    fn step(m: Self, s: Cover, a: Incident) -> Option<Cover> {
         let next = s
         match a {
-            .Turn(state, regained) => { next.spare = (s.spare || regained) && state != .Ended && state != .Unchanged }
-            .Error(code) => if s.left > 0 && (code == -1 || code == -2 || code == 2) { next.left -= 1 }
-            .Progress(fresh) => { next.left = 2; if fresh { next.spare = true } }
+            .Turn(state, regained) => {
+                if regained { next.chance = .Immediate }
+                if state == .Ended || state == .Unchanged {
+                    if next.chance == .Immediate { next.chance = .Started }
+                    else if state == .Unchanged && next.chance != .Asked { next.chance = .Exhausted }
+                    else if next.chance == .Started { next.chance = .Waiting }
+                }
+            }
+            .Demand(state, failed, exact) => if s.chance == .Exhausted && state == .Ended && failed && exact { next.chance = .Asked }
+            .Retired(state, pending) => if (s.chance == .Exhausted || s.chance == .Asked) && state == .Ended && pending { next.chance = .Immediate }
+            .Refused => if s.chance == .Started { next.chance = .Waiting }
+            .Due => if !m.missed { next.chance = .Exhausted }
+            .Error(code) => if s.left > 0 && (code == -1 || code == -2 || code == 2 || code == -13) { next.left -= 1 }
+            .Progress(fresh) => { next.left = 2; if fresh { next.chance = .Immediate } }
             .Idle => {}
         }
         .Some(next)
@@ -36,7 +54,19 @@ impl verify.Model<Cover, Incident> for Repairs {
 
 impl verify.Named<Incident> for Repairs { fn action_name(_m: Self, a: Incident) -> str { "$a" } }
 
-@derive(Copy, Eq) priv enum Mistake { None, Cycle, Release, Never, Hurry }
+@derive(Copy, Eq) priv enum RetryWish { Pending, Resolved }
+@derive(Copy, Eq) priv enum RetryTrust { Clock }
+
+impl verify.Temporal<Cover, Incident, RetryWish, RetryTrust> for Repairs {
+    fn holds(_m: Self, w: RetryWish, s: Cover) -> bool { (s.chance == .Waiting) == (w == .Pending) }
+    fn law(_m: Self, a: Incident) -> Option<RetryTrust> { if a == .Due { .Some(.Clock) } else { .None } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<RetryWish>>, mut fair: Vec<verify.Fairness<RetryTrust>>) {
+        props.push(.LeadsTo { trigger: .Pending, response: .Resolved })
+        fair.push(.Weak { law: .Clock })
+    }
+}
+
+@derive(Copy, Eq) priv enum Mistake { None, Cycle, Release, Never, Hurry, Rearm, Forget, IdleFrame, Rush, Stale, Repeat, WaitFailed }
 @derive(Copy, Eq) priv struct Tried {
     recovery: Recovery = Recovery {}
     shortage: Shortage = Shortage {}
@@ -52,9 +82,35 @@ impl verify.Snapshot<Tried> for Tried {
 
 impl verify.Sut<Cover, Incident> for Tried {
     fn reset(mut c: Self) { c.recovery = Recovery {}; c.shortage = Shortage {} }
-    fn observe(c: Self) -> Cover { Cover { spare: !c.recovery.used, left: 2 - c.shortage.pauses } }
+    fn observe(c: Self) -> Cover {
+        let chance: Chance = match c.recovery.retry {
+            .Available => if c.recovery.used { .Started } else { .Immediate }
+            .At(_) => .Waiting
+            .Spent => if c.recovery.asked { .Asked } else { .Exhausted }
+        }
+        Cover { chance, left: 2 - c.shortage.pauses }
+    }
     fn apply(mut c: Self, a: Incident) fails { verify.Refused } {
         c.result = .Leave
+        if a is .Demand(state, failed, exact) {
+            if c.bug == .Repeat { c.recovery.asked = false }
+            if c.recovery.ask(state, failed || c.bug == .WaitFailed, exact || c.bug == .Stale) { c.result = .Replace }
+            return
+        }
+        if a is .Retired(state, pending) {
+            c.recovery.retired(state, pending || c.bug == .IdleFrame)
+            if c.bug == .Rush && pending { c.recovery.confirm() }
+            return
+        }
+        if a == .Refused {
+            if c.bug != .Forget { c.recovery.later(0) }
+            return
+        }
+        if a == .Due {
+            c.result = c.recovery.decide(.Ended, false, RETRY_AFTER_NS)
+            if c.bug == .Rearm { c.recovery.retry = .Available }
+            return
+        }
         if a is .Error(code) { c.after = c.shortage.after(code); if c.bug == .Hurry { c.after = .Pause }; return }
         if a is .Progress(fresh) {
             c.shortage = Shortage {}
@@ -63,13 +119,22 @@ impl verify.Sut<Cover, Incident> for Tried {
             if l.fresh([0, 0, 0, 1, 0]) { c.recovery.confirm() }
         }
         let .Turn(state, regained) = a else { return }
-        c.result = c.recovery.decide(state, regained && c.bug != .Never)
+        let now = if c.recovery.retry is .At(_) { RETRY_AFTER_NS - 1 } else { 0 }
+        c.result = c.recovery.decide(state, regained && c.bug != .Never, now)
         if c.bug == .Release && state == .Disconnected { c.result = .Lost }
         if c.bug == .Cycle && state == .Ended { c.result = .Replace }
     }
 }
 
 priv fn lawful(s: Cover, a: Incident, c: Tried) -> bool {
+    if c.recovery.deadline(.Running).is_some() || c.recovery.deadline(.Disconnected).is_some() || c.recovery.deadline(.Lost).is_some() { return false }
+    if c.recovery.retry is .At(_) && c.recovery.deadline(.Ended) != .Some(RETRY_AFTER_NS) { return false }
+    if c.recovery.retry == .Spent && c.recovery.deadline(.Ended).is_some() { return false }
+    if a == .Due { return c.result == .Replace }
+    if a is .Demand(state, failed, exact) {
+        let allowed = s.chance == .Exhausted && state == .Ended && failed && exact
+        return if allowed { c.result == .Replace } else { c.result == .Leave }
+    }
     if a is .Error(code) {
         if code == -4 { return c.after == .Lost }
         if code == -99 || s.left == 0 { return c.after == .Stop }
@@ -77,7 +142,7 @@ priv fn lawful(s: Cover, a: Incident, c: Tried) -> bool {
     }
     let .Turn(state, regained) = a else { return c.result == .Leave }
     if state == .Lost { return c.result == .Lost }
-    if !s.spare && !regained {
+    if s.chance != .Immediate && !regained {
         return if state == .Unchanged { c.result == .CheckOnly } else { c.result == .Leave }
     }
     if state == .Ended { return c.result == .Replace }
@@ -85,15 +150,28 @@ priv fn lawful(s: Cover, a: Incident, c: Tried) -> bool {
     c.result == .Leave
 }
 
-test "a lookout is replaced once after an acknowledged stop and can be tried again on regain" {
+test "one immediate replacement and one deadline suffice until progress or regain" {
     let sp = verify.spec<Repairs, Cover, Incident>(Repairs {})
     let space = sp.explore(.{ name: "recovery" })
-    assert space.states_len() == 6
-    for bug in [Mistake.None, .Cycle, .Release, .Never, .Hurry] {
+    assert space.states_len() == 15
+    sp.liveness(space, .{ name: "recovery" })
+    let broken = verify.spec<Repairs, Cover, Incident>(Repairs { missed: true })
+    let wrong = broken.try_liveness(broken.explore(.{ name: "recovery" }), .{ name: "recovery" })
+    verify.breaks("lost deadline", wrong, kind: .Some(.Liveness)).assert_caught()
+    for bug in [Mistake.None, .Cycle, .Release, .Never, .Hurry, .Rearm, .Forget, .IdleFrame, .Rush, .Stale, .Repeat, .WaitFailed] {
         let code = Tried { bug }
         let proof = sp.try_refine_out(space, mut code, .{ name: "recovery" }, { s: Cover => s }, lawful)
         if bug == .None { proof.assert_proved() } else { verify.breaks("wrong repair", proof, .{}).assert_caught() }
     }
+}
+
+test "a clock failure cannot leave an unreachable retry" {
+    let r = Recovery {}
+    assert r.decide(.Ended, false, 42) == .Replace
+    r.later(std.u64.MAX)
+    assert r.deadline(.Ended) == .Some(0)
+    assert r.decide(.Ended, false, 43) == .Replace
+    assert r.decide(.Ended, false, std.u64.MAX) == .Leave && r.deadline(.Ended).is_none()
 }
 
 /// For the real lookout thread. Only the selected lane finishes, and only
@@ -291,7 +369,7 @@ priv fn ask_again(mut es: Easel, value: u64) needs { std.os.Libc } {
     es.open[0].bell[0].expect(mark)
 }
 
-test "only work completed past the replacement's inherited point restores its allowance" {
+test "the lookout must pass an inherited point to restore its allowance" {
     provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, os.Exits, os.Memory, os.Pairs, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
         let page = map(4096)?
         defer page.close()
@@ -304,6 +382,122 @@ test "only work completed past the replacement's inherited point restores its al
         ask_again(mut es, 2)
         assert es.open[0].recovery.used
         assert reached_point(mut es, 2) && !es.open[0].recovery.used
+        assert es.open[0].bell[0].take_down()
+    } } }
+}
+
+/// Neither an order nor a premature wake may move the absolute deadline.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn stays_quiet(mut es: Easel, deadline: Retry) -> bool needs { GpuDriver, std.sys.Clock } {
+    for _ in 0..128u64 {
+        es.recover(false)
+        if es.open[0].recovery.retry != deadline || !es.open[0].bell[0].unavailable() { return false }
+    }
+    true
+}
+
+test "a permanent shortage gets just one more deadline and then sleeps indefinitely" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, os.Exits, os.Memory, os.Pairs, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
+        let page = map(4096)?
+        defer page.close()
+        let es = restartable(mut page, 5)?
+        defer es.close()
+        let d = es.open[0].device
+        assert es.wait_ms() == -1 && stopped(mut es)
+        es.recover(false)
+        assert es.wait_ms() == -1 && stopped(mut es)
+        es.recover(false)
+        assert number(d + 8) == 6 && es.wait_ms() > 0 && es.wait_ms() <= 1000
+        let deadline = es.open[0].recovery.retry
+        assert stays_quiet(mut es, deadline)
+        let sleep = os.Watched.new()
+        assert es.wait_ms() >= 0
+        sleep.sleep(es.wait_ms())?
+        assert es.wait_ms() == 0
+        es.recover(false)
+        assert es.wait_ms() == -1 && stopped(mut es)
+        assert number(d + 8) == 9 && stays_quiet(mut es, .Spent) && es.wait_ms() == -1
+        assert es.images.len_linear() == 1 && es.open[0].counters[0].sent == 1
+        assert es.open[0].bell[0].take_down()
+    } } }
+}
+
+test "a late completion wakes recovery only once after every automatic start was spent" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, os.Exits, os.Memory, os.Pairs, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
+        let page = map(4096)?
+        defer page.close()
+        let es = restartable(mut page, 5)?
+        defer es.close()
+        assert stopped(mut es)
+        es.recover(false)
+        assert stopped(mut es)
+        es.recover(false)
+        let sleep = os.Watched.new()
+        assert es.wait_ms() >= 0
+        sleep.sleep(es.wait_ms())?
+        es.recover(false)
+        assert stopped(mut es)
+        es.recover(false)
+        assert es.wait_ms() == -1
+        assert es.draw(at(0, 0), .Some((.Upright, 1))).0 is .Some(.Failed { error: .Unsupported, .. })
+        assert es.images[0].frame.submitted && es.wait_ms() == -1
+        put(es.open[0].counters[0].semaphore, 1u64)
+        es.disconnect(monitor(0))
+        assert es.images.len_linear() == 0 && es.wait_ms() == 0
+        es.recover(false)
+        assert es.wait_ms() == -1 && es.open[0].recovery.used
+        for _ in 0..32u64 { assert !es.sweep() && es.open[0].recovery.used }
+        assert es.open[0].counters[0].sent == 1 && es.open[0].bell[0].take_down()
+    } } }
+}
+
+test "a request after a failed query needs the exact last point even on the copy queue" {
+    provide { std.Unsafe } { provide { Vk, Fakes, os.Memory } {
+        // This driver returns semaphore - 1. A zero handle reports loss.
+        let gpu = a_gpu(Calls { counted: Fakes.progress().raw(), ..Calls.default() }, false)?
+        defer gpu.abandon()
+        for i in 0..5u64 { gpu.counters[i].semaphore = 1 }
+        assert gpu.caught_up()?
+        for i in 0..5u64 {
+            gpu.counters[i].sent = 1
+            assert !gpu.caught_up()?
+            gpu.counters[i].semaphore = 3
+            assert !gpu.caught_up()?
+            gpu.counters[i].semaphore = 2
+            assert gpu.caught_up()?
+            assert gpu.next_mark(i.to_u32())?.value == 2
+        }
+        gpu.counters[4].semaphore = 0
+        assert (try gpu.caught_up()) is .Err(.Refused { code: DEVICE_LOST, .. })
+    } }
+}
+
+test "one new request can restore an idle GPU after its last counter query failed" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, os.Exits, os.Memory, os.Pairs, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
+        let page = map(4096)?
+        defer page.close()
+        let es = Easel.new()
+        defer es.close()
+        es.connect(plug_of(0, .Own))
+        let gpu = a_gpu(obedient(), false)?
+        gpu.device = page.address(512)
+        for i in 0..5u64 { gpu.counters[i].semaphore = page.put(0u64) }
+        let copy = gpu.counters[4].semaphore
+        put(copy, NO_ANSWER)
+        // Start at the last automatic attempt, before the first image.
+        gpu.recovery = Recovery { used: true, retry: .Spent }
+        es.open.push_linear(move gpu)
+        es.open[0].hang_bell()?
+        assert stopped(mut es) && es.wait_ms() == -1
+        for _ in 0..64u64 { es.demand(at(0, 0), true) }
+        assert es.open[0].may_resume() && es.wait_ms() == -1
+        put(copy, 0u64)
+        es.demand(Ticket { epoch: 1, ..at(0, 0) }, true)
+        es.demand(at(0, 0), false)
+        assert es.open[0].may_resume()
+        es.demand(at(0, 0), true)
+        assert es.open[0].bell[0].state() == .Running && es.open[0].recovery.asked
+        assert es.open[0].recovery.retry == .Spent && es.wait_ms() == -1
         assert es.open[0].bell[0].take_down()
     } } }
 }

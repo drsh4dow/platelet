@@ -56,7 +56,7 @@ fn Lookout.next(l: Lookout) -> [u64; 5] {
 
 /// Progress and Replay both wake the worker. Unchanged means a wait returned success without
 /// any counter moving. Only an explicit driver error establishes loss.
-@derive(Copy, bind.Pack) enum Sighting { Progress, Replay, Unchanged, Ended { lost: bool } }
+@derive(Copy, bind.Pack) enum Sighting { Progress, Replay, Unchanged, QueryFailed, Ended { lost: bool } }
 
 /// Work kept while the line is full. Only its latest point per queue matters, because each advances in order.
 @derive(Copy, Eq) struct Backlog { values: [u64; 5] = [0; 5], first: u64 = 0 }
@@ -90,6 +90,7 @@ struct Bell {
     priv lost: bool = false
     priv unchanged: bool = false
     priv fresh: bool = false
+    priv query_failed: bool = false
 }
 
 /// How long a lookout may take to end. By then it rests, or its GPU is lost and the driver has to return.
@@ -103,6 +104,8 @@ priv const TRIES_AGAIN_IN_MS: i32 = 110
 /// Give a continuing outage a longer grace period on the replacement.
 priv const RECOVERY_PAUSE_MS: i32 = 330
 priv const WAIT_TIMEOUT: i32 = 2
+/// A failed syncobj query can return VK_ERROR_UNKNOWN without losing the device.
+priv const UNKNOWN_ERROR: i32 = -13
 
 /// The thread's own function, by its name in C.
 pub extern service LookoutThread {
@@ -152,6 +155,7 @@ priv fn Bell.retry(mut b: Bell) needs { os.Waiting, std.os.Libc } {
 /// after that and not before, or something can be over that nobody hears of.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 fn Bell.hear(mut b: Bell) -> Option<u64> needs { os.Waiting, std.os.Libc } {
+    if b.ended { return .None }
     let number: Option<u64> = .None
     for _ in 0..ORDERS_PER_LOOK {
         let heard: Option<os.Heard<Sighting>> = b.lookout.hear()
@@ -159,6 +163,7 @@ fn Bell.hear(mut b: Bell) -> Option<u64> needs { os.Waiting, std.os.Libc } {
             .Some(.Started { thread }) => { number = .Some(thread) }
             .Some(.Word(.Progress)) => { b.fresh = true }
             .Some(.Word(.Replay)) => {}
+            .Some(.Word(.QueryFailed)) => { b.ended = true; b.query_failed = true; break }
             .Some(.Word(.Unchanged)) => { b.ended = true; b.unchanged = true; break }
             .Some(.Word(.Ended { lost })) => { b.ended = true; b.lost = lost; break }
             .Some(.Stopped { .. }) => break
@@ -224,6 +229,7 @@ priv fn keep_watch(mut h: os.Helper) -> Sighting needs { Vk, os.Memory, os.Waiti
     while true {
         if k.turn(mut h) is .Some(lost) {
             if k.unchanged { return .Unchanged }
+            if k.query_failed && !lost { return .QueryFailed }
             return .Ended { lost }
         }
     }
@@ -244,6 +250,7 @@ linear struct Keeper {
     shortage: Shortage = Shortage {}
     woke: bool = false
     unchanged: bool = false
+    query_failed: bool = false
 }
 
 /// Only a point accepted after this lookout started can restore a replacement.
@@ -265,7 +272,11 @@ fn Keeper.turn(mut k: Keeper, mut h: os.Helper) -> Option<bool> needs { Vk, os.W
     let counters: [u64; 5] = [0; 5]
     for i in 0..5u64 {
         let code = Vk.counted(k.counted, k.device, k.semaphores[i], mut counters[i])
-        if code != 0 { return k.failed(code) }
+        if code != 0 {
+            let end = k.failed(code)
+            k.query_failed = end.is_some()
+            return end
+        }
     }
     let woke = std.mem.replace(mut k.woke, false)
     match k.l.look(counters) {
@@ -321,7 +332,7 @@ priv fn Keeper.ends(mut k: Keeper, mut h: os.Helper) -> bool needs { std.os.Libc
 
 fn Shortage.after(mut s: Shortage, code: i32) -> AfterError {
     if code == DEVICE_LOST { return .Lost }
-    if code != OUT_OF_HOST_MEMORY && code != OUT_OF_DEVICE_MEMORY && code != WAIT_TIMEOUT { return .Stop }
+    if code != OUT_OF_HOST_MEMORY && code != OUT_OF_DEVICE_MEMORY && code != WAIT_TIMEOUT && code != UNKNOWN_ERROR { return .Stop }
     if s.pauses == 2 { return .Stop }
     s.pauses += 1
     .Pause
@@ -351,26 +362,73 @@ priv fn Keeper.sleep(mut k: Keeper, h: os.Helper) -> Option<bool> needs { os.Wai
 /// not establish that the lookout has stopped using the device.
 @derive(Copy, Eq, Show) enum WatchState { Running, Disconnected, Ended, Unchanged, Lost }
 @derive(Copy, Eq, Show) enum Repair { Leave, Replace, Check, CheckOnly, Lost }
-@derive(Copy, Eq) struct Recovery { used: bool = false }
+/// One immediate replacement and one delayed start while the GPU makes
+/// no progress. Keep the deadline on the device, even if no thread started.
+@derive(Copy, Eq) enum Retry { Available, At(u64), Spent }
+@derive(Copy, Eq) struct Recovery { used: bool = false, retry: Retry = .Available, asked: bool = false }
+const RETRY_AFTER_NS: u64 = 1_000_000_000
 
 fn Bell.state(b: Bell) -> WatchState {
     if !b.ended { return if b.lookout.has_given_up() { .Disconnected } else { .Running } }
     if b.lost { .Lost } else if b.unchanged { .Unchanged } else { .Ended }
 }
 
-fn Recovery.confirm(mut r: Recovery) { r.used = false }
+fn Recovery.confirm(mut r: Recovery) { r = Recovery {} }
 
-/// Charge the attempt before allocating. A second failure cannot start a
-/// loop, even if the replacement reports old progress before failing.
-fn Recovery.decide(mut r: Recovery, state: WatchState, regained: bool) -> Repair {
-    if regained { r.used = false }
+/// A successful read can contradict a failed read, but tells us nothing
+/// about a failed wait. A demand start spends its own chance before any
+/// acquisition. Reading old points never restores the automatic starts.
+fn Recovery.can_ask(r: Recovery, state: WatchState, query_failed: bool) -> bool {
+    query_failed && state == .Ended && r.retry == .Spent && !r.asked
+}
+
+fn Recovery.ask(mut r: Recovery, state: WatchState, query_failed: bool, caught_up: bool) -> bool {
+    if !caught_up || !r.can_ask(state, query_failed) { return false }
+    r.asked = true
+    true
+}
+
+/// A submitted frame can finish after the last lookout went away. Allow
+/// that observation to end a permanent stop, but keep any scheduled start
+/// at its original time. Rechecking an idle frame conveys no progress.
+fn Recovery.retired(mut r: Recovery, state: WatchState, pending: bool) {
+    if pending && state == .Ended && r.retry == .Spent { r.confirm() }
+}
+
+/// A refused acquisition has no thread to wake the owner. Orders cannot
+/// advance the deadline, put it off, or rearm a spent retry.
+fn Recovery.later(mut r: Recovery, now: u64) {
+    if r.retry != .Available { return }
+    // If the clock failed, spend this one retry promptly. Never arm an
+    // unreachable deadline that would wake the worker every second.
+    r.retry = .At(if now == std.u64.MAX { 0 } else { now.saturating_add(RETRY_AFTER_NS) })
+}
+
+/// The worker may have retired a previously uncertain submission after
+/// hearing the last word. In that case run the next turn without sleeping.
+fn Recovery.deadline(r: Recovery, state: WatchState) -> Option<u64> {
+    if state != .Ended { return .None }
+    if !r.used { return .Some(0) }
+    if r.retry is .At(at) { return .Some(at) }
+    .None
+}
+
+/// Charge each attempt before allocating. Replaying old observations never
+/// renews either attempt. A repeated false success gets only its loss check.
+fn Recovery.decide(mut r: Recovery, state: WatchState, regained: bool, now: u64) -> Repair {
+    if regained { r.confirm() }
     match state {
         .Running | .Disconnected => .Leave
         .Lost => .Lost
         .Ended | .Unchanged => {
-            if r.used { return if state == .Unchanged { .CheckOnly } else { .Leave } }
-            r.used = true
-            if state == .Unchanged { .Check } else { .Replace }
+            if !r.used {
+                r.used = true
+                return if state == .Unchanged { .Check } else { .Replace }
+            }
+            if state == .Unchanged { r.retry = .Spent; return .CheckOnly }
+            r.later(now)
+            if r.retry is .At(at) && now >= at { r.retry = .Spent; return .Replace }
+            .Leave
         }
     }
 }
