@@ -43,6 +43,10 @@ priv struct World {
     asked_ns: Option<u64> = .None
     told: bool = false
     awake: u64 = 0
+    connectors: Vec<(core.OutputId, core.Connector)> = []
+    pending: Vec<core.OutputId> = []
+    pressure: bool = false
+    stopped: Option<u64> = .None
     saw: Saw = Saw {}
     broken: Option<str> = .None
 }
@@ -114,6 +118,16 @@ priv layer WorldLogind(world: view std.sync.Mutex<World>, workers: view std.sync
         world.with { mut w => match notice {
             .SilentCard { .. } => { w.saw.silent = true }
             .DarkMonitor { .. } if w.refuses => {}
+            .StoppedMonitor { connector, cause: .Pending } => {
+                let .Some(i) = w.connectors.find_index({ pair => pair.1 == connector }) else { w.wrong("unknown monitor"); return }
+                let id = w.connectors[i].0
+                if !w.pending.contains(id) { w.wrong("no unanswered change") }
+                w.pending.retain { output => output != id }
+            }
+            .StoppedMonitor { connector, cause: .Refused(.NoMemory) } if w.pressure => {
+                if (try core.Connector.named(gpu(0), "DP-1")).ok() != .Some(connector) || w.stopped.is_some() { w.wrong("wrong or repeated stop") }
+                for l in w.lit { if l.0 == INTEL_FIRST { w.stopped = .Some(l.1) } }
+            }
             _ => w.wrong("complained: $notice")
         } }
     }
@@ -135,9 +149,21 @@ priv layer WorldCards(displays: view std.sync.Mutex<Displays>, world: view std.s
     fn next() -> Option<core.ScreenEvent> {
         let e = displays.with { mut d => d.next() }?
         world.with { mut w => match e {
-            .Connected { output, .. } => w.lit.push((output, 0))
-            .Gone { output } => w.lit.retain { l => l.0 != output }
-            .Flipped { output, .. } => for l in mut w.lit { if l.0 == output { l.1 += 1 } }
+            .Connected { output, gpu, connector, .. } => {
+                w.lit.push((output, 0))
+                if (try core.Connector.named(gpu, connector)) is .Ok(key) { w.connectors.push((output, key)) }
+            }
+            .Unknown { output, .. } => w.pending.push(output)
+            .Gone { output } => {
+                w.lit.retain { l => l.0 != output }
+                w.connectors.retain { pair => pair.0 != output }
+                w.pending.retain { id => id != output }
+            }
+            .Failed { output, .. } => w.pending.retain { id => id != output }
+            .Flipped { output, .. } => {
+                w.pending.retain { id => id != output }
+                for l in mut w.lit { if l.0 == output { l.1 += 1 } }
+            }
             _ => {}
         } }
         .Some(e)
@@ -376,6 +402,12 @@ priv fn calm_down(world: view std.sync.Mutex<World>, sim: view std.sync.Mutex<Si
         world.with { mut w => for l in mut w.lit { l.1 = 0 } }
         return
     }
+    // Only after a visible stop and another hundred frames on the healthy
+    // monitor does the person follow the notice and switch terminals.
+    if world.with({ mut w => w.pressure && w.pauses == 0 && w.stopped is .Some(at) && w.lit.any({ l => l.0 == INTEL_FIRST && l.1 >= at + 100 }) }) {
+        world.with { mut w => for i in 0..2u64 { w.stop(i, now) } }
+        return
+    }
     let plugged = sim.with { mut s =>
         let n: u64 = 0
         for c in s.cards { for id in c.connectors() { if c.plugged[id.to_u64()] { n += 1 } } }
@@ -399,11 +431,11 @@ priv fn a_day(picks: Vec<u64>) -> (Option<str>, Saw) needs { std.sys.Fs, std.sys
     ended
 }
 
-priv fn live(sim: view std.sync.Mutex<Sim>, picks: Vec<u64>) -> (Option<str>, Saw) needs { WorldSides, os.Shm } fails { std.os.Errno } {
+priv fn live(sim: view std.sync.Mutex<Sim>, picks: Vec<u64>, pressure: bool = false) -> (Option<str>, Saw) needs { WorldSides, os.Shm } fails { std.os.Errno } {
     let fds = [os.shared_memory()?, os.shared_memory()?]
     let (d, w) = two_sides()?
     sim.with { mut s => { s.fds = fds } }
-    let first = World { picks: picks.clone(), fds, loans: std.VecDeque.with_capacity<WorldLoan>(8), typed: std.VecDeque.with_capacity<core.SeatEvent>(4), paints: std.VecDeque.with_capacity<core.PaintEvent>(8) }
+    let first = World { pressure, picks: picks.clone(), fds, loans: std.VecDeque.with_capacity<WorldLoan>(8), typed: std.VecDeque.with_capacity<core.SeatEvent>(4), paints: std.VecDeque.with_capacity<core.PaintEvent>(8) }
     for card in 0..2u64 { first.loans.push_back(.Given { card, paused: false }) }
     let world = std.sync.Mutex.new(move first)
     let (displays, workers) = (std.sync.Mutex.new(move d), std.sync.Mutex.new(move w))
@@ -431,6 +463,8 @@ priv fn live(sim: view std.sync.Mutex<Sim>, picks: Vec<u64>) -> (Option<str>, Sa
     let least = 3 * past.lit.len() - 1
     let images = sim.with { mut s => s.images.len() }
     end(move d, move w)
+    if !past.pending.is_empty() { return (.Some("unreported stop"), past.saw) }
+    if pressure && (past.stopped.is_none() || past.pauses != 2) { return (.Some("no terminal recovery"), past.saw) }
     let wrong = if past.broken is .Some(rule) { rule.clone() } else if ended != "Ending.Asked" { ended } else if stalled is .Some(s) { "blamed ${s.what}" } else if flying || ended_ns > (past.asked_ns ?? 0) + 100 * MS { "ended in the middle of a frame" } else if images < least || images > least + 1 { "$images images for ${past.lit.len()} monitors" } else { "" }
     (if wrong.is_empty() { .None } else { .Some(wrong) }, past.saw)
 }
@@ -463,12 +497,12 @@ test "on any day every monitor moves on, a card is left in time and not used aft
 priv const DAYS: u64 = 200
 priv const PICKS: u64 = 600
 
-/// One change fails to reserve its flip event. The card never accepted it.
+/// A change fails to reserve its flip event. At zero the first eleven fail.
 priv layer NoEventSpace(sim: view std.sync.Mutex<Sim>, seen: view std.sync.Mutex<Vec<(u64, Cookie)>>, at: u64): CardDriver needs { CardDriver, std.sys.Clock } {
     fn commit(card: Card, mut batch: Batch, lighting: bool, cookie: Option<Cookie>) fails { Refusal } {
         if cookie is .Some(id) && sim.with({ mut s => s.of(card) }) == 0 {
             let n = seen.with { mut log => log.push((std.sys.Clock.now(), id)); log.len() }
-            if n == at {
+            if n == at || at == 0 && n <= 11 {
                 sim.with { mut s => s.rejected = .Some(id) }
                 fail atomic_error(std.os.Errno { code: 12 }, true)
             }
@@ -494,5 +528,19 @@ test "an atomic memory refusal costs one bounded rest and both monitors keep sho
             let gap = log[at].0 - log[at - 1].0
             assert gap >= 10 * MS && gap < 100 * MS
         }
+    }
+}
+
+test "one monitor out of memory tells the person once, the other keeps moving and both work on return" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Waiting, std.os.Libc } {
+        let before = open_now()
+        let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        let seen = std.sync.Mutex.new(Vec.with_capacity<(u64, Cookie)>(32))
+        errdefer { let _ = std.sync.Mutex.into_inner(move seen) }
+        let (wrong, _) = provide { SimDriver(sim), SimHotplug(sim) } { provide { NoEventSpace(sim, seen, 0) } { live(sim, [], true)? } }
+        let log = std.sync.Mutex.into_inner(move seen)
+        assert wrong == .None && open_now() == before
+        assert log.len() >= 19 && log[11].1 != log[10].1
     }
 }
