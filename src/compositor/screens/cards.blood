@@ -50,6 +50,10 @@ struct Head {
     state: HeadState = .Unlit
     /// The card refused the last image or frame, and that was told.
     spurned: bool = false
+    /// A loan invalidated this route and the connector has not answered reliably since.
+    unverified: bool = false
+    /// The worker told the main thread a frame was waiting for this connector.
+    reported_wait: bool = false
 }
 
 @derive(Copy, Eq, Hash, Show) enum HeadState {
@@ -241,9 +245,26 @@ fn Cards.hear(mut cs: Cards, changed: Changed) needs { Hardware } {
     }
 }
 
-priv fn Cards.ask_all(mut cs: Cards, card: u64) needs { Hardware } {
+/// A missing list cannot tell us that any monitor left. The live layer
+/// refuses an oversized list before it copies the connector numbers.
+priv fn Cards.sockets(mut cs: Cards, card: u64) -> Option<Vec<u32>> needs { std.sys.Clock, CardDriver } fails { Refusal } {
     match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.connectors(cs.cards.view_linear()[card].card)) {
-        .Ok(ids) => cs.search.add(cs.cards.view_linear()[card].device, ids)
+        .Ok(ids) => {
+            if ids.len() <= MAX_IDS.to_u64() { return .Some(move ids) }
+            cs.complain("unknown", "too many connectors")
+        }
+        .Err(e) => {
+            if e.kind == .Gone { fail e.clone() }
+            cs.complain("unknown", e.reason)
+        }
+    }
+    .None
+}
+
+priv fn Cards.ask_all(mut cs: Cards, card: u64) needs { Hardware } {
+    match move (try cs.sockets(card)) {
+        .Ok(.Some(ids)) => cs.search.add(cs.cards.view_linear()[card].device, ids)
+        .Ok(.None) => {}
         .Err(e) => cs.let_go(card, e)
     }
 }
@@ -275,7 +296,7 @@ priv fn Cards.pass_over(mut cs: Cards, device: os.Device, connector: u32, move e
     .Ok(())
 }
 
-/// Core tries again for as long as a card refuses, so only the first refusal in a row is worth telling.
+/// Only the first refusal in a row is worth telling.
 priv fn Cards.spurn(mut cs: Cards, i: u64, reason: str) {
     if !cs.heads[i].spurned { cs.complain(cs.heads[i].route.name, reason) }
     cs.heads[i].spurned = true
@@ -381,6 +402,7 @@ pub fn Cards.show(mut cs: Cards, output: core.OutputId, fb: core.FbId, move fenc
 /// Sends the frame that waits for monitor `i`, if it can go now.
 priv fn Cards.send(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
     let device = cs.heads[i].card
+    if cs.heads[i].unverified { return }
     let .Some(frame) = cs.heads[i].flight.next(!cs.away.contains(device) && !cs.changed.contains(device)) else { return }
     // Consume a number even on refusal. A permission retry is a fresh kernel attempt.
     let exhausted = cs.attempts == LAST_ATTEMPT
@@ -402,7 +424,7 @@ priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame, cookie: Cookie) needs 
     let .Some(card) = cs.at(cs.heads[i].card) else { fail .Gone }
     let output = cs.heads[i].id
     let .Some(at) = cs.images.find_index({ m => m.fb == frame.fb && m.output == output }) else { fail .Refused }
-    if (try cs.change(card, i, cs.images[at].raw, frame.fence, cookie)) is .Err(e) {
+    if (try cs.change(card, i, cs.images[at], frame, cookie)) is .Err(e) {
         if e.uncertain {
             // Keep the cookie live, even if this was first light. A later
             // matching report can settle the picture. Another enable is safe.
@@ -420,7 +442,10 @@ priv fn Cards.commit(mut cs: Cards, i: u64, frame: Frame, cookie: Cookie) needs 
     cs.heads[i].state = .Lit
 }
 
-priv fn Cards.change(mut cs: Cards, card: u64, i: u64, picture: u32, fence: Option<i32>, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+priv fn Cards.change(mut cs: Cards, card: u64, i: u64, image: Image, frame: Frame, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    assert cs.cards.view_linear()[card].device == cs.heads[i].card
+    assert cs.heads[i].proposed == .Some(frame.fb) && cs.heads[i].flight.stage == .Waiting(frame)
+    assert image.output == cs.heads[i].id && image.fb == frame.fb
     let lighting = cs.heads[i].state != .Lit
     let beside: Vec<Setting> = if lighting { cs.make_way(card, i)? } else { [] }
     cs.batch.clear()
@@ -429,9 +454,10 @@ priv fn Cards.change(mut cs: Cards, card: u64, i: u64, picture: u32, fence: Opti
         for s in cs.heads[i].route.settings { cs.batch.add(s)? }
         for s in beside { cs.batch.add(s)? }
     }
-    cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.picture_property, value: picture.to_u64() })?
-    if fence is .Some(fd) { cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.fence_property, value: fd.to_u64() })? }
+    cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.picture_property, value: image.raw.to_u64() })?
+    if frame.fence is .Some(fd) { cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.fence_property, value: fd.to_u64() })? }
     cs.batch.check()
+    cs.batch.check_picture(cs.heads[i], image, frame)
     let result = cs.calls.timed(std.sys.Clock.now(), try CardDriver.commit(cs.cards.view_linear()[card].card, mut cs.batch, lighting, .Some(cookie)))
     if cs.calls.witness == .Some(cs.heads[i].id) && cs.heads[i].proposed is .Some(fb) {
         let answer: DriverAnswer = match result {
@@ -440,11 +466,27 @@ priv fn Cards.change(mut cs: Cards, card: u64, i: u64, picture: u32, fence: Opti
         }
         if cs.calls.primary.is_some() { cs.calls.overflow = true }
         cs.calls.primary = .Some(Primary {
-            output: cs.heads[i].id, submission: cs.heads[i].submission, fb, raw: picture, attempt: cookie.raw
+            output: cs.heads[i].id, submission: cs.heads[i].submission, fb, raw: image.raw, attempt: cookie.raw
             crtc: cs.heads[i].route.crtc, plane: cs.heads[i].route.plane, lighting, answer
         })
     }
     result?
+}
+
+/// The primary image and optional input fence are the last settings
+/// assembled. Check the actual driver arrays against the reserved use.
+priv fn Batch.check_picture(b: Batch, h: Head, image: Image, frame: Frame) {
+    assert h.proposed == .Some(image.fb) && image.output == h.id
+    assert h.flight.stage == .Waiting(frame) && frame.fb == image.fb
+    let last = b.objects.len() - 1
+    let settings: u64 = if frame.fence.is_some() { 2 } else { 1 }
+    // A fence on the right plane alone cannot vouch for the image before it.
+    assert b.objects[last] == h.route.plane && b.counts[last].to_u64() >= settings
+    let at = b.values.len() - settings
+    assert b.properties[at] == h.route.picture_property && b.values[at] == image.raw.to_u64()
+    if frame.fence is .Some(fd) {
+        assert b.properties[at + 1] == h.route.fence_property && b.values[at + 1] == fd.to_u64()
+    }
 }
 
 /// Turns off what is in the way of lighting monitor `i`, and returns what has to go off along with it.
@@ -494,22 +536,145 @@ priv fn Cards.let_go(mut cs: Cards, card: u64, e: Refusal) needs { Hardware } {
     cs.troubles.push_back(.Card { card: device, reason: e.reason.clone() })
 }
 
+/// A bad answer says nothing about whether that connector was unplugged.
+/// Keep a previous head and its image ownership until a reliable answer.
+priv struct Scan {
+    monitors: Vec<Plugged> = []
+    unsure: Vec<u32> = []
+    /// Unique claims, including connectors without a usable mode.
+    names: Map<str, u32> = Map.new<str, u32>()
+    ambiguous: Set<str> = Set.new<str>()
+}
+
+priv fn Plugged.problem(m: Plugged) -> Option<str> {
+    if m.modes.is_empty() { return .Some("invalid mode count") }
+    let timings = m.modes[native(m.modes)]
+    if (try core.check_size(timings.hdisplay.to_i32(), timings.vdisplay.to_i32())) is .Err(e) { return .Some(e.reason()) }
+    if mode(timings).refresh_millihertz == 0 { return .Some("invalid monitor timing") }
+    .None
+}
+
+/// When two sockets claim a name, only the previous owner can confirm it.
+/// Without that confirmation neither claimant wins, in either order.
+priv fn Cards.claim(mut cs: Cards, mut scan: Scan, device: os.Device, m: Plugged) -> bool {
+    let owner = cs.heads.find_index { h => h.card == device && h.route.name == m.name }
+    let confirmed = owner is .Some(i) && cs.heads[i].route.connector == m.id
+    if scan.ambiguous.contains(m.name) { return confirmed }
+    let .Some(other) = scan.names.lookup(m.name) else { return true }
+    if owner is .Some(i) && cs.heads[i].route.connector == other { return false }
+    scan.unsure.push(other)
+    scan.monitors.retain { old => old.id != other }
+    let _ = scan.names.remove(m.name)
+    if confirmed {
+        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
+    } else {
+        let _ = scan.ambiguous.insert(m.name.clone())
+    }
+    confirmed
+}
+
+priv fn Cards.consider(mut cs: Cards, mut scan: Scan, device: os.Device, id: u32, move m: Plugged) {
+    if m.id != id || (try core.Connector.named(core.GpuId { raw: device.minor }, m.name)).is_err() {
+        cs.complain("unknown", "invalid connector")
+        scan.unsure.push(id)
+        return
+    }
+    // An overlong reply may be incomplete. Within the bound, bad
+    // timings prevent routing but the socket can still confirm its name.
+    if m.modes.len() > MAX_MODES.to_u64() {
+        cs.complain(m.name, "invalid mode count")
+        scan.unsure.push(id)
+        return
+    }
+    let problem = m.problem()
+    if problem is .Some(reason) { cs.complain(m.name, reason) }
+    if !cs.claim(mut scan, device, m) {
+        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
+        scan.unsure.push(id)
+        return
+    }
+    scan.names.insert(m.name.clone(), id)
+    if problem.is_some() {
+        if cs.heads.any({ h => h.card == device && h.route.connector == id && h.route.name == m.name }) {
+            scan.unsure.push(id)
+        }
+    } else if scan.monitors.len() >= core.MONITOR_ROOM {
+        cs.complain(m.name, core.ConnectionError.Full.reason())
+        scan.unsure.push(id)
+    } else {
+        scan.monitors.push(move m)
+    }
+}
+
+/// An unreadable socket still owns its old name. A rejected claimant
+/// keeps its own previous name too. Each step consumes one uncertain
+/// socket and can add only a claim removed from this scan.
+priv fn Cards.keep_names(mut cs: Cards, device: os.Device, mut scan: Scan) {
+    let at: u64 = 0
+    while at < scan.unsure.len() {
+        let id = scan.unsure[at]
+        at += 1
+        let .Some(i) = cs.heads.find_index({ h => h.card == device && h.route.connector == id }) else { continue }
+        let .Some(other) = scan.names.remove(cs.heads[i].route.name) else { continue }
+        if other == id { continue }
+        cs.complain(cs.heads[i].route.name, core.ConnectionError.Duplicate.reason())
+        scan.unsure.push(other)
+        scan.monitors.retain { m => m.id != other }
+    }
+}
+
+/// Only a missing card aborts a read of one socket. A failed read needs
+/// separate confirmation of vacancy before we can retire an old head.
+priv fn Cards.inspect(mut cs: Cards, card: u64, id: u32, mut scan: Scan) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    let device = cs.cards.view_linear()[card].device
+    match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.plugged(cs.cards.view_linear()[card].card, id)) {
+        .Ok(.Found(m)) => cs.consider(mut scan, device, id, move m)
+        .Ok(.Vacant) => {}
+        .Ok(.Unknown) => scan.unsure.push(id)
+        .Err(e) => {
+            if cs.pass_over(device, id, move e) is .Err(gone) { fail gone.clone() }
+            let vacant = cs.calls.timed(std.sys.Clock.now(), try CardDriver.vacant(cs.cards.view_linear()[card].card, id))
+            if vacant is .Err(error) && error.kind == .Gone { fail error.clone() }
+            if !(vacant is .Ok(true)) { scan.unsure.push(id) }
+        }
+    }
+}
+
+/// Read each socket independently. Give current heads priority if the
+/// driver lists more sockets than the desktop can light.
+priv fn Cards.scan(mut cs: Cards, card: u64) -> Option<Scan> needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    let device = cs.cards.view_linear()[card].device
+    let .Some(ids) = cs.sockets(card)? else { return .None }
+    let scan = Scan {}
+    let seen = Set.new<u32>()
+    let repeated = Set.new<u32>()
+    for id in ids {
+        if !seen.insert(id) && repeated.insert(id) {
+            let old = cs.heads.find_index { h => h.card == device && h.route.connector == id }
+            cs.complain(if old is .Some(i) { cs.heads[i].route.name.clone() } else { "unknown" }, core.ConnectionError.Duplicate.reason())
+            scan.unsure.push(id)
+        }
+    }
+    for first in [true, false] {
+        for id in ids {
+            if repeated.contains(id) { continue }
+            let priority = ids.len() > core.MONITOR_ROOM && cs.heads.any({ h => h.card == device && h.route.connector == id })
+            if priority == first { cs.inspect(card, id, mut scan)? }
+        }
+    }
+    cs.keep_names(device, mut scan)
+    .Some(move scan)
+}
+
 /// Lights what is plugged into a card and turns off what is not, as far as its driver knows. Lit
 /// monitors are left alone, unless another program may have changed how the card drives them.
 priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } fails { Refusal } {
     let device = cs.cards.view_linear()[card].device
     let ours = !cs.changed.contains(device)
-    let monitors: Vec<Plugged> = []
-    let connectors = cs.calls.timed(std.sys.Clock.now(), try CardDriver.connectors(cs.cards.view_linear()[card].card))?
-    cs.rescues.retain { r => r.card != device || connectors.contains(r.connector) }
-    for connector in connectors {
-        match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.plugged(cs.cards.view_linear()[card].card, connector)) {
-            .Ok(.Some(m)) => { monitors.push(m); continue }
-            .Ok(.None) => {}
-            .Err(e) => if cs.pass_over(device, connector, move e) is .Err(gone) { fail gone.clone() }
-        }
-        cs.rescues.retain { r => r.card != device || r.connector != connector }
-    }
+    let .Some(found) = cs.scan(card)? else { return }
+    let Scan { monitors, unsure, names, .. } = move found
+    // A replacement on the same number gets its own retry budget.
+    cs.rescues.retain { r => r.card != device || unsure.contains(r.connector) || names.lookup(r.name) == .Some(r.connector) }
     for m in monitors {
         let .Some(i) = cs.rescues.find_index({ r => r.card == device && r.connector == m.id && r.dark() }) else { continue }
         // Its link failed before it went dark, and the driver tells only now.
@@ -522,13 +687,20 @@ priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Cloc
     let i: u64 = 0
     while i < cs.heads.len() {
         if cs.heads[i].card == device {
-            let .Some(m) = monitors.find_index({ m => cs.heads[i].shows(m, ours) }) else {
-                let failed = ours && cs.heads[i].state == .Lit && monitors.find_index({ m => m.id == cs.heads[i].route.connector && m.cut_off() }).is_some()
+            let verified = ours && !cs.heads[i].unverified
+            if unsure.contains(cs.heads[i].route.connector) {
+                cs.heads[i].unverified = !verified
+                lit.push(cs.heads[i].route.way())
+                i += 1
+                continue
+            }
+            let .Some(m) = monitors.find_index({ m => cs.heads[i].shows(m, verified) }) else {
+                let failed = verified && cs.heads[i].state == .Lit && monitors.find_index({ m => m.id == cs.heads[i].route.connector && m.name == cs.heads[i].route.name && m.cut_off() }).is_some()
                 if failed { cs.link_failed(i, now_ns) }
                 cs.unplug(card, i)
                 continue
             }
-            if ours && cs.heads[i].state != .Refused {
+            if verified && cs.heads[i].state != .Refused {
                 lit.push(cs.heads[i].route.way())
                 let _ = monitors.try_remove(m)
             }
@@ -554,7 +726,7 @@ priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Cloc
 priv fn Cards.link_failed(mut cs: Cards, i: u64, now_ns: u64) {
     let (card, connector) = (cs.heads[i].card, cs.heads[i].route.connector)
     let known = cs.rescues.find_index({ r => r.card == card && r.connector == connector })
-    if known.is_none() { cs.rescues.push(Rescue { card, connector, stage: .Trying { since_ns: now_ns } }) }
+    if known.is_none() { cs.rescues.push(Rescue { card, connector, name: cs.heads[i].route.name.clone(), stage: .Trying { since_ns: now_ns } }) }
     let at = known ?? cs.rescues.len() - 1
     cs.rescues[at].failed(now_ns)
     if cs.rescues[at].stage == .GivenUp { cs.complain(cs.heads[i].route.name, "its connection keeps failing. Check the cable, then plug it in again") }
@@ -564,7 +736,7 @@ priv fn Cards.link_failed(mut cs: Cards, i: u64, now_ns: u64) {
 /// has to drive it the way it was lit.
 priv fn Head.shows(h: Head, m: Plugged, ours: bool) -> bool {
     let driven = !ours || h.state != .Lit || m.crtc == h.route.crtc && !m.cut_off()
-    m.id == h.route.connector && driven && mode(h.route.timings) == mode(m.modes[native(m.modes)])
+    m.id == h.route.connector && m.name == h.route.name && driven && mode(h.route.timings) == mode(m.modes[native(m.modes)])
 }
 
 /// Has the monitor `m` lit on its `way` by its next frame. False if that can't be done.
@@ -577,6 +749,7 @@ priv fn Cards.light(mut cs: Cards, card: u64, m: Plugged, way: Option<Way>, part
     let failed: Option<Refusal> = match route {
         .Ok(r) => if known is .Some(i) {
             cs.heads[i].route = r.clone()
+            cs.heads[i].unverified = false
             cs.heads[i].state = .Unlit
             .None
         } else { (try cs.plug_in(card, r)).err() }
@@ -591,9 +764,11 @@ priv fn Cards.light(mut cs: Cards, card: u64, m: Plugged, way: Option<Way>, part
 
 priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route) needs { std.sys.Clock, CardDriver } fails { Refusal } {
     // Never spill into another worker's range, even across repeated loans of one card.
-    if cs.ids % (1 << PLACE) == (1 << PLACE) - 1 { fail Refusal { kind: .Gone, reason: "no monitor numbers left" } }
-    let timings = cs.calls.timed(std.sys.Clock.now(), try CardDriver.timings(cs.cards.view_linear()[card].card, r))?
     let id = core.OutputId { raw: cs.ids }
+    if (try id.check(0)) is .Err(e) { fail Refusal { kind: .Refused, reason: e.reason() } }
+    if cs.heads.len() >= core.MONITOR_ROOM { fail Refusal { kind: .Refused, reason: core.ConnectionError.Full.reason() } }
+    if r.layouts.len() > MOST_LAYOUTS { fail Refusal { kind: .Refused, reason: core.ConnectionError.Layouts.reason() } }
+    let timings = cs.calls.timed(std.sys.Clock.now(), try CardDriver.timings(cs.cards.view_linear()[card].card, r))?
     cs.ids += 1
     let device = cs.cards.view_linear()[card].device
     cs.heads.push(Head { id, card: device, route: r.clone(), timings })
@@ -602,11 +777,26 @@ priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route) needs { std.sys.Clock,
     cs.events.push_back(.Connected { output: id, connector: r.name.clone(), gpu: core.GpuId { raw: device.minor }, layouts, w: m.width.to_i32(), h: m.height.to_i32(), millihertz: m.refresh_millihertz, reads_on: cs.cards.view_linear()[card].habits.early })
 }
 
-priv fn Cards.forget(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
+fn Cards.forget(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
     let .Some(h) = cs.heads.try_remove(i) else { return }
+    // A waiting frame never reached the driver. A sent one can still be
+    // scanned out, including after a timeout or a blocking disable.
+    let sent = h.flight.stage is .Sent(_)
     shut(h.flight.end())
     cs.events.push_back(.Gone { output: h.id })
-    while cs.images.find_index({ m => m.output == h.id }) is .Some(at) { cs.discard(at, h.card) }
+    while cs.images.find_index({ m => m.output == h.id }) is .Some(at) {
+        let fb = cs.images[at].fb
+        if h.current == .Some(fb) || h.reading == .Some(fb) || sent && h.proposed == .Some(fb) {
+            // This loan can outlive many monitors. Give up its reference
+            // without disabling a plane or claiming that the picture cleared.
+            let raw = cs.images[at].raw
+            let _ = cs.images.try_remove(at)
+            if cs.at(h.card) is .Some(card) {
+                let closed = cs.calls.timed(std.sys.Clock.now(), try CardDriver.close_image(cs.cards.view_linear()[card].card, raw))
+                cs.freed("a picture", closed)
+            }
+        } else { cs.discard(at, h.card) }
+    }
     let .Some(card) = cs.at(h.card) else { return }
     let discarded = cs.calls.timed(std.sys.Clock.now(), try CardDriver.discard(cs.cards.view_linear()[card].card, .Timings, h.timings))
     cs.freed(h.route.name, discarded)

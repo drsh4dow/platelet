@@ -12,6 +12,9 @@ linear struct Displays {
     priv reading: u64 = 0
     priv left: std.VecDeque<Left>
     priv stalls: std.VecDeque<str>
+    /// A burst of invalid worker reports costs one diagnostic, never a queue.
+    priv rejected: Option<Trouble> = .None
+    priv offers: u64 = 0
     priv fbs: u32 = 0
     witness: Option<core.OutputId> = .None
     priv workers: u32 = 0
@@ -20,11 +23,14 @@ linear struct Displays {
 /// One card, as logind has it, and the monitors plugged into it.
 struct CardSide {
     card: os.Device
+    life: Life = .Serving
     helper: os.Caller
     priv ledger: os.Ledger
     /// Lower bound for the next connection from this worker incarnation.
     next_output: u32
-    priv pictures: Vec<Presentation> = []
+    priv reserved_until: u32 = 0
+    priv waiting: Vec<WaitingMonitor> = Vec.with_capacity<WaitingMonitor>(core.MONITOR_ROOM)
+    priv pictures: Vec<Presentation> = Vec.with_capacity<Presentation>(core.MONITOR_ROOM)
     priv thread: Option<u64> = .None
     priv identity: Option<u64> = .None
     briefing: Briefing = Briefing {}
@@ -33,11 +39,18 @@ struct CardSide {
     patience: Patience = Patience {}
 }
 
+@derive(Copy, Eq) enum Life { Serving, Draining, Retired }
+
+/// Retired sides stay charged until a worker reports that it stopped.
+const MOST_WORKERS: u64 = 64
+const PLACES: u32 = core.OUTPUT_SOURCES
+
 /// A card that nothing uses any more because of `pause`. The number is the one that `Displays.pause` got.
 @derive(Copy, Eq, Show) pub struct Left { pub card: os.Device, pub pause: u64 }
 
 /// The thread's own function, by its name in C.
 pub extern service CardThread {
+    @c_symbol("platelet_inventory_thread") fn inventory() -> std.ffi.CFn<fn(u64) -> u64>;
     @c_symbol("platelet_card_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
@@ -55,19 +68,29 @@ fn Displays.new(cards: u64) -> Displays {
     Displays { last: std.VecDeque.with_capacity<Took>(cards * (os.NOTES + 1)), events: std.VecDeque.with_capacity<core.ScreenEvent>(64), troubles: std.VecDeque.with_capacity<Trouble>(4), left: std.VecDeque.with_capacity<Left>(4), stalls: std.VecDeque.with_capacity<str>(4) }
 }
 
-priv fn Displays.start(mut d: Displays, card: os.Device) needs { CardThread, os.Memory, os.Pairs, os.Slots, os.Threads, std.os.Libc } fails { std.os.Errno } {
-    if d.workers >= 256 { fail std.os.Errno { code: std.os.ENOBUFS } }
-    let helper = os.Caller.open()?
-    errdefer helper.close()
-    helper.start(CardThread.body())?
-    d.add(card, move helper)
+fn Displays.start(mut d: Displays, card: os.Device) needs { os.Memory, os.Slots, os.Pairs, os.Threads, CardThread, std.os.Libc } fails { std.os.Errno } {
+    if !d.room(card) { fail std.os.Errno { code: std.os.ENOBUFS } }
+    let side = d.prepare(card, os.Caller.open()?)?
+    errdefer side.helper.close()
+    side.helper.start(CardThread.body())?
+    d.attach(move side)
 }
 
-/// Looks after `card` with `helper`.
-fn Displays.add(mut d: Displays, card: os.Device, move helper: os.Caller) needs { std.os.Libc } {
-    d.sides.push(CardSide { card, helper: move helper, next_output: d.workers << PLACE, ledger: os.Ledger.new(), spent: Vec.with_capacity<Order>(64) })
-    let i = d.sides.len() - 1
-    let _ = d.order(i, .Begin { first: d.workers << PLACE })
+fn Displays.room(d: Displays, card: os.Device) -> bool {
+    d.sides.len() < MOST_WORKERS && d.workers < PLACES && d.of(card).is_none()
+}
+
+/// Queue the range before starting the thread. Without this first order a
+/// new worker could issue monitor numbers belonging to the very first one.
+fn Displays.prepare(d: Displays, card: os.Device, move helper: os.Caller) -> CardSide needs { os.Memory, os.Slots, std.os.Libc } fails { std.os.Errno } {
+    errdefer helper.close()
+    if !d.room(card) { fail std.os.Errno { code: std.os.ENOBUFS } }
+    if !helper.order(Order.Begin { first: d.workers << PLACE }) { fail std.os.Errno { code: std.os.EAGAIN } }
+    CardSide { card, next_output: d.workers << PLACE, helper: move helper, ledger: os.Ledger.new(), spent: Vec.with_capacity<Order>(64), patience: Patience { sent: 1 } }
+}
+
+fn Displays.attach(mut d: Displays, move side: CardSide) {
+    d.sides.push(move side)
     d.workers += 1
 }
 
@@ -86,8 +109,10 @@ fn Displays.lend(mut d: Displays, card: os.Device, move fd: std.os.Fd) needs { s
 }
 
 /// Another terminal has the card until `regain`. `left` tells when nothing here uses it any more.
-fn Displays.pause(mut d: Displays, card: os.Device, pause: u64) needs { std.os.Libc } {
+fn Displays.pause(mut d: Displays, card: os.Device, pause: u64) needs { std.os.Libc, std.sys.Clock } {
     let .Some(i) = d.of(card) else { d.left.push_back(Left { card, pause }); return }
+    let now = std.sys.Clock.now()
+    for p in mut d.sides[i].pictures { p.pause(now) }
     d.change(i, Grant { access: .Leaving(pause), ..d.sides[i].briefing.grant })
 }
 
@@ -96,8 +121,10 @@ fn Displays.pause(mut d: Displays, card: os.Device, pause: u64) needs { std.os.L
 /// for a pause that was over before the thread heard of it.
 fn Displays.left(mut d: Displays) -> Option<Left> { d.left.pop_front() }
 
-fn Displays.regain(mut d: Displays, card: os.Device) needs { std.os.Libc } {
+fn Displays.regain(mut d: Displays, card: os.Device) needs { std.os.Libc, std.sys.Clock } {
     let .Some(i) = d.of(card) else { return }
+    let now = std.sys.Clock.now()
+    for p in mut d.sides[i].pictures { p.regain(now) }
     d.change(i, Grant { access: .Ours, ..d.sides[i].briefing.grant })
 }
 
@@ -106,6 +133,34 @@ fn Displays.remove(mut d: Displays, card: os.Device) needs { std.os.Libc } {
     let .Some(i) = d.of(card) else { return }
     shut(d.sides[i].briefing.grant.unsent())
     d.change(i, Grant {})
+}
+
+/// Withdraw routes now, even if the driver is stuck. Old news cannot name a new
+/// loan of the same number. Keep the old line until all queued work reaches it.
+fn Displays.retire(mut d: Displays, card: os.Device) needs { std.os.Libc } {
+    for _ in 0..d.troubles.len() {
+        let .Some(t) = d.troubles.pop_front() else { break }
+        if t is .Card { card: old, .. } && old == card { continue }
+        if t is .Silent { card: old } && old == card { continue }
+        d.troubles.push_back(move t)
+    }
+    let .Some(i) = d.of(card) else { return }
+    // A word already in the main queue belongs to the same old line.
+    for _ in 0..d.events.len() {
+        let .Some(e) = d.events.pop_front() else { break }
+        let stale = match e {
+            .Connected { gpu, .. } => gpu.raw == card.minor
+            .Gone { .. } | .Unknown { .. } => false
+            .Flipped { output, .. } | .Failed { output, .. } | .Imported { output, .. } | .Cleared { output, .. } => d.sides[i].ledger.knows(output.raw)
+        }
+        if !stale { d.events.push_back(move e) }
+    }
+    d.lose_monitors(i)
+    shut(d.sides[i].briefing.grant.unsent())
+    let access = d.sides[i].briefing.grant.access
+    d.sides[i].briefing = Briefing { grant: Grant { access } }
+    d.sides[i].life = .Draining
+    d.send_waiting(i)
 }
 
 /// Brings in what the threads said.
@@ -139,10 +194,23 @@ priv fn Displays.hear_all(mut d: Displays, i: u64) -> bool needs { os.Memory, os
 fn Displays.next(mut d: Displays) -> Option<core.ScreenEvent> { d.events.pop_front() }
 
 /// What went wrong since the last call, one at a time.
-fn Displays.trouble(mut d: Displays) -> Option<Trouble> { d.troubles.pop_front() }
+fn Displays.trouble(mut d: Displays) -> Option<Trouble> {
+    if d.troubles.is_empty() { std.mem.replace(mut d.rejected, .None) } else { d.troubles.pop_front() }
+}
 
 /// What a thread can no longer wait for, one at a time.
 fn Displays.stall(mut d: Displays) -> Option<str> { d.stalls.pop_front() }
+
+/// The last report about the frame on this card and connector. A new
+/// submission or connection starts with no such report.
+fn Displays.waiting_for_connector(d: Displays, connector: core.Connector) -> bool {
+    for side in d.sides {
+        for p in side.pictures {
+            if p.connector == connector { return p.pending is .Some(q) && q.waiting_for_connector }
+        }
+    }
+    false
+}
 
 /// Every call to a driver since the last time, one at a time.
 fn Displays.call(mut d: Displays) -> Option<Took> needs { os.Slots } {
@@ -155,8 +223,8 @@ fn Displays.call(mut d: Displays) -> Option<Took> needs { os.Slots } {
     .None
 }
 
-priv fn CardSide.call(mut s: CardSide) -> Option<Took> needs { os.Slots } {
-    let noted: Option<os.Noted<Timing>> = s.helper.noted()
+priv fn CardSide.call(mut s: CardSide, through: Option<u64> = .None) -> Option<Took> needs { os.Slots } {
+    let noted: Option<os.Noted<Timing>> = s.helper.noted(through)
     match noted? {
         .Note(t) => .Some(Took { card: s.card, work: t.work, from_ns: t.from_ns, until_ns: t.until_ns })
         .LeftOut => .Some(Took { card: s.card, work: .Missing, from_ns: 0, until_ns: 0 })
@@ -193,7 +261,7 @@ fn Displays.wake(mut d: Displays, now_ns: u64) -> Option<u64> {
         if d.sides[i].patience.runs_out(now_ns) { d.troubles.push_back(.Silent { card: d.sides[i].card }) }
         first = events.sooner(first, d.sides[i].patience.wake())
     }
-    if d.events.is_empty() && d.troubles.is_empty() && d.left.is_empty() { first } else { .Some(now_ns) }
+    if d.events.is_empty() && d.troubles.is_empty() && d.rejected.is_none() && d.left.is_empty() { first } else { .Some(now_ns) }
 }
 
 /// Lists everything that can have something for `listen` or `wake`.
@@ -233,11 +301,22 @@ fn Displays.commit(mut d: Displays, output: core.OutputId, plan: core.Plan) need
     if h.to.x != 0 || h.to.y != 0 || h.to.w != reserved.w || h.to.h != reserved.h { fail .Refused }
     reserved.reserve(plan.submission, h.fb)?
     let fence: Option<i32> = if h.ready is .Some(fd) { .Some(keep(fd)?) } else { .None }
-    d.ask(i, output, .Show { output, submission: plan.submission, fb: h.fb, fence, witness: d.witness == .Some(output) }, fence)?
+    let order = Order.Show { output, submission: plan.submission, fb: h.fb, fence, witness: d.witness == .Some(output) }
+    reserved.check(output, plan, order, fence)
+    d.ask(i, output, order, fence)?
+    if d.sides[i].briefing.grant.access != .Ours { reserved.pause(0) }
     d.sides[i].pictures[at] = reserved
 }
 
-priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_index { s => s.card == card } }
+/// Inspect the actual order, after reservation and before it leaves.
+priv fn Presentation.check(p: Presentation, output: core.OutputId, plan: core.Plan, order: Order, kept: Option<i32>) {
+    assert p.output == output && p.last == .Some(plan.submission)
+    assert p.pending == .Some(Proposal { submission: plan.submission, fb: plan.hardware_layers[0].fb })
+    assert kept.is_some() == plan.hardware_layers[0].ready.is_some()
+    assert order is .Show { output: to, fb, submission, fence, .. } && to == p.output && submission == plan.submission && fb == plan.hardware_layers[0].fb && fence == kept
+}
+
+priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_index { s => s.life == .Serving && s.card == card } }
 
 /// The card that has this monitor.
 priv fn Displays.with(d: Displays, output: core.OutputId) -> Option<u64> { d.sides.find_index { s => s.ledger.knows(output.raw) } }
@@ -266,47 +345,120 @@ priv fn Displays.ask(mut d: Displays, i: u64, output: core.OutputId, o: Order, f
 }
 
 priv fn Displays.change(mut d: Displays, i: u64, grant: Grant) needs { std.os.Libc } {
+    if grant.loan is .New(_) || grant.loan == .None { d.sides[i].waiting.clear() }
     d.sides[i].briefing.change(grant)
     d.send_waiting(i)
 }
 
 /// Sends the thread of card `i` what waits for it, as far as that can go now.
 priv fn Displays.send_waiting(mut d: Displays, i: u64) needs { std.os.Libc } {
+    if d.sides[i].life == .Retired { return }
     if d.sides[i].briefing.next() is .Some(grant) && d.order(i, .Follow { card: d.sides[i].card, grant }) { d.sides[i].briefing.sent() }
-    if d.sides[i].briefing.changed || d.sides[i].briefing.grant.access != .Ours { return }
-    let at: u64 = 0
-    while at < d.sides[i].spent.len() {
-        let order = d.sides[i].spent[at]
-        if order is .Release { output, fb } && d.sides[i].pictures.any({ p => p.output == output && p.holds(fb) }) {
-            at += 1
-            continue
+    if d.sides[i].briefing.changed { return }
+    if d.sides[i].briefing.grant.access == .Ours {
+        let at: u64 = 0
+        while at < d.sides[i].spent.len() {
+            let order = d.sides[i].spent[at]
+            if order is .Release { output, fb } && d.sides[i].pictures.any({ p => p.output == output && p.holds(fb) }) {
+                at += 1
+                continue
+            }
+            if !d.order(i, order) { return }
+            let _ = d.sides[i].spent.try_remove(at)
         }
-        if !d.order(i, order) { break }
-        let _ = d.sides[i].spent.try_remove(at)
     }
+    // The kernel keeps its references to pictures still in use after CLOSEFB.
+    // Only a full line can postpone Retire, never a paused or held image.
+    if d.sides[i].life == .Draining && d.order(i, .Retire) { d.sides[i].life = .Retired }
 }
 
 priv fn Displays.lose_monitors(mut d: Displays, i: u64) {
+    d.sides[i].waiting.clear()
     while d.sides[i].ledger.take() is .Some(raw) { d.event(i, .Gone { output: core.OutputId { raw } }) }
+}
+
+/// One validated report whose worker already owns the connector. Until it
+/// has a desktop slot it has no ledger entry, picture or public identity.
+struct WaitingMonitor {
+    order: u64
+    picture: Presentation
+    event: core.ScreenEvent
+}
+
+/// The worker can have at most eight live heads. An extra report beyond
+/// that bound cannot reserve anything, even when the desktop is full.
+priv fn Displays.wait_for_room(mut d: Displays, i: u64, move e: core.ScreenEvent) {
+    if d.sides[i].pictures.len() + d.sides[i].waiting.len() >= core.MONITOR_ROOM { return }
+    let .Connected { output, gpu, connector, w, h, .. } = e else { return }
+    let .Ok(key) = try core.Connector.named(gpu, connector) else { return }
+    let picture = Presentation { output, w, h, connector: key }
+    d.sides[i].reserved_until = output.raw + 1
+    // Strictly increasing, non-repeating u32 output numbers bound this counter.
+    d.offers += 1
+    d.sides[i].waiting.push(WaitingMonitor { order: d.offers, picture, event: move e })
+}
+
+/// One withdrawal frees one place. Publish the oldest surviving offer
+/// after Gone, using the original number, layouts and display parameters.
+priv fn Displays.fill_place(mut d: Displays) {
+    let oldest: u64 = std.u64.MAX
+    let side: Option<u64> = .None
+    for i in 0..d.sides.len() {
+        if d.sides[i].waiting.is_empty() { continue }
+        let order = d.sides[i].waiting[0].order
+        if order < oldest { oldest = order; side = .Some(i) }
+    }
+    let .Some(i) = side else { return }
+    let .Some(waiting) = d.sides[i].waiting.try_remove(0) else { return }
+    let WaitingMonitor { picture, event, .. } = move waiting
+    d.sides[i].next_output = picture.output.raw + 1
+    d.sides[i].pictures.push(picture)
+    note(mut d.sides[i].ledger, event)
+    d.events.push_back(move event)
+}
+
+/// Validate the worker report before the ledger, the counter or Core
+/// sees it. The limit is for the entire desktop, across all workers.
+priv fn Displays.connect(mut d: Displays, i: u64, id: core.OutputId, gpu: core.GpuId, name: str, w: i32, h: i32, layouts: u64) fails { core.ConnectionError } {
+    let next = d.sides[i].next_output
+    if gpu.raw != d.sides[i].card.minor || id.raw >> PLACE != next >> PLACE { fail .WrongCard }
+    id.check(std.num.max(next, d.sides[i].reserved_until))?
+    let connector = core.Connector.check(gpu, name, w, h, layouts)?
+    let count: u64 = 0
+    for side in d.sides {
+        count += side.pictures.len()
+        if side.pictures.any({ p => p.connector == connector }) || side.waiting.any({ w => w.picture.connector == connector }) { fail .Duplicate }
+    }
+    if count >= core.MONITOR_ROOM { fail .Full }
+    d.sides[i].next_output = id.raw + 1
+    d.sides[i].pictures.push(Presentation { output: id, w, h, connector })
 }
 
 /// Check the worker's identity and proposal before answering the ledger or
 /// passing anything to the counter and Core.
-priv fn Displays.event(mut d: Displays, i: u64, move e: core.ScreenEvent) {
+fn Displays.event(mut d: Displays, i: u64, move e: core.ScreenEvent) {
     let id = match e {
         .Connected { output, .. } | .Gone { output } | .Flipped { output, .. } | .Cleared { output, .. }
         | .Unknown { output, .. } | .Imported { output, .. } | .Failed { output, .. } => output
     }
-    let index = d.sides[i].pictures.find_index { p => p.output == id }
-    if e is .Connected { w, h, .. } {
-        let first = d.sides[i].next_output
-        if id.raw < first || id.raw >> PLACE != first >> PLACE || id.raw % (1 << PLACE) == (1 << PLACE) - 1 { return }
-        d.sides[i].next_output = id.raw + 1
-        d.sides[i].pictures.push(Presentation { output: id, w, h })
+    if e is .Connected { connector, gpu, w, h, layouts, .. } {
+        if (try d.connect(i, id, gpu, connector, w, h, layouts.len())) is .Err(error) {
+            let name = if (try core.Connector.named(gpu, connector)).is_ok() { connector.clone() } else { "unknown" }
+            d.rejected = .Some(.Monitor { connector: name, reason: error.reason() })
+            if error == .Full { d.wait_for_room(i, move e) }
+            return
+        }
     } else {
-        let .Some(at) = index else { return }
+        let .Some(at) = d.sides[i].pictures.find_index({ p => p.output == id }) else {
+            if e is .Gone { .. } { d.sides[i].waiting.retain { w => w.picture.output != id } }
+            return
+        }
         match e {
             .Gone { .. } => {
+                // Losing the output also loses the chance to observe its clear.
+                // Cancel held release orders before discarding this last record.
+                let last = d.sides[i].pictures[at]
+                d.sides[i].spent.retain { o => !(o is .Release { output, fb } && output == id && last.holds(fb)) }
                 if d.sides[i].pictures[at].unknown() is .Some(lost) { d.events.push_back(lost) }
                 let _ = d.sides[i].pictures.try_remove(at)
             }
@@ -321,13 +473,27 @@ priv fn Displays.event(mut d: Displays, i: u64, move e: core.ScreenEvent) {
             .Connected { .. } => return
         }
     }
+    let withdrawn = e is .Gone { .. }
     note(mut d.sides[i].ledger, e)
     d.events.push_back(move e)
+    if withdrawn { d.fill_place() }
 }
 
-priv fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
+fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
+    if d.sides[i].life != .Serving {
+        if w is .CleanupFailed { d.stalls.push_back("card${d.sides[i].card.minor}: cleanup of the retired display failed") }
+        return
+    }
     match move w {
+        .CleanupFailed => {}
         .Event(e) => d.event(i, move e)
+        .ConnectorWait { output, submission, waiting } => {
+            for p in mut d.sides[i].pictures {
+                if p.output == output && p.pending is .Some(q) && q.submission == submission {
+                    p.pending = .Some(Proposal { waiting_for_connector: waiting, ..q })
+                }
+            }
+        }
         .Trouble(t) => {
             if t is .Card { .. } {
                 if d.sides[i].briefing.grant.loan != .Held { return }
@@ -349,10 +515,11 @@ priv fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
 priv fn Displays.clean_up(mut d: Displays, i: u64, reason: str) needs { os.Memory, os.Slots, std.os.Libc } {
     d.lose_monitors(i)
     let .Some(s) = d.sides.try_remove(i) else { return }
+    if i < d.reading { d.reading -= 1 }
     shut(s.briefing.grant.unsent())
     // The thread let go of its card before it stopped.
     if s.briefing.unanswered() is .Some(pause) { d.left.push_back(Left { card: s.card, pause }) }
-    d.troubles.push_back(.Card { card: s.card, reason: reason.clone() })
+    if s.life == .Serving { d.troubles.push_back(.Card { card: s.card, reason: reason.clone() }) }
     while true {
         let order: Option<Order> = s.helper.unread()
         match order {
@@ -363,7 +530,9 @@ priv fn Displays.clean_up(mut d: Displays, i: u64, reason: str) needs { os.Memor
             .None => break
         }
     }
-    while s.call() is .Some(call) { d.last.push_back(call) }
+    // No more writers. Drain even if an earlier pass consumed part of
+    // its allowance and the worker refilled those slots before stopping.
+    while s.call(.Some(std.u64.MAX)) is .Some(call) { d.last.push_back(call) }
     d.retired_allocations += s.helper.allocated()
     s.helper.close()
 }
