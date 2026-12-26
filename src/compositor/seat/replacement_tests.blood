@@ -1,0 +1,273 @@
+namespace seat
+
+/// One primary number, with an unanswered take overtaken by a replacement.
+/// The bus preserves sender order. A release can succeed (gone then reply),
+/// fail after a prior withdrawal, or go unanswered. Independent discovery
+/// can displace even the next candidate. Only the last offer stays put.
+/// After handoff back_tests covers two concurrent workers and deadlines.
+/// Time advances, inspection replies and the terminal eventually returns.
+/// In the stable run logind grants the replacement and confirms releases.
+/// Pause numbers and serials matter only by equality and order. Drain each
+/// step before restoring it by replay; the socket and file numbers can vary.
+@derive(Copy, Eq, Hash, Show) priv enum Phase {
+    Old, Returning, Gone, Changed, Taking, Checking, Working, Refused
+}
+@derive(Copy, Eq, Hash, Show) priv struct Handoff {
+    phase: Phase = .Old
+    away: bool = false
+    owes: bool = false
+    wrong: bool = false
+}
+@derive(Copy, Eq, Hash, Show) priv enum Turnover {
+    Grant(bool), Deny, Gone, Released, Change, RefusedRelease, Pause, Force, Resume,
+    Complete(bool), LetGo, Expire, Late, WrongSerial, BadReply, Idle
+}
+
+@derive(Copy) priv struct Replacement { stable: bool = false }
+@derive(Copy, Eq) priv enum Finish { Waiting, Checking, Settled, Working, Active, Owes, Answered }
+@derive(Copy, Eq) priv enum LoanService { Grant, Release, Inspect, Time, Regain }
+
+priv fn Handoff.lent(s: Handoff) -> bool { s.phase == .Checking || s.phase == .Working }
+
+impl verify.Model<Handoff, Turnover> for Replacement {
+    fn init(_m: Self, mut out: Vec<Handoff>) { out.push(Handoff {}) }
+    fn actions(m: Self, _s: Handoff, mut out: Vec<Turnover>) {
+        for a in [Turnover.Grant(true), .Grant(false), .Gone, .Released, .Pause, .Force, .Resume, .Complete(true), .LetGo, .Expire, .Late, .WrongSerial, .Idle] { out.push(a) }
+        if !m.stable { for a in [Turnover.Deny, .RefusedRelease, .Complete(false), .Change, .BadReply] { out.push(a) } }
+    }
+    fn step(m: Self, s: Handoff, a: Turnover) -> Option<Handoff> {
+        let p = s.phase
+        match a {
+            .Grant(away) => match p {
+                .Old | .Changed => .Some(Handoff { phase: .Returning })
+                .Gone if !m.stable => .Some(Handoff { phase: .Returning })
+                .Taking | .Returning => .Some(Handoff { phase: .Checking, away })
+                _ => .None
+            }
+            .Deny if p == .Old || p == .Changed || p == .Gone => .Some(Handoff { phase: .Taking })
+            .Deny if p == .Taking || p == .Returning => .Some(Handoff { phase: .Refused })
+            .Gone if p == .Returning => .Some(Handoff { phase: .Gone })
+            .Released if p == .Gone => .Some(Handoff { phase: .Taking })
+            .Released if p == .Changed => .Some(s)
+            .Gone if p == .Gone && !m.stable => .Some(Handoff { phase: .Changed })
+            .Change if p == .Gone || p == .Returning => .Some(Handoff { phase: .Changed })
+            .RefusedRelease | .BadReply if p == .Gone => .Some(Handoff { phase: .Changed })
+            .Pause | .Force | .Resume => {
+                if !s.lent() { return .Some(s) }
+                .Some(Handoff { phase: p, away: a != .Resume, owes: a == .Pause && p == .Working })
+            }
+            .LetGo | .Expire => .Some(Handoff { owes: false, ..s })
+            .Complete(true) if p == .Checking => .Some(Handoff { phase: .Working, ..s })
+            .Complete(false) if p == .Checking => .Some(Handoff { phase: .Refused })
+            .Idle => .Some(s)
+            _ => .None
+        }
+    }
+    fn check(_m: Self, _s: Handoff, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Turnover> for Replacement { fn action_name(_m: Self, a: Turnover) -> str { std.text.show(a) } }
+impl verify.Temporal<Handoff, Turnover, Finish, LoanService> for Replacement {
+    fn holds(_m: Self, g: Finish, s: Handoff) -> bool {
+        let done = s.phase == .Working || s.phase == .Refused
+        match g {
+            .Waiting => !done
+            .Checking => s.phase == .Checking
+            .Active => s.phase == .Working && !s.away
+            .Settled => done
+            .Working => s.phase == .Working
+            .Owes => s.owes
+            .Answered => !s.owes
+        }
+    }
+    fn law(_m: Self, a: Turnover) -> Option<LoanService> {
+        match a {
+            .Grant(_) | .Deny => .Some(.Grant)
+            .Released => .Some(.Release)
+            .Complete(_) => .Some(.Inspect)
+            .Expire => .Some(.Time)
+            .Resume => .Some(.Regain)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, l: LoanService) -> u8 { match l { .Grant => 0, .Release => 1, .Inspect => 2, .Time => 3, .Regain => 4 } }
+    fn properties(m: Self, mut props: Vec<verify.Property<Finish>>, mut fair: Vec<verify.Fairness<LoanService>>) {
+        props.push(.LeadsTo { trigger: .Owes, response: .Answered })
+        props.push(.LeadsTo { trigger: .Checking, response: .Settled })
+        props.push(.LeadsTo { trigger: .Working, response: .Active })
+        for law in [LoanService.Time, .Inspect, .Regain] { fair.push(.Weak { law }) }
+        if m.stable {
+            props.push(.LeadsTo { trigger: .Waiting, response: .Working })
+            for law in [LoanService.Grant, .Release] { fair.push(.Weak { law }) }
+        }
+    }
+}
+
+impl Fixture<Handoff, Turnover> for Replacement {
+    fn offers(m: Self, s: Handoff, a: Turnover) -> bool { a == .Late || a == .WrongSerial || m.step(s, a).is_some() }
+}
+
+@derive(Copy, Eq) priv enum Mistake { None, LatePause, MissedPause, LostReturn, ForgotGrant }
+@derive(Copy) priv struct PeerCalls { take: u32, release: u32 = 0, pause: u64 = 0, now: u64 = 0 }
+
+/// Judge calls in wire order, independently of what the slot says happened.
+/// The peer immediately collects completions. Other replies may wait arbitrarily.
+priv fn PeerCalls.collect(mut h: PeerCalls, mut peer: os.UnixStream, s: Handoff, a: Turnover) -> bool needs { Host } fails { std.os.Errno, wire.dbus.Fault } {
+    let expected: Vec<str> = []
+    let retiring = s.phase == .Old || s.phase == .Changed || s.phase == .Gone
+    if retiring && a is .Grant(_) || a == .Complete(false) { expected.push("ReleaseDevice") }
+    if retiring && (a is .Grant(_) || a == .Deny) { expected.push("TakeDevice") }
+    if a == .Pause && s.phase == .Checking || s.owes && (a == .LetGo || a == .Expire) { expected.push("PauseDeviceComplete") }
+    let calls = calls_in(heard(mut peer) ?? std.bytes.Bytes.new())?
+    if [call.member.clone() for call in calls] != expected { return false }
+    for call in calls {
+        let args = call.arguments("uu")?
+        if call.path != SESSION_PATH || args.u32()? != CARD.major || args.u32()? != CARD.minor { return false }
+        if call.member == "TakeDevice" { h.take = call.serial }
+        if call.member == "ReleaseDevice" { h.release = call.serial }
+        if call.member == "PauseDeviceComplete" {
+            say(mut peer, wire.dbus.Message { kind: .Reply, serial: 9, reply_to: call.serial, sender: OWNER }, [])?
+        }
+    }
+    true
+}
+
+priv fn PeerCalls.send(mut h: PeerCalls, mut peer: os.UnixStream, mut c: Control, a: Turnover, mut ends: Vec<os.UnixStream>) needs { Host } fails { std.os.Errno } {
+    match a {
+        .Grant(away) => ends.push_linear(lend(mut peer, h.take, away)?)
+        .Deny => say(mut peer, refused(h.take), [])?
+        .RefusedRelease => say(mut peer, refused(h.release), [])?
+        .Gone => say(mut peer, paused("gone"), [])?
+        .Released | .Late | .BadReply | .WrongSerial => {
+            let sender = if a == .Late { ":9.99" } else { OWNER.clone() }
+            let reply_to = if a == .WrongSerial { std.u32.MAX } else { h.release }
+            let reply = wire.dbus.Message { kind: .Reply, serial: 9, reply_to, sender }
+            if a == .BadReply { reply.push_u32(1) }
+            say(mut peer, reply, [])?
+        }
+        .Pause => say(mut peer, paused("pause"), [])?
+        .Force => say(mut peer, paused("force"), [])?
+        .Resume => say_with_descriptor(mut peer, resumed(OWNER))?.close()
+        .Change => {
+            c.discover(gpu(0), .None)
+            c.discover(gpu(0), .Some("fresh"))
+        }
+        .LetGo => c.let_go(CARD, h.pause)
+        .Expire => h.now += PATIENCE_NS
+        .Complete(_) | .Idle => {}
+    }
+}
+
+/// Only the newest grant can be under inspection. Check the peer ends
+/// after consuming any delivered file, including on refusal and on idle.
+priv fn owns_file(mut ends: Vec<os.UnixStream>, checking: bool) -> bool needs { Host } {
+    for i in 0..ends.len_linear() {
+        if is_closed(mut ends.items[i]) == (checking && i + 1 == ends.len_linear()) { return false }
+    }
+    !checking || ends.len_linear() != 0
+}
+
+priv fn PeerCalls.report(mut h: PeerCalls, move loan: Option<core.Loan>, s: Handoff, a: Turnover) -> bool needs { std.os.Libc } {
+    if a is .Complete(ok) {
+        let got = observe_loan(move loan)
+        return got == (if ok { .Some(ObservedLoan.Given(gpu(0), s.away)) } else { .Some(ObservedLoan.Lost(gpu(0))) })
+    }
+    let stop = s.phase == .Working && (a == .Pause || a == .Force)
+    let back = s.phase == .Working && a == .Resume
+    match move loan {
+        .Some(.Stopped { card, pause }) => {
+            if !stop || card != gpu(0) || pause <= h.pause { return false }
+            h.pause = pause
+            true
+        }
+        .Some(.Returned { card }) => back && card == gpu(0)
+        .None => !stop && !back
+        .Some(.Given { fd, .. }) => { std.os.close_quiet(fd.take()); false }
+        .Some(.Lost { .. }) => false
+    }
+}
+
+priv fn handoff_state(c: Control, h: PeerCalls) -> Handoff {
+    let slot = c.arrivals.slots[CARD.minor.to_u64()]
+    let checking = c.checking(CARD)
+    let phase: Phase = match slot.state {
+        .Withdrawing if !slot.returning => Phase.Old
+        .Withdrawing if slot.release != 0 => .Gone
+        .Withdrawing => .Changed
+        .Asking(_) => if slot.release != 0 { .Returning } else { .Taking }
+        .Held => if checking { .Checking } else { .Working }
+        _ => .Refused
+    }
+    let s = Handoff { phase, away: c.away.contains(CARD), owes: c.wake().is_some() }
+    let pending = c.logind.talk.pending.count { p => p.request == .TakeDevice(CARD) && p.serial == h.take }
+    if pending != (if s.lent() || phase == .Refused { 0u64 } else { 1u64 }) { s.wrong = true }
+    if c.cards.contains(CARD) != s.lent() || c.checks.len() != (if checking { 1u64 } else { 0u64 }) { s.wrong = true }
+    if slot.state == .Withdrawing && slot.waiting != .Some("fresh") { s.wrong = true }
+    if slot.state is .Asking(at) && at != "fresh" { s.wrong = true }
+    if slot.release != 0 && slot.release != h.release { s.wrong = true }
+    if s.owes && (c.wake() != .Some(h.now + PATIENCE_NS) || c.owed.len() != 1 || c.owed[0].pause != h.pause) { s.wrong = true }
+    s
+}
+
+priv fn replacement(script: [Turnover], bug: Mistake) -> Played<Handoff, Turnover> needs { Host, os.Waiting } fails { std.os.Errno, BusError, ControlError, wire.dbus.Fault, std.Malformed, core.SessionError } {
+    let (c, peer, keys) = in_control([OTHER_CARD])?
+    defer c.close()
+    defer peer.close()
+    defer keys.close()
+    let ends = Vec.new_linear<os.UnixStream>()
+    defer ends.drain_with { move end => end.close() }
+    c.discover(gpu(0), .Some("old"))
+    assert c.next(0)?.is_none()
+    let first = asked(mut peer)?
+    assert first.len() == 1 && wanted(first[0])? == ("TakeDevice", CARD.minor)
+    let h = PeerCalls { take: first[0].serial }
+    c.discover(gpu(0), .Some("fresh"))
+    let s = handoff_state(c, h)
+    for a in script {
+        h.send(mut peer, mut c, a, mut ends)?
+        if bug == .LatePause && a == .Pause && s.phase == .Returning { c.logind.confirm_pause(CARD) }
+        if bug == .LostReturn && a == .Released { c.arrivals.slots[CARD.minor.to_u64()].release = 0 }
+        if bug == .ForgotGrant && c.checking(CARD) { c.forget(CARD) }
+        let answer = if a is .Complete(ok) { InspectAct.Complete(if ok { .Some(true) } else { .None }) } else { InspectAct.Idle }
+        let loan = provide { Answering(answer) } { c.verified(h.now, [])? }
+        let ok = h.report(move loan, s, a)
+        if bug == .MissedPause && a == .Pause { c.owed.clear() }
+        let fresh = std.mem.replace(mut c.arrivals.newcomer, .None)
+        if fresh != (if a == .Complete(true) { .Some((gpu(0), "second")) } else { .None }) { ok = false }
+        if c.next(h.now)?.is_some() || !h.collect(mut peer, s, a)? || c.next(h.now)?.is_some() { ok = false }
+        let n = handoff_state(c, h)
+        if n.away != s.away {
+            if n.away { if !(c.event() is .Some(.Paused)) { ok = false } }
+            else if !(c.event() is .Some(.Resumed)) { ok = false }
+        }
+        if c.event().is_some() || !owns_file(mut ends, c.checking(CARD)) || listed(c, h.now) { ok = false }
+        if !ok || n.wrong { s.wrong = true; break }
+        s = n
+    }
+    let slot = c.arrivals.slots[CARD.minor.to_u64()]
+    let rest: Vec<u64> = [c.logind.talk.pending.len(), c.cards.len(), c.arrivals.uncertain, if slot.returning { 1u64 } else { 0 }, if slot.release == 0 { 0u64 } else { 1 }]
+    let refused = script.len() > 0 && (script[script.len() - 1] == .Late || script[script.len() - 1] == .WrongSerial)
+    Played { state: s, rest, refused }
+}
+
+test "replacement loans answer only their own pauses and progress through inspection" {
+    provide { Host, os.Waiting } {
+        for stable in [false, true] {
+            let model = Replacement { stable }
+            let sp = verify.spec<Replacement, Handoff, Turnover>(model)
+            let space = sp.explore(.{ name: "replacement" })
+            sp.liveness(space, .{ name: "replacement" })
+            for bug in [Mistake.None, .LatePause, .LostReturn, .ForgotGrant, .MissedPause] {
+                let code = Replay<Replacement, Handoff, Turnover> { model }
+                while code.attempt() is .Some(script) { code.add(script.clone(), replacement(script, bug)?) }
+                let runs = code.seen.clone()
+                let proof = sp.try_refine(space, mut code, .{ name: "replacement" }) { i: u64 => runs[i].state }
+                if bug == .None {
+                    proof.assert_proved()
+                    assert space.states_len() == (if stable { 9u64 } else { 11u64 })
+                    assert runs.len() == (if stable { 9u64 } else { 13u64 }) && code.refusals == 2 * runs.len()
+                } else { verify.breaks("wrong loan or pause", proof, .{}).assert_caught() }
+            }
+        }
+    }
+}
