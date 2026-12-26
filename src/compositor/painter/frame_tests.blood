@@ -75,6 +75,8 @@ fn submit(queue: u64, count: u32, info: u64, fence: u64) -> i32 {
 }
 
 priv extern service Obedient {
+    @c_symbol("platelet_test_drain") fn drain() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("platelet_test_pending") fn pending() -> std.ffi.CFn<fn(u64, u64) -> i32>;
     @c_symbol("platelet_test_agree") fn agree() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
     @c_symbol("platelet_test_memories") fn memories() -> std.ffi.CFn<fn(u64, u64) -> ()>;
     @c_symbol("platelet_test_requirements") fn requirements() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
@@ -99,6 +101,14 @@ priv fn obedient() -> Calls needs { Obedient } {
     }
 }
 
+/// Lets a frame that is drawn take what to draw from `at`, because this driver maps no memory.
+fn reads_look_at(mut frame: Frame, at: u64) {
+    match std.mem.replace(mut frame.input, .Pattern(Shared { buffer: 0, memory: 0, at })) {
+        .Pattern(shared) => { let Shared { .. } = move shared }
+        .Picture(source) => { let Imported { .. } = move source }
+    }
+}
+
 priv const ELSEWHERE: core.GpuId = core.GpuId { raw: 1 }
 
 test "only a picture for the GPU's own card comes with a fence, because any other may wait after it is drawn" {
@@ -111,7 +121,7 @@ test "only a picture for the GPU's own card comes with a fence, because any othe
             gpu.copier = .Some(Copier { family: 1, queue: 0, pool: page.address(1024) })
             let frame = gpu.frame(0, 64, 64, [LINEAR], 1, route)?
             defer gpu.free(move frame)
-            frame.look.at = page.address(0)
+            reads_look_at(mut frame, page.address(0))
             gpu.draw(mut frame, look([0; 12], 64, 64, .Upright, 0))?
             assert frame.ready().is_some() == (lends && route == .Own)
         }
@@ -161,18 +171,110 @@ test "a copy is given to the card that shows it once it is made" {
     } }
 }
 
-test "a picture can be drawn again after its copy was refused" {
-    provide { std.Unsafe } { provide { Vk, Obedient, os.Memory } {
+@c_fn("platelet_test_drain")
+fn drain(queue: u64) -> i32 {
+    provide { std.Unsafe } { put(queue, 1u64) }
+    OUT_OF_HOST_MEMORY
+}
+
+@c_fn("platelet_test_pending")
+fn pending(device: u64, fence: u64) -> i32 {
+    let _ = device
+    provide { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(fence).read() }
+}
+
+test "a refused copy leaves its drawing in flight without waiting for the queue" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, os.Memory, std.os.Libc, std.sys.MemFs } {
         let page = map(4096)?
         defer page.close()
         let calls = obedient()
         calls.submit = Obedient.submit().raw()
+        calls.wait_queue = Obedient.drain().raw()
+        calls.status = Obedient.pending().raw()
         let gpu = a_gpu(move calls, false)?
         defer gpu.abandon()
-        let courier = Courier { buffer: 0, memory: 0, commands: 0, drawn: page.put(0u64) }
-        gpu.copier = .Some(Copier { family: 1, queue: BUSY_QUEUE, pool: 0 })
-        assert (try gpu.send(courier, 0, 0, 0)).err() == .Some(.Refused { call: "vkQueueSubmit", code: OUT_OF_HOST_MEMORY })
-        gpu.copier = .Some(Copier { family: 1, queue: 0, pool: 0 })
-        assert (try gpu.send(courier, 0, 0, 0)).is_ok()
+        let queue = page.put(0u64)
+        for copy in [0u64, BUSY_QUEUE] {
+            gpu.copier = .Some(Copier { family: 1, queue: copy, pool: page.address(2048) })
+            let frame = gpu.frame(0, 64, 64, [LINEAR], 1, .Copied(ELSEWHERE))?
+            defer frame.abandon()
+            frame.queue = queue
+            reads_look_at(mut frame, page.address(1024))
+            let .Some(c) = frame.courier else { assert false; return }
+            let signal = page.put(0u64)
+            let drawing = page.put(NOT_READY)
+            frame.done = page.put(NOT_READY)
+            frame.courier = .Some(Courier { drawn: signal, drawing, ..c })
+            let sent = try gpu.draw(mut frame, look([0; 12], 64, 64, .Upright, 1))
+            if copy == BUSY_QUEUE { assert sent.err() == .Some(.Refused { call: "vkQueueSubmit", code: OUT_OF_HOST_MEMORY }) } else { assert sent.is_ok() }
+            assert !gpu.finished(mut frame)?
+            assert number(queue) == 0
+            let before = number(page.address(1024))
+            assert (try gpu.draw(mut frame, look([0; 12], 64, 64, .Quarter, 2))) is .Err(.InUse)
+            assert number(page.address(1024)) == before
+            put(drawing, OUT_OF_HOST_MEMORY)
+            put(frame.done, 0i32)
+            assert (try gpu.finished(mut frame)) == .Err(.Refused { call: "vkGetFenceStatus", code: OUT_OF_HOST_MEMORY })
+            put(drawing, NOT_READY)
+            assert !gpu.finished(mut frame)?
+            put(drawing, 0i32)
+            assert gpu.finished(mut frame)?
+            gpu.copier = .Some(Copier { family: 1, queue: 0, pool: page.address(2048) })
+            gpu.draw(mut frame, look([0; 12], 64, 64, .Quarter, 2))?
+            assert number(signal) == 0 && gpu.finished(mut frame)?
+        }
     } }
+}
+
+test "a short row or empty image never reaches the importing driver" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, os.Memory, std.os.Libc } {
+        let gpu = a_gpu(obedient(), false)?
+        defer gpu.abandon()
+        let valid = core.DmaBuf { fd: events.Lent.made_up(0), format: FORMAT, modifier: LINEAR, w: 64, h: 64, stride: 256, offset: 0 }
+        for from in [core.DmaBuf { stride: 252, ..valid }, core.DmaBuf { h: 0, ..valid }, core.DmaBuf { offset: 1, ..valid }] {
+            match move (try gpu.original(from)) {
+                .Ok(o) => { gpu.forget(move o); assert false }
+                .Err(e) => assert e == .NoUsableLayout
+            }
+        }
+    } }
+}
+
+test "the other monitor finishes while a refused copy still owns its drawing" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, os.Memory, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
+        let page = map(4096)?
+        defer page.close()
+        let calls = obedient()
+        calls.submit = Obedient.submit().raw()
+        calls.wait_queue = Obedient.drain().raw()
+        calls.status = Obedient.pending().raw()
+        let gpu = a_gpu(move calls, false)?
+        gpu.copier = .Some(Copier { family: 1, queue: BUSY_QUEUE, pool: page.address(2048) })
+        let es = Easel.new()
+        defer es.close()
+        es.open.push_linear(move gpu)
+        let queue = page.put(0u64)
+        let pending = page.put(NOT_READY)
+        for (id, route) in [(0u32, core.Route.Copied(ELSEWHERE)), (1, .Own)] {
+            es.connect(plug_of(id, route))
+            let frame = es.open[0].frame(id, 64, 64, [LINEAR], 1, route)?
+            frame.queue = queue
+            reads_look_at(mut frame, page.address(1024 + id.to_u64() * 512))
+            frame.done = page.put(NOT_READY)
+            if frame.courier is .Some(c) { frame.courier = .Some(Courier { drawn: page.put(0u64), drawing: pending, ..c }) }
+            es.images.push_linear(Image { output: monitor(id), slot: 0, frame })
+        }
+        assert es.draw(at(0, 0), .Some((.Upright, 1))).0 is .Some(.Failed { error: .OutOfMemory, .. })
+        assert number(queue) == 0
+        es.disconnect(monitor(0))
+        assert es.images.len_linear() == 2 && es.nap(0).is_some()
+        assert es.draw(at(1, 0), .Some((.Upright, 2))).0.is_none()
+        assert es.finish().is_none()
+        put(es.images.view_linear()[1].frame.done, 0u64)
+        assert es.finish() is .Some((.Drawn { output, .. }, _, _)) && output == monitor(1)
+        assert es.finish().is_none() && !es.sweep()
+        put(pending, 0i32)
+        assert es.sweep() && es.images.len_linear() == 1
+        assert es.finish().is_none() && es.nap(0).is_none()
+    } } }
 }

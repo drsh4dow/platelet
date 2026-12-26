@@ -47,6 +47,11 @@ pub const NO_SESSION: str = "org.freedesktop.login1.NoSessionForPID"
 pub linear struct Logind {
     priv bus: Bus
     priv talk: Talk
+    /// The message being handled. Kept so that its memory is used again.
+    priv heard: wire.dbus.Message = wire.dbus.Message.roomy()
+    /// The calls that change the terminal, encoded once the session is known. Changing it takes no memory.
+    priv switch_call: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pause_call: std.bytes.Bytes = std.bytes.Bytes.new()
     priv sleep_lock: Option<std.os.Fd>
     /// The descriptor that came with the last event.
     priv handed: Option<std.os.Fd>
@@ -55,14 +60,17 @@ pub linear struct Logind {
 /// Messages looked at per turn, so an app that floods us cannot hold up the event loop.
 priv const MESSAGES_PER_TURN: u64 = 64
 
+/// With this many answers due, nobody is waiting for one more terminal.
+priv const MOST_PENDING: u64 = 128
+
 pub fn Logind.over(move bus: Bus) -> Logind {
-    let l = Logind { bus: move bus, talk: Talk {}, sleep_lock: .None, handed: .None }
+    let l = Logind { bus: move bus, talk: Talk { pending: Vec.with_capacity<Pending>(MOST_PENDING + 64) }, sleep_lock: .None, handed: .None }
     l.expect(.Watch, l.bus.ask_bus("AddMatch", ["type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$LOGIND'"]))
     l.expect(.FindOwner, l.bus.ask_bus("GetNameOwner", [LOGIND]))
     l
 }
 
-pub fn Logind.close(move l: Logind) needs { Host } {
+pub fn Logind.close(move l: Logind) needs { os.Memory, std.os.Libc } {
     let Logind { bus, sleep_lock, handed, .. } = move l
     close_if_any(move sleep_lock)
     close_if_any(move handed)
@@ -87,7 +95,7 @@ pub fn Logind.watch_locks(mut l: Logind) { l.expect(.Watch, l.bus.ask_bus("AddMa
 pub fn Logind.delay_sleep(mut l: Logind, reason: str) { l.ask(.Inhibit, MANAGER_PATH, MANAGER, "Inhibit", ["sleep", "Platelet", reason.clone(), "delay"]) }
 
 /// Gives the lock from `delay_sleep` back.
-pub fn Logind.allow_sleep(mut l: Logind) needs { Host } { close_if_any(std.mem.replace(mut l.sleep_lock, .None)) }
+pub fn Logind.allow_sleep(mut l: Logind) needs { std.os.Libc } { close_if_any(std.mem.replace(mut l.sleep_lock, .None)) }
 
 /// Asks how many locks logind has on record for this process. `LogindEvent.Locks` follows.
 pub fn Logind.count_locks(mut l: Logind) { l.ask(.ListLocks, MANAGER_PATH, MANAGER, "ListInhibitors", []) }
@@ -105,25 +113,36 @@ pub fn Logind.take_control(mut l: Logind) {
 pub fn Logind.take_device(mut l: Logind, device: os.Device) { l.expect(.TakeDevice(device), l.bus.call(l.talk.call_about("TakeDevice", device))) }
 
 /// Says that we let go of a device logind asked back.
-pub fn Logind.confirm_pause(mut l: Logind, device: os.Device) { l.expect(.ConfirmPause, l.bus.call(l.talk.call_about("PauseDeviceComplete", device))) }
+pub fn Logind.confirm_pause(mut l: Logind, device: os.Device) {
+    // logind lends nothing before it told us of the session.
+    if l.pause_call.is_empty() { return }
+    l.expect(.ConfirmPause, l.bus.outbox.call_again(l.pause_call, [device.major, device.minor]))
+}
 
-/// Asks for another virtual terminal.
+/// Asks for another virtual terminal. While logind is far behind, this one stays.
 pub fn Logind.switch_terminal(mut l: Logind, vt: u32) {
+    if l.switch_call.is_empty() || l.talk.pending.len() >= MOST_PENDING || !l.bus.outbox.has_room(l.switch_call.len()) { return }
+    l.expect(.SwitchTerminal, l.bus.outbox.call_again(l.switch_call, [vt]))
+}
+
+/// The session is known. One without a screen has no terminal to leave.
+priv fn Logind.prepare(mut l: Logind) {
+    l.pause_call = l.talk.call_about("PauseDeviceComplete", os.Device { major: 0, minor: 0 }).encode()
     if l.talk.seat_path.is_empty() { return }
     let m = call(l.talk.seat_path, "org.freedesktop.login1.Seat", "SwitchTo")
-    m.push_u32(vt)
-    l.expect(.SwitchTerminal, l.bus.call(move m))
+    m.push_u32(0)
+    l.switch_call = m.encode()
 }
 
 /// The descriptor that came with the event `next` just returned. It is closed if nobody asks.
 pub fn Logind.received(mut l: Logind) -> Option<std.os.Fd> { std.mem.replace(mut l.handed, .None) }
 
 /// What happened next, or nothing once it would have to wait.
-pub fn Logind.next(mut l: Logind) -> Option<LogindEvent> needs { Host } fails { BusError } {
+pub fn Logind.next(mut l: Logind) -> Option<LogindEvent> needs { os.SocketSys, std.os.Libc } fails { BusError } {
     close_if_any(l.received())
     for _ in 0..MESSAGES_PER_TURN {
-        let .Some(m) = l.bus.next()? else { return .None }
-        let Heard { event, ask, descriptor } = l.talk.hear(m)
+        if !l.bus.next(mut l.heard)? { return .None }
+        let Heard { event, ask, descriptor } = l.talk.hear(l.heard)
         if move ask is .Some(Ask { request, call }) { l.expect(request, l.bus.call(move call)) }
         match descriptor {
             .None => {}
@@ -131,6 +150,7 @@ pub fn Logind.next(mut l: Logind) -> Option<LogindEvent> needs { Host } fails { 
             .SleepLock(index) => close_if_any(std.mem.replace(mut l.sleep_lock, l.bus.take(index)))
         }
         l.bus.close_descriptors()
+        if event is .Some(.Session(_)) { l.prepare() }
         if event.is_some() { return event }
     }
     .None
@@ -144,6 +164,6 @@ priv fn Logind.ask(mut l: Logind, request: Request, path: str, interface: str, m
 
 priv fn Logind.expect(mut l: Logind, request: Request, serial: u32) { l.talk.expect(request, serial) }
 
-priv fn close_if_any(move held: Option<std.os.Fd>) needs { Host } {
+priv fn close_if_any(move held: Option<std.os.Fd>) needs { std.os.Libc } {
     if move held is .Some(fd) { std.os.close_quiet(move fd) }
 }

@@ -3,7 +3,7 @@ namespace judge
 /// Keep the mode period as a fraction until locating each slot.
 @derive(Copy, Eq) priv struct RefreshPeriod { numerator: u64, denominator: u64 }
 
-priv fn refresh_period(run: Run, m: Measured) -> Option<RefreshPeriod> {
+priv fn refresh_period(run: Run, m: wire.probe.Monitor) -> Option<RefreshPeriod> {
     let rate = m.millihertz.to_u64()
     if rate == 0 { return .None }
     let found: Option<RefreshPeriod> = .None
@@ -48,13 +48,12 @@ priv fn RefreshPeriod.elapsed(c: RefreshPeriod, slot: u64) -> Option<u64> {
 
 /// Lighting can fall between refreshes. For each later picture subtract
 /// its cumulative mode offset. The earliest origin rules out shifts from
-/// late reports. A kernel delivery can lead scanout, so on that path use
-/// only source timestamps from the report.
-@derive(Copy) priv struct RefreshClock { timing: RefreshPeriod, zero: u64, through: u64, lighting: u64, counted: bool }
+/// late reports on the time-derived path. Counted pictures use their
+/// own local source interval instead.
+@derive(Copy) priv struct RefreshClock { timing: RefreshPeriod, zero: u64, through: u64, lighting: u64 }
 
-priv fn refresh_clock(run: Run, m: Measured, heard: [Flip], s: Shown, losses: Losses, period: u64) -> Option<RefreshClock> {
+priv fn refresh_clock(timing: RefreshPeriod, m: wire.probe.Monitor, heard: [Flip], s: Shown, losses: Losses, period: u64) -> Option<RefreshClock> {
     if heard.len() < 2 || m.first_ns >= m.certain_until_ns || m.certain_until_ns > std.i64.MAX.to_u64() { return .None }
-    let timing = refresh_period(run, m)?
     let end = m.certain_until_ns.to_i64()
     let last = heard.len() - 1
     if !m.certain {
@@ -78,7 +77,16 @@ priv fn refresh_clock(run: Run, m: Measured, heard: [Flip], s: Shown, losses: Lo
             stamp = losses.entries[listed].at
             reported = true
             listed += 1
-        } else if s.counted && !reported { continue }
+        }
+        // A wait supplies the source pair, even when the trace delivery
+        // was late. Do not use an unconfirmed successor as an anchor.
+        for w in m.waits {
+            if w.picture > last + 1 || w.picture != i + 1 && w.picture != i + 2 { continue }
+            let exact = if w.picture == i + 1 { w.shown_ns } else { w.previous_ns }
+            if reported && stamp.to_u64() != exact { return .None }
+            stamp = exact.to_i64()
+            reported = true
+        }
         if i == 0 { continue }
         let elapsed = timing.elapsed(slot)?
         if stamp < 0 || elapsed > stamp.to_u64() { return .None }
@@ -94,7 +102,7 @@ priv fn refresh_clock(run: Run, m: Measured, heard: [Flip], s: Shown, losses: Lo
     // if its predicted pictures fit every recorded microsecond or earlier.
     let zero = source
     if delivery < source && (source + offset) / 1000 > (delivery + offset) / 1000 { zero = delivery }
-    .Some(RefreshClock { timing, zero, through: last + lost, lighting: m.first_ns, counted: s.counted })
+    .Some(RefreshClock { timing, zero, through: last + lost, lighting: m.first_ns })
 }
 
 /// Subtract cumulative offsets, keeping the fractional carry at both
@@ -106,49 +114,38 @@ priv fn RefreshClock.at(c: RefreshClock, slot: u64) -> Option<i64> {
     .Some((c.zero + offset).to_i64())
 }
 
-/// A rounded duration alone cannot prove the last half microsecond. A
-/// unique longest call on this worker has its exact duration in the JSON.
-priv struct HoldCall { from: i64, until: i64, latest: i64 }
-
-priv fn hold_call(c: Call, calls: Vec<Call>, p: ProbeReport, complete: bool) -> HoldCall {
-    let took = c.to - c.from
-    let rounded = HoldCall { from: c.from, until: c.to - 500, latest: c.to.saturating_add(500) }
-    if !complete || c.from.to_u64() < p.from_ns { return rounded }
-    if calls.count({ other => other.on == c.on && other.to - other.from == took }) != 1 { return rounded }
-    for longest in p.longest_calls {
-        if thread(longest.thread) != c.on || longest.what.split("  ")[0] != c.what { continue }
-        let ns = (longest.ms * 1e6).round()
-        if !(ns >= 1e6 && ns < std.i64.MAX.to_f64()) { continue }
-        let exact = ns.to_i64()
-        if (exact - took).abs() > 500 || fixed(longest.ms, 3) != fixed(took.to_f64() / 1e6, 3) || c.from > std.i64.MAX - exact { continue }
-        let end = c.from + exact
-        return HoldCall { from: c.from, until: end, latest: end }
+/// On a counted stream Run.follows steps back from the closing
+/// scanout. The lighting picture can be between refreshes. On a
+/// time-derived stream a late closing report must not move the slot.
+priv fn blocked(g: Gap, waits: [wire.probe.Wait], schedule: Option<RefreshClock>, previous: u64, period: u64, need: u64) -> bool {
+    if waits.is_empty() || g.count == 0 { return false }
+    let first = waits[0]
+    let span = first.shown_ns - first.previous_ns
+    let step = if previous == 0 { period } else { span / (g.count + 1) }
+    if schedule.is_none() && (step == 0 || step > period + period / 10 || step < period - period / 10 || step > (span - 1) / g.count) { return false }
+    let next = first.shown_ns
+    if schedule is .Some(clock) {
+        let .Some(after) = clock.at(previous + g.count + 1) else { return false }
+        let .Some(before) = clock.at(previous) else { return false }
+        if !near_picture(first.previous_ns, before, period) || !near_picture(next, after, period) { return false }
+        next = std.num.min(next, after.to_u64())
     }
-    rounded
-}
-
-/// A delayed delivery may identify the following picture. It cannot
-/// give the worker more time. Count each missed refresh at most once.
-priv fn blocked(clock: RefreshClock, previous: u64, delivered: i64, g: Gap, calls: [HoldCall], period: u64, need: u64) -> bool {
-    let .Some(before) = clock.at(previous) else { return false }
-    let .Some(next) = clock.at(previous + g.count + 1) else { return false }
-    if (delivered - before).abs().to_u64() > period / 10 || (g.to - next).abs().to_u64() > period / 10 { return false }
-    if next <= before || g.count == 0 { return false }
-    // Match Run.follows on the scheduled pair. Lighting itself is
-    // off the grid, so the first interval uses the mode period.
-    let span = (next - before).to_u64()
-    let every = if previous == 0 { period } else { span / (g.count + 1) }
-    if clock.counted && (every == 0 || every > (span - 1) / g.count) { return false }
-    let held: u64 = 0
-    for i in 1..=g.count {
-        let at = if clock.counted {
-            next - (i * every).to_i64()
-        } else {
-            let .Some(slot) = clock.at(previous + i) else { return false }
-            slot
+    // verified_calls orders non-overlapping intervals on each worker.
+    // A single slot cannot therefore be spent by two calls.
+    let remaining = need
+    for w in waits {
+        if w.held == 0 { continue }
+        if w.held > remaining || w.until_ns >= next { return false }
+        let reached = 0u64
+        for k in 1..=g.count {
+            let at = if schedule is .Some(clock) {
+                let .Some(slot) = clock.at(previous + k) else { return false }
+                slot.to_u64()
+            } else { next - k * step }
+            if at > first.previous_ns && w.reserve() < at && w.until_ns >= at { reached += 1 }
         }
-        if at <= before { return false }
-        if calls.any({ c => c.from < at - 1_000_000 && c.until >= at && c.latest < next }) { held += 1 }
+        if w.held > reached { return false }
+        remaining -= w.held
     }
-    held >= need
+    remaining == 0
 }

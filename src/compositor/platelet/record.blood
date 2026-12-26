@@ -24,9 +24,11 @@ struct Record {
     unlisted: u64
     drawn: Vec<Drawn>
     priv calls: Calls = Calls {}
-    /// The longest display call on each thread.
+    /// The longest call on each thread.
     priv longest: Vec<Call>
-    /// The longest call on each thread since the last `measures`.
+    missing_calls: bool = false
+    /// Calls begun before this mark count only for the whole run, even if reported later.
+    priv from_ns: u64 = 0
     priv steady: Vec<Call> = Vec.with_capacity<Call>(16)
 }
 
@@ -42,8 +44,14 @@ struct Run {
     route: core.Route = .Own
     /// How many pictures each GPU told that it drew for it.
     painters: Vec<(core.GpuId, u64)> = []
+    receipt: Receipt = Receipt {}
+    copied_by: Option<core.GpuId> = .None
+    copies: u64 = 0
+    copy_failures: u64 = 0
+    draw_failures: u64 = 0
     /// How many pictures the core got for it, and how many frames were sent without a new one.
     drawn: u64 = 0
+    pulled: u64 = 0
     stale: u64 = 0
     priv images: [Image; 4] = [Image {}; 4]
     /// The step that the core last asked to be drawn, the slot that it last had an image for, and the step in the last
@@ -64,7 +72,11 @@ struct Run {
     /// When the last frame was sent, and when we heard of the last one that was shown.
     sent_ns: u64 = 0
     priv heard_ns: u64 = 0
-    /// When the frame of this turn was sent that we did not hear of yet.
+    /// Identity and worker service of the current order. The call to
+    /// commit brackets the enqueue between due_ns and sent_by.
+    priv served_ns: Option<u64> = .None
+    submission: core.Submission = core.Submission {}
+    priv sent_by: u64 = 0
     priv due_ns: Option<u64> = .None
     /// When the first one was sent that the card refused, if none was shown since then.
     refused_ns: Option<u64> = .None
@@ -101,6 +113,8 @@ struct Run {
     /// All turns before the last one, and that one until its last frame. `ticks` counts it if the driver does not.
     priv before: Turn = Turn {}
     priv turn: Turn = Turn {}
+    /// Ordered calls that kept a submitted frame waiting.
+    waits: Vec<wire.probe.Wait> = []
     /// The first of `missed`.
     misses: Vec<Miss>
     ticks: Ticks
@@ -146,13 +160,18 @@ priv const NO_CALLS: [Call; 32] = [Call {}; 32]
 @derive(Copy) priv struct Delay { without_ns: u64, had_ns: u64 }
 
 /// The calls to one GPU's driver.
-@derive(Copy) struct Drawn { gpu: core.GpuId, frames: u64 = 0, failed: u64 = 0, longest_ns: u64 = 0, longest_finish_ns: u64 = 0, images: u64 = 0, longest_image_ns: u64 = 0 }
+@derive(Copy) struct Drawn {
+    gpu: core.GpuId
+    frames: u64 = 0, failed: u64 = 0, longest_ns: u64 = 0, longest_finish_ns: u64 = 0
+    copies: u64 = 0, copy_failures: u64 = 0, longest_copy_ns: u64 = 0, longest_copy_finish_ns: u64 = 0
+    images: u64 = 0, longest_image_ns: u64 = 0
+}
 
 /// The parts of a turn.
 @derive(Copy, Eq) enum Part { Session, Displays, Painting, Core, Rest }
 
 /// What everything else has to wait for. A monitor is meant by its place in `runs`.
-@derive(Copy) enum Work { Cards, Monitors, News, Opening { compiling_ns: u64 }, Leftovers, Memory, Lighting(u64), Frame(u64), Image(u64), Drawing(u64) }
+@derive(Copy) enum Work { Cards, Monitors, News, Opening { compiling_ns: u64 }, Leftovers, Checking, Closing, Compiler, Making, Submitting, Memory, Lighting(u64), Frame(u64), Image(u64), Drawing(u64), Copying(u64) }
 
 /// The steps to a monitor's first frame.
 const FOUND: u64 = 0
@@ -162,12 +181,13 @@ priv const ASKED: u64 = 3
 priv const SENT: u64 = 4
 priv const STEPS: [str; 5] = ["monitor found", "image made", "last image ready", "GPU told to draw", "frame sent"]
 
+priv const MAX_PAINTERS: u64 = 4
 priv const MOST_MISSES: u64 = 32
 priv const MOST_CALLS: u64 = 2048
 /// Shorter calls are not told. So a frame may take that long to its card without a word.
 priv const LONG_NS: u64 = 1_000_000
 
-fn Record.new() -> Record { Record { runs: Vec.with_capacity<Run>(8), wakeups: 0, began_ns: .None, allocating: 0, allocated_at: .None, allocated_for: .Rest, allocations: 0, away: false, drawn: Vec.with_capacity<Drawn>(4), slow: Vec.with_capacity<Call>(MOST_CALLS), unlisted: 0, longest: Vec.with_capacity<Call>(8) } }
+fn Record.new() -> Record { Record { runs: Vec.with_capacity<Run>(8), wakeups: 0, began_ns: .None, allocating: 0, allocated_at: .None, allocated_for: .Rest, allocations: 0, away: false, drawn: Vec.with_capacity<Drawn>(MAX_PAINTERS), slow: Vec.with_capacity<Call>(MOST_CALLS), unlisted: 0, longest: Vec.with_capacity<Call>(8) } }
 
 /// Notes what passes between the core and the monitors, and changes nothing.
 layer NotedScreens(record: view std.sync.Mutex<Record>): core.Screens needs { core.Screens, std.sys.Clock } {
@@ -177,7 +197,7 @@ layer NotedScreens(record: view std.sync.Mutex<Record>): core.Screens needs { co
         record.with { mut r => r.hears(now) }
         if event is .Some(e) {
             record.with { mut r =>
-                r.on_screen(e)
+                r.received(e, now)
                 if e is .Connected { output, .. } { r.reached(output, FOUND, now) }
                 if e is .Imported { output, fb } { r.reached(output, READY, now); r.on_import(output, fb) }
             }
@@ -292,8 +312,10 @@ fn Record.on_call(mut r: Record, what: Work, from_ns: u64, until_ns: u64) { r.no
 
 priv fn Record.note(mut r: Record, call: Call) {
     let took = call.span.took()
+    // A submitted picture is evidence of work even when both clock reads agree.
+    if took == 0 && call.span.on is .Drawing(_) && !(call.what is .Drawing(_) | .Copying(_)) { return }
     keep_longest(mut r.longest, call)
-    keep_longest(mut r.steady, call)
+    if call.span.from_ns >= r.from_ns { keep_longest(mut r.steady, call) }
     if took >= LONG_NS {
         if r.slow.len() < MOST_CALLS { r.slow.push(call) } else { r.unlisted += 1 }
     }
@@ -304,24 +326,26 @@ priv fn Record.note(mut r: Record, call: Call) {
 
 priv fn keep_longest(mut all: Vec<Call>, call: Call) {
     let known = all.find_index({ l => l.span.on == call.span.on })
-    if known is .Some(i) { if call.span.took() > all[i].span.took() { all[i] = call } } else { all.push(call) }
+    let .Some(i) = known else { all.push(call); return }
+    // Warm-up can deliver the opening call after the calls made next.
+    let best = all[i].span
+    if call.span.took() > best.took() || call.span.took() == best.took() && call.span.from_ns < best.from_ns { all[i] = call }
 }
 
 /// From now on `longest_calls` is about what follows.
-fn Record.measures(mut r: Record) { r.steady.clear() }
+fn Record.measures(mut r: Record, from_ns: u64) { r.from_ns = from_ns; r.steady.clear() }
 
-/// The longest call on each thread since the last `measures`. The display threads tell only of those that took
-/// over a millisecond, or longer than any before.
-fn Record.longest_calls(r: Record) -> Vec<LongCall> { [r.told(call) for call in r.steady] }
+/// The longest call begun on each thread since the last `measures`.
+fn Record.longest_calls(r: Record) -> Vec<wire.probe.Call> { [r.told(call) for call in r.steady] }
 
 /// The longest call of all.
-fn Record.longest_call(r: Record) -> Option<LongCall> {
+fn Record.longest_call(r: Record) -> Option<wire.probe.Call> {
     let all: Vec<Call> = []
     for call in r.longest { if all.is_empty() || call.span.took() > all[0].span.took() { all = [call] } }
     if all.is_empty() { .None } else { .Some(r.told(all[0])) }
 }
 
-priv fn Record.told(r: Record, call: Call) -> LongCall { LongCall { ms: call.span.took().to_f64() / 1e6, thread: call.span.on.name(), what: r.name(call) } }
+priv fn Record.told(r: Record, call: Call) -> wire.probe.Call { wire.probe.Call { ms: call.span.took().to_f64() / 1e6, thread: call.span.on.name(), what: r.name(call) } }
 
 /// Whether a card's thread made `call` only because the card refused a frame. It then looks for monitors, and
 /// lights that one again. What a cable leads to meanwhile looks the same.
@@ -345,14 +369,26 @@ priv fn Record.failed(mut r: Record, i: u64, error: core.ScreenError) {
 
 priv fn Span.took(s: Span) -> u64 { s.until_ns.saturating_sub(s.from_ns) }
 
+/// The worker has taken this submission off its queue. Its driver call may
+/// take no measurable time. An older order cannot end the current wait.
+priv fn Record.served(mut r: Record, output: core.OutputId, submission: Option<core.Submission>, call: screens.Took) {
+    for run in mut r.runs {
+        if run.output != output || run.gone || run.gpu.raw != call.card.minor || run.flying == .None { continue }
+        if submission is .Some(id) && id != run.submission { continue }
+        if call.from_ns >= run.sent_ns && run.served_ns.is_none() { run.served_ns = .Some(call.from_ns) }
+    }
+}
+
 /// Notes a call on a card's display thread.
 fn Record.on_display(mut r: Record, call: screens.Took) {
     let what: Work = match call.work {
+        .Missing => { r.missing_calls = true; return }
+        .Served { output, submission } => { r.served(output, .Some(submission), call); return }
         .Cards => .Cards
         .Monitors => .Monitors
         .News => .News
         .Image(output) => r.about(output, { i => .Image(i) })
-        .Frame(output) => r.about(output, { i => .Frame(i) })
+        .Frame(output) => { r.served(output, .None, call); r.about(output, { i => .Frame(i) }) }
         .Lighting(output) => r.about(output, { i => .Lighting(i) })
     }
     let told = Call { what, span: Span { from_ns: call.from_ns, until_ns: call.until_ns, on: .Display(core.GpuId { raw: call.card.minor }) } }
@@ -362,43 +398,96 @@ fn Record.on_display(mut r: Record, call: screens.Took) {
 /// Notes a call to a GPU's driver. That excuses no missed refresh.
 fn Record.on_drawing(mut r: Record, call: painter.Took) {
     let span = Span { from_ns: call.from_ns, until_ns: call.until_ns, on: .Drawing(call.gpu) }
-    let output = match call.work {
-        .Opening { compiling_ns } => { r.note(Call { what: .Opening { compiling_ns }, span }); return }
-        .Leftovers => { r.note(Call { what: .Leftovers, span }); return }
-        .Memory => { r.note(Call { what: .Memory, span }); return }
-        .Finished { output, .. } | .Image { output, .. } | .Frame { output, .. } => output
-    }
-    let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
-    let took = span.took()
-    if r.drawn.find_index({ d => d.gpu == call.gpu }) is .Some(g) {
-        let over: Option<bool> = match call.work { .Frame { drawn, .. } => drawn, .Finished { drawn, .. } => .Some(drawn), _ => .None }
-        if over is .Some(drawn) { if drawn { r.drawn[g].frames += 1; r.runs[i].drew(call.gpu) } else { r.drawn[g].failed += 1 } }
-        if call.work is .Finished { .. } {
-            r.drawn[g].longest_finish_ns = std.num.max(r.drawn[g].longest_finish_ns, took)
-            return
+    let what: Work = match call.work {
+        .Opening { compiling_ns } => .Opening { compiling_ns }
+        .Checking => .Checking
+        .Compiler => .Compiler
+        .Closing => .Closing
+        .Making => .Making
+        .Submitting => .Submitting
+        .Missing => { r.missing_calls = true; return }
+        .Leftovers => .Leftovers
+        .Memory => .Memory
+        .Image { output, made } => {
+            let .Some(i) = r.runs.find_index { run => run.output == output } else { r.note(Call { what: .Making, span }); return }
+            if made && r.drawn.find_index({ d => d.gpu == call.gpu }) is .Some(g) {
+                r.drawn[g].images += 1
+                r.drawn[g].longest_image_ns = std.num.max(r.drawn[g].longest_image_ns, span.took())
+                r.reached(output, IMAGE, call.until_ns)
+            }
+            .Image(i)
         }
-        if call.work is .Frame { .. } {
-            r.drawn[g].longest_ns = std.num.max(r.drawn[g].longest_ns, took)
-        } else if call.work is .Image { made: true, .. } {
-            r.drawn[g].images += 1
-            r.drawn[g].longest_image_ns = std.num.max(r.drawn[g].longest_image_ns, took)
+        .Finished { output, .. } | .Frame { output, .. } | .Copy { output, .. } | .CopyFinished { output, .. } => {
+            let .Some(i) = r.runs.find_index { run => run.output == output } else { r.missing_calls = true; return }
+            r.on_result(i, call)
+            if call.work is .Finished { .. } | .CopyFinished { .. } { return }
+            if call.work is .Copy { .. } { .Copying(i) } else { .Drawing(i) }
         }
     }
-    let makes = call.work is .Image { .. }
-    if !(call.work is .Image { made: false, .. } | .Frame { drawn: .Some(false), .. }) { r.reached(output, if makes { IMAGE } else { ASKED }, call.until_ns) }
-    r.note(Call { what: if makes { .Image(i) } else { .Drawing(i) }, span })
+    r.note(Call { what, span })
 }
 
-priv fn Run.drew(mut run: Run, gpu: core.GpuId) { if run.painters.find_index({ p => p.0 == gpu }) is .Some(i) { run.painters[i].1 += 1 } else { run.painters.push((gpu, 1)) } }
+priv fn Record.on_result(mut r: Record, i: u64, call: painter.Took) {
+    let .Some(g) = r.drawn.find_index { d => d.gpu == call.gpu } else { r.missing_calls = true; return }
+    let took = call.until_ns.saturating_sub(call.from_ns)
+    let route = r.runs[i].route
+    match call.work {
+        .Frame { output, drawn } => {
+            r.drawn[g].longest_ns = std.num.max(r.drawn[g].longest_ns, took)
+            if drawn != .Some(false) { r.reached(output, ASKED, call.until_ns) }
+        }
+        .Finished { .. } => { r.drawn[g].longest_finish_ns = std.num.max(r.drawn[g].longest_finish_ns, took) }
+        .Copy { .. } => { r.drawn[g].longest_copy_ns = std.num.max(r.drawn[g].longest_copy_ns, took) }
+        .CopyFinished { .. } => { r.drawn[g].longest_copy_finish_ns = std.num.max(r.drawn[g].longest_copy_finish_ns, took) }
+        _ => return
+    }
+    if call.work is .Copy { .. } | .CopyFinished { .. } {
+        if call.gpu != r.runs[i].gpu { r.runs[i].receipt.bad = true; return }
+    }
+    match r.runs[i].receipt.take(call, route is .Pulled(_)) {
+        .None => {}
+        .Some(.Copied(true)) => {
+            r.drawn[g].copies += 1
+            r.runs[i].copies += 1
+            r.runs[i].copied_by = .Some(call.gpu)
+        }
+        .Some(.Copied(false)) => { r.drawn[g].copy_failures += 1; r.runs[i].copy_failures += 1 }
+        .Some(.Drawn(true)) => {
+            r.drawn[g].frames += 1
+            r.runs[i].drew(call.gpu)
+            if route is .Pulled(source) && (source != call.gpu || source == r.runs[i].gpu) { r.runs[i].receipt.bad = true }
+        }
+        .Some(.Drawn(false)) => { r.drawn[g].failed += 1; r.runs[i].draw_failures += 1 }
+    }
+}
+
+priv fn Run.drew(mut run: Run, gpu: core.GpuId) {
+    if run.painters.find_index({ p => p.0 == gpu }) is .Some(i) { run.painters[i].1 += 1 }
+    else if run.painters.len() < MAX_PAINTERS { run.painters.push((gpu, 1)) }
+    else { run.receipt.bad = true }
+}
+
+fn Run.drawings(run: Run) -> u64 {
+    let count: u64 = 0
+    for (_, n) in run.painters { count += n }
+    count
+}
 
 /// The core asks for a picture of this step. It has one question about a monitor open at a time.
-fn Record.on_ask(mut r: Record, output: core.OutputId, step: u32) { for run in mut r.runs { if run.output == output { run.asked = step } } }
+fn Record.on_ask(mut r: Record, output: core.OutputId, step: u32) { for run in mut r.runs { if run.output == output { run.receipt.ask(); run.asked = step } } }
 
 fn Record.on_paint(mut r: Record, e: core.PaintEvent) {
     match e {
         .Made { output, slot, .. } => for run in mut r.runs { if run.output == output { run.made = slot.to_u64() } }
-        .Drawn { output, slot, .. } => for run in mut r.runs { if run.output == output { run.drawn += 1; run.images[slot.to_u64()].step = .Some(run.asked) } }
-        .Failed { .. } => {}
+        .Drawn { output, slot, .. } => for run in mut r.runs { if run.output == output {
+            run.receipt.answer(true)
+            run.drawn += 1
+            if run.route is .Pulled(_) { run.pulled += 1 }
+            run.images[slot.to_u64()].step = .Some(run.asked)
+        } }
+        .Failed { output, .. } => for run in mut r.runs {
+            if run.output == output && run.receipt.stage != .Idle { run.receipt.answer(false) }
+        }
     }
 }
 
@@ -406,9 +495,10 @@ fn Record.on_paint(mut r: Record, e: core.PaintEvent) {
 fn Record.on_import(mut r: Record, output: core.OutputId, fb: core.FbId) { for run in mut r.runs { if run.output == output { run.images[run.made] = Image { fb: .Some(fb) } } } }
 
 /// The card took this frame.
-fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) { for run in mut r.runs { if run.output == output { run.sends(plan) } } }
+fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) { for run in mut r.runs { if run.output == output && !run.gone { run.sends(plan) } } }
 
 priv fn Run.sends(mut run: Run, plan: core.Plan) {
+    run.submission = plan.submission
     let step: Option<u32> = .None
     for image in mut run.images { if plan.hardware_layers.len() == 1 && image.fb == .Some(plan.hardware_layers[0].fb) { step = std.mem.replace(mut image.step, .None) } }
     if step.is_none() || step == run.shown { run.stale += 1 }
@@ -416,12 +506,23 @@ priv fn Run.sends(mut run: Run, plan: core.Plan) {
 }
 
 /// A monitor's pictures take this route from now on.
-fn Record.on_route(mut r: Record, output: core.OutputId, route: core.Route) { for run in mut r.runs { if run.output == output { run.route = route } } }
+fn Record.on_route(mut r: Record, output: core.OutputId, route: core.Route) {
+    // The source may have no monitor, or its monitor may connect after the panel.
+    let source = match route { .Own => Option<core.GpuId>.None, .Straight(gpu) | .Copied(gpu) | .Pulled(gpu) => Option.Some(gpu) }
+    if source is .Some(gpu) {
+        if !r.drawn.any({ d => d.gpu == gpu }) {
+            if r.drawn.len() < MAX_PAINTERS { r.drawn.push(Drawn { gpu }) } else { r.missing_calls = true }
+        }
+    }
+    for run in mut r.runs { if run.output == output { run.route = route } }
+}
 
 fn Record.on_commit(mut r: Record, output: core.OutputId, refused: Option<core.ScreenError>, from_ns: u64, until_ns: u64) {
-    let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
+    let .Some(i) = r.runs.find_index({ run => run.output == output && !run.gone }) else { return }
     let lights = !r.runs[i].lit
     r.now_ns = std.num.max(r.now_ns, until_ns)
+    r.runs[i].served_ns = .None
+    r.runs[i].sent_by = until_ns
     r.runs[i].sent_ns = from_ns
     if refused is .Some(error) { r.failed(i, error) } else {
         r.reached(output, SENT, until_ns)
@@ -435,28 +536,29 @@ fn Record.on_commit(mut r: Record, output: core.OutputId, refused: Option<core.S
     r.on_call(if lights { .Lighting(i) } else { .Frame(i) }, from_ns, until_ns)
 }
 
-fn Record.on_screen(mut r: Record, e: core.ScreenEvent) {
+fn Record.received(mut r: Record, e: core.ScreenEvent, received_ns: u64) {
     match e {
         .Connected { output, connector, gpu, w, h, millihertz, .. } => {
             let title = "$connector  ${w}x$h at ${std.text.fmt_f64_fixed(millihertz.to_f64() / 1000.0, 3)} Hz"
             if r.drawn.find_index({ d => d.gpu == gpu }).is_none() { r.drawn.push(Drawn { gpu }) }
-            r.runs.push(Run { output, gpu, title, connector: connector.clone(), w, h, millihertz, painters: Vec.with_capacity<(core.GpuId, u64)>(4), ticks: Ticks.new(millihertz), misses: Vec.with_capacity<Miss>(MOST_MISSES) })
+            r.runs.push(Run { output, gpu, title, connector: connector.clone(), w, h, millihertz, painters: Vec.with_capacity<(core.GpuId, u64)>(MAX_PAINTERS), ticks: Ticks.new(millihertz), waits: Vec.with_capacity<wire.probe.Wait>(wire.probe.MAX_WAITS), misses: Vec.with_capacity<Miss>(MOST_MISSES) })
         }
-        .Flipped { output, sequence, at_ns } => {
-            let .Some(i) = r.runs.find_index({ run => run.output == output }) else { return }
+        .Flipped { output, sequence, at_ns, submission } => {
+            let .Some(i) = r.runs.find_index({ run => run.output == output && !run.gone }) else { return }
+            if r.runs[i].submission != submission || submission.raw > 0 && r.runs[i].flying == .None { return }
             r.runs[i].counted = sequence.is_some()
             for c in r.longest {
                 if c.span.on == .Display(r.runs[i].gpu) { r.runs[i].unreported_ns = std.num.min(c.span.took(), LONG_NS) }
             }
             r.now_ns = std.num.max(r.now_ns, at_ns)
-            r.runs[i].flipped(Flip { sequence: sequence ?? 0, at_ns }, r.away, r.now_ns, r.calls)
+            r.runs[i].flipped(Flip { sequence: sequence ?? 0, at_ns }, r.away, received_ns, r.calls)
         }
         // Without a frame on its way, an image was refused.
-        .Failed { output, error } => if r.runs.find_index({ run => run.output == output && run.flying != .None }) is .Some(i) {
+        .Failed { output, error, submission } => if r.runs.find_index({ run => run.output == output && !run.gone && run.flying != .None && submission == .Some(run.submission) }) is .Some(i) {
             r.runs[i].commits -= 1
             r.failed(i, error)
         }
-        .Cleared { .. } | .Imported { .. } => {}
+        .Unknown { .. } | .Cleared { .. } | .Imported { .. } => {}
         .Gone { output } => for i in 0..r.runs.len() { if r.runs[i].output == output && !r.runs[i].gone { r.runs[i].gone = true; r.leaves(i, r.now_ns) } }
     }
 }
@@ -515,18 +617,15 @@ fn Run.flipped(mut run: Run, flip: Flip, away: bool, now_ns: u64, calls: Calls) 
 priv fn Run.follows(mut run: Run, flip: Flip, calls: Calls) {
     let (last, period, lights) = (run.last.at_ns, run.ticks.period_ns, run.flying == .Lighting)
     let lasted = flip.at_ns.saturating_sub(last)
-    let delay = run.delay(flip.at_ns, flip.at_ns.saturating_sub(1), calls)
-    // The refresh that it takes is none that it missed: the one that shows it, or the last one before it set the mode.
-    let earlier = flip.at_ns - std.num.min(period, lasted)
-    let held_until = std.num.min(delay.had_ns + LONG_NS, if lights { earlier } else { std.num.max(delay.had_ns, earlier) })
     if run.counted {
         // The kernel may report the same refresh twice.
         let count = flip.sequence.wrapping_sub(run.last.sequence).to_u64().saturating_sub(1)
         run.turn.left = run.turn.left.plus(Left { least: count, most: count })
         let (refresh, every): (Option<u64>, u64) = if run.lit_by_last && lights { (.None, period) } else if lights { (.Some(last), period) } else { (.Some(flip.at_ns), if run.lit_by_last { period } else { std.num.max(lasted / (count + 1), 1) }) }
-        run.turn.held_up = run.turn.held_up.plus(refreshes(delay.without_ns, held_until, refresh, every))
+        if count > 0 { run.waits_for(flip, calls, refresh, every) }
     } else {
-        run.ticks.waited(delay.without_ns, held_until)
+        let delay = run.delay(flip.at_ns, flip.at_ns.saturating_sub(1), calls)
+        run.waits_for(flip, calls, .None, period)
         // One that sets the mode takes the last refresh before that.
         let sent = if lights { flip.at_ns.saturating_sub(period) } else { run.due_ns ?? last }
         let slack = if run.unreported_ns == 0 && lasted > period + period / PROMPT.to_u64() { LONG_NS } else { run.unreported_ns }
@@ -534,11 +633,42 @@ priv fn Run.follows(mut run: Run, flip: Flip, calls: Calls) {
         // Any of those calls can be too short to report.
         let waited = slack.saturating_mul(1 + run.ahead)
         let had = std.num.min(flip.at_ns, std.num.max(delay.had_ns, sent).saturating_add(waited))
-        run.ticks.next(sent, if lights { sent } else { had }, flip.at_ns)
+        run.ticks.advance(sent, if lights { sent } else { had }, flip.at_ns, mut run.waits)
     }
     run.between_ns += lasted
     run.turn.lasted_ns += lasted
     run.followed += 1
+}
+
+/// Replay the display worker from the earliest possible enqueue. A free
+/// interval ends the chain. Each requested call has its own reserve and end.
+priv fn Run.waits_for(mut run: Run, flip: Flip, calls: Calls, refresh: Option<u64>, every: u64) {
+    let .Some(begin) = run.due_ns else { return }
+    if begin < run.heard_ns || run.flying == .None || run.gone || run.sent_by < begin || run.sent_by >= flip.at_ns { return }
+    let available = begin
+    let first = run.waits.len()
+    let keep = first
+    for at in calls.count.saturating_sub(32)..calls.count {
+        let c = calls.last[at % 32]
+        if c.span.on != .Display(run.gpu) || c.span.took() < LONG_NS || c.span.until_ns <= run.sent_by { continue }
+        let w = wire.probe.Wait {
+            output: run.output.raw, picture: run.frames + 1, submission: run.submission.raw
+            previous_ns: run.last.at_ns, received_ns: run.heard_ns, served_ns: run.served_ns, held: 0, begin_ns: begin, sent_ns: run.sent_by, shown_ns: flip.at_ns
+            from_ns: c.span.from_ns, until_ns: c.span.until_ns
+        }
+        if !w.continues(available) || run.waits.len() == wire.probe.MAX_WAITS || run.waits.len() > first && w.from_ns < available { break }
+        run.waits.push(w)
+        available = w.until_ns
+        if !c.was_asked_for() { continue }
+        if run.counted {
+            let held = refreshes(std.num.max(run.last.at_ns, w.reserve()), w.until_ns, refresh, every)
+            if held.most > 0 { keep = run.waits.len(); run.waits[keep - 1].held = held.least }
+            run.turn.held_up = run.turn.held_up.plus(held)
+        } else {
+            if run.ticks.waited(w.reserve(), w.until_ns, mut run.waits) { keep = run.waits.len() }
+        }
+    }
+    while run.waits.len() > keep { let _ = run.waits.try_remove(run.waits.len() - 1) }
 }
 
 /// How many refreshes there were after `from_ns` and until `until_ns`. One was at `refresh_ns`, if that is known.
@@ -654,6 +784,10 @@ fn Record.report(r: Record) -> str {
             out.push("  moving     $refreshes refreshes at $rate Hz, ${run.missed} missed, ${run.held_up} held up while a monitor was lit or looked for\n")
         }
         out.push(run.doubts())
+        if !run.waits.is_empty() {
+            out.push("  orders     output ${run.output.raw}, last submission ${run.submission.raw}\n")
+            for w in run.waits { out.push("${w.line()}\n") }
+        }
         let unlisted = run.missed
         for m in run.misses {
             out.push("  missed     ${m.count} after refresh ${m.after.sequence} at ${m.after.at_ns} ns\n")
@@ -663,14 +797,34 @@ fn Record.report(r: Record) -> str {
     }
     for d in r.drawn {
         out.push("drawing on card${d.gpu.raw}, on ${Thread.Drawing(d.gpu).name()}\n  frames     ${d.frames} drawn, ${d.failed} not, longest ${ms(d.longest_ns)} ms\n  images     ${d.images} made, longest ${ms(d.longest_image_ns)} ms\n")
+        out.push("  copies     ${d.copies} copied, ${d.copy_failures} not, longest ${ms(d.longest_copy_ns)} ms\n")
+        out.push("  driver ns  draw ${d.longest_ns}, image ${d.longest_image_ns}, copy ${d.longest_copy_ns}\n")
+        if d.longest_copy_finish_ns > 0 { out.push("  finished   longest ${ms(d.longest_copy_finish_ns)} ms after the GPU was told to copy\n") }
         if d.longest_finish_ns > 0 { out.push("  finished   longest ${ms(d.longest_finish_ns)} ms after the GPU was told to draw\n") }
     }
-    out.push("display calls\n")
-    for call in r.longest { if !(call.span.on is .Drawing(_)) { out.push("  longest  on ${call.span.on.name()}: ${ms(call.span.took())} ms, ${r.name(call)}\n") } }
-    for call in r.slow { out.push("waited ${ms(call.span.took())} ms at ${call.span.from_ns} ns: ${r.name(call)}${if call.span.on == .Main { "" } else { "  on ${call.span.on.name()}" }}\n") }
+    out.push("drawing and display calls\n")
+    for call in r.longest {
+        out.push(r.timing("whole", call))
+        out.push("  longest  on ${call.span.on.name()}: ${ms(call.span.took())} ms, ${r.name(call)}\n")
+    }
+    for call in r.steady { out.push(r.timing("measured", call)) }
+    if r.missing_calls { out.push("  driver calls missing from the report\n") }
+    // Warm-up can report image creation and submission before the earlier
+    // GPU open. Put retained calls in clock order only when reporting.
+    let slow = r.slow.clone()
+    slow.sort_by_key { c => c.span.from_ns }
+    for call in slow {
+        out.push(r.timing("slow", call))
+        out.push("waited ${ms(call.span.took())} ms at ${call.span.from_ns} ns: ${r.name(call)}${if call.span.on == .Main { "" } else { "  on ${call.span.on.name()}" }}\n")
+    }
     if r.unlisted > 0 { out.push("waited ${r.unlisted} more times\n") }
     out.push("woke up ${r.wakeups} times\nallocated memory in ${r.allocating} turns, the last after ${r.allocated_at ?? 0} wakeups, ${r.allocated_for.name()}\n")
     out
+}
+
+/// Preserve the actual endpoints even when two different calls round to the same milliseconds.
+priv fn Record.timing(r: Record, scope: str, c: Call) -> str {
+    "  $scope call ${c.span.from_ns}..${c.span.until_ns} ns on ${c.span.on.name()}: ${r.name(c)}\n"
 }
 
 /// What a monitor's first frame waited for, step by step. Every time counts from when Platelet got a display.
@@ -694,10 +848,16 @@ priv fn Record.name(r: Record, call: Call) -> str {
         .News => "reading news of frames"
         .Opening { compiling_ns } => "opening the GPU, ${ms(compiling_ns)} ms of it waiting for its shaders to compile"
         .Leftovers => "freeing images of monitors that are gone"
+        .Checking => "checking whether a drawing is finished"
+        .Compiler => "managing the shader compiler"
+        .Closing => "closing the GPU"
+        .Making => "making a drawing image"
+        .Submitting => "submitting a drawing"
         .Memory => "asking how much memory the GPU has in use"
         .Lighting(i) => "lighting ${r.runs[i].title}"
         .Frame(i) => "a frame for ${r.runs[i].title}"
         .Image(i) => "making or freeing images for ${r.runs[i].title}"
+        .Copying(i) => "a frame copied for ${r.runs[i].title}"
         .Drawing(i) => "a frame drawn for ${r.runs[i].title}"
     }
 }

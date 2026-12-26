@@ -1,22 +1,68 @@
 namespace painter
 
-/// What the main thread asks of a GPU's own thread.
+/// What a GPU's thread has to know of a monitor. Its `epoch` is a new one each time its route changes, so that what is
+/// left from before cannot be taken for what is asked now.
+@derive(Copy, bind.Pack) struct Plug { output: core.OutputId, epoch: u64 = 0, name: Name, w: u32, h: u32, layouts: Layouts, times: u32 = 1, route: core.Route = .Own }
+
+/// A connector's name as `short` makes it.
+@derive(Copy, Eq) struct Name { letters: [u8; 12] }
+
+impl bind.Pack for Name {
+    fn pack(n: Self, mut out: buf<u8>) { for i in 0..12u64 { bind.Pack.pack(n.letters[i], mut out) } }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Self fails { std.Malformed } {
+        let n = Name { letters: [0; 12] }
+        for i in 0..12u64 { n.letters[i] = bind.Pack.unpack(bytes, mut r)? }
+        n
+    }
+}
+
+/// The layouts that a card takes. More than 64 are left out, which only narrows the choice. It needs no memory of its
+/// own, so that a monitor can change its route in the middle of its frames.
+@derive(Copy) struct Layouts { values: [u64; 64] = [0; 64], count: u64 = 0 }
+
+fn Layouts.of(all: [u64]) -> Layouts {
+    let l = Layouts { count: std.num.min(all.len(), 64) }
+    for i in 0..l.count { l.values[i] = all[i] }
+    l
+}
+
+impl bind.Pack for Layouts {
+    fn pack(l: Self, mut out: buf<u8>) {
+        bind.Pack.pack(l.count, mut out)
+        for i in 0..l.count { bind.Pack.pack(l.values[i], mut out) }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Self fails { std.Malformed } {
+        let l = Layouts { count: bind.Pack.unpack(bytes, mut r)? }
+        if l.count > 64 { fail std.Malformed { at: r.at } }
+        for i in 0..l.count { l.values[i] = bind.Pack.unpack(bytes, mut r)? }
+        l
+    }
+}
+
+/// What the main thread asks of a GPU's own thread. A descriptor in it is handed over.
 @derive(bind.Pack) enum Order {
     /// Which GPU it is. This comes first.
     Begin { gpu: core.GpuId, address: str }
     /// Opens the GPU now, because it has monitors.
     Warm
-    Connect { output: core.OutputId, connector: str, w: u32, h: u32, layouts: Vec<u64>, times: u32, route: core.Route }
+    Connect(Plug)
     Disconnect(core.OutputId)
     Regained
-    Image { output: core.OutputId, slot: u32 }
-    Paint { output: core.OutputId, slot: u32, turn: settings.Turn, step: u32 }
+    Image(Ticket)
+    Paint { ticket: Ticket, turn: settings.Turn, step: u32 }
+    /// Makes an image that the pictures in another GPU's `buffer` are copied into.
+    Bind { ticket: Ticket, buffer: core.DmaBuf }
+    /// Copies the picture that the other GPU has finished.
+    Pull(Ticket)
 }
+
+/// For an order that nobody will carry out.
+fn Order.discard(o: Order) needs { std.os.Libc } { if o is .Bind { buffer, .. } { std.os.close_quiet(std.os.from_raw(buffer.fd.raw())) } }
 
 /// What a GPU's thread answers. Every descriptor in it is handed over.
 @derive(bind.Pack) enum Word {
-    Answer { event: core.PaintEvent, took: Took }
-    /// The GPU was opened, or images of monitors that are gone were let go, or a drawing began.
+    Answer { ticket: Ticket, event: core.PaintEvent, took: Took }
+    /// A driver call that did not itself answer the core.
     Took(Took)
     /// How many bytes of memory this program uses on the GPU, now that images were made or let go.
     Uses { used: u64, took: Took }
@@ -24,11 +70,26 @@ namespace painter
     Trouble { reason: str }
 }
 
-/// A call to a GPU's driver, and what it was for. `Finished` is no call, but how long the GPU drew. It
-/// follows a `Frame` whose `drawn` is not known yet.
-@derive(Copy, Eq, Show, bind.Pack) pub struct Took { pub gpu: core.GpuId, pub work: Work, pub from_ns: u64, pub until_ns: u64 }
+/// A call, or the elapsed time to finish a pending drawing or copy. Both legs of a picture
+/// carry the same request. A dropped timing is `Missing`, never a completed operation.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Took { pub gpu: core.GpuId, pub work: Work, pub request: u64 = 0, pub from_ns: u64, pub until_ns: u64 }
 
-@derive(Copy, Eq, Show, bind.Pack) pub enum Work { Opening { compiling_ns: u64 }, Leftovers, Memory, Image { output: core.OutputId, made: bool }, Frame { output: core.OutputId, drawn: Option<bool> }, Finished { output: core.OutputId, drawn: bool } }
+@derive(Copy, Eq, Show, bind.Pack) pub enum Work {
+    Opening { compiling_ns: u64 }
+    Leftovers
+    Checking
+    Closing
+    Compiler
+    Making
+    Submitting
+    Missing
+    Memory
+    Image { output: core.OutputId, made: bool }
+    Frame { output: core.OutputId, drawn: Option<bool> }
+    Finished { output: core.OutputId, drawn: bool }
+    Copy { output: core.OutputId, copied: Option<bool> }
+    CopyFinished { output: core.OutputId, copied: bool }
+}
 
 /// The thread of one GPU. It decides nothing: it carries out orders in turn and answers each one that
 /// asks for something.
@@ -48,11 +109,33 @@ fn Worker.turn(mut w: Worker) needs { GpuDriver, os.Waiting, std.os.Libc, std.sy
         let order: Option<Order> = w.helper.next()
         let .Some(o) = move order else { break }
         w.obey(move o)
+        w.report()
     }
-    if w.easel.swept() is .Some(took) { w.helper.tell(Word.Took(took)) }
-    while w.easel.finish() is .Some(done) { w.helper.tell(Word.Answer { event: done.0, took: done.1 }) }
-    while w.easel.news() is .Some(reason) { w.helper.tell(Word.Trouble { reason }) }
-    if w.easel.uses() is .Some((used, took)) { w.helper.tell(Word.Uses { used, took }) }
+    let _ = w.easel.sweep()
+    w.report()
+    while w.easel.finish() is .Some(done) { w.tell(Word.Answer { ticket: done.2, event: done.0, took: done.1 }) }
+    w.report()
+    while w.easel.news() is .Some(reason) { w.tell(Word.Trouble { reason }) }
+    if w.easel.uses() is .Some((used, took)) { w.tell(Word.Uses { used, took }) }
+}
+
+/// Has the main thread hear at once of a long call, and of one that took longer than any before. The others wait
+/// for the next word, because asking about a drawing again and again must not wake it each time.
+priv fn Worker.report(mut w: Worker) needs { os.Waiting, std.os.Libc } {
+    if w.easel.due || w.easel.overflow || w.easel.calls.len() >= MOST_HELD { w.tell_calls() }
+}
+
+priv fn Worker.tell_calls(mut w: Worker) needs { os.Waiting, std.os.Libc } {
+    w.easel.due = false
+    while w.easel.calls.pop_front() is .Some(call) { w.helper.tell(Word.Took(call)) }
+    if std.mem.replace(mut w.easel.overflow, false) {
+        w.helper.tell(Word.Took(Took { gpu: w.easel.gpu, work: .Missing, from_ns: 0, until_ns: 0 }))
+    }
+}
+
+priv fn Worker.tell(mut w: Worker, word: Word) needs { os.Waiting, std.os.Libc } {
+    w.tell_calls()
+    w.helper.tell(word)
 }
 
 /// Sleeps until there is something for `turn`.
@@ -67,35 +150,48 @@ fn Worker.sleep(mut w: Worker) needs { os.Waiting, std.os.Libc, std.sys.Clock } 
 priv fn Worker.obey(mut w: Worker, move o: Order) needs { GpuDriver, os.Waiting, std.os.Libc, std.sys.Clock } {
     match move o {
         .Begin { gpu, address } => w.easel.begin(gpu, address)
-        .Warm => { let took = w.easel.warmed(); w.helper.tell(Word.Took(took)) }
-        .Connect { output, connector, w: across, h, layouts, times, route } => w.easel.connect(output, connector, across, h, layouts, times, route)
+        .Warm => { let took = w.easel.warmed(); w.tell(Word.Took(took)) }
+        .Connect(plug) => w.easel.connect(plug)
         .Disconnect(output) => w.easel.disconnect(output)
         .Regained => w.easel.regained()
-        .Image { output, slot } => {
-            let (event, took) = w.easel.make(output, slot)
-            w.answer(event, took)
+        .Image(ticket) => w.make(ticket, .None)
+        .Paint { ticket, turn, step } => w.paint(ticket, .Some((turn, step)))
+        .Bind { ticket, buffer } => {
+            w.make(ticket, .Some(buffer))
+            std.os.close_quiet(std.os.from_raw(buffer.fd.raw()))
         }
-        .Paint { output, slot, turn, step } => {
-            let (answer, took) = w.easel.draw(output, slot, turn, step)
-            if answer is .Some(event) { w.answer(event, took) } else { w.helper.tell(Word.Took(took)) }
-        }
+        .Pull(ticket) => w.paint(ticket, .None)
     }
 }
 
+priv fn Worker.make(mut w: Worker, ticket: Ticket, from: Option<core.DmaBuf>) needs { GpuDriver, os.Waiting, std.os.Libc, std.sys.Clock } {
+    let (event, took) = w.easel.make(ticket, from)
+    w.answer(ticket, event, took)
+}
+
+priv fn Worker.paint(mut w: Worker, ticket: Ticket, scene: Option<(settings.Turn, u32)>) needs { GpuDriver, os.Waiting, std.os.Libc, std.sys.Clock } {
+    let (answer, took) = w.easel.draw(ticket, scene)
+    if answer is .Some(event) { w.answer(ticket, event, took) } else { w.tell(Word.Took(took)) }
+}
+
 /// Answers with a descriptor for the other thread to close. It has failed if there is none to be had.
-priv fn Worker.answer(mut w: Worker, event: core.PaintEvent, took: Took) needs { os.Waiting, std.os.Libc, std.sys.Clock } {
+priv fn Worker.answer(mut w: Worker, ticket: Ticket, event: core.PaintEvent, took: Took) needs { os.Waiting, std.os.Libc, std.sys.Clock } {
     let sent = handed(event)
     if sent is .Failed { output, .. } && !(event is .Failed { .. }) {
         w.easel.not_handed(output)
-        let work: Work = if event is .Made { .. } { .Image { output, made: false } } else { .Frame { output, drawn: .Some(false) } }
-        w.helper.tell(Word.Answer { event: sent, took: Took { work, ..took } })
-    } else { w.helper.tell(Word.Answer { event: sent, took }) }
+        let work: Work = match took.work {
+            .Image { .. } => .Image { output, made: false }
+            .Copy { .. } => .Copy { output, copied: .Some(false) }
+            _ => .Frame { output, drawn: .Some(false) }
+        }
+        w.tell(Word.Answer { ticket, event: sent, took: Took { work, ..took } })
+    } else { w.tell(Word.Answer { ticket, event: sent, took }) }
 }
 
 /// `e` with a descriptor of its own, for the other thread to close.
 priv fn handed(e: core.PaintEvent) -> core.PaintEvent needs { std.os.Libc } {
     let .Some(lent) = lent_in(e) else { return e }
-    let kept = lent.keep() catch { std.os.Errno { .. } => return .Failed { output: about(e), error: .OutOfMemory } }
+    let kept = os.keep(lent) catch { std.os.Errno { .. } => return .Failed { output: about(e), error: .OutOfMemory } }
     let fd = events.Lent.over(std.os.into_raw(move kept))
     match e {
         .Made { output, slot, buffer } => .Made { output, slot, buffer: core.DmaBuf { fd, ..buffer } }
