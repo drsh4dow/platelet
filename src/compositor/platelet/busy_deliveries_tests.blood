@@ -1,0 +1,332 @@
+namespace platelet
+
+/// The first refresh after 3 s is at 3008 ms. The two monitors are already
+/// moving. Finish a draw (or the copy after it) during the timing read.
+priv const FLIP_NS: u64 = 188 * REFRESH
+priv const LOANS: u64 = 64
+priv const RESULTS: u64 = 4096
+
+/// Exhaust just one allowance at a time too: otherwise another source can
+/// accidentally supply the immediate wake that the full batch owes us.
+@derive(Copy, Eq, Show) priv enum Full { All, Login, News, Display, Paint }
+
+@derive(Copy, Eq, Show) priv struct BatchCounts {
+    loans: u64 = 0
+    news: u64 = 0
+    keys: u64 = 0
+    displays: u64 = 0
+    paint: u64 = 0
+}
+
+priv fn Full.load(f: Full) -> BatchCounts {
+    BatchCounts {
+        loans: if f == .All || f == .Login { LOANS + 1 } else { LOANS - 1 }
+        news: if f == .All || f == .News { RESULTS + 1 } else { RESULTS - 1 }
+        keys: 2
+        displays: if f == .All || f == .Display { RESULTS + 1 } else { RESULTS - 1 }
+        // Leave room for the other monitor's real answer in a short batch.
+        paint: if f == .All || f == .Paint { RESULTS + 1 } else { RESULTS - 2 }
+    }
+}
+
+priv struct Deliveries {
+    turn: u64 = 0
+    polls: u64 = 0
+    reads: u64 = 0
+    load: BatchCounts
+    moved: [u64; 4]
+    at_ns: u64
+    request: u64
+    slot: u32
+    copy: bool
+    refused: bool
+    seen: BatchCounts = BatchCounts {}
+    peer_report: bool = false
+    peer_answer: bool = false
+    report: bool = false
+    answer: bool = false
+}
+
+/// Repeat returns and old pause acknowledgements. The other two streams
+/// carry late results for absent outputs, with distinct numbers in order.
+/// Only send through the source lines. Nothing is ready for Core yet.
+priv fn Sim.backlog(mut m: Sim, load: BatchCounts) {
+    m.loans = std.VecDeque.with_capacity<SimLoan>(LOANS + 1)
+    m.news = std.VecDeque.with_capacity<core.CardNews>(RESULTS + 1)
+    m.screens = std.VecDeque.with_capacity<core.ScreenEvent>(RESULTS + 1)
+    m.paints = std.VecDeque.with_capacity<core.PaintEvent>(RESULTS + 3)
+    for i in 0..load.loans { m.tell(.Login, .Loan(.Returned((i % 2).to_u32()))) }
+    for down in [true, false] { m.tell(.Login, .Seat(.Key { code: 30, down, at_ns: m.now })) }
+    for i in 0..load.news { m.tell(.Cards, .Card(.LetGo { card: gpu_id(1), pause: i + 1 })) }
+    for i in 0..load.displays {
+        m.tell(.Cards, .Screen(.Cleared { output: core.OutputId { raw: 2 }, submission: core.Submission { raw: i + 1 } }))
+    }
+    for i in 0..load.paint {
+        m.tell(.Drawing, .Paint(.Failed { output: core.OutputId { raw: i.to_u32() + 2 }, error: .Busy }))
+    }
+}
+
+priv fn Sim.race(mut m: Sim, load: BatchCounts, during: DuringRead, refused: bool) -> Deliveries {
+    let copy = during == .Copy
+    assert m.now == FLIP_NS + (if copy { 2 } else { 1 }) * MS
+    assert !m.lines.any({ q => !q.is_empty() }) && m.calls.is_empty()
+    assert m.loans.is_empty() && m.news.is_empty() && m.screens.is_empty() && m.paints.is_empty()
+    if !copy {
+        // Let the peer finish a millisecond earlier, on the poll that
+        // admits the backlog. The first monitor is still drawing then.
+        let i = m.script.find_index({ e => e.1 is .Drew { output, .. } && output == 1 })
+        assert i.is_some()
+        if m.script.try_remove(i ?? 0) is .Some((_, peer)) { m.at(m.now, peer) }
+    }
+    let target: Option<(u64, u32)> = .None
+    for (at, h) in m.script {
+        if at != m.now + MS { continue }
+        match h {
+            .Drew { output, slot, request } if output == 0 && !copy => target = .Some((request, slot))
+            .Copied { output, slot, request, .. } if output.raw == 0 && copy => target = .Some((request, slot))
+            _ => {}
+        }
+    }
+    assert target.is_some()
+    let (request, slot) = target ?? (0, 0)
+    m.between = .Some(during)
+    m.backlog(load)
+    Deliveries { load, moved: m.moved, at_ns: m.now, request, slot, copy, refused }
+}
+
+/// Watch what the real wait asks for. Even if the new drawing would wake
+/// the loop by itself, the backlog must already have made it runnable.
+priv layer BusyWait(log: view std.sync.Mutex<Deliveries>): events.Rest needs { events.Rest } {
+    fn sleep(until: Option<u64>) -> events.Woke fails { events.Sleepless } {
+        log.with { mut d =>
+            d.turn += 1
+            if d.turn == 2 { assert until == .Some(0) }
+            if d.turn == 3 { assert until.is_none() }
+        }
+        events.Rest.sleep(until)?
+    }
+    ..
+}
+
+priv layer BusyPoll(log: view std.sync.Mutex<Deliveries>): os.Polling needs { os.Polling } {
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        os.Polling.poll(mut fds, limit_ns)?
+        assert fds.len() == 4 && limit_ns == .Some(0)
+        let ready: u64 = 0
+        for f in fds { if f.revents != 0 { ready += 1 } }
+        log.with { mut d =>
+            d.polls += 1
+            assert ready == (if d.turn == 1 { 3u64 } else { 1 })
+        }
+    }
+    ..
+}
+
+/// These two are the actual effects of Lending.turn, before input.
+priv layer BusyCards(log: view std.sync.Mutex<Deliveries>): core.Cards needs { core.Cards } {
+    fn regain(card: core.GpuId) {
+        core.Cards.regain(card)
+        log.with { mut d =>
+            assert d.reads == d.turn && card.raw == (d.seen.loans % 2).to_u32()
+            d.seen.loans += 1
+        }
+    }
+    ..
+}
+
+priv layer BusyLoans(log: view std.sync.Mutex<Deliveries>): core.Loans needs { core.Loans } {
+    fn let_go(card: core.GpuId, pause: u64) {
+        core.Loans.let_go(card, pause)
+        log.with { mut d =>
+            assert d.seen.loans == std.num.min(d.turn * LOANS, d.load.loans)
+            assert card == gpu_id(1) && pause == d.seen.news + 1
+            d.seen.news += 1
+        }
+    }
+    ..
+}
+
+priv layer BusyInput(log: view std.sync.Mutex<Deliveries>): core.Seat needs { core.Seat } {
+    fn next() -> Option<core.SeatEvent> {
+        let event = core.Seat.next()
+        if event is .Some(e) {
+            log.with { mut d =>
+                assert d.turn == 1 && d.seen.news == std.num.min(RESULTS, d.load.news) && d.seen.displays == 0
+                assert e is .Key { code, down, at_ns } && code == 30 && down == (d.seen.keys == 0) && at_ns == d.at_ns
+                d.seen.keys += 1
+            }
+        }
+        event
+    }
+    ..
+}
+
+priv layer BusyDisplays(log: view std.sync.Mutex<Deliveries>): core.Screens needs { core.Screens } {
+    fn next() -> Option<core.ScreenEvent> {
+        let event = core.Screens.next()
+        if event is .Some(e) {
+            log.with { mut d =>
+                assert d.seen.news == std.num.min(d.turn * RESULTS, d.load.news)
+                assert d.seen.keys == 2 && !d.answer
+                assert e is .Cleared { output, submission } && output.raw == 2 && submission.raw == d.seen.displays + 1
+                d.seen.displays += 1
+            }
+        }
+        event
+    }
+    ..
+}
+
+/// The timing read on the first turn must not pick up the new report
+/// until the drawing line has been heard again. Each answer follows its report.
+priv layer BusyReports(log: view std.sync.Mutex<Deliveries>, m: view std.sync.Mutex<Sim>): painter.Reports needs { painter.Reports } {
+    fn call() -> Option<painter.Took> {
+        let armed = m.with { mut s => s.between.is_some() }
+        log.with { mut d => assert armed == (d.turn == 1 && !d.peer_report) }
+        let call = painter.Reports.call()
+        if armed {
+            m.with { mut s =>
+                assert s.between.is_none() && s.lines[2].len() == 2
+                assert s.calls.is_empty()
+            }
+        }
+        if call.is_none() { log.with { mut d => d.reads += 1 } }
+        if call is .Some(c) {
+            log.with { mut d =>
+                assert c.until_ns == d.at_ns
+                if d.turn == 1 {
+                    assert !d.copy && !d.peer_report && c.gpu == gpu_id(1)
+                    assert c.work is .Frame { output, drawn } && output.raw == 1 && drawn == .Some(true)
+                    d.peer_report = true
+                } else {
+                    assert !d.report && c.request == d.request && c.gpu == gpu_id(0)
+                    let output = core.OutputId { raw: 0 }
+                    if d.copy { assert c.work == .CopyFinished { output, copied: !d.refused } }
+                    else { assert c.work == .Frame { output, drawn: .Some(true) } }
+                    d.report = true
+                }
+            }
+        }
+        call
+    }
+    ..
+}
+
+priv layer BusyDrawing(log: view std.sync.Mutex<Deliveries>): core.Painter needs { core.Painter } {
+    fn next() -> Option<core.PaintEvent> {
+        let event = core.Painter.next()
+        if event is .Some(e) { log.with { mut d => d.receive(e) } }
+        event
+    }
+    ..
+}
+
+priv fn Deliveries.receive(mut d: Deliveries, e: core.PaintEvent) {
+    assert d.seen.displays == std.num.min(d.turn * RESULTS, d.load.displays) && !d.answer
+    match e {
+        .Failed { output, error: .Busy } => {
+            assert !d.peer_answer && output.raw == d.seen.paint.to_u32() + 2
+            d.seen.paint += 1
+        }
+        .Drawn { output, .. } if output.raw == 1 => {
+            assert d.peer_report && !d.peer_answer
+            d.peer_answer = true
+        }
+        _ => {
+            assert d.turn == 2 && d.report && d.peer_answer == !d.copy
+            if d.refused { assert e is .Failed { output, error: .Unsupported } && output.raw == 0 }
+            else { assert e is .Drawn { output, slot, .. } && output.raw == 0 && slot == d.slot }
+            d.answer = true
+        }
+    }
+}
+
+priv fn Deliveries.check(d: Deliveries, m: Sim) {
+    let load = d.load
+    assert d.polls == d.turn && d.reads == d.turn
+    assert m.between.is_none() && m.calls.is_empty()
+    assert m.moved[0] == d.moved[0] + load.loans + load.keys
+    assert m.moved[1] == d.moved[1] + load.news + load.displays
+    let peer: u64 = if d.copy { 0 } else { 2 }
+    assert m.moved[2] == d.moved[2] + load.paint + peer + (if d.turn == 1 { 0 } else { 2 })
+    assert d.peer_report == !d.copy
+    if d.turn == 1 {
+        assert m.lines[2].len() == 2 && !d.answer && !d.report
+        assert d.peer_answer == (!d.copy && load.paint < RESULTS)
+        assert d.seen == BatchCounts {
+            loans: std.num.min(LOANS, load.loans), news: std.num.min(RESULTS, load.news), keys: 2
+            displays: std.num.min(RESULTS, load.displays), paint: std.num.min(RESULTS, load.paint)
+        }
+    } else {
+        assert d.turn == 2 && d.seen == load && d.report && d.answer
+        assert !m.lines.any({ q => !q.is_empty() }) && m.now <= d.at_ns + 100_000
+        assert m.loans.is_empty() && m.news.is_empty() && m.screens.is_empty() && m.paints.is_empty()
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn busy_turns(mut session: core.Session, log: view std.sync.Mutex<Deliveries>, m: view std.sync.Mutex<Sim>) needs { core.Outside } fails { core.SessionError, events.Sleepless } {
+    for _ in 0..2u64 {
+        assert session.next()?.is_none()
+        log.with { mut d => m.with { mut s => d.check(s) } }
+    }
+}
+
+test "a worker finishing during the timing read survives full login and display batches" {
+    provide { std.sys.Clock.Test } {
+        for full in [Full.All, .Login, .News, .Display, .Paint] {
+            for (during, refused) in [(DuringRead.Drawing, false), (.Copy, false), (.Copy, true)] {
+                std.sys.Clock.Test.reset()
+                let load = full.load()
+                let day: Vec<(u64, Happening)> = [(0, .Card(0)), (0, .Card(1)), (FLIP_NS + MS, .Press(31)), (FLIP_NS + MS, .Release(31)), (FLIP_NS + 5 * REFRESH + MS, .Signal)]
+                if refused { day.push((FLIP_NS + MS, .SpoilsCopy(.Refused))) }
+                let m = std.sync.Mutex.new(Sim.new(day))
+                let listing = std.sync.Mutex.new(os.Listing.new())
+                let record = std.sync.Mutex.new(Record.new())
+                let c = core.Core.new(settings.Settings {}, .Moving)
+                if during == .Copy { c.detour(core.Detour { connector: SIM_CONNECTORS[0].clone(), route: .Pulled(gpu_id(1)) }) }
+                let session = core.Session.new(move c, [gpu_id(0), gpu_id(1)])
+                provide {
+                    SimKernel(m), SimTime, SimSignals(m), SimLogin(m), SimCards(m), SimDrawing(m), SimNotices(m), clients.Live
+                    SimPainters(m), SimDisplays(m), NotedScreens(record), NotedSeat(record), NotedPainter(record)
+                } {
+                    let start = FLIP_NS + (if during == .Copy { 2 } else { 1 }) * MS
+                    provide { NotedCalls(record), SimRest(listing) } {
+                        // Two monitors, at most eight wakes per refresh plus startup.
+                        for _ in 0..2048u64 {
+                            if events.Rest.now() >= start { break }
+                            let next: Option<Option<core.Ending>> = try session.next()
+                            assert next == .Some(.None)
+                        }
+                    }
+                    let log = std.sync.Mutex.new(m.with({ mut s => s.race(load, during, refused) }))
+                    provide {
+                        BusyPoll(log), BusyReports(log, m), NotedCalls(record), SimRest(listing), BusyWait(log)
+                        BusyCards(log), BusyLoans(log), BusyInput(log), BusyDisplays(log), BusyDrawing(log)
+                    } {
+                        let ran: Option<()> = try busy_turns(mut session, log, m)
+                        assert ran.is_some()
+                    }
+                    provide { NotedCalls(record), SimRest(listing), BusyWait(log) } {
+                        let ending: Option<core.Ending> = try session.run(.Some(SECOND))
+                        assert ending == .Some(.Asked)
+                    }
+                    let _ = std.sync.Mutex.into_inner(move log)
+                }
+                let _ = std.sync.Mutex.into_inner(move listing)
+                let done = std.sync.Mutex.into_inner(move m)
+                let counts = std.sync.Mutex.into_inner(move record)
+                assert !counts.missing_calls && counts.runs.len() == 2
+                for r in counts.runs {
+                    assert !r.receipt.bad && r.frames == done.frames.count({ f => f.0 == r.output.raw })
+                    assert r.copy_failures == (if refused && r.output.raw == 0 { 1u64 } else { 0 })
+                    if r.output.raw == 0 && during == .Copy { assert r.copies > 0 }
+                }
+                for tick in 1..=5u64 {
+                    assert done.frames.contains((1, FLIP_NS + tick * REFRESH))
+                    if !refused || tick == 5 { assert done.frames.contains((0, FLIP_NS + tick * REFRESH)) }
+                }
+            }
+        }
+    }
+}
