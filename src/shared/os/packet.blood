@@ -1,0 +1,134 @@
+namespace os
+
+/// A private pair of fixed-size packets. One syscall per attempt, no retries.
+/// Only a validated packet hands ownership of a received descriptor to the caller.
+pub linear struct Packet {
+    priv socket: UnixStream
+    priv broken: bool = false
+    priv size: u64
+    priv bytes: std.bytes.Bytes
+    priv files: Vec<std.os.Fd>
+}
+
+@derive(Copy, Eq, Show) pub enum PacketError { Empty, Broken }
+
+pub fn Packet.pair(size: u64) -> (Packet, Packet) needs { Pairs, Memory, std.os.Libc } fails { std.os.Errno } {
+    if size == 0 || size > LONGEST { fail std.os.Errno { code: std.os.EINVAL } }
+    let line = Line.open()?
+    let left = try UnixStream.over(std.os.from_raw(line.out))
+    let right = try UnixStream.over(std.os.from_raw(line.into))
+    match move left {
+        .Err(e) => {
+            if move right is .Ok(s) { s.close() }
+            fail e
+        }
+        .Ok(a) => match move right {
+            .Err(e) => { a.close(); fail e }
+            .Ok(b) => (Packet.over(move a, size), Packet.over(move b, size))
+        }
+    }
+}
+
+/// Takes exclusive ownership of a fresh endpoint, even on failure. The
+/// supervisor must establish its provenance and exclude concurrent aliases.
+pub fn Packet.adopt(move fd: std.os.Fd, size: u64) -> Packet needs { Memory, std.os.Libc } fails { std.os.Errno } {
+    if size == 0 || size > LONGEST || !(packet_socket(fd.borrow().raw_fd()) ?? false) {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    Packet.over(UnixStream.over(move fd)?, size)
+}
+
+priv const F_GETFD: i32 = 1
+priv const FD_CLOEXEC: i32 = 1
+priv const SO_TYPE: i32 = 3
+priv const SO_PASSCRED: i32 = 16
+priv const SO_PASSSEC: i32 = 34
+priv const SO_PASSPIDFD: i32 = 76
+priv const SO_PASSRIGHTS: i32 = 83
+priv const POLLRDHUP: i16 = 0x2000
+
+priv fn option_is(fd: i32, name: i32, expected: u32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    let len = std.os.SockLen { len: 4 }
+    let _ = std.os.Libc.getsockopt(fd, SOL_SOCKET, name, mut value, mut len)?
+    len.len == 4 && value.load_u32_le(0) == expected
+}
+
+/// Linux returns just the two-byte AF_UNIX family for both ends of a pair.
+/// Reject extra ancillary data: UnixStream expects rights in the first header.
+priv fn packet_socket(fd: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.Libc.fcntl(fd, F_GETFD, 0)? & FD_CLOEXEC == 0 { return false }
+    if std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)? & DONT_WAIT == 0 { return false }
+    if !option_is(fd, SO_TYPE, WHOLE_MESSAGES.to_u32())? || !option_is(fd, SO_PASSRIGHTS, 1)? { return false }
+    for name in [SO_PASSCRED, SO_PASSSEC, SO_PASSPIDFD] {
+        if !option_is(fd, name, 0)? { return false }
+    }
+    let address = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 2 }
+    let _ = std.os.Libc.getsockname(fd, mut address, mut len)?
+    if len.len != 2 || address.len != LOCAL.to_u8() || address.family != 0 { return false }
+    let _ = std.os.Libc.getpeername(fd, mut address, mut len)?
+    if len.len != 2 || address.len != LOCAL.to_u8() || address.family != 0 { return false }
+    // getpeername can still succeed after the other end closed.
+    let poll = std.os.poll_batch(fd, POLLRDHUP)
+    std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 0)? == 0
+}
+
+priv fn Packet.over(move socket: UnixStream, size: u64) -> Packet {
+    // Probe one byte beyond the limit: UnixStream doesn't report MSG_TRUNC.
+    Packet { socket, size, bytes: std.bytes.Bytes.with_capacity(size + 1), files: Vec.with_capacity<std.os.Fd>(1) }
+}
+
+pub fn Packet.close(move p: Packet) needs { Memory, std.os.Libc } {
+    let Packet { socket, files, .. } = move p
+    files.drain_with { move fd => std.os.close_quiet(move fd) }
+    socket.close()
+}
+
+/// Exact frame size in either direction, fixed when the endpoint was acquired.
+pub fn Packet.frame_bytes(p: Packet) -> u64 { p.size }
+
+pub fn Packet.fd(p: view Packet) -> std.os.BorrowedFd from { p } { p.socket.fd() }
+
+/// False is terminal in both directions. Even a short send might have passed a file.
+pub fn Packet.send(mut p: Packet, bytes: [u8]) -> bool needs { SocketSys } { p.write(bytes, []) }
+
+pub fn Packet.attach(mut p: Packet, bytes: [u8], file: std.os.BorrowedFd) -> bool needs { SocketSys } {
+    p.write(bytes, [file.raw_fd()])
+}
+
+priv fn Packet.write(mut p: Packet, bytes: [u8], files: [i32]) -> bool needs { SocketSys } {
+    if p.broken { return false }
+    p.broken = bytes.len() != p.size || (try p.socket.send(bytes, files)).ok() != .Some(p.size)
+    !p.broken
+}
+
+priv fn Packet.discard(mut p: Packet) needs { std.os.Libc } {
+    for _ in 0..p.files.len_linear() {
+        if (try p.files.pop_linear()).ok() is .Some(fd) { std.os.close_quiet(move fd) }
+    }
+}
+
+/// The decoder sees only the bytes and descriptor count. Broken includes EOF,
+/// a malformed packet, unexpected rights and any uncertainty about delivery.
+/// Only Empty is retryable. After Broken, close the packet; no more I/O is allowed.
+pub fn Packet.receive<T: Copy>(mut p: Packet, decode: fn([u8], u64) -> Option<T>) -> (T, Option<std.os.Fd>) needs { SocketSys, std.os.Libc } fails { PacketError } {
+    if p.broken { fail .Broken }
+    assert p.files.is_empty_linear()
+    p.broken = true
+    errdefer p.discard()
+    p.bytes.clear()
+    let count = p.socket.receive_with_room(p.size + 1, CMSG_HEADER + 4, mut p.bytes, mut p.files) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { p.broken = false; fail .Empty }
+            fail .Broken
+        }
+    }
+    let files = p.files.len_linear()
+    if count != p.size || files > 1 { fail .Broken }
+    let .Some(value) = decode(p.bytes.view_of(), files) else { fail .Broken }
+    let file = (try p.files.pop_linear()).ok()
+    p.broken = false
+    (value, move file)
+}
