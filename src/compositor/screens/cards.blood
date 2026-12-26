@@ -512,7 +512,9 @@ priv fn Cards.let_go(mut cs: Cards, card: u64, e: Refusal) needs { Hardware } {
 priv struct Scan {
     monitors: Vec<Plugged> = []
     unsure: Vec<u32> = []
-    ambiguous: Vec<str> = []
+    /// Unique claims, including connectors that report no modes.
+    names: Map<str, u32> = Map.new<str, u32>()
+    ambiguous: Set<str> = Set.new<str>()
 }
 
 priv fn Plugged.problem(m: Plugged) -> Option<str> {
@@ -523,27 +525,73 @@ priv fn Plugged.problem(m: Plugged) -> Option<str> {
     .None
 }
 
-/// An established connector keeps its name. If two new sockets claim the
-/// same name, neither gets it, whichever the driver listed first.
+/// When two sockets claim a name, only the previous owner can confirm it.
+/// Without that confirmation neither claimant wins, in either order.
+priv fn Cards.claim(mut cs: Cards, mut scan: Scan, device: os.Device, m: Plugged) -> bool {
+    let owner = cs.heads.find_index { h => h.card == device && h.route.name == m.name }
+    let confirmed = owner is .Some(i) && cs.heads[i].route.connector == m.id
+    if scan.ambiguous.contains(m.name) { return confirmed }
+    let .Some(other) = scan.names.lookup(m.name) else { return true }
+    if owner is .Some(i) && cs.heads[i].route.connector == other { return false }
+    scan.unsure.push(other)
+    scan.monitors.retain { old => old.id != other }
+    let _ = scan.names.remove(m.name)
+    if confirmed {
+        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
+    } else {
+        let _ = scan.ambiguous.insert(m.name.clone())
+    }
+    confirmed
+}
+
 priv fn Cards.consider(mut cs: Cards, mut scan: Scan, device: os.Device, id: u32, move m: Plugged) {
     if m.id != id || (try core.Connector.named(core.GpuId { raw: device.minor }, m.name)).is_err() {
         cs.complain("unknown", "invalid connector")
-    } else if cs.heads.any({ h => h.card == device && (h.route.connector == id) != (h.route.name == m.name) }) || scan.ambiguous.contains(m.name) {
-        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
-    } else if m.problem() is .Some(reason) {
-        cs.complain(m.name, reason)
-    } else if scan.monitors.find_index({ old => old.name == m.name }) is .Some(at) {
-        scan.unsure.push(scan.monitors[at].id)
-        scan.ambiguous.push(m.name.clone())
-        let _ = scan.monitors.try_remove(at)
-        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
-    } else if scan.monitors.len() >= core.MONITOR_ROOM {
-        cs.complain(m.name, core.ConnectionError.Full.reason())
-    } else {
-        scan.monitors.push(move m)
+        scan.unsure.push(id)
         return
     }
-    scan.unsure.push(id)
+    // An empty list is a valid answer about the name alone. Malformed
+    // timings, like a reply for another socket, cannot establish a move.
+    if m.problem() is .Some(reason) {
+        cs.complain(m.name, reason)
+        if !m.modes.is_empty() {
+            scan.unsure.push(id)
+            return
+        }
+    }
+    if !cs.claim(mut scan, device, m) {
+        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
+        scan.unsure.push(id)
+        return
+    }
+    scan.names.insert(m.name.clone(), id)
+    if m.modes.is_empty() {
+        if cs.heads.any({ h => h.card == device && h.route.connector == id && h.route.name == m.name }) {
+            scan.unsure.push(id)
+        }
+    } else if scan.monitors.len() >= core.MONITOR_ROOM {
+        cs.complain(m.name, core.ConnectionError.Full.reason())
+        scan.unsure.push(id)
+    } else {
+        scan.monitors.push(move m)
+    }
+}
+
+/// An unreadable socket still owns its old name. A rejected claimant
+/// keeps its own previous name too. Each step consumes one uncertain
+/// socket and can add only a claim removed from this scan.
+priv fn Cards.keep_names(mut cs: Cards, device: os.Device, mut scan: Scan) {
+    let at: u64 = 0
+    while at < scan.unsure.len() {
+        let id = scan.unsure[at]
+        at += 1
+        let .Some(i) = cs.heads.find_index({ h => h.card == device && h.route.connector == id }) else { continue }
+        let .Some(other) = scan.names.remove(cs.heads[i].route.name) else { continue }
+        if other == id { continue }
+        cs.complain(cs.heads[i].route.name, core.ConnectionError.Duplicate.reason())
+        scan.unsure.push(other)
+        scan.monitors.retain { m => m.id != other }
+    }
 }
 
 /// Only a missing card aborts a read of one socket. A failed read needs
@@ -551,8 +599,9 @@ priv fn Cards.consider(mut cs: Cards, mut scan: Scan, device: os.Device, id: u32
 priv fn Cards.inspect(mut cs: Cards, card: u64, id: u32, mut scan: Scan) needs { std.sys.Clock, CardDriver } fails { Refusal } {
     let device = cs.cards.view_linear()[card].device
     match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.plugged(cs.cards.view_linear()[card].card, id)) {
-        .Ok(.Some(m)) => cs.consider(mut scan, device, id, move m)
-        .Ok(.None) => {}
+        .Ok(.Found(m)) => cs.consider(mut scan, device, id, move m)
+        .Ok(.Vacant) => {}
+        .Ok(.Unknown) => scan.unsure.push(id)
         .Err(e) => {
             if cs.pass_over(device, id, move e) is .Err(gone) { fail gone.clone() }
             let vacant = cs.calls.timed(std.sys.Clock.now(), try CardDriver.vacant(cs.cards.view_linear()[card].card, id))
@@ -584,6 +633,7 @@ priv fn Cards.scan(mut cs: Cards, card: u64) -> Option<Scan> needs { std.sys.Clo
             if priority == first { cs.inspect(card, id, mut scan)? }
         }
     }
+    cs.keep_names(device, mut scan)
     .Some(move scan)
 }
 
@@ -593,8 +643,9 @@ priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Cloc
     let device = cs.cards.view_linear()[card].device
     let ours = !cs.changed.contains(device)
     let .Some(found) = cs.scan(card)? else { return }
-    let Scan { monitors, unsure, .. } = move found
-    cs.rescues.retain { r => r.card != device || unsure.contains(r.connector) || monitors.any({ m => m.id == r.connector }) }
+    let Scan { monitors, unsure, names, .. } = move found
+    // A replacement on the same number gets its own retry budget.
+    cs.rescues.retain { r => r.card != device || unsure.contains(r.connector) || names.lookup(r.name) == .Some(r.connector) }
     for m in monitors {
         let .Some(i) = cs.rescues.find_index({ r => r.card == device && r.connector == m.id && r.dark() }) else { continue }
         // Its link failed before it went dark, and the driver tells only now.
@@ -615,7 +666,7 @@ priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Cloc
                 continue
             }
             let .Some(m) = monitors.find_index({ m => cs.heads[i].shows(m, verified) }) else {
-                let failed = verified && cs.heads[i].state == .Lit && monitors.find_index({ m => m.id == cs.heads[i].route.connector && m.cut_off() }).is_some()
+                let failed = verified && cs.heads[i].state == .Lit && monitors.find_index({ m => m.id == cs.heads[i].route.connector && m.name == cs.heads[i].route.name && m.cut_off() }).is_some()
                 if failed { cs.link_failed(i, now_ns) }
                 cs.unplug(card, i)
                 continue
@@ -646,7 +697,7 @@ priv fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Cloc
 priv fn Cards.link_failed(mut cs: Cards, i: u64, now_ns: u64) {
     let (card, connector) = (cs.heads[i].card, cs.heads[i].route.connector)
     let known = cs.rescues.find_index({ r => r.card == card && r.connector == connector })
-    if known.is_none() { cs.rescues.push(Rescue { card, connector, stage: .Trying { since_ns: now_ns } }) }
+    if known.is_none() { cs.rescues.push(Rescue { card, connector, name: cs.heads[i].route.name.clone(), stage: .Trying { since_ns: now_ns } }) }
     let at = known ?? cs.rescues.len() - 1
     cs.rescues[at].failed(now_ns)
     if cs.rescues[at].stage == .GivenUp { cs.complain(cs.heads[i].route.name, "its connection keeps failing. Check the cable, then plug it in again") }
@@ -656,7 +707,7 @@ priv fn Cards.link_failed(mut cs: Cards, i: u64, now_ns: u64) {
 /// has to drive it the way it was lit.
 priv fn Head.shows(h: Head, m: Plugged, ours: bool) -> bool {
     let driven = !ours || h.state != .Lit || m.crtc == h.route.crtc && !m.cut_off()
-    m.id == h.route.connector && driven && mode(h.route.timings) == mode(m.modes[native(m.modes)])
+    m.id == h.route.connector && m.name == h.route.name && driven && mode(h.route.timings) == mode(m.modes[native(m.modes)])
 }
 
 /// Has the monitor `m` lit on its `way` by its next frame. False if that can't be done.
