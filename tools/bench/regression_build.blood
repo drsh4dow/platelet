@@ -1,0 +1,219 @@
+namespace bench
+
+@derive(std.Json) struct Build {
+    commit: str
+    verified_tree: str
+    dirty: bool
+    toolchain: str
+    binary: str
+    build_ms: u64
+    program: str
+    packages: str
+    script: str
+    helpers: Vec<Helper>
+}
+
+@derive(Eq, Show, std.Json) struct Helper { name: str, blob: str }
+
+priv fn run(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail Trouble { why: "$program failed: ${output.stderr}" }
+        e => fail e
+    }
+}
+
+fn git(move args: Vec<str>) -> str needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    run("git", move args)?.stdout.trim()
+}
+
+fn blob(file: str) -> str needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    git(["hash-object", "--no-filters", "--", file.clone()])?
+}
+
+priv fn helpers() -> Vec<Helper> needs { std.sys.Process } fails { Unsupported } {
+    let names = ["foot", "env", "timeout", "unshare", "setpriv", "sh", "cat", "stty", "mkfifo", "cmp", "rm"]
+    let files: Vec<str> = ["hash-object", "--no-filters", "--"]
+    for name in names { files.push("/usr/bin/$name") }
+    let hashes = git(move files) catch { _ => fail Unsupported { why: "missing terminal helper; see bench usage" } }
+    let ids = hashes.lines()
+    if ids.len() != names.len() { fail Unsupported { why: "incomplete terminal helper list" } }
+    [Helper { name: names[i].clone(), blob: ids[i].clone() } for i in 0..names.len()]
+}
+
+/// A paired build needs both the staged state and the files Blood actually
+/// reads. Git status can trust the index even after a file changes on disk.
+@derive(Eq, Show) struct Checkout { commit: str, verified_tree: str, change: str }
+
+fn checkout() -> Checkout needs { std.sys.Process } fails { Incomplete, std.sys.IoError } {
+    inspect_checkout() catch {
+        Trouble { why } => fail Incomplete { why: "cannot verify clean checkout: $why" }
+        e => fail e
+    }
+}
+
+/// Text capture replaces invalid bytes with U+FFFD. Opening that spelling
+/// could read a different file, so validate paths before passing them on.
+priv fn path_output(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let result = std.sys.run_bytes(cmd, 0)?
+    if result.truncated || result.timed_out || !(result.status is .Code { code: 0 }) {
+        let detail = std.text.from_utf8(result.stderr) ?? "invalid diagnostic"
+        fail Trouble { why: "incomplete paths from $program: $detail" }
+    }
+    path_text(result.stdout)?
+}
+
+fn path_text(bytes: [u8]) -> str fails { Trouble } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => {
+            let start = at
+            while start > 0 && bytes[start - 1] != 0 { start -= 1 }
+            let end = at
+            while end < bytes.len() && bytes[end] != 0 { end += 1 }
+            let record = std.path.OsPath.from_bytes(bytes[start..end]).display_safe()
+            fail Trouble { why: "non-UTF-8 checkout path: $record" }
+        }
+    }
+}
+
+priv fn inspect_checkout() -> Checkout needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    // Git can refer to a parent or a different worktree. Blood runs here.
+    let root = path_output("git", ["rev-parse", "--show-toplevel"])?
+    if root != path_output("/usr/bin/pwd", ["-P"])? {
+        fail Trouble { why: "run bench at the Git worktree root: $root" }
+    }
+    let commit = git(["rev-parse", "--verify", "HEAD"])?
+    let tree = git(["--no-replace-objects", "rev-parse", "--verify", "$commit^{tree}"])?
+    let change = source_change(commit, tree)?
+    Checkout { commit, verified_tree: if change.is_empty() { tree } else { "" }, change }
+}
+
+priv fn source_change(commit: str, tree: str) -> str needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    // Intent-to-add paths are already absent from the untracked list.
+    let staged = path_output("git", ["--no-replace-objects", "diff", "--cached", "--ita-visible-in-index", "--name-only", "--no-renames", "-z", commit.clone(), "--"])?
+    if !staged.is_empty() { return "staged: ${staged.split("\0")[0]}" }
+    if untracked(".")? is .Some(path) { return "untracked: $path" }
+    // Only the default -z format preserves literal tabs and newlines in paths.
+    let listing = path_output("git", ["--no-replace-objects", "ls-tree", "--full-tree", "-r", "-t", "-z", tree.clone()])?
+    tree_change(listing)?
+}
+
+/// Keep the exclusions anchored at the root. Even ignored files in a
+/// workspace member can be inputs. A directory named platelet isn't a binary.
+fn untracked(root: str) -> Option<str> needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let others = path_output("git", ["-C", root.clone(), "ls-files", "--others", "-z", "--exclude=/.blood/", "--exclude=/.worktrees/"])?
+    for path in others.split("\0") {
+        if path.is_empty() { continue }
+        if path == "platelet" && run("/usr/bin/stat", ["--format=%A", "--", "$root/platelet"])?.stdout.starts_with("-") { continue }
+        return .Some(path.clone())
+    }
+    .None
+}
+
+/// Include directories: a symlink to a copy of an entire folder would give
+/// the right bytes for every child. Check the type before hashing file contents.
+fn tree_change(listing: str) -> str needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let paths: Vec<str> = []
+    let modes: Vec<str> = []
+    let ids: Vec<str> = []
+    let files: Vec<str> = ["hash-object", "--no-filters", "--"]
+    let first = files.len()
+    for entry in listing.split("\0") {
+        if entry.is_empty() { continue }
+        let .Some(tab) = (try entry.find("\t")).ok() else { fail Trouble { why: "invalid Git tree entry" } }
+        let header = entry[0..tab].clone()
+        let fields = header.split(" ")
+        if fields.len() != 3 || fields[0].len() != 6 || fields[2].len() != 40 { fail Trouble { why: "invalid Git tree header: $header" } }
+        let path = entry[tab + 1..].clone()
+        paths.push(path.clone())
+        modes.push(fields[0].clone())
+        if fields[0] != "040000" {
+            files.push(path)
+            ids.push(fields[2].clone())
+        }
+    }
+    if ids.is_empty() { fail Trouble { why: "empty Git tree" } }
+    let args: Vec<str> = ["--format=%A %h", "--"]
+    for path in paths { args.push(if path == "-" { "./-" } else { path.clone() }) }
+    let actual = run("/usr/bin/stat", move args)?.stdout.lines()
+    if actual.len() != modes.len() { fail Trouble { why: "incomplete file modes" } }
+    for i in 0..modes.len() {
+        if !matches_mode(modes[i], actual[i]) { return "changed mode, type or link count: ${paths[i]}" }
+    }
+    let hashes = git(files.clone())?.lines()
+    if hashes.len() != ids.len() { fail Trouble { why: "incomplete file hashes" } }
+    for i in 0..ids.len() {
+        if hashes[i] != ids[i] { return "changed contents: ${files[i + first]}" }
+    }
+    ""
+}
+
+/// GNU stat's %A and %h are the symbolic mode and link count. Git records
+/// only the executable distinction for regular files.
+fn matches_mode(mode: str, actual: str) -> bool {
+    if mode == "040000" { return actual.starts_with("d") }
+    if actual.len() != 12 || !actual.starts_with("-") || !actual.ends_with(" 1") { return false }
+    if mode != "100644" && mode != "100755" { return false }
+    let expected: u8 = if mode == "100755" { 'x' } else { '-' }
+    for i in [3u64, 6, 9] { if actual.byte(i) != expected { return false } }
+    true
+}
+
+fn build(folder: str, source: Checkout, script: str, store: str) -> Build needs { std.sys.Process } fails { Trouble, std.sys.IoError, Unsupported } {
+    let toolchain = run("blood", ["--version"])?.stdout.trim()
+    let file = "$folder/platelet"
+    let tools = helpers()?
+    let args: Vec<str> = []
+    if !store.is_empty() { args.push("BLOOD_DB=$store") }
+    for arg in ["blood", "build", "--dev", "platelet.main", "-o", file.clone()] { args.push(arg.clone()) }
+    let built = run("env", move args)?
+    Build {
+        commit: source.commit.clone(), verified_tree: source.verified_tree.clone(), dirty: !source.change.is_empty(), toolchain, binary: blob(file)?, build_ms: built.elapsed_ms
+        program: blob("/proc/${std.sys.Process.pid()}/exe")?, packages: blob("package.lock")?, script: script.clone(), helpers: tools
+    }
+}
+
+fn compatible(saved: Build, candidate: Build) -> bool {
+    !saved.dirty && !candidate.dirty && saved.commit.len() == 40 && saved.verified_tree.len() == 40 && candidate.verified_tree.len() == 40 &&
+        saved.toolchain == candidate.toolchain &&
+        saved.script == candidate.script && saved.packages == candidate.packages && saved.helpers == candidate.helpers
+}
+
+fn baseline(folder: str, receipt: str, candidate: Build) -> Build needs { std.sys.Process, std.sys.Fs } fails { Incomplete } {
+    let file = "$folder/build.json"
+    let rebuild = "regenerate older baselines with bench baseline DIR in a new directory"
+    if receipt.len() != 40 || (blob(file) ?? "") != receipt { fail Incomplete { why: "missing or changed baseline report: $file" } }
+    let saved = decoded<Build>(file) catch { _ => fail Incomplete { why: "invalid baseline report: $file; $rebuild" } }
+    if saved.verified_tree.is_empty() { fail Incomplete { why: "$file lacks a verified tree; $rebuild" } }
+    if saved.packages != candidate.packages { fail Incomplete { why: "package.lock differs from $file; compare builds with identical locked dependencies" } }
+    if saved.binary != (blob("$folder/platelet") ?? "") { fail Incomplete { why: "missing or changed program: $folder/platelet" } }
+    if !compatible(saved, candidate) ||
+        (git(["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", "${saved.commit}^{commit}"]) ?? "") != saved.commit ||
+        (git(["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", "${saved.commit}^{tree}"]) ?? "") != saved.verified_tree {
+        fail Incomplete { why: "dirty or mismatched builds: $file" }
+    }
+    saved
+}
+
+fn unchanged(folder: str, b: Build) needs { std.sys.Process } fails { Incomplete } {
+    if b.binary != (blob("$folder/platelet") ?? "") { fail Incomplete { why: "missing or changed program: $folder/platelet" } }
+}
+
+fn check_checkout(source: Checkout) needs { std.sys.Process } fails { Incomplete, std.sys.IoError } {
+    let current = checkout()?
+    if current.commit != source.commit { fail Incomplete { why: "HEAD changed from ${source.commit} to ${current.commit}" } }
+    if current != source {
+        let change = if current.change.is_empty() { source.change.clone() } else { current.change.clone() }
+        fail Incomplete { why: "source changed: $change" }
+    }
+}
+
+fn check_source(source: Checkout, candidate: Build, workload: str) needs { std.sys.Process } fails { Incomplete, Unsupported, Trouble, std.sys.IoError } {
+    check_checkout(source)?
+    if candidate.script != blob(workload)? { fail Incomplete { why: "changed workload: $workload" } }
+    if candidate.helpers != helpers()? { fail Incomplete { why: "terminal helpers changed under /usr/bin" } }
+    if candidate.packages != blob("package.lock")? { fail Incomplete { why: "package.lock changed" } }
+}

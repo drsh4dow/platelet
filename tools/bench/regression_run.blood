@@ -1,0 +1,229 @@
+namespace bench
+
+priv const START: str = "limit 5s
+begin slow
+monitor DP-2 320x240@60
+late DP-2 150ms
+until still
+expect DP-1.frames = 1
+expect DP-2.frames = 1
+end slow
+begin idle
+wait 200ms
+end idle"
+
+@derive(std.Json) struct Memory { private_dirty_kib: u64, pss_kib: u64, read_ns: u64 }
+
+@derive(std.Json) struct Sample {
+    source_to_socket_us: f64
+    source_to_read_us: f64
+    read_to_queue_us: f64
+    queue_to_socket_us: f64
+    stretches: Vec<Observation>
+    reply_frames: u64
+    slow_seconds: f64
+    idle_seconds: f64
+    wall_ms: u64
+    before_loop: Option<Memory>
+    after_loop: Option<Memory>
+}
+
+priv fn memory_at(c: std.json.Cursor, field: str) -> Option<Memory> fails { std.json.Bad } {
+    let .Some(value) = c.opt_field(field)? else { return .None }
+    .Some(value.decode<Memory>()?)
+}
+
+fn read_sample(text: str, wall_ms: u64) -> Sample fails { std.json.Bad, Trouble, Incomplete, Refused } {
+    let c = std.json.Cursor.new(text)
+    if c.field("version")?.as_u64()? != 1 { fail Incomplete { why: "incompatible headless run" } }
+    if !c.field("passed")?.as_bool()? || c.opt_field("problem")?.is_some() { fail Trouble { why: "failed headless run" } }
+    let monitors = c.field("monitors")?
+    for (name, width, height) in [("DP-1", 640u64, 480u64), ("DP-2", 320, 240)] {
+        let .Some(m) = monitors.next_elem()? else { fail Incomplete { why: "missing $name" } }
+        if m.field("name")?.as_str()? != name || m.field("width")?.as_u64()? != width || m.field("height")?.as_u64()? != height ||
+            m.field("millihertz")?.as_u64()? != 60_000 || m.field("gpu")?.as_str()? != "none" ||
+            m.field("turn")?.as_str()? != "upright" || m.field("scale")?.as_u64()? != 100 { fail Incomplete { why: "mismatched mode for $name" } }
+    }
+    if monitors.next_elem()?.is_some() { fail Incomplete { why: "unexpected virtual monitor" } }
+    let stretches = c.field("stretches")?.decode<Vec<Observation>>()?
+    if mismatch(stretches) is .Some(why) { fail Incomplete { why } }
+    for stretch in stretches {
+        for monitor in stretch.monitors {
+            if monitor.refused > 0 { fail Refused { why: "${stretch.name}: ${monitor.refused} refused frames on ${monitor.name}" } }
+        }
+    }
+    if violation(stretches) is .Some(why) { fail Trouble { why } }
+    let typing = stretches[3]
+    if typing.monitors[0].missed != 0 { fail Incomplete { why: "a gap between reply frames may include still time" } }
+    let total = typing.source_to_read_us + typing.read_to_queue_us + typing.queue_to_socket_us
+    if typing.source_to_read_us < 0.0 || typing.read_to_queue_us < 0.0 || typing.queue_to_socket_us < 0.0 ||
+        std.f64.abs(total - typing.slowest_input_us) > 0.0005 {
+        fail Incomplete { why: "input phases do not account for source-to-socket time" }
+    }
+    Sample {
+        source_to_socket_us: typing.slowest_input_us, wall_ms, stretches: stretches.clone()
+        slow_seconds: stretches[1].seconds, idle_seconds: stretches[2].seconds
+        source_to_read_us: typing.source_to_read_us, read_to_queue_us: typing.read_to_queue_us
+        queue_to_socket_us: typing.queue_to_socket_us, reply_frames: typing.monitors[0].frames
+        before_loop: memory_at(c, "before_loop")?, after_loop: memory_at(c, "after_loop")?
+    }
+}
+
+priv fn sample(folder: str, workload: str) -> Sample needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble, Incomplete, Unsupported, Refused } {
+    let temp = std.r#test.TempDir.new_in("/tmp", "p")?
+    let path = temp.path()
+    defer temp.close_quiet()
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=$path", "TMPDIR=$path", "XDG_RUNTIME_DIR=$path",
+        "timeout", "--foreground", "-k", "2s", "30s", "$folder/platelet", "--headless", workload.clone(), "--gpu", "none"]
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            if output.status is .Code { code } && code == 2 { fail Unsupported { why: "headless script unsupported" } }
+            if output.stdout.is_empty() { fail Incomplete { why: "interrupted headless run: ${output.stderr}" } }
+            fail Trouble { why: "headless workload failed: ${output.stderr}" }
+        }
+        e => fail e
+    }
+    let received = std.sys.Fs.read_text("$path/received") catch { _ => fail Incomplete { why: "no independent terminal receipt" } }
+    if received != "Hi\n" { fail Trouble { why: "wrong bytes in foot" } }
+    read_sample(result.stdout, result.elapsed_ms) catch {
+        std.json.Bad { at, field, expected, .. } => fail Incomplete { why: "headless report byte $at: expected $expected in ${field ?? "report"}" }
+        e => fail e
+    }
+}
+
+@derive(std.Json) struct Timings {
+    source_to_socket: Distribution
+    source_to_read: Distribution
+    read_to_queue: Distribution
+    queue_to_socket: Distribution
+}
+
+priv fn timings(runs: [Sample]) -> Timings requires runs.len() > 0 {
+    Timings {
+        source_to_socket: distribution([r.source_to_socket_us for r in runs])
+        source_to_read: distribution([r.source_to_read_us for r in runs])
+        read_to_queue: distribution([r.read_to_queue_us for r in runs])
+        queue_to_socket: distribution([r.queue_to_socket_us for r in runs])
+    }
+}
+
+@derive(std.Json) struct Regression {
+    hard_checks: str = "pass"
+    checked: str = "fresh real-code proofs and controls; simulated input/frame budgets, direct paint count, buffer releases, window recovery, route refusals, 144/60Hz refresh; headless foot bytes, isolated reply, idle wakes, delayed recovery"
+    candidate: Build
+    baseline: Option<Build>
+    simulated: Proofs
+    workload: str = "foot Hi, 640x480 + 320x240 at 60Hz, DP-2 late 150ms, idle 200ms"
+    seed: u64 = 0
+    simulated_properties: str = "headless seed 28, 200 trials; session seed 10, 300 trials"
+    scope: str = "local checks only; all includes setup and shutdown. Missed counts include still time between frames, so enforce refresh in the continuous simulation; a gap in a split reply is inconclusive"
+    environment: str = "Linux headless --gpu none, blood build --dev"
+    metric: str = "worst synthetic source to drained socket per run and its three phases, us; paired slowdown 99% interval, limit +10%"
+    overhead: str = "wall_ms includes startup, foot and meters; before/after memory read_ns outside loop; other meter cost not isolated"
+    unsupported: str = "pixels, app receipt latency, physical latency, actual refresh, scheduler wakes, GPU work, steady memory, power, effects, real routing, shell recovery, message counts, release and integration checks"
+    pairing: str = "same invocation, alternating AB BA BA AB; no thermal or load control"
+    before: Vec<Sample>
+    after: Vec<Sample>
+    baseline_us: Option<Timings>
+    candidate_us: Timings
+    comparison: Judgment
+}
+
+struct Refused { why: str }
+struct Incomplete { why: str }
+struct Unsupported { why: str }
+
+@derive(std.Json) priv struct Refusal { status: str, reason: str }
+
+fn regression(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let refused = try { return assess(args)? } catch {
+        Trouble { why } => Refusal { status: "regression", reason: why }
+        Incomplete { why } => Refusal { status: "insufficient", reason: why }
+        Refused { why } => Refusal { status: "refused", reason: why }
+        Unsupported { why } => Refusal { status: "unsupported", reason: why }
+        std.sys.IoError { kind, path } => Refusal { status: "insufficient", reason: "$path: ${kind.message()}" }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(refused)}\n")?
+    if refused.status == "regression" || refused.status == "refused" { 1 } else { 2 }
+}
+
+fn virtual_script(terminal: str) -> str {
+    let script = ""
+    for line in terminal.lines() {
+        if line.starts_with("picture ") || line.starts_with("run if cmp -s ~/before.png ") { continue }
+        if line.starts_with("start foot ") {
+            let checked = line.replace("stty -echo;", "cmp /proc/$$PPID/exe /usr/bin/foot; stty -echo;")
+            script.push(checked.replace("> ~/keys;", "> ~/keys; printf \"%s\\n\" \"$$text\" > \"$$TMPDIR/received\";"))
+        } else { script.push(if line == "limit 5s" { START } else { line.clone() }) }
+        script.push("\n")
+    }
+    script
+}
+
+/// A failing reference leaves no matched comparison. Never blame the edit for it.
+priv fn reference(folder: str, workload: str) -> Sample needs { std.sys.Process, std.sys.Fs } fails { Incomplete, Unsupported } {
+    sample(folder, workload) catch {
+        Trouble { why } => fail Incomplete { why: "baseline: $why" }
+        Refused { why } => fail Incomplete { why: "baseline: $why" }
+        Incomplete { why } => fail Incomplete { why: "baseline: $why" }
+        std.sys.IoError { kind, path } => fail Incomplete { why: "baseline: $path: ${kind.message()}" }
+        e => fail e
+    }
+}
+
+/// BLOOD_DB can select a store bound to a different checkout. Only reuse
+/// the default warm store for a single run with no explicit override.
+fn regression_store(folder: str, comparison: bool, inherited: Option<str>) -> str {
+    if comparison || inherited.is_some() { "$folder/store" } else { "" }
+}
+
+priv fn assess(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble, std.sys.IoError, Incomplete, Unsupported, Refused } {
+    let source = checkout()?
+    if args.len() > 1 && !source.change.is_empty() { fail Incomplete { why: "comparisons need clean commits; ${source.change}" } }
+    let temp = std.r#test.TempDir.with_prefix("platelet-check-")?
+    let folder = temp.path()
+    defer temp.close_quiet()
+    let terminal = std.sys.Fs.read_text(TERMINAL) catch { _ => fail Incomplete { why: "cannot read $TERMINAL" } }
+    let workload = "$folder/script"
+    std.sys.write_text(workload, virtual_script(terminal))?
+    let script = blob(workload)?
+    let store = regression_store(folder, args.len() > 1, std.sys.Env.var("BLOOD_DB"))
+    if args[0] == "baseline" {
+        let dest = args[1]
+        std.sys.Fs.create_dir(dest)?
+        let saved = build(dest, source, script, store)?
+        check_source(source, saved, workload)?
+        let report = "$dest/build.json"
+        std.sys.write_text(report, std.json.encode(saved))?
+        std.sys.Stdio.write_out("${blob(report)?}\n")?
+        return 0
+    }
+    let simulated = prove(store)?
+    let compare = args.len() == 3
+    if compare { check_checkout(source)? }
+    let candidate = build(folder, source, script, store)?
+    if compare { check_source(source, candidate, workload)? }
+    let saved: Option<Build> = if compare { .Some(baseline(args[1], args[2], candidate)?) } else { .None }
+    let (before, after): (Vec<Sample>, Vec<Sample>) = ([], [])
+    if saved is .Some(original) {
+        for i in 0..PAIRS {
+            for side in order(i, 2) {
+                if side == 0 { before.push(reference(args[1], workload)?) }
+                else { after.push(sample(folder, workload)?) }
+            }
+        }
+        unchanged(args[1], original)?
+    } else { after.push(sample(folder, workload)?) }
+    unchanged(folder, candidate)?
+    check_source(source, candidate, workload)?
+    let comparison = judgment([s.source_to_socket_us for s in before], [s.source_to_socket_us for s in after])
+    let status: u8 = if !compare || comparison.status == "pass" { 0 } else if comparison.status == "regression" { 1 } else { 2 }
+    let baseline_us: Option<Timings> = if compare { .Some(timings(before)) } else { .None }
+    let candidate_us = timings(after)
+    std.sys.Stdio.write_out("${std.json.encode(Regression {
+        candidate, baseline: saved, simulated, before, after, comparison
+        baseline_us, candidate_us
+    })}\n")?
+    status
+}
