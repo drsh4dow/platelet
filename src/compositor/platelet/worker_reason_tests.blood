@@ -1,0 +1,178 @@
+namespace platelet
+
+priv fn peak_kb() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
+        if line.starts_with("VmHWM:") { return std.num.parse_u64(line.replace("VmHWM:", "").replace("kB", "").trim()) ?? 0 }
+    }
+    0
+}
+
+test "continuous worker warnings use bounded memory" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let before = peak_kb()?
+        let result = run_fixture("flood", "")
+        let growth = peak_kb()?.saturating_sub(before)
+        assert before > 0 && growth < 32 * 1024
+        assert result is .Ok(out) && out.status == .Code { code: 2 } && out.stderr.len() == 512
+        let busy = run_fixture("continuous", "")
+        assert busy is .Ok(o) && o.timed_out && o.status == .Unknown && o.stderr == "platelet: queue lost"
+        let peak = peak_kb()?
+        std.sys.Stdio.eprintln("VmHWM before=$before KiB, 64 MiB growth=$growth KiB, after continuous stderr=$peak KiB")
+        assert peak.saturating_sub(before) < 32 * 1024
+    }
+}
+
+/// The leader must have been reaped. A dead orphan can still await init.
+priv fn stopped(pid: u64, helper: bool) -> bool needs { os.Waiting, std.os.Libc } {
+    let fd = os.Waiting.pidfd_open(pid.to_i32(), 0) catch { e => return e.code == std.os.ESRCH }
+    defer std.os.close_quiet(std.os.from_raw(fd))
+    if !helper { return false }
+    let wake = os.Watched.new()
+    wake.add(fd)
+    (try wake.nap(1_000_000_000)).is_ok() && wake.any_ready()
+}
+
+test "the worker and its sleeping helper are gone after timeout" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let start = std.sys.Clock.now()
+        let .Ok(out) = run_fixture("parent", "") else { assert false; return }
+        assert std.sys.Clock.now() - start < 2_500_000_000
+        assert out.timed_out && out.status == .Unknown
+        let pids = out.stdout.trim().split(" ")
+        assert pids.len() == 2
+        assert stopped(std.num.parse_u64(pids[1])?, true)
+        assert stopped(std.num.parse_u64(pids[0])?, false)
+    }
+}
+
+test "a split platelet message after a long warning supplies the cause" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let answer = run_fixture("warning", "")
+        assert answer is .Ok(o) && o.stderr == "platelet: queue lost"
+    }
+}
+
+test "a worker killed or timed out after an observation keeps its reason" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let t = request_for(.Straight, false)
+        let prefix = reply(t, [Observation { stage: .Allocate }])
+        for (mode, status) in [("kill", "signal 9"), ("hang", "timed out"), ("warn", "exited 2")] {
+            let r = t.checked(run_fixture(mode, prefix.stdout))
+            assert r.allocated == .Passed && r.imported == .Unknown && r.offscreen == .Unknown
+            assert r.problems.len() == 1 && r.problems[0].contains(status)
+            assert r.problems[0].ends_with(": platelet: queue lost") && !r.problems[0].contains("warning")
+        }
+    }
+}
+
+test "a full route still passes beside a large independent stderr stream" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let t = request_for(.Straight, false)
+        let good = completed_trial(t)
+        assert good.stdout.len() > 65536
+        let got = t.checked(run_fixture("compete", good.stdout))
+        assert got.offscreen == .Passed && got.work.pictures_checked == 65
+        let large = run_fixture("oversize", "")
+        assert large is .Ok(o) && o.status == .Unknown && !o.timed_out && o.stdout.len() == MAX_TRIAL_BYTES + 1
+        assert t.checked(large).problems[0].contains("oversized")
+        let after = t.checked(run_fixture("kill", good.stdout))
+        assert after.offscreen == .Unknown && after.work.pictures_checked == 65
+        assert after.problems.len() == 1 && after.problems[0].contains("signal 9: platelet: queue lost")
+        let hangs = t.checked(run_fixture("hang", good.stdout))
+        assert hangs.offscreen == .Unknown && hangs.work.pictures_checked == 65
+        assert hangs.problems.len() == 1 && hangs.problems[0].contains("timed out: platelet: queue lost")
+    }
+}
+
+priv fn voluntary_switches() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/thread-self/status")?.lines() {
+        if line.starts_with("voluntary_ctxt_switches:") {
+            return std.num.parse_u64(line.replace("voluntary_ctxt_switches:", "").trim()) ?? 0
+        }
+    }
+    fail std.sys.IoError { kind: .Invalid, path: "/proc/thread-self/status" }
+}
+
+test "a quiet worker sleeps until its deadline without periodic wakes" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let count = std.sys.Fs.list("/proc/self/fd")?.len()
+        for mode in ["quiet", "closed-out", "closed"] {
+            let before = voluntary_switches()?
+            let start = std.sys.Clock.now()
+            let answer = run_fixture(mode, "")
+            let elapsed = std.sys.Clock.now() - start
+            let switches = voluntary_switches()? - before
+            std.sys.Stdio.eprintln("$mode: $switches voluntary switches in $elapsed ns")
+            assert answer is .Ok(o) && o.timed_out && o.status == .Unknown
+            assert elapsed >= 500_000_000 && elapsed < 2_500_000_000
+            assert switches < 25
+            assert std.sys.Fs.list("/proc/self/fd")?.len() == count
+        }
+    }
+}
+
+test "a split Blood failure after a driver warning is the worker cause" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let answer = run_fixture("trap", "")
+        assert answer is .Ok(o) && o.stderr == "blood failure: index out of range"
+    }
+}
+
+test "an unreadable observation keeps prior work and the exit, signal or timeout cause" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let t = request_for(.Pulled, false)
+        let steps = prepared(t)
+        steps.push(Observation { stage: .Draw, ns: 100_000 })
+        steps.push(Observation { stage: .Pull, ns: 20_000 })
+        let text = reply(t, steps).stdout
+        for (mode, status) in [("kill", "killed by signal 9"), ("hang", "timed out"), ("warn", "exited 2")] {
+            let r = t.checked(run_fixture(mode, "${text}bad\n"))
+            assert r.offscreen == .Unknown && r.source_read == .Unknown && r.presented == .Untested
+            assert r.work.drawings == 1 && r.work.copies == 1 && r.work.pictures_checked == 0
+            assert r.problems == ["SourceRead at picture 0: unreadable observation; off-screen test $status: platelet: queue lost"]
+            let broken = t.checked(run_fixture("invalid-$mode", text))
+            assert broken.offscreen == .Unknown && broken.problems == r.problems
+            assert broken.work.drawings == 1 && broken.work.copies == 1
+        }
+    }
+}
+
+test "worker and Blood errors survive every split and only match at line starts" {
+    for message in ["platelet: first", "blood failure: first"] {
+        let stream = "warning containing $message\n$message\nplatelet: next\n"
+        for cut in 0..=stream.len() {
+            let reason = std.bytes.Bytes.new()
+            let chunk = std.bytes.Bytes.new()
+            chunk.push_byte(10)
+            for part in [stream[0..cut].clone(), stream[cut..stream.len()].clone()] {
+                let before = chunk.len()
+                chunk.push_str(part)
+                keep_reason(mut reason, mut chunk, before)
+                assert chunk.len() <= 14
+            }
+            assert diagnostic(reason) == message
+        }
+    }
+}
+
+test "closed streams still require the worker exit and leave no descriptors behind" {
+    provide { std.sys.Host, os.Waiting, os.Polling.Live, std.sys.ProcSys, std.os.Libc } {
+        worker_fixture()?
+        let count = std.sys.Fs.list("/proc/self/fd")?.len()
+        for _ in 0..3u64 {
+            let answer = run_fixture("late-exit", "")
+            assert answer is .Ok(o) && !o.timed_out && o.status == .Code { code: 2 }
+            let missing = std.sys.command("/proc/self/no-such-route-worker")
+            assert route_worker(missing) is .Err(_)
+        }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == count
+    }
+}
