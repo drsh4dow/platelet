@@ -1,0 +1,382 @@
+namespace screens
+
+/// What the last picture of a monitor is doing when its card is withdrawn.
+@derive(Copy, Eq, Show) priv enum LifeMoment {
+    /// Lit by nobody yet: a monitor, but no image.
+    Dark
+    /// Two images, never shown.
+    Imported
+    /// The first frame is an order that the worker did not read yet.
+    Unread
+    /// On screen, and every earlier read has ended.
+    Shown
+    /// As `Shown`, with a full line to the worker.
+    Behind
+    /// The new picture is up, and the card still reads the one before it.
+    Reading
+    /// The kernel took the frame and did not report it.
+    Flying
+    /// The kernel took the frame, but said that it timed out.
+    Unknown
+    /// Another terminal has the card, and the worker answered that.
+    Away
+    /// Another terminal wants the card, and the worker did not read that yet.
+    Leaving
+    /// The card is gone, and the worker noticed that before the withdrawal.
+    Noticed
+    /// The card is gone, but the withdrawal waits in the line before the worker looks.
+    Unnoticed
+    /// The driver refuses to close a picture.
+    Refusing
+}
+
+priv const LIFE_MOMENTS: [LifeMoment; 13] = [.Dark, .Imported, .Unread, .Shown, .Behind, .Reading, .Flying, .Unknown, .Away, .Leaving, .Noticed, .Unnoticed, .Refusing]
+
+@derive(Copy, Eq, Show) priv struct Afterlife {
+    /// `serve` returned, so the thread stops and its place is free.
+    ended: bool
+    /// The images and the card that the worker still has when `serve` returned or fell asleep for good.
+    images: u64
+    holds: bool
+    /// The images the kernel still has, and how many of them we gave up.
+    kernel: u64
+    closed: u64
+    /// The kernel lost an image that a plane or a reader still uses.
+    torn: bool
+    /// Pauses answered for the old card.
+    left: u64
+}
+
+priv const LIFE_IDLE: str = "nothing is left to do"
+
+/// The real `poll`, where time passes only while a thread sleeps. It fails once nothing can wake one.
+layer LifePolling: os.Polling needs { os.Waiting, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        let ready = os.Waiting.poll(mut fds, std.ffi.CNfds.from_u64(fds.len()), 0) catch { e => fail .Failed(e.message()) }
+        if ready > 0 { return }
+        let .Some(ns) = limit_ns else { fail .Failed(LIFE_IDLE) }
+        std.sys.Clock.TestControl.advance(std.time.nanos(ns))
+    }
+}
+
+priv layer LifeNews(sim: view std.sync.Mutex<Sim>): Hotplug, os.Sources {
+    fn next() -> Option<Changed> { sim.with { mut s => s.news.pop_front() } }
+    fn list(mut into: os.Listing) { if (sim.with { mut s => !s.news.is_empty() }) { into.run_now() } }
+    fn hear() {}
+}
+
+priv bundle LifeSides = { Hardware, Hotplug, os.Pairs, os.Polling, os.Slots, os.Sources, os.Waiting, std.sys.Clock.TestControl }
+bundle LifeMachine = { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl }
+
+/// Runs the loop of the thread itself. True if it returned, false if nothing can ever wake it.
+priv fn ends(worker: view std.sync.Mutex<Worker>) -> bool needs { LifeSides } {
+    let done = provide { Working(worker) } { try serve(worker) }
+    if done is .Err(e) { assert e.reason == LIFE_IDLE; return false }
+    true
+}
+
+priv fn one_plan(fb: core.FbId, n: u64) -> core.Plan {
+    let p = core.Plan { hardware_layers: [core.HardwareLayer { fb, to: core.Rect { x: 0, y: 0, w: 1920, h: 1200 }, ready: .None }], vrr: false, tearing: false }
+    p.submission = core.Submission { raw: n }
+    p
+}
+
+priv fn take_in(mut d: Displays, output: core.OutputId, worker: view std.sync.Mutex<Worker>) -> core.FbId needs { LifeSides } fails { core.ScreenError } {
+    d.import(output, core.DmaBuf { fd: some_fd(), ..PICTURE_OF_1920 })?
+    assert !ends(worker)
+    d.listen()
+    let .Some(.Imported { fb, .. }) = d.next() else { fail .Refused }
+    fb
+}
+
+priv fn put_up(mut d: Displays, output: core.OutputId, fb: core.FbId, n: u64, worker: view std.sync.Mutex<Worker>) needs { LifeSides } fails { core.ScreenError } {
+    d.commit(output, one_plan(fb, n))?
+    assert !ends(worker)
+    d.listen()
+}
+
+priv fn land(output: core.OutputId, n: u32, worker: view std.sync.Mutex<Worker>) needs { LifeSides } {
+    worker.with { mut w => w.cards.reply(output, n, std.sys.Clock.now(), UNCOUNTED) }
+}
+
+/// The images that the kernel has, those we gave up, and whether it lost one that is still in use.
+priv fn kernel_of(sim: view std.sync.Mutex<Sim>) -> (u64, u64, bool) {
+    sim.with { mut s =>
+        let torn = s.readers.any({ r => !s.images.contains(r) })
+        for raw in s.attached[0] { if raw != 0 && !s.images.contains(raw) { torn = true } }
+        (s.images.len(), s.closed.len(), torn)
+    }
+}
+
+priv fn show_before(mut d: Displays, at: LifeMoment, output: core.OutputId, worker: view std.sync.Mutex<Worker>, sim: view std.sync.Mutex<Sim>) needs { LifeSides } fails { core.ScreenError } {
+    if at == .Unread {
+        let one = take_in(mut d, output, worker)?
+        d.commit(output, one_plan(one, 1))?
+    } else if at != .Dark {
+        let (one, two) = (take_in(mut d, output, worker)?, take_in(mut d, output, worker)?)
+        if at != .Imported {
+            put_up(mut d, output, one, 1, worker)?
+            land(output, 1, worker)
+            assert !ends(worker)
+            d.listen()
+            assert d.next() is .Some(.Flipped { .. }) && d.next() is .Some(.Cleared { .. })
+        }
+        // The old scanout can still be read even if the new plane has
+        // already been installed and its report never arrives.
+        if at == .Reading || at == .Flying || at == .Unknown {
+            sim.with { mut s => let old = s.shown; s.readers.push(old) }
+        }
+        if at == .Reading || at == .Flying {
+            put_up(mut d, output, two, 2, worker)?
+            if at == .Reading {
+                land(output, 2, worker)
+                assert worker.with { mut w => w.cards.heads[0].reading == .Some(one) && w.cards.heads[0].current == .Some(two) }
+            } else { assert worker.with { mut w => w.cards.reports_soon() } }
+        }
+        if at == .Unknown {
+            sim.with { mut s => { s.timeout_after_accept = true } }
+            put_up(mut d, output, two, 2, worker)?
+            assert worker.with { mut w => w.cards.reports_soon() } && d.next() is .Some(.Unknown { .. })
+        }
+    }
+}
+
+priv fn before_loss(mut d: Displays, at: LifeMoment, sides: u64, worker: view std.sync.Mutex<Worker>, sim: view std.sync.Mutex<Sim>, card: os.Line) -> u64 needs { LifeSides } {
+    let left: u64 = 0
+    match at {
+        .Behind => {
+            let ballast = Ballast { text: "x".repeat(4000) }
+            while d.sides[sides].helper.order(ballast) {}
+        }
+        .Away => {
+            d.pause(NVIDIA, 7)
+            assert !ends(worker)
+            d.listen()
+            assert d.left() == .Some(Left { card: NVIDIA, pause: 7 })
+            left += 1
+        }
+        .Leaving => d.pause(NVIDIA, 7)
+        .Noticed | .Unnoticed => {
+            sim.with { mut s => s.faults.push(Fault { of: .Reporting, id: 0, kind: .Gone }) }
+            assert card.send(b"gone")
+            if at == .Noticed {
+                assert !ends(worker)
+                d.listen()
+                assert d.next() is .Some(.Gone { .. }) && d.trouble() is .Some(.Card { .. })
+            }
+        }
+        .Refusing => sim.with { mut s => s.faults.push(Fault { of: .Closing, id: 0, kind: .Refused }) }
+        _ => {}
+    }
+    left
+}
+
+/// Stop simulated time inside CLOSEFB. Even an hour later the caller
+/// has no stop, and the worker still owns the file. Resume the same call.
+priv layer SlowClose(line: view std.sync.Mutex<os.Caller>): CardDriver needs { CardDriver, std.sys.Clock.TestControl, std.os.Libc } {
+    fn close_image(card: Card, id: u32) fails { Refusal } {
+        std.sys.Clock.TestControl.advance(std.time.nanos(3_600_000_000_000))
+        assert (try std.os.Libc.fcntl(card.raw(), 1, 0)).is_ok()
+        assert line.with { mut c => c.hear<Said>().is_none() }
+        CardDriver.close_image(card, id)?
+    }
+    ..
+}
+
+priv fn finish_order(worker: view std.sync.Mutex<Worker>, caller: os.Caller, at: LifeMoment) -> bool needs { LifeSides } {
+    if at != .Refusing && at != .Shown { return ends(worker) }
+    let line = std.sync.Mutex.new(caller.clone())
+    defer { let _ = std.sync.Mutex.into_inner(move line) }
+    provide { SlowClose(line) } { ends(worker) }
+}
+
+/// One worker for NVIDIA's card, from its start to its withdrawal at `at`, and what became of it. If it stays, so does
+/// its place in `d`.
+priv fn live_once(mut d: Displays, at: LifeMoment) -> Afterlife needs { LifeMachine } fails { std.os.Errno, core.ScreenError } {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { SimDriver(sim), LifeNews(sim), LifePolling } {
+        let card = os.Line.open()?
+        defer card.close()
+        let sides = d.sides.len()
+        d.add(NVIDIA, os.Caller.open()?)
+        let worker = std.sync.Mutex.new(Worker.open(os.Helper.of(d.sides[sides].helper))?)
+        errdefer close_worker(move worker)
+        d.lend(NVIDIA, os.keep(events.Lent.over(card.fd()))?)
+        assert !ends(worker)
+        d.listen()
+        let .Some(.Connected { output, .. }) = d.next() else { fail .Refused }
+        assert d.next().is_none()
+
+        show_before(mut d, at, output, worker, sim)?
+        let left = before_loss(mut d, at, sides, worker, sim, card)
+        d.retire(NVIDIA)
+        while d.next().is_some() {}
+        assert d.room(NVIDIA) == (d.sides.len() < MOST_WORKERS && d.workers < PLACES)
+        let ended = finish_order(worker, d.sides[sides].helper, at)
+        if at == .Behind {
+            assert !ended && d.sides[sides].life == .Draining
+            d.listen()
+            assert d.sides[sides].life == .Retired
+            ended = ends(worker)
+        }
+        if !ended {
+            // Everything that could still end a use happens now: the report, the end of every read, a wakeup
+            // by the card, and an hour.
+            land(output, 3, worker)
+            sim.with { mut s => { s.readers.clear(); s.collect() } }
+            assert card.send(b"news") || at == .Unnoticed
+            std.sys.Clock.TestControl.advance(std.time.nanos(3_600_000_000_000))
+            d.listen()
+            ended = ends(worker)
+        }
+        let (images, holds) = worker.with { mut w => (w.cards.images.len(), w.cards.cards.len_linear() > 0) }
+        // `card_thread` lets go of everything once `serve` returned, and only then says so.
+        d.listen()
+        assert d.sides.len() == sides + 1
+        let parked = kernel_of(sim)
+        let last = closed_worker(move worker)
+        if ended { last.stop("retired") }
+        let (kernel, closed, torn) = if ended { kernel_of(sim) } else { parked }
+        d.listen()
+        assert d.sides.len() == (if ended { sides } else { sides + 1 })
+        while d.left() is .Some(gone) { assert gone == Left { card: NVIDIA, pause: 7 }; left += 1 }
+        if at == .Refusing { assert d.stall() is .Some(reason) && reason.contains("cleanup") }
+        if at == .Refusing || at == .Shown {
+            assert d.call() is .Some(t) && t.card == NVIDIA && t.work == .Image(output) && t.until_ns - t.from_ns == 3_600_000_000_000
+        }
+        assert d.call().is_none() && d.stall().is_none() && d.trouble().is_none() && d.next().is_none()
+        Afterlife { ended, images, holds, kernel, closed, torn, left }
+    }
+}
+
+/// Rebuild the exact three submissions seen by the caller. The driver has
+/// installed the third plane but may still read both preceding pictures.
+priv fn hold_reads(mut cs: Cards, output: core.OutputId, sim: view std.sync.Mutex<Sim>) needs { Hardware } {
+    for n in 1..=3u32 {
+        let fb = core.FbId { raw: n }
+        cs.import(output, fb, PICTURE_OF_1920)
+        assert cs.next() is .Some(.Imported { .. })
+        assert (try cs.show(output, fb, .None, core.Submission { raw: n.to_u64() })).is_ok()
+        if n == 3 { break }
+        sim.with { mut s => let old = s.shown; s.readers.push(old) }
+        cs.reply(output, n, 0, if n == 1 { Habits {} } else { UNCOUNTED })
+        assert cs.next() is .Some(.Flipped { .. })
+        if n == 1 { assert cs.next() is .Some(.Cleared { .. }) }
+    }
+    assert cs.heads[0].reading == .Some(core.FbId { raw: 1 })
+    assert cs.heads[0].current == .Some(core.FbId { raw: 2 })
+    assert cs.heads[0].proposed == .Some(core.FbId { raw: 3 }) && cs.reports_soon()
+}
+
+/// Consume exactly the orders restored at Drain. No worker reply may
+/// free the slot before the file is closed, or claim a physical clear.
+fn finish_handoff(mut caller: os.Caller, output: core.OutputId, held: bool, refusal: bool) -> Option<bool> needs { LifeMachine, os.Polling } fails { std.os.Errno } {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { SimDriver(sim), LifeNews(sim) } {
+        let card = os.Line.open()?
+        defer card.close()
+        let w = Worker.open(os.Helper.of(caller))?
+        errdefer w.close()
+        w.cards.ids = output.raw
+        w.cards.add(NVIDIA, os.keep(events.Lent.over(card.fd()))?, 0)
+        for _ in 0..50u8 { let _ = w.cards.look(0); if !w.cards.searching() { break } }
+        assert w.cards.next() is .Some(.Connected { output: id, .. }) && id == output
+        if held { hold_reads(mut w.cards, output, sim) }
+        let handles = sim.with { mut s => s.images.clone() }
+        w.cards.import(output, ONE, PICTURE_OF_1920)
+        assert w.cards.next() is .Some(.Imported { .. })
+        if refusal { sim.with { mut s => s.faults.push(Fault { of: .Closing, id: handles[1], kind: .Refused }) } }
+        let fd = w.cards.cards.view_linear()[0].card.raw()
+        let worker = std.sync.Mutex.new(move w)
+        let ended = ends(worker)
+        assert worker.with { mut active => active.cards.images.is_empty() && active.cards.heads.is_empty() }
+        let failed = match caller.hear<Said>() {
+            .Some(.Word(Said { word: .CleanupFailed, .. })) => true
+            .None => false
+            _ => { assert false; return .None }
+        }
+        assert (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() && caller.hear<Said>().is_none()
+        let last = closed_worker(move worker)
+        assert (try std.os.Libc.fcntl(fd, 1, 0)).is_err() && caller.hear<Said>().is_none()
+        let count: u64 = if held { 3 } else { 0 }
+        assert kernel_of(sim) == (count, if refusal { 2u64 } else { count }, false)
+        if held {
+            sim.with { mut s =>
+                assert s.hit == refusal
+                assert handles.len() == 3
+                for id in handles {
+                    assert s.images.contains(id)
+                    assert s.closed.contains(id) == (!refusal || id != handles[1])
+                }
+            }
+        }
+        if !ended { return .None }
+        last.stop("retired")
+        .Some(!failed)
+    }
+}
+
+/// Takes the places back that a stopped process would.
+priv fn close_all(move d: Displays) needs { os.Memory, os.Slots, std.os.Libc } {
+    for side in d.sides { side.helper.close() }
+    d.close()
+}
+
+test "life: a worker that answers stops after its card is withdrawn, whatever its last picture does" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        let d = Displays.new(2)
+        defer close_all(move d)
+        let stuck: u64 = 0
+        let torn: u64 = 0
+        for at in LIFE_MOMENTS {
+            let l = live_once(mut d, at)?
+            if !l.ended { stuck += 1 }
+            assert l.images == 0 && l.holds == (at != .Noticed)
+            if at == .Reading || at == .Flying || at == .Unknown { assert l.kernel == 2 && l.closed == 2 }
+            if at == .Refusing { assert l.kernel == 1 && l.closed == 0 }
+            if at == .Leaving || at == .Away { assert l.left == 1 }
+            if l.torn { torn += 1 }
+        }
+
+        assert torn == 0
+        assert stuck == 0
+    }
+}
+
+/// How many replacements of one lit card get a worker while `others` other cards have theirs.
+priv fn replaced(others: u64, at: LifeMoment) -> (u64, u64, u64) needs { LifeMachine } fails { std.os.Errno, core.ScreenError } {
+    let d = Displays.new(2)
+    defer close_all(move d)
+    for _ in 0..others { d.add(INTEL, os.Caller.open()?) }
+    let served: u64 = 0
+    while d.room(NVIDIA) { let _ = live_once(mut d, at)?; served += 1 }
+    // The next news of the card, and a card on another number, meet the same answer.
+    for card in [NVIDIA, NVIDIA, if others == 0 { INTEL } else { os.Device.graphics(9) }] {
+        assert (try d.prepare(card, os.Caller.open()?)) is .Err(e) && e.code == std.os.ENOBUFS
+    }
+    (served, d.sides.len(), d.workers.to_u64())
+}
+
+test "life: replacing a card that shows a picture is limited only by the numbers for monitors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        let alone = replaced(0, .Shown)?
+        let beside = replaced(1, .Shown)?
+        let noticed = replaced(0, .Noticed)?
+
+        assert noticed == (256u64, 0u64, 256u64)
+        assert alone == (256u64, 0u64, 256u64) && beside == (255u64, 1u64, 256u64)
+    }
+}
+
+test "life: a worker that never answers keeps its place, so the 65th is refused" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        let d = Displays.new(1)
+        defer close_all(move d)
+        for _ in 0..MOST_WORKERS { d.add(NVIDIA, os.Caller.open()?); d.retire(NVIDIA); d.listen() }
+        assert !d.room(NVIDIA) && d.sides.len() == 64
+        assert (try d.prepare(NVIDIA, os.Caller.open()?)) is .Err(e) && e.code == std.os.ENOBUFS
+    }
+}
