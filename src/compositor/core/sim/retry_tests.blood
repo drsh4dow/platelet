@@ -3,16 +3,21 @@ namespace core
 /// A is displayed and B has just gone to the worker. Follow B through all
 /// retries, up to the first display or removal. Old submissions compare only
 /// for equality. Each new one must advance before we rename it back to 2.
-/// Time is relative to refusal: the clock is before or at the next deadline.
+/// Time is relative to each deadline. A retry and a deferred warning
+/// cannot be due together on one output. Later crosses the warning limit;
+/// the other actions admit the worst case of a burst within that limit.
 @derive(Copy, Eq, Hash, Show) priv enum AttemptState { Flying, Unknown, Resting, Stopped, Shown, Gone }
 @derive(Copy, Eq, Hash, Show) priv struct Pressure {
     stage: AttemptState = .Flying
     count: u32 = 0
     paused: bool = false
+    shortage: Option<ScreenError> = .None
+    limited: bool = false
+    deferred: bool = false
 }
 
-@derive(Copy, Eq, Show) priv enum Response { Busy, Invalid, Timeout, Shown, OldFailure, Pause, Resume, Remove, Deadline, RefuseNow, Idle }
-@derive(Copy, Eq) priv enum RetryBug { None, Polls, Forgets, Frees, Sleeps, Silent }
+@derive(Copy, Eq, Show) priv enum Response { Busy, Invalid, Memory, Space, Later, Timeout, Shown, OldFailure, Pause, Resume, Remove, Deadline, RefuseNow, Idle }
+@derive(Copy, Eq) priv enum RetryBug { None, Polls, Forgets, Frees, Sleeps, Silent, Floods, LosesCause, NeverWarns }
 @derive(Copy) priv struct RetryModel { bug: RetryBug = .None }
 
 priv fn Pressure.pending(s: Pressure) -> bool { s.stage == .Flying || s.stage == .Unknown }
@@ -24,15 +29,24 @@ priv fn Pressure.after(s: Pressure, a: Response) -> Pressure {
         .Resume => {
             next.paused = false
             next.count = 0
+            next.shortage = .None
             if !s.pending() { next.stage = .Flying }
         }
         .Remove => return Pressure { stage: .Gone, paused: s.paused }
-        .Timeout => if s.pending() { next.stage = .Unknown }
-        .Busy | .Invalid | .RefuseNow => if (a != .RefuseNow && s.pending()) || (a == .RefuseNow && s.stage == .Resting && !s.paused) {
+        .Timeout => if s.stage == .Flying {
+            next.stage = .Unknown
+            next.deferred = s.limited
+            next.limited = true
+        }
+        .Later => { next.limited = s.deferred; next.deferred = false }
+        .Busy | .Invalid | .Memory | .Space | .RefuseNow => if (a != .RefuseNow && s.pending()) || (a == .RefuseNow && s.stage == .Resting && !s.paused) {
             next.count += 1
+            next.deferred = false
+            if a == .Memory { next.shortage = .Some(.NoMemory) }
+            if a == .Space && s.shortage != .Some(.NoMemory) { next.shortage = .Some(.NoSpace) }
             next.stage = if next.count == 11 { .Stopped } else { .Resting }
         }
-        .Shown => if s.pending() { next.stage = .Shown; next.count = 0 }
+        .Shown => if s.pending() { next.stage = .Shown; next.count = 0; next.shortage = .None; next.deferred = false }
         .Deadline => if !s.paused && s.stage == .Resting { next.stage = .Flying }
         .OldFailure | .Idle => {}
     }
@@ -44,10 +58,12 @@ impl verify.Model<Pressure, Response> for RetryModel {
     fn actions(_m: Self, s: Pressure, mut out: Vec<Response>) {
         out.push(.Idle)
         if s.stage == .Gone || s.stage == .Shown { return }
-        for a in [Response.Busy, .Invalid, .Timeout, .Shown, .OldFailure, .Remove, .Deadline, .RefuseNow] { out.push(a) }
+        if s.pending() { out.push(.Later) }
+        for a in [Response.Busy, .Invalid, .Memory, .Space, .Timeout, .Shown, .OldFailure, .Remove, .Deadline, .RefuseNow] { out.push(a) }
         out.push(if s.paused { .Resume } else { .Pause })
     }
     fn step(m: Self, s: Pressure, a: Response) -> Option<Pressure> {
+        if m.bug == .NeverWarns && a == .Later { return .Some(s) }
         if m.bug == .Sleeps && a == .Deadline { return .Some(s) }
         .Some(s.after(a))
     }
@@ -58,25 +74,25 @@ impl verify.Model<Pressure, Response> for RetryModel {
 
 impl verify.Named<Response> for RetryModel { fn action_name(_m: Self, a: Response) -> str { "$a" } }
 
-@derive(Copy, Eq) priv enum OwedRetry { Rest, Done }
-@derive(Copy, Eq) priv enum Opportunity { Clock, Return }
+@derive(Copy, Eq) priv enum OwedRetry { Rest, Done, Deferred, Told }
+@derive(Copy, Eq) priv enum Opportunity { Clock, Return, Warn }
 
 /// A live main loop runs due turns. A session that loses the terminal
 /// eventually gets it back. Neither assumption forces an unknown use to end.
 impl verify.Temporal<Pressure, Response, OwedRetry, Opportunity> for RetryModel {
     fn holds(_m: Self, w: OwedRetry, s: Pressure) -> bool {
-        if w == .Rest { s.stage == .Resting } else { s.stage != .Resting }
+        match w { .Rest => s.stage == .Resting, .Done => s.stage != .Resting, .Deferred => s.deferred, .Told => !s.deferred }
     }
     fn law(_m: Self, a: Response) -> Option<Opportunity> {
-        match a { .Deadline | .RefuseNow => .Some(.Clock), .Resume => .Some(.Return), _ => .None }
+        match a { .Deadline | .RefuseNow => .Some(.Clock), .Resume => .Some(.Return), .Later => .Some(.Warn), _ => .None }
     }
-    fn law_bit(_m: Self, law: Opportunity) -> u8 { if law == .Clock { 0 } else { 1 } }
+    fn law_bit(_m: Self, law: Opportunity) -> u8 { match law { .Clock => 0, .Return => 1, .Warn => 2 } }
 }
 
 priv fn retry_progress(bug: RetryBug) -> verify.Proof<Response> needs { std.test.Asserts } {
     let sp = verify.spec<RetryModel, Pressure, Response>(RetryModel { bug })
-    let props: Vec<verify.Property<OwedRetry>> = [.LeadsTo { trigger: .Rest, response: .Done }]
-    let fair: Vec<verify.Fairness<Opportunity>> = [.Weak { law: .Clock }, .Weak { law: .Return }]
+    let props: Vec<verify.Property<OwedRetry>> = [.LeadsTo { trigger: .Rest, response: .Done }, .LeadsTo { trigger: .Deferred, response: .Told }]
+    let fair: Vec<verify.Fairness<Opportunity>> = [.Weak { law: .Clock }, .Weak { law: .Return }, .Weak { law: .Warn }]
     sp.try_liveness_of(sp.explore(.{ name: "retry" }), props, fair, .{ name: "retry" })
 }
 
@@ -92,6 +108,7 @@ priv struct RetryTurns {
     said: Vec<DisplayStop> = []
     c: Core
     bug: RetryBug
+    wake: Option<u64> = .None
     sent: bool = false
     safe: bool = true
 }
@@ -102,6 +119,7 @@ impl verify.Snapshot<RetrySave> for RetryTurns {
     }
     fn restore(mut t: Self, move saved: RetrySave) {
         t.c.paused = saved.paused
+        t.wake = .None
         t.c.outputs.clear()
         t.said.clear()
         if saved.output is .Some(o) { t.c.outputs.push(o) }
@@ -124,6 +142,7 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
     }
     fn apply(mut t: Self, a: Response) fails { verify.Refused } {
         t.safe = true
+        t.wake = .None
         t.sent = false
         t.said.clear()
         if t.c.outputs.is_empty() { return }
@@ -134,9 +153,9 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
         log.images.push(SimImage { output: 0, slot: 1, fb: 1, flying: o.card == .Flipping })
         log.submissions[0] = SECOND
         match a {
-            .Busy | .Invalid | .OldFailure => {
+            .Busy | .Invalid | .OldFailure | .Space | .Memory => {
                 let id = if a == .OldFailure { Submission { raw: 1 } } else { SECOND }
-                log.screens.push(.Failed { output, submission: .Some(id), error: if a == .Invalid { .Refused } else { .Busy } })
+                log.screens.push(.Failed { output, submission: .Some(id), error: match a { .Invalid => .Refused, .Space => .NoSpace, .Memory => .NoMemory, _ => .Busy } })
             }
             .Timeout => log.screens.push(.Unknown { output, submission: SECOND })
             .Shown => log.screens.push(.Flipped { output, submission: SECOND, sequence: .None, at_ns: 0 })
@@ -144,12 +163,16 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
             .Pause => log.keys.push(.Paused)
             .Resume => if t.bug != .Forgets { log.keys.push(.Resumed) }
             .Deadline | .RefuseNow => { log.now = t.c.wake() ?? 0; if a == .RefuseNow { log.refusal = .Some(.Busy) } }
-            .Idle => {}
+            .Idle | .Later => {}
         }
         let tape = std.sync.Mutex.new(move log)
         turn(mut t.c, tape)
         let said = std.sync.Mutex.new(Vec.with_capacity<DisplayStop>(2))
-        provide { RetryNotices(said) } { t.c.report_stops(); t.c.report_stops() }
+        let elapsed: u64 = if a == .Later { 4_000_000_000 } else { 0 }
+        provide { RetryNotices(said) } {
+            t.wake = t.c.report_stops(elapsed)
+            assert t.wake == t.c.report_stops(elapsed)
+        }
         t.said = std.sync.Mutex.into_inner(move said)
         if t.bug == .Silent { t.said.clear() }
         let end = std.sync.Mutex.into_inner(move tape)
@@ -160,6 +183,9 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
             t.c.outputs[0].rests_until -= end.now
         } else if t.sent { t.safe = t.safe && end.commits == [FbId { raw: 1 }] && end.submissions[0].raw == 3 }
         for now in mut t.c.outputs {
+            now.warn_after_ns = now.warn_after_ns.saturating_sub(elapsed)
+            if t.bug == .Floods { now.warn_after_ns = 0 }
+            if t.bug == .LosesCause { now.shortage = .None }
             if t.bug == .Polls { now.rejected = 0 }
             if t.bug == .Frees && now.card == .Unknown { let _ = now.images.failed() }
             if now.card == .Flipping { now.rests_until = 0 }
@@ -170,7 +196,7 @@ impl verify.Sut<Pressure, Response> for RetryTurns {
         if t.c.outputs.is_empty() { return Pressure { stage: .Gone, paused: t.c.paused } }
         let o = t.c.outputs[0]
         let stage: AttemptState = if o.card == .Unknown { .Unknown } else if o.card == .Flipping { .Flying } else if o.stalled() { .Stopped } else if o.images.slots[1] is .Held { place: .Shown, .. } { .Shown } else { .Resting }
-        Pressure { stage, count: o.rejected, paused: t.c.paused }
+        Pressure { stage, count: o.rejected, paused: t.c.paused, shortage: o.shortage, limited: o.warn_after_ns > 0, deferred: o.notice == .Some(.Pending) }
     }
 }
 
@@ -180,8 +206,9 @@ priv fn RetryTurns.matches(t: RetryTurns, before: Pressure, a: Response) -> bool
     let tried = (!before.pending() && after.stage == .Flying) || (a == .RefuseNow && before.stage == .Resting && !before.paused)
     if !t.safe || t.sent != tried || t.c.wake() != due { return false }
     let expected: Vec<DisplayStop> = []
-    if before.stage != .Unknown && after.stage == .Unknown { expected.push(.Pending) }
-    if before.stage != .Stopped && after.stage == .Stopped { expected.push(.Refused(if a == .Invalid { .Refused } else { .Busy })) }
+    if t.wake != (if after.deferred { .Some(4_000_000_000) } else { .None }) { return false }
+    if before.stage == .Flying && a == .Timeout && !before.limited || before.deferred && a == .Later { expected.push(.Pending) }
+    if before.stage != .Stopped && after.stage == .Stopped { expected.push(.Refused(after.shortage ?? (if a == .Invalid { .Refused } else { .Busy }))) }
     if t.said != expected { return false }
     if after.stage == .Gone { return t.c.outputs.is_empty() }
     let o = t.c.outputs[0]
@@ -198,16 +225,17 @@ priv fn retry_turns(bug: RetryBug) -> verify.Proof<Response> needs { std.test.As
 }
 
 test "finite display retries survive a terminal switch and never retire an uncertain picture" {
-    assert verify.spec<RetryModel, Pressure, Response>(RetryModel {}).explore(.{ name: "retry" }).states_len() == 70
+    assert verify.spec<RetryModel, Pressure, Response>(RetryModel {}).explore(.{ name: "retry" }).states_len() == 448
     retry_turns(.None).assert_proved()
     retry_progress(.None).assert_proved()
-    for bug in [RetryBug.Polls, .Forgets, .Frees, .Silent] { verify.breaks("retry", retry_turns(bug), .{}).assert_caught() }
+    for bug in [RetryBug.Polls, .Forgets, .Frees, .Silent, .Floods, .LosesCause] { verify.breaks("retry", retry_turns(bug), .{}).assert_caught() }
+    verify.breaks("warning", retry_progress(.NeverWarns), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
     verify.breaks("retry", retry_progress(.Sleeps), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn collect(mut c: Core, log: view std.sync.Mutex<Vec<DisplayStop>>) {
-    provide { RetryNotices(log) } { c.report_stops() }
+    provide { RetryNotices(log) } { assert c.report_stops(0).is_none() }
 }
 
 test "only unresolved displays speak, once, and a late refusal can still end the last attempt" {
