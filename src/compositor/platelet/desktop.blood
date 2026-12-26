@@ -1,17 +1,18 @@
 namespace platelet
 
-const USAGE_DESKTOP: str = "usage: platelet [--moving] [--seconds N] [--test-delay CONNECTOR=MS] [--test-slow CONNECTOR=TIMES] [--test-from CONNECTOR=PCI-ADDRESS[,copied|,pulled]] [--test-witness SEED] [--test-refuse CONNECTOR=FRAMES] [--test-allocate SECONDS]
+const USAGE_DESKTOP: str = "usage: platelet [--moving] [--seconds N] [--test-delay CONNECTOR=MS] [--test-slow CONNECTOR=TIMES] [--test-from CONNECTOR=PCI-ADDRESS[,copied|,pulled]] [--test-fallback CONNECTOR=PCI-ADDRESS] [--test-witness SEED] [--test-refuse CONNECTOR=FRAMES] [--test-allocate SECONDS]
   --moving       show a moving pattern
   --seconds N    leave after N seconds
   --test-delay   for tests: show every frame of one monitor MS milliseconds late
   --test-slow    for tests: draw every frame of one monitor TIMES times over
   --test-from    for tests: start on another GPU (straight, copied there, or pulled by the monitor's GPU)
+  --test-fallback  for tests: require recovery to local drawing on a timed moving desktop
   --test-witness  for tests: number frames and mark source pixels on the requested route only
                   Requires --moving and --test-from. SEED is a positive decimal u64.
   --test-refuse  for tests: refuse commit number FRAMES on each foreign route for that monitor
   --test-allocate  for tests: take memory once, SECONDS seconds after the start"
 
-@derive(Eq, Show) struct Options { backdrop: core.Backdrop = .Still, limit_ns: Option<u64> = .None, late: Late = Late {}, slow: painter.Slow = painter.Slow {}, detour: Option<Detour> = .None, witness: u64 = 0, refusals: Refusals = Refusals {}, waste: Waste = Waste {}, proving: Option<Proving> = .None }
+@derive(Eq, Show) struct Options { backdrop: core.Backdrop = .Still, limit_ns: Option<u64> = .None, late: Late = Late {}, slow: painter.Slow = painter.Slow {}, detour: Option<Detour> = .None, fallback: bool = false, witness: u64 = 0, refusals: Refusals = Refusals {}, waste: Waste = Waste {}, proving: Option<Proving> = .None }
 
 fn Options.parse(args: [str]) -> Option<Options> {
     let (options, _) = Options.read(args, false)?
@@ -38,7 +39,11 @@ fn Options.read(args: [str], probe: bool) -> Option<(Options, bool)> {
             }
             "--test-delay" => { options.late = Late.parse(value)? }
             "--test-slow" => { options.slow = slow_drawing(value)? }
-            "--test-from" => { options.detour = .Some(Detour.parse(value)?) }
+            "--test-from" | "--test-fallback" => {
+                if options.detour.is_some() { return .None }
+                options.fallback = flag == "--test-fallback"
+                options.detour = .Some(Detour.parse(value)?)
+            }
             "--test-witness" => {
                 for c in value.chars() { if c < '0' || c > '9' { return .None } }
                 options.witness = std.num.parse_u64(value) ?? 0
@@ -49,6 +54,12 @@ fn Options.read(args: [str], probe: bool) -> Option<(Options, bool)> {
             _ => return .None
         }
         i += 1
+    }
+    if options.fallback {
+        let .Some(d) = options.detour else { return .None }
+        if probe || options.witness != 0 || options.backdrop != .Moving || options.limit_ns.is_none() || d.start != .Straight ||
+            options.late != (Late {}) || options.slow != (painter.Slow {}) || options.waste != (Waste {}) ||
+            options.refusals.every > 0 && options.refusals.connector != d.connector { return .None }
     }
     if options.witness != 0 && (options.backdrop != .Moving || options.detour.is_none()) { return .None }
     .Some((move options, json))
@@ -132,32 +143,41 @@ fn cards() -> Vec<Card> needs { std.sys.Fs } fails { Broken } {
 /// `record` then.
 fn desktop(options: Options, cards: [Card], record: view std.sync.Mutex<Record>) needs { core.Outside, std.sys.Stdio } fails { Broken, core.SessionError, events.Sleepless, std.sys.IoError } {
     let session = new_session(options, cards)?
-    let _ = session.run(options.limit_ns)?
+    let ending = session.run(options.limit_ns)?
     ended(session, record)
     let report = record.with { mut r => r.report() }
     std.sys.Stdio.write_out(report)?
-    if options.detour is .Some(d) { record.with { mut r => d.confirm(cards, r, options.refusals.every > 0)? } }
+    if options.detour is .Some(d) {
+        if options.fallback {
+            let recovery = record.with { mut r => r.recovery(d, options.refusals.every, cards, ending) }
+            std.sys.Stdio.write_out("fallback panel ${std.json.encode(recovery)}\n")?
+            if !record.with({ mut r => r.recovered(recovery) }) { fail Broken { reason: "${d.connector}: could not confirm recovery to local drawing" } }
+            return
+        }
+        let panel = record.with { mut r => d.panel(cards, r)? }
+        std.sys.Stdio.write_out("forced panel ${std.json.encode(panel)}\n")?
+        record.with { mut r => d.confirm(cards, r, options.refusals.every > 0)? }
+    }
     if !record.with({ mut r => r.saw_one() }) { fail Broken { reason: "no monitor showed a frame" } }
 }
 
-/// A run on an explicitly selected route must have shown pictures drawn by the named GPU.
-/// A refusal test instead has to reach local drawing.
+/// A refusal can show successful recovery, but the requested route still failed.
 fn Detour.confirm(d: Detour, cards: [Card], record: Record, refusing: bool) fails { Broken } {
-    let gpu = d.source(cards)?
+    let requested = d.route(d.source(cards)?)
     let .Some(i) = record.runs.find_index({ r => r.connector == d.connector }) else { fail Broken { reason: "${d.connector} never connected" } }
-    let run = record.runs[i]
-    if record.runs.count({ r => r.connector == d.connector }) != 1 || run.gone || run.frames == 0 || run.gpu == gpu {
-        fail Broken { reason: "${d.connector} did not show pictures on a single distinct display card" }
-    }
-    if refusing {
-        let foreign = run.painters.any { p => p.0 == gpu && p.1 > 0 }
-        let local = run.painters.any { p => p.0 == run.gpu && p.1 > 0 }
-        if run.route != .Own || run.refused == 0 || !foreign || !local {
-            fail Broken { reason: "${d.connector} did not fall back to local drawing after a refusal" }
+    for other in record.runs {
+        if other.gone || record.runs.count({ r => r.output == other.output || r.connector == other.connector }) != 1 {
+            fail Broken { reason: "${other.connector} did not stay connected" }
         }
-    } else if run.route != d.route(gpu) || run.painters.len() != 1 || run.painters[0].0 != gpu || run.painters[0].1 < run.frames {
-        fail Broken { reason: "${d.connector} needed ${d.route(gpu)} but reported ${run.route}; check which GPU drew its pictures" }
     }
+    if !record.required.is_empty() && (record.runs.len() != record.required.len() ||
+        record.runs.any({ r => record.required.count({ w => w.is(r) }) != 1 })) {
+        fail Broken { reason: "the monitors changed during the forced trial" }
+    }
+    let run = record.runs[i]
+    if !run.exact(requested) { fail Broken { reason: "${d.connector}: ${run.difference(requested, cards)}" } }
+    if refusing { fail Broken { reason: "${d.connector}: the requested refusal never happened" } }
+    if record.missing_calls || record.misfit(0).is_some() { fail Broken { reason: "incomplete worker reports" } }
 }
 
 /// Every refresh until `session` ended needed a new picture.
