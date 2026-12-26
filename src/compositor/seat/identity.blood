@@ -1,0 +1,113 @@
+namespace seat
+
+/// A successful inspection promises one answer for this file. The inspector
+/// keeps its own reference. A missing address is a failed check.
+pub service Identities {
+    fn inspect(card: core.GpuId, fd: events.Lent) -> bool
+    fn checked() -> Option<(core.GpuId, Option<str>)>
+}
+
+/// Keep the exact grant until inspection finishes. The number cannot be
+/// asked for again even after withdrawal, so no late answer can cross loans.
+@derive(Copy, Eq) struct Checking { device: os.Device, fd: i32, startup: bool }
+
+fn Control.checking(c: Control, device: os.Device) -> bool { c.checks.any { p => p.device == device } }
+
+/// A startup worker failed before receiving a file. The outstanding call
+/// can already be opening a replacement. Give the unused loan back on
+/// arrival. Once handed to a worker, however, only logind can withdraw it.
+fn Control.abandon(mut c: Control, device: os.Device) {
+    c.forget(device)
+    c.arrivals.abandon(device.minor.to_u64())
+}
+
+/// A new worker takes its address only from this file. An existing startup
+/// worker cannot change address: retire it before taking a replacement.
+@derive(Eq) enum Route { Existing, Start(str), Replace(str), Reject, Discard }
+
+priv fn route(held: bool, startup: bool, expected: Option<str>, address: Option<str>) -> Route {
+    if !held { return .Discard }
+    let .Some(at) = address else { return .Reject }
+    if !startup { return .Start(at.clone()) }
+    if expected == address { .Existing } else { .Replace(at.clone()) }
+}
+
+fn Control.verified(mut c: Control, now: u64, startup: [(core.GpuId, str)]) -> Option<core.Loan> needs { Host, Identities } fails { core.SessionError } {
+    if Identities.checked() is .Some((card, address)) {
+        return c.finish_check(card, address, startup)
+    }
+    let .Some(change) = c.loan(now)? else { return .None }
+    match move change {
+        .Given { card, fd, .. } => {
+            let file = fd.take()
+            let device = os.Device.graphics(card.raw)
+            let initial = std.mem.replace(mut c.arrivals.newcomer, .None).is_none()
+            if card.raw < PRIMARY_CARDS && c.checks.len() < PRIMARY_CARDS.to_u64() && !c.checking(device) && Identities.inspect(card, events.Lent.of(file)) {
+                c.checks.push(Checking { device, fd: std.os.into_raw(move file), startup: initial })
+                return .None
+            }
+            std.os.close_quiet(move file)
+            c.reject(card, .None)
+        }
+        .Stopped { card, pause } => {
+            if !c.checking(os.Device.graphics(card.raw)) { return .Some(.Stopped { card, pause }) }
+            // No display has seen this loan. The helper never sets modes.
+            c.let_go(os.Device.graphics(card.raw), pause)
+            .None
+        }
+        .Returned { card } => if c.checking(os.Device.graphics(card.raw)) { .None } else { .Some(.Returned { card }) }
+        .Lost { card, reason } => .Some(.Lost { card, reason: move reason })
+    }
+}
+
+priv fn Control.finish_check(mut c: Control, card: core.GpuId, address: Option<str>, startup: [(core.GpuId, str)]) -> Option<core.Loan> needs { std.os.Libc } {
+    let device = os.Device.graphics(card.raw)
+    let .Some(i) = c.checks.find_index({ p => p.device == device }) else { return .None }
+    let .Some(p) = c.checks.try_remove(i) else { return .None }
+    let expected: Option<str> = .None
+    if p.startup { for (gpu, at) in startup { if gpu == card { expected = .Some(at.clone()); break } } }
+    let action = route(c.cards.contains(device), p.startup, expected, address)
+    match move action {
+        .Discard => {
+            std.os.close_quiet(std.os.from_raw(p.fd))
+            // A worker can fail during inspection. Unlike a withdrawal,
+            // that leaves a never-used loan which must still be returned.
+            let state = c.arrivals.slots[card.raw.to_u64()].state
+            if state == .Held || state == .Leaving { c.give_back(card, .None) }
+            else { c.request(card.raw.to_u64()) }
+            return .None
+        }
+        .Reject => {
+            std.os.close_quiet(std.os.from_raw(p.fd))
+            return c.reject(card, .None)
+        }
+        .Replace(at) => {
+            std.os.close_quiet(std.os.from_raw(p.fd))
+            return c.reject(card, .Some(move at))
+        }
+        .Start(at) => c.arrivals.newcomer = .Some((card, move at))
+        .Existing => {}
+    }
+    .Some(.Given { card, fd: events.Owned.of(std.os.from_raw(p.fd)), paused: c.away.contains(device) })
+}
+
+priv fn Control.reject(mut c: Control, card: core.GpuId, replacement: Option<str>) -> Option<core.Loan> {
+    c.give_back(card, replacement)
+    .Some(.Lost { card, reason: if replacement.is_some() { "the granted card changed address" } else { "could not identify the granted card" } })
+}
+
+priv fn Control.give_back(mut c: Control, card: core.GpuId, replacement: Option<str>) {
+    let device = os.Device.graphics(card.raw)
+    c.forget(device)
+    c.logind.return_unused(device)
+    let i = card.raw.to_u64()
+    if i < c.arrivals.slots.len() {
+        let slot = c.arrivals.slots[i]
+        // Prefer an observation received during the check. No retry on
+        // missing evidence unless a new offer is already waiting.
+        let waiting = if slot.state == .Leaving { slot.waiting.clone() } else { replacement.clone() }
+        c.arrivals.slots[i] = Slot { returning: true, waiting: move waiting }
+        c.arrivals.uncertain = c.arrivals.uncertain & (std.u64.MAX ^ (1u64 << i))
+        c.request(i)
+    }
+}
