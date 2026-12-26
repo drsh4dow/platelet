@@ -79,12 +79,18 @@ priv const ALL_SEALS: i32 = 15
 fn exact_file(fd: i32, image: Allocation) -> bool needs { std.os.Libc } {
     let stat = std.sys.CStat { words: [0; 18] }
     if (try std.os.Libc.fstat(fd, mut stat)).is_err() { return false }
-    exact_stat(stat, image)
+    exact_stat(stat, image, .Sealed)
 }
 
-fn exact_stat(stat: std.sys.CStat, image: Allocation) -> bool {
+fn exact_stat(stat: std.sys.CStat, image: Allocation, backing: Backing) -> bool {
+    // Linux alloc_anon_inode sets permissions but no S_IFMT bits for DMA-BUF.
+    let kind: i64 = if backing == .Dma { 0 } else { 0x8000 }
+    stat.words[3] & 0xF000 == kind && same_allocation(stat, image)
+}
+
+fn same_allocation(stat: std.sys.CStat, image: Allocation) -> bool {
     let size = std.sys.stat_size(stat)
-    size > 0 && stat.words[3] & 0xF000 == 0x8000 && std.sys.stat_dev(stat) == image.device &&
+    size > 0 && std.sys.stat_dev(stat) == image.device &&
         std.sys.stat_ino(stat) == image.inode && size.to_u64() == image.extent
 }
 
@@ -137,13 +143,36 @@ fn Receiver.new(move packet: os.Packet, expected: wire.panel.Trial, sealed: [wir
     }
 }
 
-fn Receiver.close(move r: Receiver) -> bool needs { os.Memory, std.os.Libc } {
-    let Receiver { channel, pins, files, discarded, .. } = move r
+/// Consuming the endpoint cannot settle a read. Preserve the local evidence
+/// even after abort, a failed send or a successful unmap.
+struct Shutdown {
+    storage_closed: bool
+    stopped: bool
+    priv records: Vec<Record>
+}
+
+fn Shutdown.records(s: view Shutdown) -> [Record] from { s } { s.records.view_of() }
+
+/// The owner supplies the exact answer heard on the authenticated peer.
+fn Shutdown.confirms(s: Shutdown, index: u64, heard: wire.panel.Message) -> bool {
+    if index >= s.records.len() { return false }
+    let .End { read, status } = heard else { return false }
+    let o = s.records[index].observation
+    if grant(read) != o.read || s.records[index].sent != .Some(status) { return false }
+    match status {
+        .Uncertain => false
+        .NoAccess => o.start.is_none()
+        .Failed | .Observed => o.finished && o.start == .Some(0) && o.end == .Some(0)
+    }
+}
+
+fn Receiver.close(move r: Receiver) -> Shutdown needs { os.Memory, std.os.Libc } {
+    let Receiver { channel, pins, files, discarded, phase, records, .. } = move r
     let ok = discarded
     for p in pins { if !unmap(p.slab) { ok = false } }
     if !close_files(move files) { ok = false }
     channel.close()
-    ok
+    Shutdown { storage_closed: ok, stopped: phase == .Complete, records: move records }
 }
 
 priv fn Receiver.discard(mut r: Receiver, move file: std.os.Fd) needs { std.os.Libc } {
@@ -442,7 +471,7 @@ test "only a complete private exchange exposes the two requested pictures locall
         let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
         defer ch.close()
         let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-        defer { assert r.close() }
+        defer { assert r.close().storage_closed }
         let log = std.sync.Mutex.new(Session { read: request(slots[0], 0), ns: 100 })
         defer { let _ = std.sync.Mutex.into_inner(move log) }
         provide { SessionReader(log), Sealed } {
@@ -486,7 +515,7 @@ test "a malformed packet, reordered slot, swapped descriptor or early successor 
                 let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
                 defer ch.close()
                 let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-                defer { assert r.close() }
+                defer { assert r.close().storage_closed }
                 assert send(mut ch, .Open(SESSION)) && r.hear(.None) == .Opened
                 match bad {
                     0 => { assert ch.send(Vec.filled<u8>(wire.panel.FRAME_BYTES, 0)) }
@@ -530,7 +559,6 @@ test "even a full local copy is withheld on a failed sync or invalid evidence" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
             let log = std.sync.Mutex.new(Session { read, ns: read.granted_ns, start, end, covered })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -544,6 +572,10 @@ test "even a full local copy is withheld on a failed sync or invalid evidence" {
                 assert r.picture(0).is_empty() && r.hear(.None) == .Failed
                 assert log.with({ mut s => s.ends }) == (if start == 0 && covered > 0 { 1u64 } else { 0 })
             }
+            let result = r.close()
+            assert result.storage_closed && !result.stopped
+            assert result.confirms(0, .End { read, status: expected }) == (expected != .Uncertain)
+            assert !result.confirms(0, .End { read, status: .Observed })
         }
     }
 }
@@ -560,7 +592,7 @@ test "loss of ownership before access or before sending End never publishes pixe
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: read.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -620,7 +652,7 @@ test "three sealed files yield one whole control, with no pixels sent back and n
             assert record.observation.bytes == FULL && record.returned is .Some(done) && done.ns > record.arrived.ns
         }
         let files = [r.pins[0].slab.fd, r.pins[1].slab.fd, r.pins[2].slab.fd]
-        assert r.close()
+        assert r.close().storage_closed
         for fd in files { assert (try std.os.Libc.fcntl(fd, 1, 0)).err() == .Some(std.os.Errno { code: std.os.EBADF }) }
         assert matches_file(c.borrow().raw_fd(), slot(slots[2]).image)
     }
@@ -639,7 +671,7 @@ test "an independent permit, the exact next scene and a timely End are mandatory
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: first, ns: first.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -681,7 +713,7 @@ test "even an empty, expired or disconnected link stops watching and cannot reco
         for disconnect in [true, false] {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             let r = Receiver.new(move endpoint, SESSION, slots, 5000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: request(slots[0], 0), ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -724,7 +756,7 @@ test "unsealed, incorrectly sized and duplicate allocations are refused before R
                 let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
                 defer ch.close()
                 let r = Receiver.new(move endpoint, SESSION, [first, next], 20_000_000)
-                defer { assert r.close() }
+                defer { assert r.close().storage_closed }
                 assert send(mut ch, .Open(SESSION)) && attach(mut ch, first, a) && attach(mut ch, next, b)
                 assert r.hear(.None) == .Opened && r.hear(.None) == .Stored
                 assert r.hear(.None) == .Failed && reply(mut ch).is_none()
@@ -745,7 +777,7 @@ test "the process and thread clocks must still cover the interval when handing b
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: read.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -782,7 +814,7 @@ test "a stale first clock reading refuses access before START and teardown close
             assert log.with({ mut s => s.starts }) == 0 && r.records()[0].observation.before.is_none()
         }
         let held = [r.pins[0].slab.fd, r.pins[1].slab.fd]
-        assert r.close()
+        assert r.close().storage_closed
         for fd in held { assert (try std.os.Libc.fcntl(fd, 1, 0)).err() == .Some(std.os.Errno { code: std.os.EBADF }) }
     }
 }
@@ -802,7 +834,7 @@ test "a new grant must wait for the previous End even when the flip arrived earl
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, first.deadline_ns)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: first, ns: first.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -848,7 +880,7 @@ test "a sent End and Stop cannot publish after ownership ends" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: first, ns: first.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -931,7 +963,7 @@ test "no changed identity or permit starts a read" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: r0, ns: r0.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -981,7 +1013,7 @@ test "a full reply queue fails Ready or End and preserves the local observation"
             }
             let _ = std.sync.Mutex.into_inner(move log)
             ch.close()
-            assert r.close()
+            assert r.close().storage_closed
         }
         assert open_count() == before
     }
@@ -998,7 +1030,7 @@ test "a pause while idle is final even when authority returns" {
         let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
         defer ch.close()
         let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-        defer { assert r.close() }
+        defer { assert r.close().storage_closed }
         let log = std.sync.Mutex.new(Session { read, ns: read.granted_ns })
         defer { let _ = std.sync.Mutex.into_inner(move log) }
         provide { SessionReader(log), Sealed } {
@@ -1027,7 +1059,7 @@ test "the timer is exactly the first instant a read can no longer start" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: read.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1075,7 +1107,7 @@ test "the receiver refuses early, interrupted and late reads" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, if fault == .ShortTrial { one.deadline_ns - 1 } else { 20_000_000 })
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: one, ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             let p = window(one, 0)
@@ -1136,7 +1168,7 @@ test "a refused file is closed at once, not at teardown" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: request(slots[0], 0), ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1166,7 +1198,7 @@ test "an idle receiver rejects a foreign permit or one whose grant is still in t
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1194,7 +1226,7 @@ test "End must return strictly before the qualified deadline" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, read.deadline_ns)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: read.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1249,7 +1281,7 @@ test "only the exact count then Stop completes, and an abort takes the pictures 
             }
             let _ = std.sync.Mutex.into_inner(move log)
             ch.close()
-            assert r.close()
+            assert r.close().storage_closed
             assert open_count() == before
         }
     }
@@ -1273,7 +1305,7 @@ test "every picture borrow needs fresh clocks and authority from the same trial"
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, until)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: request(slots[0], 0), ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1314,7 +1346,7 @@ test "an idle permit issued before the previous End stops the trial" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: first, ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1357,7 +1389,7 @@ test "the owner can hear End and grant again before the receiver reads its clock
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read: first, ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             let heard = std.sync.Mutex.new(0u64)
@@ -1404,7 +1436,7 @@ test "an unfinished read stays on record after failure and shutdown" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1449,7 +1481,7 @@ test "a shorter permit sets the deadline for returning End" {
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: 100 })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             provide { SessionReader(log), Sealed } {
@@ -1477,7 +1509,7 @@ test "a receiver refuses the wrong packet size before waiting for a manifest" {
             let (ch, endpoint) = os.Packet.pair(width)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             assert r.phase == (if width == size { Phase.Open } else { .Failed })
             assert r.pictures.len() == (if width == size { SESSION.count.to_u64() } else { 0 })
             assert r.records().is_empty()
@@ -1525,11 +1557,11 @@ test "a matching local description and export claim cannot turn a regular file i
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, std.u64.MAX, .Dma)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let claim = if wrong { wire.panel.Slot { raw: 92, ..slots[0] } } else { slots[0] }
             provide { Claimed(local, claim), LinuxDma } {
                 provide { DmaStorage(pins) } {
-                    assert Storage.owns(slots[0], fd) == !wrong
+                    assert !Storage.owns(slots[0], fd)
                     assert !Storage.owns(slots[1], b.borrow().raw_fd())
                     assert send(mut ch, .Open(SESSION)) && r.hear(.None) == .Opened
                     assert attach(mut ch, slots[0], a) && r.hear(.None) == .Failed
@@ -1596,7 +1628,7 @@ test "a failed second mapping or lost pin cannot announce Ready and all partial 
             let saved = Vec.with_capacity<Slab>(2)
             for p in r.pins { saved.push(p.slab) }
             ch.close()
-            assert r.close() && open_count() == before
+            assert r.close().storage_closed && open_count() == before
             for m in saved { assert released(m) }
         }
     }
@@ -1616,7 +1648,7 @@ test "losing the allocation before or during a read withholds End even when sync
             let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
             defer ch.close()
             let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
-            defer { assert r.close() }
+            defer { assert r.close().storage_closed }
             let log = std.sync.Mutex.new(Session { read, ns: read.granted_ns })
             defer { let _ = std.sync.Mutex.into_inner(move log) }
             let audit = std.sync.Mutex.new(Transfers {})
@@ -1683,7 +1715,7 @@ test "post-seal setup through Ready and subsequent reads retain the exact pinned
         }
         let first = r.pins[0].slab
         let second = r.pins[1].slab
-        assert r.close() && released(first) && released(second)
+        assert r.close().storage_closed && released(first) && released(second)
     }
 }
 
@@ -1701,7 +1733,7 @@ test "storage selection and the owner's deadline remain binding during setup" {
                 let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
                 defer ch.close()
                 let r = Receiver.new(move endpoint, SESSION, slots, 106, if dma { Backing.Dma } else { .Sealed })
-                defer { assert r.close() }
+                defer { assert r.close().storage_closed }
                 assert send(mut ch, .Open(SESSION))
                 if dma { assert r.hear(.None) == .Failed; continue }
                 log.with { mut s => s.ns = 100 }
@@ -1751,11 +1783,56 @@ test "one unconfirmed unmap fails teardown without abandoning other mappings or 
         // Linux refuses an unaligned munmap without touching the mapping.
         // Keep the real address for this fixture's cleanup.
         r.pins[0].slab.base += 1
-        let closed = r.close()
+        let closed = r.close().storage_closed
         assert unmap(first)
         assert !closed && released(second)
         for fd in [first.fd, second.fd] {
             assert (try std.os.Libc.fcntl(fd, 1, 0)).err() == .Some(std.os.Errno { code: std.os.EBADF })
+        }
+    }
+}
+
+test "each sealed reader authority check and assignment can still stop the trial" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        // Seven setup checks, five per read, two for Stop, two borrows.
+        // Then lose coverage at each of the six assignment confirmations.
+        for fault in 1..=28u64 {
+            let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
+            defer ch.close()
+            let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000)
+            let log = std.sync.Mutex.new(Session {
+                read: request(slots[0], 0), ns: 100
+                revoke: if fault <= 21 { fault } else { std.u64.MAX }
+                covered: if fault > 21 { fault - 22 } else { 6 }
+            })
+            defer { let _ = std.sync.Mutex.into_inner(move log) }
+            provide { SessionReader(log), Sealed } {
+                assert send(mut ch, .Open(SESSION)) && attach(mut ch, slots[0], a) && attach(mut ch, slots[1], b)
+                let ok = r.hear(.None) == .Opened && r.hear(.None) == .Stored && r.hear(.None) == .Ready
+                assert ok == (fault > 7)
+                if ok { assert reply(mut ch) == .Some(.Ready(SESSION)) }
+                for i in 0..2u32 {
+                    if !ok { break }
+                    let read = request(slots[i.to_u64()], i)
+                    log.with { mut s => s.read = read; s.ns = read.granted_ns }
+                    assert send(mut ch, .Read(read))
+                    ok = r.hear(.Some(window(read, i))) == .Observed
+                    let answer = reply(mut ch)
+                    if ok { assert answer == .Some(.End { read, status: .Observed }) }
+                }
+                let stopped = ok && send(mut ch, .Stop(SESSION)) && r.hear(.None) == .Stopped
+                assert stopped == (fault == 20 || fault == 21 || fault == 28)
+                assert !r.picture(0).is_empty() == (fault == 21 || fault == 28)
+                assert !r.picture(1).is_empty() == (fault == 28)
+            }
+            let result = r.close()
+            assert result.storage_closed && result.stopped == (fault == 28)
+            assert log.with({ mut s => s.starts == s.ends })
         }
     }
 }

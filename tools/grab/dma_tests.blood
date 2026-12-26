@@ -1,6 +1,12 @@
 namespace grab
 
+@derive(Copy, Eq) priv enum Loss { Never, Claim, Confirm, After, Borrow }
+
 priv struct DmaTrial {
+    loss: Loss = .Never
+    assignments: u64 = 0
+    received: i32 = -1
+    fail_after: u64 = 0
     first: wire.panel.Slot
     second: wire.panel.Slot
     read: wire.panel.Read
@@ -41,7 +47,11 @@ priv layer ScriptedDma(state: view std.sync.Mutex<DmaTrial>): DmaKernel needs { 
     fn ioctl(fd: i32, request: u64, mut arg: std.os.SockValue) -> i32 {
         if request == 0xC0086202 {
             assert arg.load_u32_le(0) == 1 && arg.load_u32_le(4) == 0xFFFF_FFFF
-            let error = state.with { mut s => s.exports += 1; s.export_error }
+            let error = state.with { mut s =>
+                if s.exports == 0 { s.received = fd }
+                s.exports += 1
+                s.export_error
+            }
             if error != 0 { return error }
             let fence = (std.os.Libc.fcntl(fd, 1030, 0) ?? -1).to_u32()
             for i in 0..4u64 { arg.bytes[4 + i] = ((fence >> (8 * i.to_u32())) & 255).to_u8() }
@@ -59,7 +69,7 @@ priv layer ScriptedDma(state: view std.sync.Mutex<DmaTrial>): DmaKernel needs { 
                 assert flags == 5 && s.last == fd
                 s.ends += 1
                 s.last = -1
-                s.end_error
+                if s.ends > s.fail_after { s.end_error } else { 0 }
             }
         }
     }
@@ -71,11 +81,15 @@ priv layer Witness(state: view std.sync.Mutex<DmaTrial>): Provenance {
     }
     fn export_of(local: i32) -> Option<wire.panel.Slot> {
         state.with { mut s =>
+            if s.loss == .Claim { return .Some(wire.panel.Slot { raw: 92, ..s.first }) }
+            if (s.loss == .Confirm && s.assignments == 1 && s.starts == 0) ||
+                (s.loss == .After && s.ends == 1 && local == s.b) { s.lose = s.calls }
             if !s.alive() { .None } else if local == s.a { .Some(s.first) } else if local == s.b { .Some(s.second) } else { .None }
         }
     }
     fn assignment(fd: i32) -> Check {
         state.with { mut s =>
+            s.assignments += 1
             let on = s.alive()
             Check { fd, observed: grant(s.read), active: on, covered: on, sequence: s.read.sequence.to_u64(), sequence_ns: s.read.at_ns }
         }
@@ -101,6 +115,7 @@ test "anonymous DMA inodes reach Ready and finish two reads through the receiver
         let state = std.sync.Mutex.new(dma_trial(pins, slots))
         defer { let _ = std.sync.Mutex.into_inner(move state) }
         let before = open_count()
+        let answers = Vec.with_capacity<wire.panel.Message>(2)
         let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
         let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000, .Dma)
         provide { ScriptedDma(state), Witness(state) } {
@@ -110,7 +125,9 @@ test "anonymous DMA inodes reach Ready and finish two reads through the receiver
                     let read = request(slots[i.to_u64()], i)
                     state.with { mut s => s.read = read; s.now = read.granted_ns }
                     assert send(mut ch, .Read(read)) && r.hear(.Some(window(read, i))) == .Observed
-                    assert reply(mut ch) == .Some(.End { read, status: .Observed })
+                    let answer = reply(mut ch)
+                    assert answer == .Some(.End { read, status: .Observed })
+                    if answer is .Some(m) { answers.push(m) }
                     assert r.picture(0).is_empty()
                 }
                 assert send(mut ch, .Stop(SESSION)) && r.hear(.None) == .Stopped
@@ -120,6 +137,255 @@ test "anonymous DMA inodes reach Ready and finish two reads through the receiver
         }
         assert state.with({ mut s => s.exports == 2 && s.starts == 2 && s.ends == 2 })
         ch.close()
-        assert r.close() && open_count() == before
+        let result = r.close()
+        assert result.storage_closed && result.stopped && open_count() == before
+        assert result.records().len() == 2
+        for i in 0..2u64 {
+            let read = request(slots[i], i.to_u32())
+            assert result.confirms(i, answers[i])
+            assert !result.confirms(1 - i, .End { read, status: .Observed })
+            assert !result.confirms(i, .End { read, status: .Failed })
+        }
+    }
+}
+
+priv struct OutcomeLog {
+    ready: bool
+    observed: u64
+    stopped: bool
+    pictures: u64
+    answers: Vec<wire.panel.Message>
+    shutdown: Shutdown
+}
+
+/// Use a fixed two-slot script. Stop driving on the first failure, retaining
+/// any End the peer actually heard, including Uncertain and late replies.
+priv fn exchange_dma(state: view std.sync.Mutex<DmaTrial>, pins: LocalPins, a: std.os.Fd, b: std.os.Fd, slots: [wire.panel.Slot]) -> OutcomeLog needs { os.Memory, os.Pairs, os.SocketSys, std.os.Libc } fails { std.os.Errno } {
+    let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
+    let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000, .Dma)
+    let answers = Vec.with_capacity<wire.panel.Message>(2)
+    let ready = false
+    let stopped = false
+    let observed: u64 = 0
+    let pictures: u64 = 0
+    provide { ScriptedDma(state), Witness(state) } {
+        provide { DmaStorage(pins) } {
+            assert send(mut ch, .Open(SESSION)) && attach(mut ch, slots[0], a) && attach(mut ch, slots[1], b)
+            ready = r.hear(.None) == .Opened && r.hear(.None) == .Stored && r.hear(.None) == .Ready
+            let greeting = reply(mut ch)
+            if ready { assert greeting == .Some(.Ready(SESSION)) }
+            for i in 0..2u32 {
+                if !ready { break }
+                let read = request(slots[i.to_u64()], i)
+                state.with { mut s => s.read = read; s.now = read.granted_ns }
+                assert send(mut ch, .Read(read))
+                let heard = r.hear(.Some(window(read, i)))
+                let answer = reply(mut ch)
+                if answer is .Some(m) { answers.push(m) }
+                assert r.picture(0).is_empty()
+                if heard != .Observed { break }
+                assert answer == .Some(.End { read, status: .Observed })
+                observed += 1
+            }
+            stopped = observed == 2 && send(mut ch, .Stop(SESSION)) && r.hear(.None) == .Stopped
+            state.with { mut s => if s.loss == .Borrow { s.lose = s.calls } }
+            for i in 0..2u64 {
+                let data = r.picture(i)
+                if !data.is_empty() {
+                    assert stopped && data.len() == SHORT && data[0] == (if i == 0 { 12u8 } else { 23 })
+                    pictures += 1
+                }
+            }
+            if pictures < 2 { assert r.hear(.None) == .Failed && r.picture(0).is_empty() }
+        }
+    }
+    ch.close()
+    OutcomeLog { ready, observed, stopped, pictures, answers: move answers, shutdown: r.close() }
+}
+
+test "every DMA evidence boundary can veto the trial including either picture borrow" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        let pins = originals(a, b, slots)?
+        defer { assert pins.close() }
+        let before = open_count()
+        // 23 through Ready, 22 per read, 6 for Stop, 5 per borrow.
+        for lose in 1..=84u64 {
+            let state = std.sync.Mutex.new(DmaTrial { lose, ..dma_trial(pins, slots) })
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            let out = exchange_dma(state, pins, a, b, slots)?
+            assert out.ready == (lose > 23) && out.stopped == (lose > 73)
+            assert out.observed == (if lose <= 45 { 0u64 } else if lose <= 67 { 1 } else { 2 })
+            assert out.pictures == (if lose <= 78 { 0u64 } else if lose <= 83 { 1 } else { 2 })
+            assert out.shutdown.storage_closed && out.shutdown.stopped == (lose == 84)
+            let (starts, ends, calls) = state.with { mut s => (s.starts, s.ends, s.calls) }
+            assert starts == ends && out.shutdown.records().len() >= starts && open_count() == before
+            if lose == 84 { assert calls == 83 }
+        }
+    }
+}
+
+test "the DMA export and each CPU sync must succeed once and teardown cannot confirm a failed END" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        let pins = originals(a, b, slots)?
+        defer { assert pins.close() }
+        let before = open_count()
+        let read = request(slots[0], 0)
+        for (probe, start, end) in [
+            (-1i32, 0i32, 0i32), (0, -4, 0), (0, -11, 0), (0, -5, 0)
+            (0, 0, -4), (0, 0, -11), (0, 0, -5), (0, 0, 1)
+        ] {
+            let state = std.sync.Mutex.new(DmaTrial {
+                export_error: probe, start_error: start, end_error: end, ..dma_trial(pins, slots)
+            })
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            let out = exchange_dma(state, pins, a, b, slots)?
+            let (exports, starts, ends) = state.with { mut s => (s.exports, s.starts, s.ends) }
+            assert out.shutdown.storage_closed && !out.shutdown.stopped && !out.stopped
+            assert out.observed == 0 && out.pictures == 0 && open_count() == before
+            if probe != 0 {
+                assert exports == 1 && starts == 0 && !out.ready && out.answers.is_empty()
+                assert out.shutdown.records().is_empty()
+                continue
+            }
+            assert exports == 2 && out.ready && starts == 1 && ends == (if start == 0 { 1u64 } else { 0 })
+            assert out.answers.len() == 1 && out.answers[0] == .End { read, status: .Uncertain }
+            assert out.shutdown.records().len() == 1
+            let o = out.shutdown.records()[0].observation
+            assert o.start == .Some(start) && !o.finished
+            assert o.end == (if start == 0 { Option.Some(end) } else { .None })
+            assert !out.shutdown.confirms(0, out.answers[0])
+            assert !out.shutdown.confirms(0, .End { read, status: .Observed })
+        }
+    }
+}
+
+test "the type bits of both descriptors must match the provider and a pin cannot cover two slots" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        let pins = originals(a, b, slots)?
+        defer { assert pins.close() }
+        let duplicate = originals(a, a, slots)?
+        defer { assert duplicate.close() }
+        let swapped = originals(b, a, slots)?
+        defer { assert swapped.close() }
+        assert duplicate.number(0) == -1 && swapped.number(0) == -1
+        let fd = a.borrow().raw_fd()
+        let stat = std.sys.CStat { words: [0; 18] }
+        let _ = std.os.Libc.fstat(fd, mut stat)?
+        for kind in [0i64, 0x8000, 0x2000, 0x4000, 0x6000, 0x1000, 0xC000, 0xA000] {
+            stat.words[3] = kind | 0x180
+            assert exact_stat(stat, slot(slots[0]).image, .Sealed) == (kind == 0x8000)
+            assert exact_stat(stat, slot(slots[0]).image, .Dma) == (kind == 0)
+            if kind == 0 { continue }
+            for local in [false, true] {
+                let state = std.sync.Mutex.new(DmaTrial {
+                    local_type: if local { kind } else { 0 }, received_type: if local { 0 } else { kind }
+                    ..dma_trial(pins, slots)
+                })
+                defer { let _ = std.sync.Mutex.into_inner(move state) }
+                let out = exchange_dma(state, pins, a, b, slots)?
+                assert !out.ready && out.answers.is_empty() && out.shutdown.storage_closed
+                assert state.with({ mut s => s.exports == 0 && s.starts == 0 })
+            }
+        }
+    }
+}
+
+test "a different export at confirmation or after the read never produces an End" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        let pins = originals(a, b, slots)?
+        defer { assert pins.close() }
+        for loss in [Loss.Claim, .Confirm, .After, .Borrow] {
+            let state = std.sync.Mutex.new(DmaTrial { loss, ..dma_trial(pins, slots) })
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            let out = exchange_dma(state, pins, a, b, slots)?
+            assert out.shutdown.storage_closed && !out.shutdown.stopped && out.pictures == 0
+            let (starts, ends) = state.with { mut s => (s.starts, s.ends) }
+            assert starts == ends && out.ready == (loss != .Claim)
+            if loss == .Borrow {
+                assert out.stopped && out.answers.len() == 2 && starts == 2
+            } else {
+                assert out.answers.is_empty() && starts == (if loss == .After { 1u64 } else { 0 })
+                assert !out.shutdown.confirms(0, .End { read: request(slots[0], 0), status: .Observed })
+            }
+        }
+    }
+}
+
+test "reopening either DMA descriptor under its old number and inode cannot start a read" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc, std.sys.Host } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        let before = open_count()
+        for local in [true, false] {
+            let pins = originals(a, b, slots)?
+            defer { assert pins.close() }
+            let state = std.sync.Mutex.new(dma_trial(pins, slots))
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            let (ch, endpoint) = os.Packet.pair(wire.panel.FRAME_BYTES)?
+            defer ch.close()
+            let r = Receiver.new(move endpoint, SESSION, slots, 20_000_000, .Dma)
+            defer { let result = r.close(); assert result.storage_closed && !result.stopped && result.records().is_empty() }
+            provide { ScriptedDma(state), Witness(state) } {
+                provide { DmaStorage(pins) } {
+                    begin(mut ch, mut r, a, b, slots)
+                    // Deliberately violate exclusive custody in this isolated fixture.
+                    let number = state.with { mut s => if local { s.a } else { s.received } }
+                    let fd = a.borrow().raw_fd()
+                    std.os.close(std.os.from_raw(number))?
+                    let replacement = std.sys.Fs.open("/proc/self/fd/$fd", .Read)?
+                    assert std.os.into_raw(move replacement) == number && matches_file(number, slot(slots[0]).image)
+                    let read = request(slots[0], 0)
+                    state.with { mut s => s.now = read.granted_ns }
+                    assert send(mut ch, .Read(read)) && r.hear(.Some(window(read, 0))) == .Failed
+                    assert reply(mut ch).is_none() && state.with({ mut s => s.starts }) == 0
+                }
+            }
+        }
+        assert open_count() == before
+    }
+}
+
+test "a failed second DMA END leaves only the first matching read confirmed" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Shm, std.os.Libc } {
+        let a = image(12)?
+        defer std.os.close_quiet(move a)
+        let b = image(23)?
+        defer std.os.close_quiet(move b)
+        let slots = [describe(a, SESSION, 1)?, describe(b, SESSION, 3)?]
+        let pins = originals(a, b, slots)?
+        defer { assert pins.close() }
+        let state = std.sync.Mutex.new(DmaTrial { end_error: -5, fail_after: 1, ..dma_trial(pins, slots) })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let out = exchange_dma(state, pins, a, b, slots)?
+        assert out.observed == 1 && out.answers.len() == 2 && out.pictures == 0
+        assert out.shutdown.storage_closed && !out.shutdown.stopped
+        assert out.shutdown.confirms(0, out.answers[0])
+        assert !out.shutdown.confirms(1, out.answers[0]) && !out.shutdown.confirms(1, out.answers[1])
+        assert out.answers[1] == .End { read: request(slots[1], 1), status: .Uncertain }
+        assert out.shutdown.records()[1].observation.end == .Some(-5)
+        assert state.with({ mut s => s.starts == 2 && s.ends == 2 })
     }
 }
