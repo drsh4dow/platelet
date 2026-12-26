@@ -1,0 +1,234 @@
+namespace seat
+
+/// The kernel can reuse a card number before logind announces the old loan's end.
+/// Keep one candidate per primary node. Never have two TakeDevice calls for that number.
+@derive(Eq) struct Slot {
+    state: Claim = .Free
+    /// A withdrawal of a returned grant can still precede the next answer.
+    returning: bool = false
+    waiting: Option<str> = .None
+}
+
+@derive(Eq) enum Claim {
+    Free
+    Starting
+    Held
+    Asking(str)
+    /// The device changed or news was lost while the request was outstanding.
+    Withdrawing
+    /// logind already withdrew the device but the old answer is still outstanding.
+    Cancelled
+    Leaving
+}
+
+fn Slot.discovery(mut s: Slot, address: Option<str>) {
+    if address is .Some(at) {
+        if s.state is .Asking(old) && old != at { s.state = .Withdrawing }
+        if s.state == .Free || s.state == .Leaving || s.state == .Withdrawing || s.state == .Cancelled {
+            s.waiting = .Some(at.clone())
+        }
+        return
+    }
+    s.waiting = .None
+    if s.state is .Asking(_) { s.state = .Withdrawing }
+    if s.state == .Held || s.state == .Starting { s.state = .Leaving }
+}
+
+fn Slot.ask(mut s: Slot) -> bool {
+    if s.state != .Free { return false }
+    let .Some(at) = std.mem.replace(mut s.waiting, .None) else { return false }
+    s.state = .Asking(move at)
+    true
+}
+
+fn Slot.withdraw(mut s: Slot) {
+    if s.returning {
+        // The withdrawal may be for either call. Require a new loan for
+        // the last observed address, unless discovery also removed it.
+        if s.state is .Asking(at) {
+            s.waiting = .Some(at.clone())
+            s.state = .Withdrawing
+        }
+        if s.state == .Withdrawing { return }
+        s.returning = false
+    }
+    s.state = match s.state {
+        .Asking(_) | .Withdrawing | .Cancelled => .Cancelled
+        .Free | .Starting | .Held | .Leaving => .Free
+    }
+}
+
+/// A successful TakeDevice for a number that changed may already be a loan
+/// of the replacement. Return it before asking again. Even a grant that
+/// survives this filter must pass the separate file check before use.
+@derive(Eq) enum Grant { Ignore, Return, Admit(str) }
+
+fn Slot.answer(mut s: Slot, given: bool) -> Grant {
+    s.returning = false
+    if !given || s.state == .Cancelled { s.state = .Free; return .Ignore }
+    if s.state == .Withdrawing || s.state == .Leaving {
+        s.state = .Free
+        s.returning = true
+        return .Return
+    }
+    if s.state == .Starting { s.state = .Held; return .Ignore }
+    let .Asking(at) = s.state else { return .Ignore }
+    let address = at.clone()
+    s.state = .Held
+    .Admit(move address)
+}
+
+priv const PRIMARY_CARDS: u32 = 64
+
+@derive(Eq) struct Arrivals {
+    slots: Vec<Slot> = []
+    due: u64 = 0
+    uncertain: u64 = 0
+    /// Numbers whose startup worker may already be out of date.
+    displaced: u64 = 0
+    ready: bool = false
+    newcomer: Option<(core.GpuId, str)> = .None
+}
+
+/// Before TakeControl succeeds the roster is only a plan. A slot may
+/// already exist because discovery or a scan preceded the login reply.
+/// Reserve exactly the numbers going out in the startup batch.
+fn Arrivals.start(mut a: Arrivals, cards: Vec<os.Device>) {
+    for card in cards {
+        if card != os.Device.graphics(card.minor) || card.minor >= PRIMARY_CARDS { continue }
+        let i = card.minor.to_u64()
+        a.ensure(i)
+        if a.displaced & (1u64 << i) != 0 {
+            a.slots[i].state = .Leaving
+            // The first scan may have failed before logind gave control.
+            if a.slots[i].waiting.is_none() { a.uncertain |= 1u64 << i }
+        } else {
+            a.slots[i] = Slot { state: .Starting }
+        }
+    }
+    a.displaced = 0
+    a.ready = true
+}
+
+/// A worker leaving changes only who can receive a loan. logind may
+/// still answer an outstanding request, or hold a loan until withdrawal.
+fn forget_card(mut cards: Vec<os.Device>, card: os.Device) { cards.retain { d => d != card } }
+
+priv fn Arrivals.ensure(mut a: Arrivals, i: u64) {
+    let need = i + 1
+    if a.slots.len() < need {
+        a.slots.reserve(need - a.slots.len())
+        while a.slots.len() < need { a.slots.push(Slot {}) }
+    }
+}
+
+fn Arrivals.changed(a: Arrivals, device: os.Device) -> bool {
+    let i = device.minor.to_u64()
+    device == os.Device.graphics(device.minor) && i < a.slots.len() && a.slots[i].state == .Leaving
+}
+
+fn Arrivals.abandon(mut a: Arrivals, i: u64) {
+    if i < a.slots.len() && a.slots[i].state == .Starting { a.slots[i].state = .Leaving }
+}
+
+fn Arrivals.replaced(a: Arrivals, device: os.Device) -> bool {
+    a.changed(device) && a.uncertain & (1u64 << device.minor.to_u64()) == 0
+}
+
+fn Arrivals.ask(mut a: Arrivals, i: u64, pending: bool) -> bool {
+    a.ready && !pending && i < a.slots.len() && a.slots[i].ask()
+}
+
+fn Arrivals.discover(mut a: Arrivals, i: u64, address: Option<str>) {
+    a.ensure(i)
+    if !a.ready && address.is_none() { a.displaced |= 1u64 << i }
+    let others = std.u64.MAX ^ (1u64 << i)
+    a.due = a.due & others
+    if address.is_none() || a.slots[i].state == .Withdrawing || a.slots[i].state == .Leaving { a.uncertain = a.uncertain & others }
+    a.slots[i].discovery(address)
+}
+
+fn Control.discover(mut c: Control, card: core.GpuId, address: Option<str>) {
+    if card.raw >= PRIMARY_CARDS { return }
+    let i = card.raw.to_u64()
+    c.arrivals.discover(i, address)
+    c.request(i)
+}
+
+fn Control.request(mut c: Control, i: u64) {
+    let device = os.Device.graphics(i.to_u32())
+    if !c.cards.contains(device) && !c.checking(device) && c.arrivals.ask(i, c.logind.requested(device)) {
+        c.logind.take_device(device)
+    }
+}
+
+fn Control.withdraw(mut c: Control, d: os.Device) {
+    if d != os.Device.graphics(d.minor) || d.minor.to_u64() >= c.arrivals.slots.len() { return }
+    c.arrivals.settled(d.minor.to_u64())
+    c.arrivals.slots[d.minor.to_u64()].withdraw()
+    c.request(d.minor.to_u64())
+}
+
+/// A fresh loan, never a ResumeDevice, admits a new worker pair.
+fn Control.accept(mut c: Control, d: os.Device, given: bool) {
+    let i = d.minor.to_u64()
+    if d != os.Device.graphics(d.minor) || i >= c.arrivals.slots.len() { return }
+    match move c.arrivals.answer(i, given, c.cards) {
+        .Admit(at) => {
+            c.cards.push(d)
+            c.arrivals.newcomer = .Some((core.GpuId { raw: d.minor }, move at))
+            return
+        }
+        .Return => c.logind.return_unused(d)
+        .Ignore => {}
+    }
+    c.request(i)
+}
+
+fn Arrivals.answer(mut a: Arrivals, i: u64, given: bool, cards: Vec<os.Device>) -> Grant {
+    let bit = 1u64 << i
+    // A gap with no subsequent observation need not cost a healthy
+    // startup worker its loan. The file still has to match that worker.
+    // A broken worker cannot take it; settle and recheck as before.
+    if a.slots[i].state == .Leaving && a.uncertain & bit != 0 && cards.contains(os.Device.graphics(i.to_u32())) { a.slots[i].state = .Starting }
+    let action = a.slots[i].answer(given)
+    // logind may open a replacement before processing an earlier unplug
+    // at the same address. If it then withdraws the grant without a newer
+    // removal on our feed, look once more after releasing the number.
+    if action is .Admit(_) { a.uncertain |= bit }
+    if !given || action == .Return { a.settled(i) }
+    action
+}
+
+/// A gap can hide a removal and an addition at the same number. Discard
+/// unconfirmed candidates. For claims that can mask an addition, check once
+/// more after logind settles them, even if the worker has already failed.
+fn Arrivals.recheck(mut a: Arrivals, cards: Vec<os.Device>, lost: bool) -> u64 {
+    if !lost { return std.mem.replace(mut a.due, 0) }
+    if !a.ready { a.displaced = std.u64.MAX }
+    a.due = 0
+    a.uncertain = 0
+    for card in cards { if card.minor < PRIMARY_CARDS { a.ensure(card.minor.to_u64()) } }
+    for i in 0..a.slots.len() {
+        a.slots[i].waiting = .None
+        match a.slots[i].state {
+            .Asking(_) | .Withdrawing => {
+                a.slots[i].state = .Withdrawing
+                a.uncertain |= 1u64 << i
+            }
+            .Starting => {
+                a.slots[i].state = .Leaving
+                a.uncertain |= 1u64 << i
+            }
+            .Held | .Leaving => a.uncertain |= 1u64 << i
+            .Free | .Cancelled => {}
+        }
+    }
+    std.u64.MAX
+}
+
+fn Arrivals.settled(mut a: Arrivals, i: u64) {
+    let bit = 1u64 << i
+    a.due |= a.uncertain & bit
+    a.uncertain = a.uncertain & (std.u64.MAX ^ bit)
+}

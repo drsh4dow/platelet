@@ -2,8 +2,9 @@ namespace core
 
 /// One monitor with its own clock. A slow monitor never holds back another. It decides by itself what comes
 /// next: `Core` tells it what happened, and does the `Step` that it gets back.
-@derive(Copy) pub struct Output {
+@derive(Copy, Eq) pub struct Output {
     pub id: OutputId
+    priv connector: Connector = Connector {}
     /// Its place on the desktop, the way people see it.
     pub area: Rect
     pub turn: settings.Turn
@@ -27,6 +28,14 @@ namespace core
     pub turns: bool = false
     /// Frames in a row that did not make it to the screen.
     pub refusals: u32 = 0
+    /// Definite picture refusals since the last presentation or return from another terminal.
+    pub rejected: u32 = 0
+    /// Preserve resource exhaustion across subsequent busy answers.
+    priv shortage: Option<ScreenError> = .None
+    /// Earliest time to repeat a warning about an uncertain picture.
+    priv warn_after_ns: u64 = 0
+    /// One notice per stop. Only a stop still in effect at the end of the turn is reported.
+    priv notice: Option<DisplayStop> = .None
     /// The monitor is left alone until then.
     pub rests_until: u64 = 0
 }
@@ -79,7 +88,7 @@ priv const MOST_REFUSALS: u32 = 10
 /// When the monitor needs its next frame. `.None` if it needs none, or has to wait for its card or the
 /// painter. The frame on its way does not matter if the next one is drawn ahead.
 pub fn Output.due(o: Output) -> Option<u64> {
-    if o.submission.raw == std.u64.MAX { return .None }
+    if o.stalled() || o.submission.raw == std.u64.MAX { return .None }
     let free = match o.card { .Idle => true, .Importing(_) | .Unknown => false, .Flipping => o.draws_ahead() }
     if free && o.dirty && !o.turns && o.asked.is_none() && o.images.next().is_some() { .Some(o.rests_until) } else { .None }
 }
@@ -99,8 +108,15 @@ priv fn Output.awaits(o: Output, submission: Submission) -> bool {
 pub fn Output.on_screen(mut o: Output, e: ScreenEvent, at: Moment) -> Step {
     match e {
         .Flipped { submission, .. } if o.awaits(submission) => o.flipped(at)
-        .Unknown { submission, .. } if o.awaits(submission) => { o.card = .Unknown; .Nothing }
-        .Failed { submission: .Some(id), error, .. } if o.awaits(id) => o.failed(error, at.now)
+        .Unknown { submission, .. } if o.card == .Flipping && o.submission == submission => {
+            o.card = .Unknown
+            o.notice = .Some(.Pending)
+            .Nothing
+        }
+        .Failed { submission: .Some(id), error, .. } if o.awaits(id) => {
+            o.rejected_picture(error)
+            o.failed(error, at.now)
+        }
         .Failed { submission: .None, error, .. } if o.card.imports() => o.failed(error, at.now)
         .Imported { fb, .. } => {
             if o.card is .Importing(slot) { o.card = .Idle; o.images.fill(slot, fb) }
@@ -115,6 +131,9 @@ pub fn Output.on_screen(mut o: Output, e: ScreenEvent, at: Moment) -> Step {
 priv fn Output.flipped(mut o: Output, at: Moment) -> Step {
     o.card = .Idle
     o.refusals = 0
+    o.rejected = 0
+    o.shortage = .None
+    o.notice = .None
     o.images.flipped(o.submission)
     if !o.images.ahead { o.moves_on(at.backdrop) }
     let .Some((slot, asked)) = o.images.take_ready() else { return o.settles(at.now) }
@@ -165,7 +184,7 @@ priv fn Output.waits_for(o: Output, e: PaintEvent, slot: u32) -> bool {
 /// A picture is finished. It is shown, or kept until the one before it is on screen. One that comes while it
 /// may not be shown is drawn again later.
 priv fn Output.drawn(mut o: Output, slot: u32, ready: Option<events.Lent>, asked: Asked, at: Moment) -> Step {
-    if at.held_back || o.turns || asked.locked != at.locked || at.now < o.rests_until {
+    if at.held_back || o.stalled() || o.turns || asked.locked != at.locked || at.now < o.rests_until {
         o.dirty = true
         return o.settles(at.now)
     }
@@ -199,6 +218,20 @@ pub fn Output.sent(mut o: Output, slot: u32, backdrop: Backdrop) requires o.card
 /// The card is at the image for `slot`.
 pub fn Output.took(mut o: Output, slot: u32) requires o.card == .Idle && o.asked.is_none() && o.images.lacks(slot) { o.card = .Importing(slot) }
 
+/// A matching negative answer closes even a previously uncertain submission.
+fn Output.rejected_picture(mut o: Output, error: ScreenError) requires !o.stalled() {
+    o.rejected += 1
+    if error == .NoMemory || error == .NoSpace && o.shortage.is_none() { o.shortage = .Some(error) }
+    o.notice = if o.stalled() { .Some(.Refused(o.shortage ?? error)) } else { .None }
+}
+
+/// An immediate refusal that selects the next route is already bounded
+/// by the route list. This includes injected refusals on foreign routes.
+fn Output.declined(mut o: Output, error: ScreenError, now: u64) -> Step {
+    if error != .Refused || o.route.next().is_none() { o.rejected_picture(error) }
+    o.spurned(error, now)
+}
+
 /// The card did not take one of the monitor's pictures, or an image for them.
 pub fn Output.spurned(mut o: Output, error: ScreenError, now: u64) -> Step {
     o.dirty = true
@@ -211,6 +244,10 @@ pub fn Output.refused(mut o: Output, now: u64) {
     o.rests_until = now + (SHORTEST_REST_NS << std.num.min(o.refusals, MOST_REFUSALS).to_u64())
     o.refusals = o.refusals.saturating_add(1)
 }
+
+/// Stop after ten retries. A drawing or import error can lengthen the
+/// next rest, but cannot spend a retry of the display change.
+fn Output.stalled(o: Output) -> bool { o.rejected > MOST_REFUSALS }
 
 /// Has the pictures take the next route if one was refused and nothing is open any more. After the last route
 /// it is `refused`. What is on screen stays there until the first picture from the new route.
@@ -242,6 +279,9 @@ priv fn Output.moves_on(mut o: Output, backdrop: Backdrop) {
 pub fn Output.regained(mut o: Output) {
     o.dirty = true
     o.refusals = 0
+    o.rejected = 0
+    o.shortage = .None
+    if o.card != .Unknown { o.notice = .None }
     o.rests_until = 0
     o.hopes = o.route != o.best
 }

@@ -4,6 +4,7 @@ namespace screens
 @derive(Copy, bind.Pack) enum Order {
     /// Comes first. Its monitors are numbered from `first` on.
     Begin { first: u32 }
+    Retire
     /// `Word.Follows` answers it, and only then the next one comes.
     Follow { card: os.Device, grant: Grant }
     Import { output: core.OutputId, fb: core.FbId, buffer: SentBuffer }
@@ -19,12 +20,16 @@ namespace screens
 @derive(bind.Pack) enum Word {
     Event(core.ScreenEvent)
     Trouble(Trouble)
+    /// A diagnostic only. The order remains open on both sides.
+    ConnectorWait { output: core.OutputId, submission: core.Submission, waiting: bool }
     /// It carried out `Order.Follow`. Since the pause `left` it does not use the card until that is ours again.
     Follows { left: Option<u64> }
     /// It starts to look for monitors, which counts as an order that it gave itself. The driver may hang there.
     Looks
     /// It can no longer wait for something.
     Stalled { reason: str }
+    /// A final release failed. This cannot change the replacement loan.
+    CleanupFailed
     /// It carried out its orders, and nothing else says so.
     Done
 }
@@ -58,6 +63,7 @@ fn Calls.timed<T>(mut calls: Calls, from_ns: u64, move answer: Result<T, Refusal
 /// A card's thread. It decides nothing: it carries out orders and tells what happened.
 linear struct Worker {
     cards: Cards
+    retired: bool = false
     helper: os.Helper
     priv read: u64 = 0
     /// It said nothing since it read the last order.
@@ -66,7 +72,7 @@ linear struct Worker {
 
 /// The monitors of each card have the card's place above this many bits of their number. The rest is more
 /// than anybody plugs in.
-const PLACE: u32 = 24
+const PLACE: u32 = core.OUTPUT_BITS
 
 fn Worker.open(move helper: os.Helper) -> Worker needs { os.Memory } fails { std.os.Errno } {
     Worker { cards: Cards.new(0)?, helper }
@@ -81,6 +87,7 @@ fn Worker.close(move w: Worker) needs { Hardware } {
 /// monitors. It waits only for a driver, and for room to answer.
 fn Worker.turn(mut w: Worker) needs { Hardware, Hotplug, os.Slots, os.Waiting } {
     for _ in 0..os.ORDER_BATCH { if !w.obey_next() { break } }
+    if w.retired { return }
     let start = std.sys.Clock.now()
     if w.cards.notice(start) { w.looks() }
     let _ = w.cards.listen(start)
@@ -98,6 +105,7 @@ fn Worker.looks(mut w: Worker) needs { os.Waiting, std.os.Libc } {
 
 /// Carries out one order. False if none waits.
 fn Worker.obey_next(mut w: Worker) -> bool needs { Hardware, os.Slots, os.Waiting } {
+    if w.retired { return false }
     let order: Option<Order> = w.helper.next()
     let .Some(o) = move order else { return false }
     w.read += 1
@@ -112,6 +120,7 @@ fn Worker.obey_next(mut w: Worker) -> bool needs { Hardware, os.Slots, os.Waitin
 /// Lists everything that has something for `turn`, except word of monitors, which `Hotplug` brings.
 fn Worker.watch(w: Worker, now_ns: u64, mut into: os.Listing) {
     w.helper.list("its orders", mut into)
+    if w.retired { return }
     w.cards.watch("its card", mut into)
     if w.cards.wake(now_ns) is .Some(at) {
         if at <= now_ns { into.run_now() } else { into.wake_at("its monitors", at, 0) }
@@ -121,7 +130,7 @@ fn Worker.watch(w: Worker, now_ns: u64, mut into: os.Listing) {
 /// The work of a card's thread, for its event loop.
 layer Working(worker: view std.sync.Mutex<Worker>): os.Sources needs { Hotplug, Hardware, os.Sources, os.Slots, os.Waiting, std.sys.Clock } {
     fn list(mut into: os.Listing) {
-        os.Sources.list(mut into)
+        if !worker.with({ mut w => w.retired }) { os.Sources.list(mut into) }
         worker.with { mut w => {
             w.helper.tell_allocated()
             w.watch(std.sys.Clock.now(), mut into)
@@ -135,6 +144,7 @@ layer Working(worker: view std.sync.Mutex<Worker>): os.Sources needs { Hotplug, 
 
 fn Worker.obey(mut w: Worker, move o: Order, now_ns: u64) -> Work needs { Hardware, os.Slots, os.Waiting } {
     match move o {
+        .Retire => { w.retired = true; .Cards }
         .Begin { first } => { w.cards.ids = first; .Cards }
         .Follow { card, grant } => {
             w.cards.follow(card, grant, now_ns)
@@ -159,6 +169,14 @@ fn Worker.obey(mut w: Worker, move o: Order, now_ns: u64) -> Work needs { Hardwa
 }
 
 fn Worker.answer(mut w: Worker) needs { os.Waiting, std.os.Libc } {
+    // A return can leave a route unverified with a frame already in flight.
+    // Only an unsent frame waits for the connector. Tell each change once.
+    for i in 0..w.cards.heads.len() {
+        let waiting = w.cards.heads[i].unverified && w.cards.heads[i].flight.stage is .Waiting(_)
+        if waiting == w.cards.heads[i].reported_wait { continue }
+        w.cards.heads[i].reported_wait = waiting
+        w.tell(.ConnectorWait { output: w.cards.heads[i].id, submission: w.cards.heads[i].submission, waiting })
+    }
     while w.cards.next() is .Some(e) { w.tell(.Event(e)) }
     while w.cards.trouble() is .Some(t) { w.tell(.Trouble(t)) }
 }
@@ -184,11 +202,14 @@ pub fn card_thread(given: u64) -> u64 {
     provide { std.sys.SystemFs, std.sys.Clock.Live, Drm, Netlink, os.Memory, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.Unsafe } { provide { CardDriver.Live, os.Polling.Live } {
         let problem: str = try {
             let uevents = Uevents.open()?
-            defer uevents.close()
+            errdefer uevents.close()
             let worker = std.sync.Mutex.new(Worker.open(os.Helper.received(given))?)
-            defer close_worker(move worker)
+            errdefer close_worker(move worker)
             worker.with { mut w => w.helper.begin() }
             provide { Hotplug.Live(uevents), Working(worker) } { serve(worker)? }
+            let last = closed_worker(move worker)
+            uevents.close()
+            last.stop("retired")
             ""
         } catch {
             std.os.Errno { code } => std.os.Errno { code }.message()
@@ -202,13 +223,34 @@ pub fn card_thread(given: u64) -> u64 {
     0
 }
 
+/// Only after closing the file can the thread obtain its final reply line.
+fn closed_worker(move worker: std.sync.Mutex<Worker>) -> os.Helper needs { Hardware } {
+    let Worker { cards, helper, .. } = std.sync.Mutex.into_inner(move worker)
+    cards.close()
+    helper
+}
+
 fn close_worker(move worker: std.sync.Mutex<Worker>) needs { Hardware } { std.sync.Mutex.into_inner(move worker).close() }
 
-/// Runs until the process ends, or nobody can give it orders any more.
-fn serve(worker: view std.sync.Mutex<Worker>) needs { os.Polling, os.Sources, os.Waiting, std.os.Libc } fails { events.Sleepless } {
+/// Give up local references without waiting for another order or declaring any
+/// reader finished. Send timings per monitor before the file and line close.
+priv fn Worker.withdraw(mut w: Worker) needs { CardDriver, std.sys.Clock, os.Slots, os.Waiting, std.os.Libc } requires w.retired {
+    for _ in 0..w.cards.heads.len() {
+        let output = w.cards.heads[0].id
+        w.cards.forget(0)
+        w.report(.Image(output))
+    }
+    if w.cards.trouble().is_some() { w.tell(.CleanupFailed) }
+    w.helper.tell_allocated()
+}
+
+/// Retire is the last order. Only the thread's stop after closing the card
+/// returns its place, even if the driver hangs during withdrawal.
+fn serve(worker: view std.sync.Mutex<Worker>) needs { CardDriver, std.sys.Clock, os.Polling, os.Slots, os.Sources, os.Waiting, std.os.Libc } fails { events.Sleepless } {
     let listing = os.Listing.new()
-    while !worker.with({ mut w => w.helper.is_over() }) {
+    while !worker.with({ mut w => w.helper.is_over() || w.retired }) {
         listing.turn(.None)?
         while listing.stall() is .Some(s) { worker.with { mut w => w.tell(.Stalled { reason: s.text() }) } }
     }
+    worker.with { mut w => { if w.retired { w.withdraw() } } }
 }
