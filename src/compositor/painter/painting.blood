@@ -39,7 +39,10 @@ struct Side {
     priv threads: Vec<u64> = []
     priv used: u64 = 0
     priv last_transfer: u64 = 0
+    priv late: Vec<Retired>
 }
+
+@derive(Copy) priv struct Retired { phase: Phase, paired: bool }
 
 /// A monitor, the GPU of the card that it is plugged into, and which GPUs work for it now.
 @derive(Copy) priv struct Wired { gpu: core.GpuId, plug: Plug, path: Path = .Missing, phase: Phase = .Idle, withdrawn: bool = false }
@@ -83,7 +86,7 @@ priv fn Painting.start(mut p: Painting, artist: Artist, launch: os.Caller -> Res
 
 /// Without a thread, for a test to be the other side.
 fn Side.over(gpu: core.GpuId, address: str) -> Side needs { os.Memory, os.Slots, os.Pairs, std.os.Libc } fails { std.os.Errno } {
-    let side = Side { gpu, helper: os.Caller.open()?, ledger: os.Ledger.new(), unsent: Vec.with_capacity<Order>(ORDERS_ROOM) }
+    let side = Side { gpu, helper: os.Caller.open()?, ledger: os.Ledger.new(), late: Vec.with_capacity<Retired>(MOST_CALLS), unsent: Vec.with_capacity<Order>(ORDERS_ROOM) }
     side.tell(.Begin { gpu, address: address.clone() })
     side
 }
@@ -98,9 +101,9 @@ fn Painting.regained(mut p: Painting, gpu: core.GpuId) needs { std.os.Libc } {
 }
 
 /// Brings in what the threads said.
-fn Painting.listen(mut p: Painting) needs { os.Slots, os.Waiting, std.os.Libc } { for i in 0..p.sides.len() { p.hear_all(i) } }
+fn Painting.listen(mut p: Painting) needs { os.Slots, os.Waiting, std.os.Libc } { for i in 0..p.sides.len() { hear_side(mut p, i) } }
 
-priv fn Painting.hear_all(mut p: Painting, i: u64) needs { os.Slots, os.Waiting, std.os.Libc } {
+priv fn hear_side(mut p: Painting, i: u64) needs { os.Slots, os.Waiting, std.os.Libc } {
     for _ in 0..os.LINE_BATCH {
         let heard: Option<os.Heard<Word>> = p.sides[i].helper.hear()
         match move heard {
@@ -234,11 +237,35 @@ priv fn Painting.unplug(mut p: Painting, m: u64) needs { std.os.Libc } {
     p.withdraw(m)
 }
 
+/// A worker can finish before it reads Disconnect. Keep just the outstanding
+/// leg on its line, separately from the ledger that governs new requests.
+priv fn retire_leg(mut p: Painting, phase: Phase, path: Path) {
+    let .Some(i) = pending_side(phase, path) else { return }
+    if p.sides[i].helper.has_given_up() { return }
+    // Disconnect may also cancel the wait without a reply. Bound the history
+    // like the call queue and report a gap if we have to forget a ticket.
+    if p.sides[i].late.len() == MOST_CALLS {
+        let _ = p.sides[i].late.try_remove(0)
+        p.missing = .Some(Took { gpu: p.sides[i].gpu, work: .Missing, from_ns: 0, until_ns: 0 })
+    }
+    p.sides[i].late.push(Retired { phase, paired: path is .Pair { .. } })
+}
+
+priv fn Side.settle(mut s: Side, ticket: Ticket, event: core.PaintEvent, took: Took) -> Charge {
+    let .Some(at) = s.late.find_index({ leg => pending_ticket(leg.phase) == .Some(ticket) }) else { return .Ignore }
+    let paired = s.late[at].paired
+    let gpu = s.gpu
+    let cost = late_charge(mut s.late[at].phase, ticket, event, took, gpu, paired)
+    let _ = s.late.try_remove(at)
+    cost
+}
+
 /// Prevent any further use without discarding an answer that was already handed over.
 priv fn Painting.withdraw(mut p: Painting, m: u64) needs { std.os.Libc } {
     let output = p.monitors[m].plug.output
-    p.monitors[m].phase = .Idle
+    let phase = std.mem.replace(mut p.monitors[m].phase, .Idle)
     let path = std.mem.replace(mut p.monitors[m].path, .Missing)
+    retire_leg(mut p, phase, path)
     for i in 0..p.sides.len() {
         if !path.includes(i) { continue }
         p.sides[i].ledger.drop(output.raw)
@@ -296,14 +323,17 @@ priv fn Painting.send(mut p: Painting, m: u64, i: u64, order: Order) needs { std
 
 /// Goes on with what a thread answered. One that nobody waits for any more is let go.
 priv fn Painting.answered(mut p: Painting, i: u64, ticket: Ticket, event: core.PaintEvent, took: Took) needs { std.os.Libc } {
-    let .Some(m) = p.wired(ticket.output) else { p.keep(took); shut(event); return }
-    // A disconnected route may finish after its replacement is plugged in.
-    // Keep the old worker's time without touching the new wait.
-    if ticket.epoch < p.monitors[m].plug.epoch && ticket.request > ticket.epoch && ticket.request < p.monitors[m].plug.epoch {
-        p.keep(took)
-        shut(event)
-        return
+    if p.wired(ticket.output) is .Some(m) {
+        let retired = ticket.epoch < p.monitors[m].plug.epoch || p.monitors[m].path == .Missing
+        if !retired { p.current_answer(m, i, ticket, event, took); return }
     }
+    let cost = p.sides[i].settle(ticket, event, took)
+    if cost == .Keep { p.keep(took) }
+    if cost == .Missing { p.keep(Took { gpu: p.sides[i].gpu, work: .Missing, from_ns: 0, until_ns: 0 }) }
+    shut(event)
+}
+
+priv fn Painting.current_answer(mut p: Painting, m: u64, i: u64, ticket: Ticket, event: core.PaintEvent, took: Took) needs { std.os.Libc } {
     let next = p.monitors[m].phase.advance(p.monitors[m].path, i, ticket, event, took, p.sides[i].gpu)
     if next != .Ignore { p.sides[i].ledger.answered(ticket.output.raw) }
     if next != .Ignore && next != .Malformed { p.keep(took) }
@@ -354,6 +384,7 @@ priv fn Painting.give_up(mut p: Painting, i: u64, reason: str) needs { std.os.Li
         if unread is .Some(o) { o.discard() } else { break }
     }
     p.sides[i].unsent.clear()
+    p.sides[i].late.clear()
     p.troubles.push_back("no more frames for the monitors on card${p.sides[i].gpu.raw}: $reason")
     // A stopped reader can still have an import in flight. Close the writer's route too.
     for m in 0..p.monitors.len() {
