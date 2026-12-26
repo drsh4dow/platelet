@@ -1,0 +1,334 @@
+namespace platelet
+
+/// Device facts live here, outside both Core and the worker decisions. The card can
+/// still read three different images: the proposal, the visible one and its predecessor.
+@derive(Copy) struct Panel {
+    moving: bool
+    loss: Option<Loss> = .None
+    accepted: bool = false
+    period_ns: u64
+    reads_ns: u64
+    route: core.Route = .Own
+    epoch: u64 = 0
+    serial: u64 = 0
+    phase: painter.Phase = .Idle
+    flight: screens.Flight = screens.Flight.new()
+    importing: Option<u32> = .None
+    images: [Option<core.FbId>; 4] = [.None; 4]
+    last: core.Submission = core.Submission {}
+    pending: Option<core.Submission> = .None
+    unknown: Option<core.Submission> = .None
+    clearing: Option<core.Submission> = .None
+    reported: Option<Offer> = .None
+    disconnected: bool = false
+    pressure: bool = false
+    full: bool = false
+    retry: Option<(painter.Ticket, u64)> = .None
+    retried: bool = false
+    pictures: [Option<u32>; 4] = [.None; 4]
+    proposal: Option<core.FbId> = .None
+    physical: Option<core.FbId> = .None
+    visible: Option<core.FbId> = .None
+    reading: Option<core.FbId> = .None
+    step: Option<u32> = .None
+    delay_ns: u64 = 0
+    faults: bool = false
+    lose: bool = false
+    refuse_image: bool = false
+    previous: Option<Job> = .None
+}
+
+struct Samples {
+    outgoing: Option<[u32; 256]> = .None
+}
+
+@derive(Copy, Eq, Show) struct Offer { output: core.OutputId, submission: core.Submission, fb: core.FbId }
+
+priv fn Offer.attempt(o: Offer, final: bool) -> screens.Attempt {
+    screens.Attempt.new(2 * o.submission.raw - (if final { 0 } else { 1 }), o.output.raw)
+}
+
+/// A missing report leaves the same two possible readers, whichever one is visible.
+@derive(Copy, Eq, Show) struct Loss { previous: core.FbId, submitted: core.FbId }
+
+@derive(Copy, Eq, Show) struct Job {
+    ticket: painter.Ticket
+    side: u64
+    turn: settings.Turn
+    step: Option<u32>
+}
+
+@derive(Copy, Eq, Show) enum Delivery {
+    Reply(Job)
+    Reject(Offer), Retry(Offer), Echo(Offer), Unknown(Offer)
+    Report { offer: Offer, at_ns: u64 }
+    Retire(Offer)
+}
+
+@derive(Copy, Eq, Show) enum Effect {
+    Finished(Job, core.FbId)
+    Key(u32, bool), Stale(bool)
+    Full(painter.Ticket), Retried(painter.Ticket), Copied(painter.Ticket, bool)
+    Request(Job)
+    Route(core.OutputId, core.Route)
+    Import(core.OutputId, u32)
+    Release(core.OutputId, core.FbId)
+    Resolved(Offer)
+    Commit(core.OutputId, core.FbId, core.Submission, Option<core.ScreenError>)
+    Visible(core.OutputId, core.FbId, u32)
+    Answer(painter.Next)
+    Lost(core.OutputId)
+    Turn(Option<u64>)
+    Rejected(u32)
+}
+
+fn Sim.note(mut m: Sim, what: Happening) {
+    assert m.history.len() < 4096
+    m.history.push((m.now, what))
+}
+
+fn Sim.device_event(mut m: Sim, what: Happening) -> bool {
+    match what {
+        .Connects(id) => {
+            let p = m.panels[id.to_u64()]
+            let rate = (1_000_000_000_000u64 / p.period_ns).to_u32()
+            m.tell(.Cards, .Screen(.Connected { output: core.OutputId { raw: id }, connector: SIM_CONNECTORS[id.to_u64()].clone(), gpu: gpu_id(id), w: 1920, h: 1080, millihertz: rate, layouts: [0], reads_on: p.reads_ns > 0 }))
+        }
+        .Worker(.Reply(job)) => if m.ours[job.ticket.output.raw.to_u64()] { m.reply(job) }
+        .Worker(.Reject(offer)) => {
+            let i = offer.output.raw.to_u64()
+            assert m.panels[i].pending.take() == .Some(offer.submission)
+            assert m.panels[i].proposal.take() == .Some(offer.fb)
+            m.tell(.Cards, .Screen(.Failed { output: offer.output, submission: .Some(offer.submission), error: .Refused }))
+        }
+        .Worker(.Retry(offer)) => m.send_frame(offer, .None)
+        .Worker(.Echo(old)) => {
+            let (output, submission) = (old.output, old.submission)
+            let p = m.panels[output.raw.to_u64()]
+            assert p.pending != .Some(submission)
+            if p.pending.is_some() { m.note(.Observed(.Stale(p.proposal == .Some(old.fb)))) }
+            assert m.echoes.len() <= 12
+            m.echoes.push_back(.Unknown { output, submission })
+            m.echoes.push_back(.Flipped { output, submission, sequence: .None, at_ns: m.now })
+            m.echoes.push_back(.Failed { output, submission: .Some(submission), error: .Refused })
+            if p.clearing != .Some(submission) { m.echoes.push_back(.Cleared { output, submission }) }
+            m.tell(.Cards, .Calls)
+        }
+        .Worker(.Unknown(offer)) => {
+            let i = offer.output.raw.to_u64()
+            assert m.panels[i].pending == .Some(offer.submission) && m.panels[i].unknown.is_none()
+            m.panels[i].unknown = .Some(offer.submission)
+            m.tell(.Cards, .Screen(.Unknown { output: offer.output, submission: offer.submission }))
+        }
+        .Worker(.Report { offer, at_ns }) => m.landed(offer, at_ns)
+        .Worker(.Retire(offer)) => {
+            let i = offer.output.raw.to_u64()
+            assert m.panels[i].clearing.take() == .Some(offer.submission)
+            assert m.panels[i].flight.clears(m.now)
+            m.panels[i].reading = .None
+            m.tell(.Cards, .Screen(.Cleared { output: offer.output, submission: offer.submission }))
+        }
+        .Shows { output, submission } => m.refresh(core.OutputId { raw: output }, submission)
+        .Took { output, fb } => {
+            let p = m.panels[output.to_u64()]
+            let .Some(slot) = p.importing.take() else { assert false; return true }
+            assert p.images[slot.to_u64()].is_none()
+            assert m.witnesses.len() < 128 && m.witnesses.len() + 1 == fb.to_u64()
+            m.witnesses.push(Witness { output: core.OutputId { raw: output }, slot, epoch: p.epoch })
+            p.images[slot.to_u64()] = .Some(core.FbId { raw: fb })
+            m.panels[output.to_u64()] = p
+            return false
+        }
+        _ => return false
+    }
+    true
+}
+
+fn Panel.reads(p: Panel, fb: core.FbId) -> bool {
+    p.proposal == .Some(fb) || p.visible == .Some(fb) || p.reading == .Some(fb)
+}
+
+layer SeedScreens(m: view std.sync.Mutex<Sim>): core.Screens needs { core.Screens } {
+    fn import(output: core.OutputId, buffer: core.DmaBuf) fails { core.ScreenError } {
+        let refused = m.with { mut s =>
+            let i = output.raw.to_u64()
+            s.note(.Observed(.Import(output, buffer.offset)))
+            assert s.panels[i].importing.is_none() && s.panels[i].proposal.is_none()
+            if std.mem.replace(mut s.panels[i].refuse_image, false) { return true }
+            s.panels[i].importing = .Some(buffer.offset)
+            false
+        }
+        if refused { fail .Refused }
+        core.Screens.import(output, buffer)?
+    }
+    fn release(output: core.OutputId, fb: core.FbId) {
+        m.with { mut s =>
+            let i = output.raw.to_u64()
+            s.note(.Observed(.Release(output, fb)))
+            assert !s.panels[i].reads(fb)
+            let .Some(slot) = s.panels[i].images.find_index({ x => x == .Some(fb) }) else { assert false; return }
+            let index = fb.raw.to_u64() - 1
+            assert s.witnesses[index].writer.is_none() && !s.witnesses[index].released
+            s.witnesses[index].released = true
+            s.panels[i].images[slot] = .None
+            s.panels[i].pictures[slot] = .None
+        }
+    }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        assert plan.hardware_layers.len() == 1
+        m.with { mut s => s.submit(output, plan.hardware_layers[0].fb, plan.submission)? }
+    }
+    ..
+}
+
+priv fn Sim.submit(mut m: Sim, output: core.OutputId, fb: core.FbId, submission: core.Submission) fails { core.ScreenError } {
+    let i = output.raw.to_u64()
+    let p = m.panels[i]
+    assert !m.away && p.pending.is_none() && p.importing.is_none() && !p.reads(fb)
+    let .Some(slot) = p.images.find_index({ x => x == .Some(fb) }) else { assert false; return }
+    assert p.pictures[slot].is_some() && submission.raw > p.last.raw
+    m.panels[i].last = submission
+    let refusal = m.refusal(output.raw)
+    m.note(.Observed(.Commit(output, fb, submission, refusal)))
+    if refusal == .Some(.Busy) { fail .Busy }
+    let index = fb.raw.to_u64() - 1
+    assert !m.witnesses[index].lost && m.witnesses[index].writer.is_none() && m.witnesses[index].sent.is_none()
+    if p.faults && m.witnesses[index].last is .Some(old) {
+        m.soon(MS / 4, .Worker(.Echo(Offer { output, fb, submission: old })))
+    }
+    m.witnesses[index].sent = .Some(submission)
+    m.witnesses[index].last = .Some(submission)
+    let frame = screens.Frame { fb, fence: .None }
+    assert p.flight.take(frame) && p.flight.next(true) == .Some(frame)
+    assert p.flight.next(false).is_none()
+    p.last = submission
+    p.pending = .Some(submission)
+    p.proposal = .Some(fb)
+    let offer = Offer { output, submission, fb }
+    // A permission failure retains this frame. The retry has a new cookie,
+    // while Core and the monitor still have exactly one submission.
+    if p.faults && !p.retried && refusal.is_none() {
+        assert p.flight.sent(offer.attempt(false), .Some(.Paused)).is_none()
+        assert !p.flight.take(frame) && p.flight.next(false).is_none()
+        assert p.flight.next(true) == .Some(frame)
+        p.retried = true
+        m.panels[i] = p
+        m.soon(MS, .Worker(.Retry(offer)))
+        return
+    }
+    m.panels[i] = p
+    m.send_frame(offer, refusal)
+}
+
+priv fn Sim.send_frame(mut m: Sim, offer: Offer, refusal: Option<core.ScreenError>) {
+    let output = offer.output
+    let i = output.raw.to_u64()
+    let p = m.panels[i]
+    assert p.pending == .Some(offer.submission) && p.proposal == .Some(offer.fb)
+    assert p.flight.sent(offer.attempt(true), refusal) == refusal
+    if refusal.is_some() {
+        m.soon(MS, .Worker(.Reject(offer)))
+    } else {
+        if p.faults {
+            let before = p.flight
+            for wrong in [offer.attempt(false), screens.Attempt.new(2 * offer.submission.raw, output.raw + 1)] {
+                assert p.flight.reported(wrong, m.now, p.reads_ns) == screens.Landing {} && p.flight == before
+            }
+            if p.reported is .Some(old) {
+                assert p.flight.reported(old.attempt(true), m.now, p.reads_ns) == screens.Landing {} && p.flight == before
+                m.soon(MS / 2, .Worker(.Echo(old)))
+            }
+        }
+        let miss = m.skips == .Some(output.raw)
+        if miss { m.skips = .None }
+        if m.delays == .Some(output.raw) { m.delays = .None; p.delay_ns = 13 * MS }
+        m.at((m.now / p.period_ns + (if miss { 2 } else { 1 })) * p.period_ns, .Shows { output: output.raw, submission: offer.submission })
+    }
+    m.panels[i] = p
+}
+
+priv fn Sim.refresh(mut m: Sim, output: core.OutputId, submission: core.Submission) {
+    let i = output.raw.to_u64()
+    if !m.ours[i] { return }
+    let p = m.panels[i]
+    assert p.pending == .Some(submission)
+    let .Some(fb) = p.proposal else { assert false; return }
+    let offer = Offer { output, submission, fb }
+    if m.hangs[i] {
+        if p.visible is .Some(previous) {
+            assert previous != fb && p.loss.is_none()
+            assert p.physical == .Some(previous)
+            if p.accepted {
+                let index = fb.raw.to_u64() - 1
+                let .Some(step) = p.pictures[m.witnesses[index].slot.to_u64()] else { assert false; return }
+                assert m.witnesses[index].pixels == ramp(step, if i == 0 { 1920 } else { 1080 })
+                m.panels[i].physical = .Some(fb)
+            }
+            m.panels[i].loss = .Some(Loss { previous, submitted: fb })
+        }
+        m.soon(5 * MS, .Worker(.Unknown(offer)))
+        return
+    }
+    if m.away { m.held[i] = .Some(submission); return }
+    let .Some(slot) = p.images.find_index({ x => x == .Some(fb) }) else { assert false; return }
+    let .Some(step) = p.pictures[slot].take() else { assert false; return }
+    assert p.reading.is_none() && m.now % p.period_ns == 0
+    if p.moving { assert !(p.step is .Some(last) && step <= last) }
+    let index = fb.raw.to_u64() - 1
+    assert m.witnesses[index].sent == .Some(submission)
+    assert m.witnesses[index].pixels == ramp(step, if i == 0 { 1920 } else { 1080 })
+    p.step = .Some(step)
+    p.reading = p.visible
+    p.physical = .Some(fb)
+    p.visible = .Some(fb)
+    p.proposal = .None
+    m.frames.push((output.raw, m.now))
+    m.note(.Observed(.Visible(output, fb, step)))
+    if p.delay_ns > 0 {
+        m.soon(5 * MS, .Worker(.Unknown(offer)))
+        if p.reported is .Some(old) { m.soon(7 * MS, .Worker(.Echo(old))) }
+    }
+    m.soon(p.delay_ns, .Worker(.Report { offer, at_ns: m.now }))
+    p.delay_ns = 0
+    m.panels[i] = p
+}
+
+priv fn Sim.landed(mut m: Sim, offer: Offer, at_ns: u64) {
+    let (output, submission) = (offer.output, offer.submission)
+    let i = output.raw.to_u64()
+    let p = m.panels[i]
+    assert p.pending.take() == .Some(submission) && p.visible == .Some(offer.fb)
+    let result = p.flight.reported(offer.attempt(true), at_ns, p.reads_ns)
+    assert result.flipped && !result.cleared_before && result.cleared == (p.reads_ns == 0)
+    if p.faults { assert p.flight.reported(offer.attempt(true), at_ns, p.reads_ns) == screens.Landing {} }
+    m.tell(.Cards, .Screen(.Flipped { output, submission, sequence: .None, at_ns }))
+    if p.unknown.take() is .Some(id) { assert id == submission && m.now > at_ns; m.note(.Observed(.Resolved(offer))) }
+    if result.cleared {
+        p.reading = .None
+        m.tell(.Cards, .Screen(.Cleared { output, submission }))
+    } else {
+        if p.faults && p.reported is .Some(old) {
+            m.tell(.Cards, .Screen(.Cleared { output, submission: old.submission }))
+        }
+        assert !p.flight.clears(at_ns + p.reads_ns - 1)
+        p.clearing = .Some(submission)
+        m.at(std.num.max(m.now, at_ns + p.reads_ns), .Worker(.Retire(offer)))
+    }
+    p.reported = .Some(offer)
+    m.panels[i] = p
+}
+
+/// On this parent Record counts every Flipped. Feed repeated service messages
+/// to Core above NotedScreens, separately from duplicate kernel
+/// reports. They must not change which submission can retire a reader.
+layer SeedEchoes(m: view std.sync.Mutex<Sim>): core.Screens needs { core.Screens } {
+    fn next() -> Option<core.ScreenEvent> {
+        let echo = m.with { mut s =>
+            assert s.input_flushed && s.typed.is_empty()
+            s.echoes.pop_front()
+        }
+        if echo is .Some(e) { return .Some(move e) }
+        core.Screens.next()
+    }
+    ..
+}
