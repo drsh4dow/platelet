@@ -1,0 +1,226 @@
+namespace platelet
+
+/// The user's bus with systemd behind it. systemd looks at a call one look after it came, and refuses a
+/// change if whoever asked has left by then. The real one does so too: it asks the bus who that was.
+priv linear struct SmallManager {
+    listener: std.os.Fd
+    callers: Vec<Caller>
+    unit: str = ""
+    weight: u64 = 83
+    silent: bool = false
+    now: u64 = 0
+}
+
+priv linear struct Caller { line: std.os.Fd, greeted: bool = false, waiting: Vec<wire.dbus.Message> = [] }
+
+priv fn SmallManager.close(move m: SmallManager) needs { std.os.Libc } {
+    let SmallManager { listener, callers, .. } = move m
+    callers.drain_with { move c => c.close() }
+    std.os.close_quiet(move listener)
+}
+
+priv fn Caller.close(move c: Caller) needs { std.os.Libc } {
+    let Caller { line, .. } = move c
+    std.os.close_quiet(move line)
+}
+
+priv fn SmallManager.look(mut m: SmallManager) needs { seat.Host } fails { std.os.Errno } {
+    if (try std.os.accept_nonblocking(m.listener)).ok() is .Some(line) { m.callers.push_linear(Caller { line: move line }) }
+    let i: u64 = 0
+    while i < m.callers.len_linear() {
+        let fd = m.callers.items[i].line.borrow().raw_fd()
+        let heard = try received(fd)
+        if heard is .Ok(bytes) && bytes.is_empty() {
+            if m.callers.try_remove(i) is .Some(c) { c.close() }
+            continue
+        }
+        if !m.silent { m.obey(i, fd)? }
+        if heard is .Ok(bytes) { m.callers.items[i].hear(bytes, m.silent)? }
+        i += 1
+    }
+}
+
+priv fn SmallManager.obey(mut m: SmallManager, i: u64, fd: i32) needs { seat.Host } fails { std.os.Errno } {
+    for call in std.mem.take(mut m.callers.items[i].waiting) {
+        let done = wire.dbus.Message { kind: .Reply, serial: 9, reply_to: call.serial }
+        match call.member {
+            "StartTransientUnit" => {
+                m.unit = (try first_text(call)).unwrap_or("")
+                done.push_text("/job/1")
+                done.signature = "o"
+                done.sender = ":1.7"
+            }
+            "GetUnitByPID" => { done.push_text(unit_path(m.unit)); done.signature = "o" }
+            "Get" => { done.signature = "v"; wire.dbus.put_signature(mut done.payload, "t"); wire.dbus.pad(mut done.payload, 8); done.payload.push_u64_le(m.weight) }
+            "SetUnitProperties" => if (try asked_weight(call, m.unit)) is .Ok(weight) { m.weight = weight }
+            _ => {}
+        }
+        let _ = std.os.Libc.write(fd, done.encode().view_of())?
+        if call.member == "StartTransientUnit" { let _ = std.os.Libc.write(fd, started(m.unit).encode().view_of())? }
+    }
+}
+
+priv fn started(unit: str) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Signal, serial: 10, sender: ":1.7", path: MANAGER_PATH.clone(), interface: MANAGER.clone(), member: "JobRemoved" }
+    m.push_u32(1)
+    for text in ["/job/1", unit.clone(), "done"] { m.push_text(text) }
+    m.signature = "uoss"
+    m
+}
+
+priv fn first_text(call: wire.dbus.Message) -> str fails { wire.dbus.Fault } {
+    let c = call.arguments("ssa(sv)a(sa(sv))")?
+    c.text()?
+}
+
+priv fn asked_weight(call: wire.dbus.Message, unit: str) -> u64 fails { wire.dbus.Fault } {
+    let c = call.arguments("sba(sv)")?
+    if c.text()? != unit || c.u32()? != 1 { fail .BadValue }
+    let _ = c.array(8)?
+    if c.text()? != "CPUWeight" || c.signature()? != "t" { fail .BadValue }
+    c.u64()?
+}
+
+priv fn Caller.hear(mut c: Caller, bytes: Vec<u8>, silent: bool) needs { seat.Host } fails { std.os.Errno } {
+    if silent { return }
+    if !c.greeted {
+        c.greeted = true
+        let _ = std.os.Libc.write(c.line.borrow().raw_fd(), std.bytes.of_str("DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n"))?
+        return
+    }
+    let begin = std.bytes.of_str("BEGIN\r\n").len()
+    let at = if bytes[0] == 'B' { begin } else { 0 }
+    while at < bytes.len() {
+        let size = (try wire.dbus.Message.size(bytes[at..])).unwrap_or(0)
+        if size == 0 { return }
+        if (try wire.dbus.Message.decode(bytes[at..at + size], 0)) is .Ok(m) && m.destination == "org.freedesktop.systemd1" { c.waiting.push(m) }
+        at += size
+    }
+}
+
+/// While Platelet sleeps, the manager looks once, and a millisecond passes.
+priv layer WithManager(manager: view std.sync.Mutex<SmallManager>): os.Polling needs { os.Polling, seat.Host } {
+    fn now() -> u64 { manager.with { mut m => m.now } }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { std.os.Errno } {
+        manager.with { mut m => m.look()? }
+        os.Polling.poll(mut fds, .Some(0))?
+        manager.with { mut m => m.now += std.num.min(limit_ns ?? 1_000_000, 1_000_000) }
+    }
+}
+
+priv const PLAYER: StartedApp = StartedApp { stamp: 55, number: 3 }
+priv const PLAYER_UNIT: str = "app-game@55n3.service"
+
+layer SimProcesses: Processes {
+    fn of(client: core.ClientId) -> i32 { let _ = client; 4242 }
+    fn lasts(client: core.ClientId) -> bool { let _ = client; true }
+}
+
+/// Favors a game, sleeps `sleeps` times and leaves. Returns its weight before and after that, and how long
+/// leaving took.
+priv fn leave_after(sleeps: u64, silent: bool) -> (u64, u64, u64) needs { std.sys.Env, std.sys.Fs, seat.Host, os.Polling } fails { std.os.Errno, std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("pl")?
+    defer { let _ = try folder.close() }
+    let dir = std.os.open(folder.path(), std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move dir)
+    let path = "/proc/self/fd/${dir.borrow().raw_fd()}/bus"
+    let listener = std.os.unix_listen(path, 4)?
+    let manager = std.sync.Mutex.new(SmallManager { unit: PLAYER_UNIT.clone(), listener: move listener, callers: Vec.new_linear<Caller>() })
+    defer std.sync.Mutex.into_inner(move manager).close()
+    manager.with { mut m => std.os.set_nonblocking(m.listener)? }
+    let starts = Starts.new(path.clone(), AppSession.new("wayland-test", "test.service", []))
+    defer starts.close()
+    starts.apps.record(PLAYER, PLAYER_UNIT)
+    provide { WithManager(manager), SimProcesses } {
+        let w = Weights.new()
+        w.focus(.Some(core.ClientId { raw: 1 }))
+        let listing = os.Listing.new()
+        for _ in 0..sleeps {
+            w.hear(starts)
+            listing.clear()
+            w.watch(mut listing)
+            let _ = try listing.rest(.Some(os.Polling.now() + 1))
+        }
+        let before = manager.with { mut m => { m.silent = silent; m.weight } }
+        let from = os.Polling.now()
+        w.close(starts)
+        let took = os.Polling.now() - from
+        manager.with { mut m => m.silent = false }
+        for _ in 0..4 { manager.with { mut m => m.look()? } }
+        (before, manager.with { mut m => m.weight }, took)
+    }
+}
+
+test "a game has its old weight again whenever Platelet stops, although systemd refuses a caller that has left" {
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } {
+        for sleeps in 0..32 {
+            let (before, after, took) = leave_after(sleeps, false)?
+            assert after == 83 && took < LAST_ANSWER_NS
+            if sleeps == 31 { assert before == HIGHER }
+        }
+    }
+}
+
+test "a systemd that says nothing holds up the end for a moment only" {
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } {
+        for sleeps in 0..32 { assert leave_after(sleeps, true)?.2 <= LAST_ANSWER_NS + 1_000_000 }
+    }
+}
+
+/// One wakeup of the event loop.
+priv fn wakes(mut listing: os.Listing) needs { os.Sources, os.Polling } fails { events.Sleepless } {
+    listing.clear()
+    os.Sources.list(mut listing)
+    listing.rest(.Some(os.Polling.now() + 1))?
+    os.Sources.hear()
+}
+
+/// Starts a game, favors it, wakes up `turns` times and leaves. Returns its weight before and after that, and
+/// how long leaving took.
+priv fn leave_after_launch(turns: u64, silent: bool) -> (u64, u64, u64) needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, seat.Host, os.Polling } fails { std.os.Errno, std.sys.IoError, events.Sleepless, core.StartError } {
+    let folder = std.r#test.TempDir.with_prefix("pl")?
+    defer { let _ = try folder.close() }
+    let dir = std.os.open(folder.path(), std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move dir)
+    let path = "/proc/self/fd/${dir.borrow().raw_fd()}"
+    let listener = std.os.unix_listen("$path/bus", 4)?
+    let manager = std.sync.Mutex.new(SmallManager { listener: move listener, callers: Vec.new_linear<Caller>() })
+    defer std.sync.Mutex.into_inner(move manager).close()
+    manager.with { mut m => std.os.set_nonblocking(m.listener)? }
+    let notes = std.sync.Mutex.new(Sim.new([]))
+    defer { let _ = std.sync.Mutex.into_inner(move notes) }
+    let session = AppSession.new("wayland-test", "test.service", [])
+    let (before, from) = (0u64, 0u64)
+    std.sys.Env.Test.set("XDG_RUNTIME_DIR", path)
+    provide { WithManager(manager), SimProcesses, NoSources, SimNotices(notes) } {
+        provide { Groups(session) } {
+            let listing = os.Listing.new()
+            core.Programs.start(["game"], "org.example.Game", "")?
+            for _ in 0..12 { wakes(mut listing)? }
+            core.Shares.favor(.Some(core.ClientId { raw: 1 }))
+            for _ in 0..turns { wakes(mut listing)? }
+            before = manager.with { mut m => { m.silent = silent; m.weight } }
+            from = os.Polling.now()
+        }
+    }
+    let took = manager.with { mut m => { m.silent = false; m.now - from } }
+    for _ in 0..4 { manager.with { mut m => m.look()? } }
+    (before, manager.with { mut m => m.weight }, took)
+}
+
+test "a game started through Programs regains its original weight when Groups closes" {
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } { provide { std.sys.Env.Test } {
+        for turns in 0..32 {
+            let (before, after, took) = leave_after_launch(turns, false)?
+            assert after == 83
+            assert took < LAST_ANSWER_NS
+            if turns == 31 { assert before == HIGHER }
+        }
+    } }
+}
+
+test "Groups stops within the deadline when the manager goes silent after launch" {
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } { provide { std.sys.Env.Test } {
+        for turns in 0..32 { assert leave_after_launch(turns, true)?.2 <= LAST_ANSWER_NS + 1_000_000 }
+    } }
+}
