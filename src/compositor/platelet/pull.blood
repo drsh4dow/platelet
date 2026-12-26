@@ -4,7 +4,7 @@ namespace platelet
 /// when its card refuses them, and checks every pixel. A GPU copies its own first, to show that the check works without
 /// a second one. Returns the exit status: 0 only if every copy was right. `test-pull FROM TO` tries one pair of PCI
 /// addresses in this process.
-fn test_pull(addresses: [str]) -> u8 needs { painter.Driver, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+fn test_pull(addresses: [str]) -> u8 needs { painter.GpuDriver, painter.Driver, os.Waiting, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if addresses.len() == 2 && pci_address(addresses[0]) && pci_address(addresses[1]) {
         if (try pull_between(addresses[0], addresses[1])) is .Err(e) { std.sys.Stdio.eprintln(e.explain()); return 1 }
         return 0
@@ -26,11 +26,11 @@ priv const PULLS: u64 = 12
 
 /// Pictures of a common size and of one whose rows need padding, into plain rows and into the layout that the GPU at
 /// `to` likes best.
-priv fn pull_between(from: str, to: str) needs { painter.Driver, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { painter.DriverError } {
-    let writer = painter.Gpu.open(from, .Elsewhere)?
-    defer writer.close()
-    let reader = painter.Gpu.open(to, .Elsewhere)?
-    defer reader.close()
+priv fn pull_between(from: str, to: str) needs { painter.GpuDriver, painter.Driver, os.Waiting, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { painter.DriverError } {
+    let writer = painter.GpuDriver.open(from, .Elsewhere)?
+    defer { accepted(try painter.GpuDriver.close(move writer)) { why => leave(why) } }
+    let reader = painter.GpuDriver.open(to, .Elsewhere)?
+    defer { accepted(try painter.GpuDriver.close(move reader)) { why => leave(why) } }
     for (w, h) in [(W, H), (1366u32, 768u32)] {
         let source = writer.frame(0, w, h, [painter.LINEAR], 1, .Straight(core.GpuId { raw: 0 }))?
         defer writer.free(move source)
@@ -47,22 +47,23 @@ priv fn pull_between(from: str, to: str) needs { painter.Driver, os.Memory, std.
 
 /// Every picture but one is noise that only the GPU it comes from was given, so nothing but its pixels can fill
 /// `target` with it. The other one is drawn, as the pictures on a monitor are.
-priv fn pull_all(mut writer: painter.Gpu, mut source: painter.Frame, mut reader: painter.Gpu, mut target: painter.Frame, original: painter.Original) needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn pull_all(mut writer: painter.Gpu, mut source: painter.Frame, mut reader: painter.Gpu, mut target: painter.Frame, original: painter.Original) needs { painter.GpuDriver, painter.Driver, os.Waiting, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
     let (w, h) = (source.buffer.w, source.buffer.h)
     let (calls, copies): (Vec<u64>, Vec<u64>) = ([], [])
     for i in 0..PULLS {
         let expected = noise(i, w.to_u64() * h.to_u64())
         if i == PULLS / 2 {
             let seen = painter.look(painter.short("DP-1"), w, h, .Quarter, 317)
-            draw(mut writer, mut source, seen)
+            accepted(try painter.GpuDriver.draw(mut writer, mut source, seen)) { why => leave(why) }
+            await_copy(mut writer, mut source)
             expected = [seen.held((at % w.to_u64()).to_u32(), (at / w.to_u64()).to_u32()) for at in 0..w.to_u64() * h.to_u64()]
         } else { accepted(try writer.fill(source, expected)) { why => leave(why) } }
         read_back(mut reader, original)
         if first_other(original.pixels(), expected).is_none() { leave("picture $i was there before it was copied") }
         let start = std.sys.Clock.now()
-        accepted(try reader.pull(mut target)) { why => leave(why) }
+        accepted(try painter.GpuDriver.pull(mut reader, mut target)) { why => leave(why) }
         calls.push(std.sys.Clock.now() - start)
-        finishes(reader, mut target)
+        await_copy(mut reader, mut target)
         copies.push(std.sys.Clock.now() - start)
         // From here on the source has other pixels, so only a copy can still be right.
         accepted(try writer.fill(source, noise(PULLS + i, w.to_u64() * h.to_u64()))) { why => leave(why) }
@@ -72,6 +73,29 @@ priv fn pull_all(mut writer: painter.Gpu, mut source: painter.Frame, mut reader:
     calls.sort()
     copies.sort()
     std.sys.Stdio.eprintln("  ${w}x${h}, rows of ${source.buffer.stride} bytes, into modifier ${hex(target.buffer.modifier)}: all pixels of $PULLS pictures right, the call took ${ms(calls[PULLS / 2])} ms and ${ms(calls[PULLS - 1])} at most, seen finished after ${ms(copies[PULLS / 2])} ms and ${ms(copies[PULLS - 1])} at most")
+}
+
+/// Use the same notifications as the drawing thread, with one absolute deadline for the trial.
+/// An error ends this process without freeing either side of a possible transfer.
+priv fn await_copy(mut gpu: painter.Gpu, mut frame: painter.Frame) needs { painter.GpuDriver, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let limit = std.sys.Clock.now() + DRAWING_LIMIT_MS * 1_000_000
+    let watched = os.Watched.new()
+    while true {
+        let _ = painter.GpuDriver.hear(mut gpu)
+        match try painter.GpuDriver.finished(gpu, mut frame) {
+            .Ok(true) => return
+            .Err(e) => { leave(e.explain()); return }
+            .Ok(false) => {}
+        }
+        watched.clear()
+        painter.GpuDriver.watch(gpu, mut watched)
+        // Retry an interrupted sleep, but never mistake the deadline for a notification.
+        while !watched.any_ready() {
+            let now = std.sys.Clock.now()
+            if now >= limit { leave("no transfer completion within $DRAWING_LIMIT_MS ms"); return }
+            watched.sleep(((limit - now + 999_999) / 1_000_000).to_i32()) catch { e => leave(e.message()) }
+        }
+    }
 }
 
 /// `count` pixels without any order, others for each `seed`.

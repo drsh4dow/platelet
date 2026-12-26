@@ -4,8 +4,9 @@ namespace painter
 pub service GpuDriver {
     /// Opens the driver of the GPU at a PCI address. This can take it many refreshes.
     fn open(address: str, compiling: Compiling) -> Gpu fails { DriverError }
-    /// Closes it. The GPU must have finished, or be lost.
-    fn close(move gpu: Gpu)
+    /// Closes it. The GPU must have finished, or be lost. If the driver does not let go of it, it stays open until this
+    /// program ends.
+    fn close(move gpu: Gpu) fails { DriverError }
     /// Forgets about a GPU that never finishes. The kernel cleans up when this program ends.
     fn abandon(move gpu: Gpu)
     /// Makes an image in one of `layouts`, drawn side by side with those of other lanes, and each time
@@ -18,6 +19,17 @@ pub service GpuDriver {
     /// Starts drawing `look`. The GPU must have finished with the frame.
     fn draw(mut gpu: Gpu, mut frame: Frame, look: Look) fails { DriverError }
     fn finished(gpu: Gpu, mut frame: Frame) -> bool fails { DriverError }
+    /// Wakes the loop when a drawing without a fence is over, or the GPU is lost.
+    fn watch(gpu: Gpu, mut into: os.Watched)
+    /// Lists the same sources with their progress for the worker loop.
+    fn list(gpu: Gpu, mut into: os.Listing)
+    /// Takes in what `watch` woke for. Ask `finished` after that and not before. Returns the kernel's number for a
+    /// thread that the GPU got since the last time.
+    fn hear(mut gpu: Gpu) -> Option<u64>
+    /// Replace a lookout that has acknowledged its end, immediately or at its recovery deadline.
+    fn recover(mut gpu: Gpu, regained: bool) fails { DriverError }
+    /// A new request after a failed counter query may need a lookout.
+    fn resume(mut gpu: Gpu) fails { DriverError }
     /// The GPU must have finished with the frame, or be lost.
     fn free(gpu: Gpu, move frame: Frame)
     /// How many bytes of memory this program uses on it, or 0 if the driver doesn't tell.
@@ -27,40 +39,161 @@ pub service GpuDriver {
     fn compiles(mut compiler: Compiler) -> bool
     /// Tells it to end, and does not wait until it has.
     fn kill(mut compiler: Compiler)
+    /// Wakes the loop when it has ended.
+    fn await_compiler(compiler: Compiler, mut into: os.Listing)
     /// Ends it, if it still compiles, and forgets about it.
     fn stop(move compiler: Compiler)
 }
 
 /// This program again, compiling the shaders of a GPU. There is no process if it could not start.
-pub linear struct Compiler { priv child: Vec<std.sys.IoChild> }
+/// `exit` turns readable when it has ended. Without one, that shows only when something else wakes the loop.
+pub linear struct Compiler { priv child: Vec<std.sys.IoChild>, priv exit: Option<std.os.Fd> }
 
 /// The vendors' own Vulkan drivers.
-pub layer GpuDriver.Live: GpuDriver needs { Driver, os.Memory, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    fn open(address: str, compiling: Compiling) -> Gpu fails { DriverError } { Gpu.open(address, compiling)? }
-    fn close(move gpu: Gpu) { Gpu.close(move gpu) }
-    fn abandon(move gpu: Gpu) { Gpu.abandon(move gpu) }
+pub layer GpuDriver.Live: GpuDriver needs { Driver, Post, os.Exits, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    fn open(address: str, compiling: Compiling) -> Gpu fails { DriverError } {
+        let gpu = Gpu.open(address, compiling)?
+        errdefer gpu.close()
+        gpu.hang_bell()?
+        gpu
+    }
+    fn close(move gpu: Gpu) fails { DriverError } {
+        for i in 0..gpu.bell.len() { if !gpu.bell[i].take_down() { gpu.abandon(); fail .Stuck } }
+        gpu.close()
+    }
+    fn abandon(move gpu: Gpu) {
+        for b in mut gpu.bell { b.leave() }
+        gpu.abandon()
+    }
     fn frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, layouts: [u64], times: u32, route: core.Route) -> Frame fails { DriverError } {
+        gpu.watched()?
         let usable = [m for m in gpu.modifiers(w, h) if layouts.find_index({ l => l == m }).is_some()]
         gpu.frame(lane, w, h, usable, times, route)?
     }
-    fn target(mut gpu: Gpu, lane: u32, from: core.DmaBuf, layouts: [u64]) -> Frame fails { DriverError } { gpu.target(lane, from, layouts)? }
-    fn pull(mut gpu: Gpu, mut frame: Frame) fails { DriverError } { gpu.pull(mut frame)? }
-    fn draw(mut gpu: Gpu, mut frame: Frame, look: Look) fails { DriverError } { gpu.draw(mut frame, look)? }
-    fn finished(gpu: Gpu, mut frame: Frame) -> bool fails { DriverError } { gpu.finished(mut frame)? }
+    fn target(mut gpu: Gpu, lane: u32, from: core.DmaBuf, layouts: [u64]) -> Frame fails { DriverError } {
+        gpu.watched()?
+        gpu.target(lane, from, layouts)?
+    }
+    fn pull(mut gpu: Gpu, mut frame: Frame) fails { DriverError } {
+        gpu.watched()?
+        gpu.pull(mut frame)?
+        gpu.await_end(frame)
+    }
+    fn draw(mut gpu: Gpu, mut frame: Frame, look: Look) fails { DriverError } {
+        gpu.watched()?
+        let drawn = try gpu.draw(mut frame, look)
+        // Something may be under way even if that failed.
+        gpu.await_end(frame)
+        drawn?
+    }
+    fn finished(gpu: Gpu, mut frame: Frame) -> bool fails { DriverError } {
+        // Late positive evidence still permits cleanup. A missing wake source can never justify a wait.
+        if gpu.finished(mut frame)? { return true }
+        gpu.watched()?
+        false
+    }
+    fn list(gpu: Gpu, mut into: os.Listing) { for b in gpu.bell { b.list(mut into) } }
+    fn watch(gpu: Gpu, mut into: os.Watched) { for b in gpu.bell { b.watch(mut into) } }
+    fn hear(mut gpu: Gpu) -> Option<u64> {
+        for i in 0..gpu.bell.len() {
+            let thread = gpu.bell[i].hear()
+            if std.mem.replace(mut gpu.bell[i].fresh, false) { gpu.recovery.confirm() }
+            return thread
+        }
+        .None
+    }
+    fn recover(mut gpu: Gpu, regained: bool) fails { DriverError } {
+        if gpu.bell.is_empty() { return }
+        let state = gpu.bell[0].state()
+        if state == .Running && !regained { return }
+        let action = gpu.recovery.decide(state, regained, os.wait_clock())
+        if action == .Leave { return }
+        if action == .Lost { fail .Refused { call: "vkWaitSemaphores", code: DEVICE_LOST } }
+        if action == .Check || action == .CheckOnly {
+            // Consume this anomaly once, even when replacements are exhausted.
+            gpu.bell[0].unchanged = false
+            gpu.check_queues()?
+            if action == .CheckOnly { return }
+        }
+        // A refused start creates no lookout. Allow one more acquisition
+        // within this attempt. A second refusal leaves the old acknowledgement.
+        if (try gpu.replace_bell()).is_err() {
+            if (try gpu.replace_bell()) is .Err(e) {
+                gpu.recovery.later(os.wait_clock())
+                fail e
+            }
+        }
+    }
+    fn resume(mut gpu: Gpu) fails { DriverError } {
+        if !gpu.may_resume() { return }
+        let caught_up = gpu.caught_up()?
+        let state = gpu.bell[0].state()
+        let failed = gpu.bell[0].query_failed
+        if gpu.recovery.ask(state, failed, caught_up) { gpu.replace_bell()? }
+    }
     fn free(gpu: Gpu, move frame: Frame) { gpu.free(move frame) }
     fn used(mut gpu: Gpu) -> u64 { gpu.used() }
     fn compile(address: str) -> Compiler {
         let child = Vec.new_linear<std.sys.IoChild>()
-        if (try std.sys.spawn_io(compiler(address), unheard())) is .Ok(started) { child.push_linear(started) }
-        Compiler { child }
+        let .Ok(started) = try std.sys.spawn_io(compiler(address), unheard()) else { return Compiler { child, exit: .None } }
+        let exit = (try os.exit_of(started.pid())).ok()
+        child.push_linear(started)
+        Compiler { child, exit: move exit }
     }
     fn compiles(mut compiler: Compiler) -> bool {
         for i in 0..compiler.child.len_linear() { if (try compiler.child[i].try_wait()) is .Ok(.None) { return true } }
         false
     }
     fn kill(mut compiler: Compiler) { for i in 0..compiler.child.len_linear() { kill(compiler.child[i]) } }
+    fn await_compiler(compiler: Compiler, mut into: os.Listing) { if compiler.exit is .Some(fd) { into.add("the compiler", events.Lent.of(fd).raw(), 0) } }
     fn stop(move compiler: Compiler) {
-        let Compiler { child } = move compiler
+        let Compiler { child, exit } = move compiler
+        if move exit is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
         child.drain_with { move c => c.abort() }
+    }
+}
+
+fn Gpu.may_resume(gpu: Gpu) -> bool {
+    !gpu.bell.is_empty() && gpu.recovery.can_ask(gpu.bell[0].state(), gpu.bell[0].query_failed)
+}
+
+/// The owner is the only submitter. Every private timeline, even the
+/// unused ones, must match its last accepted signal. This never retires
+/// an image: a fence or the other half of a copy can still be outstanding.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Gpu.caught_up(gpu: Gpu) -> bool needs { Vk } fails { DriverError } {
+    for counter in gpu.counters {
+        let value = std.u64.MAX
+        let code = Vk.counted(gpu.calls.counted, gpu.device, counter.semaphore, mut value)
+        if code == DEVICE_LOST { fail .Refused { call: "vkGetSemaphoreCounterValue", code } }
+        if code != 0 || value != counter.sent { return false }
+    }
+    true
+}
+
+/// Stop admitting work if the lookout ended unexpectedly. Existing uses stay charged.
+priv fn Gpu.watched(gpu: Gpu) fails { DriverError } {
+    if gpu.bell.any({ b => b.tells_loss() }) { fail .Refused { call: "vkWaitSemaphores", code: DEVICE_LOST } }
+    if gpu.bell.any({ b => b.unavailable() }) { fail .Unwatched }
+}
+
+/// A successful wait with unchanged counters can mask a lost device. Only the
+/// worker may use its queues. An empty batch references no image or semaphore
+/// and even its success says nothing about completion of earlier work.
+priv fn Gpu.check_queues(gpu: Gpu) needs { Vk } fails { DriverError } {
+    for i in 0..5u64 {
+        if gpu.counters[i].sent == 0 { continue }
+        let queue = if i < 4 { gpu.queues[i] } else if gpu.copier is .Some(c) { c.queue } else { continue }
+        let result = Vk.submit(gpu.calls.submit, queue, 1, SubmitInfo { commands: 0, command: 0 }, 0)
+        if result == DEVICE_LOST { fail .Refused { call: "vkQueueSubmit", code: result } }
+    }
+}
+
+priv fn Gpu.replace_bell(mut gpu: Gpu) needs { Post } fails { DriverError } {
+    if !gpu.bell.is_empty() {
+        // Keep the acknowledgement if the new lines or thread cannot be acquired.
+        let next = Bell.hang(gpu.device, gpu.calls, gpu.counters) catch { _ => fail .TooManyFiles }
+        gpu.bell[0].lookout.close()
+        gpu.bell[0] = move next
     }
 }

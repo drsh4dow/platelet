@@ -56,6 +56,10 @@ _Avoid_: Layer, plane, overlay
 How a picture gets from the GPU that draws it to the graphics card that its monitor is plugged into. It is drawn straight where the card reads it, copied there by the drawing GPU, read into a local image by the monitor's GPU, or drawn locally. When one is refused, the next one takes over.
 _Avoid_: Path, PRIME, offload
 
+**Lookout**:
+The thread that waits for one GPU, so that the thread that draws on it never has to. It rings that thread's bell whenever the GPU is done with something, and sleeps while nothing is drawn.
+_Avoid_: Waiter, watcher, fence thread
+
 **Drawing ahead**:
 Drawing a monitor's next picture while the one before it is still on its way to the screen. It gives a slow GPU a second refresh of time, and shows every picture one refresh later.
 _Avoid_: Triple buffering, prerendering

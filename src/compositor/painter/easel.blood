@@ -18,7 +18,13 @@ linear struct Easel {
     priv draws_since: Option<u64> = .None
     /// Whether an image was made or let go since `uses` last told.
     priv changed: bool = false
-    /// The open, image or draw call, kept apart from checks and cleanup.
+    /// Its driver never let go of the GPU after a loss, so it stays closed.
+    priv stuck: bool = false
+    /// Only one replacement after a stuck close. Regaining the displays cannot reclaim a driver.
+    priv replaced: bool = false
+    /// The number of a thread that the GPU got and nobody was told of yet.
+    thread: Option<u64> = .None
+    /// The open, image or draw call kept apart from checks and cleanup.
     priv primary: Option<(u64, u64)> = .None
     calls: std.VecDeque<Took> = std.VecDeque.with_capacity<Took>(MOST_AT_ONCE)
     /// Whether `calls` had no room for some.
@@ -39,9 +45,6 @@ priv const SHORTEST_REST_NS: u64 = 10_000_000
 priv const MOST_LOSSES: u32 = 10
 /// A GPU that has drawn for this long since its last loss is as good as new.
 priv const GOOD_AGAIN_NS: u64 = 10_000_000_000
-/// How long to leave a drawing alone before asking about it, and then for which part of its time so far.
-priv const SHORTEST_NAP_NS: u64 = 100_000
-priv const NAP_PART: u64 = 16
 
 /// What goes wrong is told again if it did not happen for this long.
 priv const TOLD_NS: u64 = 60_000_000_000
@@ -138,7 +141,13 @@ priv fn Easel.record(mut es: Easel, work: Work, from_ns: u64) needs { std.sys.Cl
 priv fn Easel.checked(mut es: Easel, i: u64) -> Result<bool, DriverError> needs { GpuDriver, std.sys.Clock } {
     let start = std.sys.Clock.now()
     assert es.open.len_linear() == 1
+    // Remember whether this check can actually retire a use.
+    let pending = es.images[i].frame.submitted || es.images[i].frame.delivery.pending()
     let result = try GpuDriver.finished(es.open[0], mut es.images[i].frame)
+    if result is .Ok(true) && !es.open[0].bell.is_empty() {
+        let state = es.open[0].bell[0].state()
+        es.open[0].recovery.retired(state, pending)
+    }
     es.record(.Checking, start)
     result
 }
@@ -153,9 +162,33 @@ fn Easel.close(move es: Easel) needs { GpuDriver, std.sys.Fs } {
 }
 
 /// Another program had the monitors, and the GPU may work again. It needs no more rest.
-fn Easel.regained(mut es: Easel) {
+fn Easel.regained(mut es: Easel) needs { GpuDriver, std.sys.Clock } {
+    es.recover(true)
     es.losses = 0
     es.rests_until = 0
+    if es.stuck && !es.replaced { es.replaced = true; es.stuck = false }
+}
+
+/// An acknowledged stop retires only the lookout. Keep every old image and
+/// wait in place. Only a driver loss invalidates the whole device.
+fn Easel.recover(mut es: Easel, regained: bool) needs { GpuDriver, std.sys.Clock } {
+    if es.open.len_linear() == 0 { return }
+    if (try GpuDriver.recover(mut es.open[0], regained)) is .Err(e) {
+        if es.trouble(e) != .DeviceLost { es.say(.CannotOpen(e.clone())) }
+    }
+}
+
+/// Only a current request that needs the driver can justify a cold start.
+/// Leave completion, image ownership and the answer to the normal order.
+fn Easel.demand(mut es: Easel, ticket: Ticket, making: bool) needs { GpuDriver, std.sys.Clock } {
+    if es.open.len_linear() == 0 || !es.open[0].may_resume() { return }
+    let .Some(m) = es.monitor(ticket) else { return }
+    if es.monitors[m].lost || es.monitors[m].waits.is_some() { return }
+    if es.find(ticket).is_some() == making { return }
+    let start = std.sys.Clock.now()
+    let result = try GpuDriver.resume(mut es.open[0])
+    es.record(.Checking, start)
+    if result is .Err(e) && es.trouble(e) != .DeviceLost { es.say(.CannotOpen(e.clone())) }
 }
 
 fn Easel.connect(mut es: Easel, plug: Plug) {
@@ -172,6 +205,12 @@ fn Easel.disconnect(mut es: Easel, output: core.OutputId) needs { GpuDriver, std
     let _ = es.sweep()
 }
 
+/// Takes in what `watch` woke for. Then `sweep` and `finish` see all that it was about.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Easel.hear(mut es: Easel) needs { GpuDriver } {
+    if es.open.len_linear() > 0 && GpuDriver.hear(mut es.open[0]) is .Some(number) { es.thread = .Some(number) }
+}
+
 /// Lets go of the images that no monitor needs, as far as the GPU has finished with them. Returns
 /// whether there were any.
 fn Easel.sweep(mut es: Easel) -> bool needs { GpuDriver, std.sys.Clock } {
@@ -182,41 +221,46 @@ fn Easel.sweep(mut es: Easel) -> bool needs { GpuDriver, std.sys.Clock } {
         match es.checked(i) {
             .Ok(true) => { es.drop(i); any = true }
             .Ok(false) => { i += 1 }
-            .Err(e) => if es.trouble(e) == .DeviceLost { i = 0; any = true } else { i += 1 }
+            .Err(e) => if es.trouble(e) == .DeviceLost { i = 0; any = true } else {
+                // A discarded image still owns its resources until a later positive observation.
+                es.say(.CannotOpen(e.clone()))
+                i += 1
+            }
         }
     }
     any
 }
 
-/// Wakes the loop when `sweep` can let go of more, or `finish` has an answer. `what` is as in `os.Listing.add`.
-fn Easel.watch(es: Easel, what: str, mut into: os.Listing) needs { std.os.Libc } {
+/// Only an acknowledged stop may need a deadline. Round up so a final
+/// fraction of a millisecond cannot turn into repeated zero-length sleeps.
+fn Easel.wait_ms(es: Easel) -> i32 needs { os.Waiting } {
+    if es.open.len_linear() == 0 { return -1 }
+    es.open.view_linear()[0].wait_ms()
+}
+
+priv fn Gpu.wait_ms(gpu: Gpu) -> i32 needs { os.Waiting } {
+    if gpu.bell.is_empty() { return -1 }
+    let .Some(at) = gpu.recovery.deadline(gpu.bell[0].state()) else { return -1 }
+    let now = os.wait_clock()
+    if now >= at { return 0 }
+    ((std.num.min(at - now, RETRY_AFTER_NS) + 999_999) / 1_000_000).to_i32()
+}
+
+/// Wakes the loop on completion, compiler exit or room to retry a lookout order.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Easel.watch(es: Easel, what: str, mut into: os.Listing) needs { GpuDriver, std.os.Libc } {
+    if es.open.len_linear() > 0 { GpuDriver.list(es.open.view_linear()[0], mut into) }
+    if es.killed().is_some() { GpuDriver.await_compiler(es.compiling.view_linear()[0].compiler, mut into) }
     for i in 0..es.images.len_linear() {
         // The same number can stand for another drawing's fence the next time.
         if es.is_due(i) && es.images.view_linear()[i].frame.ready() is .Some(fence) { into.add(what, fence.raw(), es.images.view_linear()[i].began_ns) }
     }
 }
 
-/// For how long nobody has to ask the GPU about a drawing, or whether a compiler that was killed is gone.
-/// It grows with their age, so one that never ends costs nothing.
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Easel.nap(es: Easel, now: u64) -> Option<u64> {
-    let nap: Option<u64> = .None
-    for i in 0..es.images.len_linear() {
-        if !es.is_due(i) || es.images.view_linear()[i].frame.ready().is_some() { continue }
-        nap = sooner(nap, now.saturating_sub(es.images.view_linear()[i].began_ns))
-    }
-    if es.killed() is .Some(at) { sooner(nap, now.saturating_sub(at)) } else { nap }
-}
-
-priv fn sooner(nap: Option<u64>, age: u64) -> Option<u64> {
-    let left = std.num.max(SHORTEST_NAP_NS, age / NAP_PART)
-    .Some(std.num.min(nap ?? left, left))
-}
-
 fn Easel.needed(es: Easel, image: u64) -> bool { !es.images.view_linear()[image].gone && es.monitors.find_index({ m => m.plug.output == es.images.view_linear()[image].output }).is_some() }
 
 /// Whether something is left to do once the GPU has finished with an image: let it go, or answer for it. Every such
-/// image either has a fence, which `watch` lists, or makes for a `nap`.
+/// image either has a fence, which `watch` lists, or rings the bell.
 priv fn Easel.is_due(es: Easel, image: u64) -> bool { !es.needed(image) || es.monitors.find_index({ m => m.waits is .Some(w) && es.find(w.ticket) == .Some(image) }).is_some() }
 
 priv fn Easel.drop(mut es: Easel, image: u64) needs { GpuDriver, std.sys.Clock } {
@@ -350,8 +394,9 @@ priv fn Easel.let_go(mut es: Easel) needs { GpuDriver, std.sys.Clock } {
     while es.images.len_linear() > 0 { es.drop(0) }
     if es.open.try_remove(0) is .Some(lost) {
         let start = std.sys.Clock.now()
-        GpuDriver.close(move lost)
+        let closed = try GpuDriver.close(move lost)
         es.record(.Closing, start)
+        if closed is .Err(e) { es.stuck = true; es.say(.CannotOpen(e)) }
     }
     es.rest()
 }
@@ -397,6 +442,7 @@ priv fn Easel.did_well(mut es: Easel) needs { std.sys.Clock } {
 /// shaders here only if one ended without them, and then this GPU draws nothing anyway.
 priv fn Easel.opened(mut es: Easel) needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
     if es.open.len_linear() > 0 { return }
+    if es.stuck { fail .DeviceLost }
     if std.sys.Clock.now() < es.rests_until { fail .Busy }
     let compiled = es.compiled()
     if compiled == .Running { fail .Busy }
