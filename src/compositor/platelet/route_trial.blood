@@ -1,0 +1,208 @@
+namespace platelet
+
+@derive(Eq, std.Json) struct TrialRoute { from: str, to: str, name: wire.probe.Route, asks_card: bool }
+
+fn route_name(name: wire.probe.Route) -> str {
+    match name { .Straight => "straight", .Copied => "copied", .Pulled => "pulled", .Own => "own" }
+}
+
+/// Private parent-to-child message. Require the exact encoding, including one of each key.
+fn TrialRoute.parse(text: str) -> Option<TrialRoute> {
+    if text.len() > 128 { return .None }
+    let .Ok(t) = try std.json.decode<TrialRoute>(text) else { return .None }
+    if std.json.encode(t) != text || !pci_address(t.from) || !pci_address(t.to) || t.from == t.to { return .None }
+    .Some(t)
+}
+
+fn pci_address(s: str) -> bool {
+    if s.len() != 12 { return false }
+    for i in 0..12u64 {
+        let b = s.byte(i)
+        let ok = match i {
+            4 | 7 => b == 58
+            10 => b == 46
+            8 => b == 48 || b == 49
+            11 => b >= 48 && b <= 55
+            _ => (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn unique_addresses(addresses: [str]) -> bool {
+    let seen = Set.new<str>()
+    for s in addresses { if !pci_address(s) || !seen.insert(s.clone()) { return false } }
+    true
+}
+
+/// The producer alone receives the frame number and eight changing digits. Even after the
+/// bar wraps, a receiver that draws the same number from scratch lacks the rest of the sign.
+fn challenge(step: u64, salt: u64) -> painter.Look {
+    let label: [u8; 12] = [48; 12]
+    let rest = salt
+    for i in 0..8u64 { label[11 - i] += (rest % 10).to_u8(); rest /= 10 }
+    rest = step
+    for i in 0..4u64 { label[3 - i] += (rest % 10).to_u8(); rest /= 10 }
+    painter.look(label, W, H, .Upright, step.to_u32())
+}
+
+/// The child writes one observation at a time. A driver may disappear before the next one.
+/// In particular a framebuffer refusal does not prevent a separate offscreen pixel check.
+@derive(Copy, Eq, Hash, Show, std.Json) enum TrialStage {
+    Allocate, Target, Framebuffer, Import, Witness, Draw, Pull, SourceRead, Readback, Pixels, End
+}
+
+@derive(Copy, Eq, Show, std.Json) enum Checked { Untested, Unsupported, Refused, Unknown, Failed, Passed }
+
+@derive(Eq, std.Json) struct Observation {
+    stage: TrialStage
+    picture: u64 = 0
+    result: Checked = .Passed
+    problem: Option<str> = .None
+    ns: u64 = 0
+    sleeps: u64 = 0
+    writer_bytes: u64 = 0
+    reader_bytes: u64 = 0
+}
+
+const DRAWINGS: u64 = 500
+
+/// A continuous sequence for order, the old periodic checks and the very last picture.
+fn inspect_picture(step: u64) -> bool { step < 60 || step % 100 == 0 || step == DRAWINGS - 1 }
+
+fn driver_result(e: painter.DriverError) -> Checked {
+    match e {
+        .UnknownVendor { .. } | .MissingCall { .. } | .NoUsableLayout => .Unsupported
+        .Refused { code: -4, .. } => .Unknown
+        .Refused { .. } | .NoMemory | .TooManyFiles | .InUse => .Refused
+        .WrongFrame => .Failed
+        _ => .Unknown
+    }
+}
+
+priv fn Observation.tell(o: Observation) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.write_out("${std.json.encode(o)}\n") catch { std.sys.IoError { .. } => leave("cannot write the offscreen result") }
+}
+
+/// A refused second submission or a lost completion can leave a frame in use.
+/// Exit the isolated worker without invoking the driver's clean-up in that case.
+priv fn stop_at(stage: TrialStage, picture: u64, result: Checked, problem: str) needs { std.sys.Stdio, std.os.Libc } {
+    Observation { stage, picture, result, problem: .Some(problem.clone()) }.tell()
+    leave(problem)
+}
+
+fn TrialRoute.run(t: TrialRoute) -> u8 needs { std.sys.Stdio, painter.Driver, screens.Drm, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    std.sys.Stdio.write_out("${std.json.encode(t)}\n") catch { std.sys.IoError { .. } => return 1 }
+    let stage = TrialStage.Allocate
+    let card_ok = t.measure(mut stage) catch {
+        e => {
+            Observation { stage, result: driver_result(e), problem: .Some(e.explain()) }.tell()
+            return 1
+        }
+    }
+    Observation { stage: .End }.tell()
+    if card_ok { 0 } else { 1 }
+}
+
+fn TrialRoute.drawing(t: TrialRoute) -> (str, core.Route) {
+    let producer = core.GpuId { raw: 0 }
+    match t.name {
+        .Straight | .Pulled => (t.from.clone(), .Straight(producer))
+        .Copied => (t.from.clone(), .Copied(producer))
+        .Own => (t.to.clone(), .Own)
+    }
+}
+
+priv fn TrialRoute.measure(t: TrialRoute, mut stage: TrialStage) -> bool needs { std.sys.Stdio, painter.Driver, screens.Drm, os.Memory, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { painter.DriverError } {
+    let (pci, route) = t.drawing()
+    let writer = painter.Gpu.open(pci, .Elsewhere)?
+    defer writer.close()
+    let source = writer.frame(0, W, H, [painter.LINEAR], 1, route)?
+    defer writer.free(move source)
+    Observation { stage: .Allocate }.tell()
+    if t.name == .Pulled {
+        stage = .Target
+        let reader = painter.Gpu.open(t.to, .Elsewhere)?
+        defer reader.close()
+        let target = reader.target(0, source.buffer, [painter.LINEAR])?
+        defer reader.free(move target)
+        Observation { stage: .Target }.tell()
+        let card_ok = t.ask(target.buffer)
+        stage = .Import
+        let original = reader.original(target.buffer)?
+        defer reader.forget(move original)
+        Observation { stage: .Import }.tell()
+        stage = .Witness
+        let witness = writer.original(source.buffer)?
+        defer writer.forget(move witness)
+        Observation { stage: .Witness }.tell()
+        for step in 0..DRAWINGS {
+            let seen = draw_picture(mut writer, mut source, step)
+            let start = std.sys.Clock.now()
+            if (try reader.pull(mut target)) is .Err(e) { stop_at(.Pull, step, driver_result(e), e.explain()) }
+            wait_for(reader, mut target, .Pull, step, start)
+            if inspect_picture(step) { compare(mut writer, witness, mut reader, original, step, seen) }
+        }
+        return card_ok
+    }
+    let card_ok = t.ask(source.buffer)
+    stage = .Import
+    let reader = painter.Gpu.open(t.to, .Elsewhere)?
+    defer reader.close()
+    let original = reader.original(source.buffer)?
+    defer reader.forget(move original)
+    Observation { stage: .Import }.tell()
+    stage = .Witness
+    let witness = writer.original(source.buffer)?
+    defer writer.forget(move witness)
+    Observation { stage: .Witness }.tell()
+    for step in 0..DRAWINGS {
+        let seen = draw_picture(mut writer, mut source, step)
+        if inspect_picture(step) { compare(mut writer, witness, mut reader, original, step, seen) }
+    }
+    card_ok
+}
+
+priv fn TrialRoute.ask(t: TrialRoute, buffer: core.DmaBuf) -> bool needs { std.sys.Stdio, std.os.Libc, screens.Drm, os.Memory, std.Unsafe, std.sys.Fs } {
+    if !t.asks_card { return true }
+    let problem = screens.objection(t.to, buffer)
+    let ok = problem.is_none()
+    Observation { stage: .Framebuffer, result: if ok { .Passed } else { .Refused }, problem }.tell()
+    ok
+}
+
+priv fn draw_picture(mut writer: painter.Gpu, mut source: painter.Frame, step: u64) -> painter.Look needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let seen = challenge(step, std.sys.Clock.now())
+    let start = std.sys.Clock.now()
+    if (try writer.draw(mut source, seen)) is .Err(e) { stop_at(.Draw, step, driver_result(e), e.explain()) }
+    wait_for(writer, mut source, .Draw, step, start)
+    seen
+}
+
+priv fn wait_for(gpu: painter.Gpu, mut frame: painter.Frame, stage: TrialStage, picture: u64, start: u64) needs { painter.Driver, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let sleeps: u64 = 0
+    completed({ => {
+        let result = try gpu.finished(mut frame)
+        if result is .Ok(false) { sleeps += 1 }
+        result
+    } }, { why => stop_at(stage, picture, .Unknown, why) })
+    Observation { stage, picture, ns: std.sys.Clock.now() - start, sleeps }.tell()
+}
+
+/// Two independent reads: compare the producer's pixels with the CPU rendering, then
+/// every destination pixel with that read. Neither the sign nor the step goes to the reader.
+priv fn compare(mut writer: painter.Gpu, witness: painter.Original, mut reader: painter.Gpu, original: painter.Original, picture: u64, seen: painter.Look) needs { painter.Driver, std.Unsafe, std.os.Libc, std.sys.Stdio } {
+    if (try writer.take_copy(witness)) is .Err(e) { stop_at(.SourceRead, picture, driver_result(e), e.explain()) }
+    Observation { stage: .SourceRead, picture }.tell()
+    if (try reader.take_copy(original)) is .Err(e) { stop_at(.Readback, picture, driver_result(e), e.explain()) }
+    Observation { stage: .Readback, picture }.tell()
+    if pixel_error(witness.pixels(), original.pixels(), seen) is .Some(why) { stop_at(.Pixels, picture, .Failed, why) }
+    Observation { stage: .Pixels, picture, writer_bytes: writer.used(), reader_bytes: reader.used() }.tell()
+}
+
+fn pixel_error(source: [u32], destination: [u32], seen: painter.Look) -> Option<str> {
+    if first_wrong(source, seen) is .Some(at) { return .Some("wrong source pixel at ${at % W.to_u64()},${at / W.to_u64()}") }
+    if first_other(destination, source) is .Some(at) { return .Some("wrong destination pixel at ${at % W.to_u64()},${at / W.to_u64()}") }
+    .None
+}
