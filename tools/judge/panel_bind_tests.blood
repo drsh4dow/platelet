@@ -17,6 +17,7 @@ namespace judge
 }
 
 @derive(Eq) struct Custody {
+    drawing_loan: u64, drawing_file: u64
     panel: PanelId, vt: u64, owner: u64, producer: u64, worker: u64, peer: u64, recorder: u64
 }
 
@@ -71,7 +72,7 @@ struct PanelPermit {
 /// At writer completion the kernel event does not exist yet.
 @derive(Copy, Eq) struct Use { storage: u64, fb: u32, raw: u32, submission: u64, step: u32 }
 
-priv fn Assignment.use_id(f: Assignment) -> Use {
+fn Assignment.use_id(f: Assignment) -> Use {
     Use { storage: f.slot.storage, fb: f.slot.fb, raw: f.slot.raw, submission: f.submission, step: f.step }
 }
 
@@ -101,6 +102,7 @@ struct Confirmation {
 /// Seven stamps and three confirmations in grab.observe order. Access
 /// timestamps come from the independent recorder around the actual gather.
 struct SampleRecord {
+    digest: [u8; 32]
     read: PanelRead, permit: PanelPermit, outcome: SampleResult, finished: bool
     stamps: [Stamp; 7], checks: [Confirmation; 3], start: SyncCall, end: SyncCall
     first_ns: u64, last_ns: u64, offset_bytes: u64, bytes: u64
@@ -113,7 +115,12 @@ struct Approval {
     sequence: u64, sequence_ns: u64, active: bool, error: i32
 }
 
+struct Drawing {
+    custody: Custody, slot: PanelSlot, picture: Use, begin_ns: u64, done_ns: u64
+}
+
 struct Exchange {
+    writer: Drawing, times: [u64; 4]
     request: PacketRecord, reply: PacketRecord
     worker: Assignment, receipt_ns: u64, issued: PanelRead, approval: Approval, sample: SampleRecord
     ended: PanelRead, status: EndStatus, discharged: PanelRead
@@ -133,6 +140,7 @@ priv fn PanelOrigin.matches(o: PanelOrigin, plan: Trial) -> bool {
     let c = o.custody
     let t = c.panel
     let route = match t.route { .Straight => "Straight", .Copied => "Copied", .Pulled => "Pulled" }
+    if c.drawing_loan == 0 || c.drawing_file == 0 { return false }
     if plan.count < 2 || plan.count > TRIAL_LIMIT || c.vt == 0 || c.owner == 0 || c.producer == 0 || c.worker == 0 || c.peer == 0 || c.recorder == 0 ||
         t.trial == 0 || t.group == 0 || t.loan == 0 || t.file == 0 || t.divisor == 0 ||
         t.width != 1920 || t.height != 1200 || t.slots < 2 || t.slots > 3 { return false }
@@ -235,17 +243,52 @@ priv fn Confirmation.confirms(c: Confirmation, read: PanelRead, owner: Custody, 
         std.num.max(c.sequence_ns, flip) - std.num.min(c.sequence_ns, flip) <= owner.panel.error_ns
 }
 
+/// Project one lossless serial journal onto ordered writes and a single
+/// outstanding reader. No sorting: each event consumes exactly one stamp.
+priv fn PanelEvidence.ordered(e: PanelEvidence) -> bool {
+    let n = e.exchanges.len()
+    let written: u64 = 0
+    let reads: u64 = 0
+    let phase: u64 = 0
+    let phases = [Milestone.Approved, .Transferred, .EndReceived, .Discharged]
+    for i in 3u64..3 + n * 5 {
+        let m = e.keeper.marks[i]
+        if m.kind == .WriterDone {
+            if written >= n || written > reads + 1 { return false }
+            let x = e.exchanges[written]
+            if m.picture != .Some(x.issued.picture.use_id()) || m.ns != x.writer.done_ns { return false }
+            written += 1
+        } else {
+            if reads >= written || m.kind != phases[phase] { return false }
+            let x = e.exchanges[reads]
+            if m.picture != .Some(x.issued.picture.use_id()) || m.ns != x.times[phase] { return false }
+            phase += 1
+            if phase == 4 {
+                phase = 0
+                reads += 1
+            }
+        }
+    }
+    written == n && reads == n
+}
+
+/// Compare cumulative clocks from the same peer and thread. A process
+/// can run on multiple CPUs. No cost estimate is issued by this judge.
+priv fn Stamp.follows(now: Stamp, prior: Stamp) -> bool {
+    if now.ns <= prior.ns || now.process_ns < prior.process_ns || now.thread_ns < prior.thread_ns { return false }
+    let thread = now.thread_ns - prior.thread_ns
+    thread <= now.process_ns - prior.process_ns && thread <= now.ns - prior.ns
+}
+
 priv fn SampleRecord.observed(s: SampleRecord, owner: Custody, fd: i32, extended: u64, begin: u64, finish: u64) -> bool {
     if s.outcome != .Sample || !s.finished || s.start.fd != fd || s.start.flags != 1 || s.start.result != 0 ||
         s.end.fd != fd || s.end.flags != 5 || s.end.result != 0 || s.first_ns > s.last_ns ||
         s.first_ns < s.stamps[3].ns || s.last_ns > s.stamps[4].ns { return false }
     for i in 0..7u64 {
         let now = s.stamps[i]
-        if now.ns < begin || now.ns > finish || now.process_ns == 0 || now.thread_ns == 0 { return false }
-        if i > 0 {
-            let prior = s.stamps[i - 1]
-            if now.ns < prior.ns || now.process_ns < prior.process_ns || now.thread_ns < prior.thread_ns { return false }
-        }
+        if now.ns < begin || now.ns > finish || now.process_ns == 0 || now.thread_ns == 0 ||
+            now.thread_ns > now.process_ns || now.thread_ns > now.ns || now.process_ns > std.i64.MAX.to_u64() { return false }
+        if i > 0 && !now.follows(s.stamps[i - 1]) { return false }
     }
     for check in s.checks {
         if !check.confirms(s.read, owner, fd, extended) || check.sequence_ns != s.checks[0].sequence_ns { return false }
@@ -253,7 +296,8 @@ priv fn SampleRecord.observed(s: SampleRecord, owner: Custody, fd: i32, extended
     true
 }
 
-priv fn Exchange.matches(x: Exchange, e: PanelEvidence, i: u64, w: SampleWindow, plan: Trial) -> bool {
+priv fn Exchange.matches(x: Exchange, e: PanelEvidence, i: u64, windows: [SampleWindow], plan: Trial) -> bool {
+    let w = windows[i]
     let k = e.keeper
     let read = x.issued
     let f = read.picture
@@ -273,24 +317,32 @@ priv fn Exchange.matches(x: Exchange, e: PanelEvidence, i: u64, w: SampleWindow,
         (f.at_ns + error + 1000).saturating_sub(read.received_ns.saturating_sub(error)) > p.lead_ns ||
         read.granted_ns <= p.after_ns.saturating_add(error) ||
         read.granted_ns >= read.deadline_ns.saturating_sub(error) { return false }
-    let marks = k.marks.view_of()[3 + 5 * i..8 + 5 * i]
-    let phases = [Milestone.WriterDone, .Approved, .Transferred, .EndReceived, .Discharged]
-    for j in 0..5u64 {
-        if marks[j].kind != phases[j] || marks[j].picture != .Some(f.use_id()) { return false }
+    let d = x.writer
+    if d.custody != k.origin.custody || d.slot != f.slot || d.picture != f.use_id() ||
+        d.begin_ns >= d.done_ns.saturating_sub(2 * error) ||
+        d.done_ns + 2 * error + 1000 >= std.num.min(f.at_ns, w.delivered_ns) { return false }
+    // Only the immediately preceding display may overlap this draw.
+    // Its replacement has retired any earlier use of this destination.
+    if i == 0 {
+        if d.begin_ns <= k.marks[2].ns + 2 * error || d.slot == k.warm.slot { return false }
+    } else {
+        let prior = e.exchanges[i - 1]
+        if d.slot == prior.issued.picture.slot || d.begin_ns <= windows[i - 1].after_ns + error ||
+            prior.times[3] + 2 * error >= read.granted_ns ||
+            !x.sample.stamps[0].follows(prior.sample.stamps[6]) { return false }
     }
-    if marks[0].ns + 2 * error + 1000 >= std.num.min(f.at_ns, w.delivered_ns) ||
-        marks[1].ns != read.granted_ns || marks[4].ns + error >= read.deadline_ns ||
-        i > 0 && k.marks[2 + 5 * i].ns + 2 * error >= read.granted_ns { return false }
+    if x.times[0] != read.granted_ns || x.times[3] + error >= read.deadline_ns ||
+        x.times[2] + 2 * error >= x.times[3] { return false }
     let a = x.approval
     if x.worker != f || x.receipt_ns != read.received_ns || a.custody != k.origin.custody ||
         a.observed_ns != read.granted_ns || !a.active || a.error != 0 || a.current != f ||
         a.sequence != extended || a.sequence_ns != x.sample.checks[0].sequence_ns { return false }
     // Transfer, reader and owner may have different clock errors. Reject
     // ambiguous cross-observer ordering even when each stamp looks valid.
-    if marks[2].ns <= read.granted_ns + 2 * error ||
-        x.sample.stamps[0].ns <= marks[2].ns + 2 * error ||
-        x.sample.stamps[6].ns >= marks[3].ns.saturating_sub(2 * error) { return false }
-    x.sample.observed(k.origin.custody, fd, extended, marks[2].ns, marks[3].ns)
+    if x.times[1] <= read.granted_ns + 2 * error ||
+        x.sample.stamps[0].ns <= x.times[1] + 2 * error ||
+        x.sample.stamps[6].ns >= x.times[2].saturating_sub(2 * error) { return false }
+    x.sample.observed(k.origin.custody, fd, extended, x.times[1], x.times[2])
 }
 
 fn bind_panel(plan: Trial, run: Run, report: str, kernel: str, evidence: PanelEvidence) -> Option<BoundPanel> {
@@ -299,7 +351,7 @@ fn bind_panel(plan: Trial, run: Run, report: str, kernel: str, evidence: PanelEv
     let panel = k.origin.custody.panel
     if !k.origin.matches(plan) || evidence.open != panel || evidence.ready != panel || evidence.stop != panel ||
         !sealed(evidence.slabs, panel) || evidence.exchanges.len() != windows.len() ||
-        !k.complete(windows.len()) || !evidence.covers(plan, run, report, kernel, windows[0]) { return .None }
+        !k.complete(windows.len()) || !evidence.ordered() || !evidence.covers(plan, run, report, kernel, windows[0]) { return .None }
     let packet_count = evidence.slabs.len() + 3 + 2 * windows.len()
     if evidence.packets != packet_count || !evidence.opening.whole(1, 0) ||
         !evidence.prepared.whole(evidence.slabs.len() + 2, 0) ||
@@ -308,7 +360,26 @@ fn bind_panel(plan: Trial, run: Run, report: str, kernel: str, evidence: PanelEv
     if evidence.packed_bytes != windows.len() * bytes { return .None }
     for i in 0..windows.len() {
         let x = evidence.exchanges[i]
-        if x.sample.offset_bytes != bytes * i || x.sample.bytes != bytes || !x.matches(evidence, i, windows[i], plan) { return .None }
+        if x.sample.offset_bytes != bytes * i || x.sample.bytes != bytes || !x.matches(evidence, i, windows, plan) { return .None }
     }
     .Some(BoundPanel { first_step: windows[0].frame.step, count: windows.len(), bytes_per_picture: bytes, total_bytes: evidence.packed_bytes })
+}
+
+/// Receipts must come from independent capture at each read, before
+/// packing. Borrow the same immutable bytes for both checks, including
+/// X in the receipt even though only RGB matters to the picture.
+fn judge_panel_stream(plan: Trial, run: Run, report: str, kernel: str, evidence: PanelEvidence, seed: u64, bytes: [u8]) -> Finding {
+    let .Some(b) = bind_panel(plan, run, report, kernel, evidence) else { return unproven("incomplete panel evidence") }
+    if bytes.len() != b.total_bytes { return right_if(false, "wrong packed length") }
+    for i in 0..b.count {
+        let sample = evidence.exchanges[i].sample
+        let part = bytes[sample.offset_bytes..sample.offset_bytes + sample.bytes]
+        if std.hash.blake3(part) != sample.digest { return right_if(false, "read $i: byte receipt mismatch") }
+        if evidence.open.portion == .Whole {
+            let result = judge_panel(seed, b.first_step + i, part)
+            if result.verdict != .Right { return result }
+        }
+    }
+    if evidence.open.portion == .Centers { return judge_pixels(seed, b.first_step, b.count, bytes) }
+    right_if(true, "${b.count} complete panel pictures matched in order")
 }
