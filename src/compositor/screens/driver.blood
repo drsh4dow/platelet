@@ -1,0 +1,141 @@
+namespace screens
+
+/// What `Cards` needs from a graphics card. Its driver gives every answer, and some take it many
+/// refreshes.
+pub service CardDriver {
+    /// Gets a card ready to light monitors.
+    fn prepare(card: Card) -> Habits fails { Refusal }
+    /// The kernel knows them by itself, so this never waits for the driver.
+    fn connectors(card: Card) -> Vec<u32> fails { Refusal }
+    /// Whether the driver believes that nothing is on a connector. It answers at once.
+    fn vacant(card: Card, connector: u32) -> bool fails { Refusal }
+    /// Has the driver find out what is on a connector now. All other answers are what it knew
+    /// before. NVIDIA's knows no better until asked, not even after it reported a change.
+    fn ask(card: Card, connector: u32) fails { Refusal }
+    /// The monitor on a connector, if there is one that has a mode to show.
+    fn plugged(card: Card, connector: u32) -> Option<Plugged> fails { Refusal }
+    fn parts(card: Card) -> Parts fails { Refusal }
+    /// Makes the card's own object of the timings that a monitor is lit with.
+    fn timings(card: Card, route: Route) -> u32 fails { Refusal }
+    /// Makes `buffer` showable where the driver lists `layouts`, and returns what the card calls it.
+    fn import(card: Card, buffer: core.DmaBuf, layouts: [u64]) -> u32 fails { Refusal }
+    /// Gives either back. A monitor goes dark if it still shows the image.
+    fn discard(card: Card, what: Made, id: u32) fails { Refusal }
+    /// Changes everything in `batch` at the next refresh. Only when `lighting` may a monitor go dark
+    /// for it. With a `cookie` this returns at once, and the card reports for it when that is done.
+    /// Without one it waits.
+    fn commit(card: Card, mut batch: Batch, lighting: bool, cookie: Option<Cookie>) fails { Refusal }
+    /// Reads reports into `into` and returns how many bytes there were, 0 when none is waiting.
+    fn reports(card: Card, mut into: [u8]) -> u64 fails { Refusal }
+}
+
+/// Echoed unchanged by the kernel for this attempt alone.
+@derive(Copy, Eq, Hash, Show) pub struct Cookie { raw: u64 }
+
+/// What a card's driver does without being asked: it `counts` refreshes, it `notices` when a monitor
+/// comes or goes, and it reports late frames `early`, before the monitor shows them.
+@derive(Copy) pub struct Habits { counts: bool = true, notices: bool = false, early: bool = false }
+
+/// Why a card did not do what it was asked.
+pub struct Refusal {
+    kind: core.ScreenError
+    reason: str
+    /// Only the change carrying the picture can leave that picture in doubt.
+    uncertain: bool = false
+}
+
+/// What we have a card make.
+@derive(Copy, Eq, Show) pub enum Made { Timings, Image }
+
+priv const ATOMIC_CAP: u64 = 3
+priv const EVENT: u32 = 0x1
+priv const NONBLOCK: u32 = 0x200
+priv const ALLOW_MODESET: u32 = 0x400
+priv const PAGE: u64 = 4096
+
+/// `ENODEV`, which the standard library does not name.
+const UNPLUGGED: i32 = 19
+
+/// The kernel's display interface (DRM/KMS).
+pub layer CardDriver.Live: CardDriver needs { Drm, os.Memory, std.os.Libc, std.Unsafe } {
+    fn prepare(card: Card) -> Habits fails { Refusal } {
+        let cap = ClientCap { capability: ATOMIC_CAP, value: 1 }
+        let _ = (try Drm.client_cap(card.raw(), SET_CLIENT_CAP, mut cap)).map_err({ move e => refusal(e) })?
+        Habits {
+            counts: card.counts_refreshes()
+            notices: (try card.notices()).map_err({ move e => refusal(e) })?
+            early: (try card.reports_early()).map_err({ move e => refusal(e) })?
+        }
+    }
+    fn connectors(card: Card) -> Vec<u32> fails { Refusal } { (try card.connectors()).map_err({ move e => refusal(e) })? }
+    fn vacant(card: Card, connector: u32) -> bool fails { Refusal } {
+        match try card.vacant(connector) {
+            .Ok(vacant) => vacant
+            .Err(e) => { if e.code != std.os.ENOENT { fail refusal(e) }; true }
+        }
+    }
+    fn ask(card: Card, connector: u32) fails { Refusal } {
+        let question = GetConnector { connector_id: connector }
+        let asked = try Drm.connector(card.raw(), GET_CONNECTOR, mut question)
+        // A dock takes its connectors along when it is unplugged.
+        if asked is .Err(e) && e.code != std.os.ENOENT { fail refusal(e) }
+    }
+    fn plugged(card: Card, connector: u32) -> Option<Plugged> fails { Refusal } {
+        match move (try card.plugged(connector)) {
+            .Ok(.Some(p)) => if p.modes.is_empty() { .None } else { .Some(p) }
+            .Ok(.None) => .None
+            .Err(e) => { if e.code != std.os.ENOENT { fail refusal(e) }; .None }
+        }
+    }
+    fn parts(card: Card) -> Parts fails { Refusal } { (try card.parts()).map_err({ move e => refusal(e) })? }
+    fn timings(card: Card, route: Route) -> u32 fails { Refusal } { (try timings(card.raw(), route)).map_err({ move e => refusal(e) })? }
+    fn import(card: Card, buffer: core.DmaBuf, layouts: [u64]) -> u32 fails { Refusal } { (try card.take_image(buffer, layouts)).map_err({ move e => refusal(e) })? }
+    fn discard(card: Card, what: Made, id: u32) fails { Refusal } {
+        let object = ObjectId { id }
+        let dropped = try Drm.drop(card.raw(), match what { .Timings => DESTROY_BLOB, .Image => REMOVE_FB }, mut object)
+        if dropped is .Err(e) { fail refusal(e) }
+    }
+    fn commit(card: Card, mut batch: Batch, lighting: bool, cookie: Option<Cookie>) fails { Refusal } {
+        batch.request.clear()
+        let request = Atomic {
+            flags: (if cookie.is_some() { EVENT | NONBLOCK } else { 0 }) | (if lighting { ALLOW_MODESET } else { 0 })
+            count_objs: batch.objects.len().to_u32()
+            objs_ptr: batch.request.put_all(batch.objects), count_props_ptr: batch.request.put_all(batch.counts)
+            props_ptr: batch.request.put_all(batch.properties), prop_values_ptr: batch.request.put_all(batch.values)
+            user_data: if cookie is .Some(o) { o.raw } else { 0 }
+        }
+        let sent = try Drm.atomic(card.raw(), ATOMIC, mut request)
+        if sent is .Err(e) { fail atomic_error(e, cookie.is_some()) }
+    }
+    fn reports(card: Card, mut into: [u8]) -> u64 fails { Refusal } {
+        match try std.os.Libc.read(card.raw(), mut into) {
+            .Ok(count) => count.to_u64()
+            .Err(e) => { if e.code != std.os.EAGAIN { fail refusal(e) }; 0 }
+        }
+    }
+}
+
+/// A failure preparing the change cannot have displayed the proposed picture.
+/// Once issued, only rely on definite permission, busy or validation refusals.
+/// In particular a timeout or loss of the device is not a negative observation.
+fn atomic_error(e: std.os.Errno, picture: bool) -> Refusal {
+    let refused = refusal(e)
+    if picture && e.code != std.os.EACCES && e.code != std.os.EBUSY && e.code != std.os.EINVAL {
+        refused.uncertain = true
+    }
+    refused
+}
+
+/// logind takes the display away before it says so, and the kernel then answers `EACCES`.
+fn refusal(e: std.os.Errno) -> Refusal {
+    let kind: core.ScreenError = if e.code == std.os.EACCES { .Paused } else if e.code == std.os.EBUSY { .Busy } else if e.code == UNPLUGGED { .Gone } else { .Refused }
+    Refusal { kind, reason: e.message() }
+}
+
+priv fn timings(fd: i32, r: Route) -> u32 needs { Drm, os.Memory, std.Unsafe } fails { std.os.Errno } {
+    let memory = os.Pinned.open(PAGE)?
+    defer memory.close()
+    let blob = CreateBlob { data: memory.put(r.timings), length: std.mem.size_of<ModeInfo>().to_u32() }
+    let _ = Drm.create_blob(fd, CREATE_BLOB, mut blob)?
+    blob.blob_id
+}

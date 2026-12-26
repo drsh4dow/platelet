@@ -1,0 +1,408 @@
+namespace seat
+
+priv const KEYBOARD: os.Device = os.Device { major: 13, minor: 67 }
+
+priv const OTHER_KEYBOARD: os.Device = os.Device { major: 13, minor: 68 }
+
+priv const OTHER_CARD: os.Device = os.Device { major: 226, minor: 9 }
+
+/// A session that asked logind for `cards` and the keyboard, and the bus's end of the connection.
+/// The requests are `FIRST + 3` and on.
+priv fn asked_for(cards: [os.Device]) -> (Control, os.UnixStream) needs { Host } fails { std.os.Errno, BusError, ControlError, wire.dbus.Fault, std.Malformed } {
+    let (l, peer) = connected()?
+    errdefer peer.close()
+    let c = Control.over(move l, cards, [KEYBOARD])
+    errdefer c.close()
+    let _ = c.next(0)?
+    say(mut peer, path_reply(FIRST), [])?
+    let _ = c.next(0)?
+    say(mut peer, session_reply(FIRST + 1)?, [])?
+    let _ = c.next(0)?
+    say(mut peer, wire.dbus.Message { kind: .Reply, serial: 7, reply_to: FIRST + 2, sender: OWNER }, [])?
+    let _ = c.next(0)?
+    let calls = asked(mut peer)?
+    assert calls.len() == cards.len() + 4 && calls[2].member == "TakeControl" && calls[3].member == "TakeDevice"
+    (move c, move peer)
+}
+
+/// `asked_for`, once logind has lent everything. Also returns the far end of the keyboard.
+priv fn in_control(cards: [os.Device]) -> (Control, os.UnixStream, os.UnixStream) needs { Host } fails { std.os.Errno, BusError, ControlError, wire.dbus.Fault, std.Malformed } {
+    let (c, peer) = asked_for(cards)?
+    errdefer peer.close()
+    errdefer c.close()
+    let first_card = FIRST + 3
+    let keys = lend(mut peer, first_card + cards.len().to_u32(), false)?
+    errdefer keys.close()
+    for i in 0..cards.len() {
+        lend(mut peer, first_card + i.to_u32(), false)?.close()
+        assert c.next(0)? is .Some(.Lent { card, .. }) && card == cards[i]
+    }
+    (move c, move peer, move keys)
+}
+
+/// Answers `TakeDevice`. Returns the other end of the device.
+priv fn lend(mut peer: os.UnixStream, reply_to: u32, paused: bool) -> os.UnixStream needs { Host } fails { std.os.Errno } {
+    let m = lock_reply(reply_to)
+    m.push_bool(paused)
+    say_with_descriptor(mut peer, m)?
+}
+
+priv fn signal_about(device: os.Device, member: str) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Signal, serial: 6, sender: OWNER, path: SESSION_PATH, interface: SESSION, member: member.clone() }
+    m.push_u32(device.major)
+    m.push_u32(device.minor)
+    m
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn listen(mut c: Control) needs { std.os.Libc } { c.listen() }
+
+test "what is typed is heard as soon as logind lends the keyboard" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        for value in [1u32, 2, 0] { say_bytes(mut keys, input(1, 46, value))? }
+        listen(mut c)
+        assert c.event() is .Some(.Key { code, down, .. }) && code == 46 && down
+        assert c.event() is .Some(.Key { code, down, .. }) && code == 46 && !down
+        assert c.event().is_none()
+    }
+}
+
+/// Whether an event loop would hear at once of what waits in `c` at `now`.
+priv fn listed(c: Control, now: u64) -> bool needs { os.Waiting } {
+    let listing = os.Listing.new()
+    c.watch(mut listing)
+    provide { StoppedAt(now) } { (try listing.has_news()) is .Ok(true) }
+}
+
+/// The real `poll`, where no time passes.
+priv layer StoppedAt(now: u64): os.Polling needs { os.Waiting } {
+    fn now() -> u64 { now }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        let _ = limit_ns
+        let _ = os.Waiting.poll(mut fds, std.ffi.CNfds.from_u64(fds.len()), 0) catch { e => fail .Failed(e.message()) }
+    }
+}
+
+test "a keyboard that floods is read a part at a time, and the rest wakes the loop again" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        assert !listed(c, 0)
+        for i in 0..100u32 { say_bytes(mut keys, input(1, 46, 1 - i % 2))? }
+        for (count, more) in [(64u64, true), (36, false)] {
+            assert listed(c, 0)
+            listen(mut c)
+            // What was typed and not asked for yet wakes it too.
+            assert c.untold.events.len() == count && listed(c, 0)
+            while c.event().is_some() {}
+            assert listed(c, 0) == more
+        }
+    }
+}
+
+test "two keyboards that flood are read without room for more" {
+    provide { Host, os.Waiting } {
+        let (l, peer) = connected()?
+        defer peer.close()
+        let c = Control.over(move l, [CARD], [KEYBOARD, OTHER_KEYBOARD])
+        defer c.close()
+        let far = Vec.new_linear<std.os.Fd>()
+        defer far.drain_with { move fd => std.os.close_quiet(move fd) }
+        for i in 0..2u64 {
+            let (near, other) = std.os.unix_pair_nonblocking()?
+            c.keyboards[i].fd = .Some(std.os.into_raw(move near))
+            let raw = other.borrow().raw_fd()
+            far.push_linear(move other)
+            for k in 0..64u32 { let _ = std.os.Libc.write(raw, input(1, 46, 1 - k % 2))? }
+        }
+        listen(mut c)
+        assert c.untold.events.len() == 128
+    }
+}
+
+test "what logind says waits until the core has heard what was typed" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let flood = std.bytes.Bytes.new()
+        for i in 0..64u32 { flood.push_bytes(input(1, 46, 1 - i % 2)) }
+        for _ in 0..16u8 {
+            say_bytes(mut keys, flood)?
+            listen(mut c)
+        }
+        say(mut peer, paused("force"), [])?
+        assert c.next(0)?.is_none() && listed(c, 0)
+        while c.event().is_some() {}
+        assert c.next(0)? is .Some(.Stopped { .. }) && c.event() is .Some(.Paused)
+    }
+}
+
+test "a flood of keyboard pauses yields every 64 events and wakes the loop for the card lost behind them" {
+    provide { Host, os.Waiting } {
+        for count in [63u64, 64, 70, 128] {
+            let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+            defer c.close()
+            defer peer.close()
+            defer keys.close()
+            assert !listed(c, 0)
+            // Each signal reaches Control. Queue the loss too, so no later write can wake us.
+            let pause = device_paused(KEYBOARD, "force").encode()
+            let news = std.bytes.Bytes.new()
+            for _ in 0..count { news.push_bytes(pause) }
+            news.push_bytes(paused("gone").encode())
+            say_bytes(mut peer, news)?
+            assert listed(c, 0)
+            for _ in 0..(count / 64) {
+                assert c.next(0)?.is_none()
+                assert c.event().is_none() && listed(c, 0)
+            }
+            assert c.next(0)? is .Some(.Lost { card, .. }) && card == CARD
+            assert c.keyboard(0).is_none() && c.event().is_none()
+            assert c.next(0)?.is_none() && !listed(c, 0)
+        }
+    }
+}
+
+test "a card that is back after logind started again wakes the loop until somebody asks for it" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        for card in [CARD, OTHER_CARD] {
+            let m = signal_about(card, "PauseDevice")
+            m.push_text("pause")
+            say(mut peer, m, [])?
+            assert c.next(0)? is .Some(.Stopped { .. })
+        }
+        // The bus tells of the old and the new logind at once.
+        say(mut peer, owner_changed(OWNER, ":1.14"), [])?
+        for _ in 0..2u8 {
+            while c.event().is_some() {}
+            assert listed(c, 0)
+            assert c.next(0)? is .Some(.Returned { .. })
+        }
+        while c.event().is_some() {}
+        assert c.next(0)?.is_none() && !listed(c, 0)
+    }
+}
+
+test "a keyboard that was cut off is not listened to until logind lends it again" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        keys.close()
+        c.listen()
+        assert c.keyboard(0).is_none()
+        let m = signal_about(KEYBOARD, "ResumeDevice")
+        m.push_u32(0)
+        m.signature = "uuh"
+        m.descriptors = 1
+        let again = say_with_descriptor(mut peer, m)?
+        defer again.close()
+        assert c.next(0)?.is_none()
+        say_bytes(mut again, input(1, 30, 1))?
+        c.listen()
+        assert c.event() is .Some(.Key { code, .. }) && code == 30
+    }
+}
+
+test "the display goes away and comes back with the terminal, once each" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        for _ in 0..2u8 {
+            say(mut peer, paused("force"), [])?
+            assert c.next(0)? is .Some(.Stopped { card, .. }) && card == CARD
+        }
+        assert c.next(0)?.is_none()
+        assert c.event() is .Some(.Paused) && c.event().is_none()
+        say_with_descriptor(mut peer, resumed(OWNER))?.close()
+        assert c.next(0)? is .Some(.Returned { card }) && card == CARD
+        assert c.event() is .Some(.Resumed) && c.event().is_none()
+    }
+}
+
+test "a card given up while another terminal has it does not keep the others from coming back" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say(mut peer, paused("force"), [])?
+        assert c.next(0)? is .Some(.Stopped { card, .. }) && card == CARD && c.next(0)?.is_none()
+        assert c.event() is .Some(.Paused)
+        c.forget(CARD)
+        assert c.event() is .Some(.Resumed) && c.event().is_none()
+    }
+}
+
+test "logind taking the last card ends display access, and losing a keyboard does not" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let unplugged = signal_about(KEYBOARD, "PauseDevice")
+        unplugged.push_text("gone")
+        say(mut peer, unplugged, [])?
+        assert c.next(0)?.is_none()
+        assert c.keyboard(0).is_none()
+        say(mut peer, paused("gone"), [])?
+        assert (try c.next(0)) is .Err(e) && e == .TakenOver(CARD)
+    }
+}
+
+test "the core hears which card to revoke even when logind took the last one" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say(mut peer, paused("gone"), [])?
+        let .Some(result) = c.loan(0)? else { assert false; return }
+        match move result {
+            .Lost { card, .. } => assert card.raw == CARD.minor
+            .Given { fd, .. } => { std.os.close_quiet(fd.take()); assert false }
+            .Returned { .. } | .Stopped { .. } => assert false
+        }
+        assert c.next(0)?.is_none()
+    }
+}
+
+test "a card that is removed or refused does not take the others along" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say(mut peer, paused("gone"), [])?
+        assert c.next(0)? is .Some(.Lost { card, .. }) && card == CARD
+        assert c.next(0)?.is_none() && c.event().is_none()
+    }
+}
+
+test "keys that are down when their keyboard goes away are let go, whatever their number" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        errdefer keys.close()
+        // Left Ctrl, right Ctrl, right Alt and the last number the kernel has.
+        let codes = [29u32, 97, 100, 767]
+        for code in codes { say_bytes(mut keys, input(1, code, 1))? }
+        for value in [1u32, 0] { say_bytes(mut keys, input(1, 30, value))? }
+        listen(mut c)
+        for _ in 0..6u8 { let _ = c.event() }
+        keys.close()
+        listen(mut c)
+        for expected in codes { assert c.event() is .Some(.Key { code, down, at_ns }) && code == expected && !down && at_ns == 2_000_007_000 }
+        assert c.event().is_none()
+    }
+}
+test "a card that comes back without having been away says nothing" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say_with_descriptor(mut peer, resumed(OWNER))?.close()
+        assert c.next(0)? is .Some(.Returned { .. })
+        assert c.event().is_none()
+    }
+}
+
+test "no key stays down when the kernel lost events and cannot say which are" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        // The note that events were lost comes between Ctrl and a C that belongs to an unknown past.
+        for (kind, code, value) in [(1u32, 29u32, 1u32), (0, 3, 0), (1, 46, 1)] { say_bytes(mut keys, input(kind, code, value))? }
+        listen(mut c)
+        say_bytes(mut keys, input(1, 30, 1))?
+        listen(mut c)
+        for (expected, pressed) in [(29u32, true), (29, false), (30, true)] {
+            assert c.event() is .Some(.Key { code, down, .. }) && code == expected && down == pressed
+        }
+        assert c.event().is_none()
+    }
+}
+
+test "a repeated pause keeps its first deadline and a stale release sends no answer" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let now = std.u64.MAX - 2
+        for i in 0..2u64 {
+            say(mut peer, paused("pause"), [])?
+            assert c.next(now + i)? is .Some(.Stopped { pause, .. }) && pause == i + 1
+            assert c.wake() == .Some(std.u64.MAX)
+        }
+        c.let_go(CARD, 1)
+        assert c.next(now + 1)?.is_none()
+        assert (try heard(mut peer)) is .Err(e) && e.code == std.os.EAGAIN
+        assert c.next(std.u64.MAX)?.is_none()
+        c.let_go(CARD, 2)
+        assert c.next(std.u64.MAX)?.is_none()
+        let calls = asked(mut peer)?
+        assert calls.len() == 1 && calls[0].member == "PauseDeviceComplete"
+        assert c.wake().is_none()
+    }
+}
+
+test "irrelevant bus events yield to input and leave the following pause readable" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        for _ in 0..MESSAGES_PER_TURN { say(mut peer, device_paused(OTHER_KEYBOARD, "force"), [])? }
+        say(mut peer, paused("pause"), [])?
+        assert c.next(0)?.is_none()
+        say_bytes(mut keys, input(1, 46, 1))?
+        listen(mut c)
+        assert c.event() is .Some(.Key { code: 46, down: true, .. })
+        assert listed(c, 0)
+        assert c.next(0)? is .Some(.Stopped { card, .. }) && card == CARD
+    }
+}
+
+test "a busy keyboard cannot hide the loss of a card in the next batch" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        while c.event().is_some() {}
+        assert !listed(c, 0)
+        for _ in 0..70u8 {
+            let m = signal_about(KEYBOARD, "PauseDevice")
+            m.push_text("force")
+            say(mut peer, m, [])?
+        }
+        let gone = signal_about(CARD, "PauseDevice")
+        gone.push_text("gone")
+        say(mut peer, gone, [])?
+        assert c.next(0)?.is_none()
+        assert listed(c, 0)
+        assert c.next(0)? is .Some(.Lost { card, .. }) && card == CARD
+        while c.event().is_some() {}
+        assert c.next(0)?.is_none()
+        assert !listed(c, 0)
+    }
+}

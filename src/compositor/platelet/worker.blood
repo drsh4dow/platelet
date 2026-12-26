@@ -1,0 +1,221 @@
+namespace platelet
+
+/// Give each stream a separate, nonblocking reader. IoChild's capture mode can
+/// accumulate the other stream without limit while waiting for one of them.
+priv fn worker_pipe() -> (std.os.Fd, std.os.Fd) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut p, std.os.O_CLOEXEC | std.os.O_NONBLOCK)?
+    (std.os.from_raw(p.read), std.os.from_raw(p.write))
+}
+
+/// Opening the pipe again for the child gives it blocking writes. The original
+/// ends are close-on-exec; only descriptors 1 and 2 survive in the worker.
+priv fn worker_stream(writer: std.os.Fd) -> std.sys.Stream {
+    .File { path: "/proc/self/fd/${writer.borrow().raw_fd()}" }
+}
+
+fn route_worker(cmd: std.sys.Command) -> Result<std.sys.Output, str> needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, os.Exits, os.Polling } {
+    let start = os.Polling.now()
+    // Check that the sandbox permits process readiness before starting a child
+    // whose shutdown might need it. Releasing both writers leaves room for its fd.
+    let check = os.Exits.pidfd_open(std.sys.Process.pid().to_i32(), 0) catch {
+        e => return .Err("cannot watch offscreen trial: ${e.message()}")
+    }
+    std.os.close_quiet(std.os.from_raw(check))
+    let (out, to_out) = worker_pipe() catch { e => return .Err("cannot open trial stdout: ${e.message()}") }
+    let (err, to_err) = worker_pipe() catch { e => {
+        std.os.close_quiet(move out)
+        std.os.close_quiet(move to_out)
+        return .Err("cannot open trial stderr: ${e.message()}")
+    } }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: worker_stream(to_out), stderr: worker_stream(to_err), own_group: true, reset_sigpipe: true
+    }
+    let launch = std.sys.Command { timeout_ns: 0, ..cmd.clone() }
+    let started = try std.sys.spawn_io(launch, options)
+    std.os.close_quiet(move to_out)
+    std.os.close_quiet(move to_err)
+    let child = match move started {
+        .Ok(c) => move c
+        .Err(e) => {
+            std.os.close_quiet(move out)
+            std.os.close_quiet(move err)
+            return .Err("cannot start offscreen trial: ${e.kind.message()}")
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let reason = std.bytes.Bytes.new()
+    let result = try capture(mut child, out, err, mut bytes, mut reason, start, cmd.timeout_ns)
+    std.os.close_quiet(move out)
+    std.os.close_quiet(move err)
+    stop_worker(move child)
+    let stderr = diagnostic(reason)
+    let text = bytes.to_str() catch {
+        std.Malformed { at } => {
+            // Keep only complete observations before the corrupt record. Stop
+            // at the first broken character so lossy decoding cannot turn it
+            // into a valid observation or conceal how the worker ended.
+            if stderr.is_empty() { stderr = "invalid offscreen output encoding" }
+            let end = std.num.min(at + 1, bytes.len())
+            let prefix = std.text.from_utf8_lossy(bytes.view_range(0, end))
+            if std.bytes.find_byte(bytes.view_of(), end, bytes.len(), 10) < bytes.len() { prefix.push("\n") }
+            prefix
+        }
+    }
+    match result {
+        .Ok(status) => .Ok(std.sys.Output { status, stdout: text, stderr })
+        .Err(e) => {
+            let timed_out = e is .TimedOut
+            if stderr.is_empty() && e is .Failed(why) { stderr = why.clone() }
+            .Ok(std.sys.Output { status: .Unknown, stdout: text, stderr, timed_out })
+        }
+    }
+}
+
+priv const REASON_BYTES: u64 = 512
+priv const READ_BYTES: u64 = 16 * 1024
+
+/// Keep the first line only. Invalid driver text must not invalidate stdout or inject a table row.
+priv fn diagnostic(prefix: std.bytes.Bytes) -> str {
+    let line = ""
+    for c in std.text.from_utf8_lossy(prefix.view_of()).trim().chars() {
+        if c is 10 | 11 | 12 | 13 | 0x85 | 0x2028 | 0x2029 { break }
+        if c < 32 || (c >= 127 && c < 160) { line.push(" ") }
+        else { std.text.push_char(mut line, c) }
+    }
+    line[0..line.floor_char_boundary(std.num.min(line.len(), REASON_BYTES))].trim().clone()
+}
+
+/// Keep the first worker or runtime error at a line boundary, even if the
+/// prefix spans reads. The initial line remains the fallback for driver errors.
+priv const WORKER_ERROR: str = "\nplatelet:"
+priv const BLOOD_ERROR: str = "\nblood failure:"
+
+priv fn keep_reason(mut reason: std.bytes.Bytes, mut chunk: std.bytes.Bytes, added_at: u64) {
+    let n = chunk.len()
+    let from = added_at
+    if !reason.view_of().starts_with("platelet:") && !reason.view_of().starts_with("blood failure:") {
+        let worker = std.bytes.find(chunk.view_of(), 0, n, WORKER_ERROR)
+        let trap = std.bytes.find(chunk.view_of(), 0, n, BLOOD_ERROR)
+        let at = std.num.min(worker, trap)
+        if at < n {
+            reason.clear()
+            from = at + 1
+        }
+    }
+    let take = std.num.min(n - from, REASON_BYTES - reason.len())
+    reason.push_bytes(chunk.view_range(from, from + take))
+    let overlap = std.num.max(WORKER_ERROR.len(), BLOOD_ERROR.len()) - 1
+    chunk.consume(n.saturating_sub(overlap))
+}
+
+priv enum TrialFailure { TimedOut, Failed(str) }
+
+priv fn trial_failure(kind: std.sys.IoKind) -> TrialFailure {
+    if kind == .TimedOut { .TimedOut } else { .Failed(kind.message()) }
+}
+
+/// Drain at most one block per ready pipe before checking the common deadline
+/// again. A hangup can still have buffered bytes; only a zero read means EOF.
+priv fn capture(mut child: std.sys.IoChild, out: std.os.Fd, err: std.os.Fd, mut bytes: std.bytes.Bytes, mut reason: std.bytes.Bytes, start: u64, limit_ns: u64) -> std.sys.Exit needs { os.Exits, os.Polling, std.os.Libc } fails { TrialFailure } {
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_byte(10) // The first byte is also at a line boundary.
+    let fds = [std.os.PollFd.new(out.borrow(), std.os.POLLIN), std.os.PollFd.new(err.borrow(), std.os.POLLIN)]
+    while fds[0].fd >= 0 || fds[1].fd >= 0 {
+        wait_ready(mut fds, start, limit_ns)?
+        if fds[0].revents != 0 {
+            let n = read_block(out, mut bytes, MAX_TRIAL_BYTES + 1 - bytes.len())?
+            if n == 0 { fds[0].fd = -1 }
+            if bytes.len() > MAX_TRIAL_BYTES {
+                fail .Failed("oversized offscreen report")
+            }
+        }
+        if fds[1].revents != 0 {
+            let before = chunk.len()
+            let n = read_block(err, mut chunk, READ_BYTES)?
+            if n == 0 { fds[1].fd = -1 }
+            if chunk.len() > before { keep_reason(mut reason, mut chunk, before) }
+        }
+    }
+    await_exit(mut child, start, limit_ns)?
+}
+
+/// A worker can close both streams and still hang. Wait for process readiness
+/// before reaping it; a timed wait on IoChild itself wakes periodically.
+priv fn await_exit(mut child: std.sys.IoChild, start: u64, limit_ns: u64) -> std.sys.Exit needs { os.Exits, os.Polling, std.os.Libc } fails { TrialFailure } {
+    if os.Polling.now() - start >= limit_ns { fail .TimedOut }
+    if (child.try_wait() catch { e => fail trial_failure(e.kind) }) is .Some(status) { return status }
+    let fd = os.exit_of(child.pid()) catch { e => fail trial_failure(std.sys.io_of(e.code, "offscreen").kind) }
+    defer std.os.close_quiet(move fd)
+    let fds = [std.os.PollFd { fd: fd.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }]
+    wait_ready(mut fds, start, limit_ns)?
+    if os.Polling.now() - start < limit_ns && (child.try_wait() catch { e => fail trial_failure(e.kind) }) is .Some(status) { return status }
+    fail .TimedOut
+}
+
+priv fn wait_ready(mut fds: [std.os.PollFd], start: u64, limit_ns: u64) needs { os.Polling } fails { TrialFailure } {
+    loop {
+        let left = limit_ns.saturating_sub(os.Polling.now() - start)
+        if left == 0 { fail .TimedOut }
+        let waited = try os.Polling.poll(mut fds, .Some(left))
+        match waited {
+            .Err(.Interrupted) => continue
+            .Err(.Failed(why)) => fail .Failed(why.clone())
+            .Ok(_) => {}
+        }
+        for f in fds { if f.revents != 0 { return } }
+    }
+}
+
+priv fn read_block(pipe: std.os.Fd, mut bytes: std.bytes.Bytes, room: u64) -> u64 needs { std.os.Libc } fails { TrialFailure } {
+    bytes.read_from_fd_upto(pipe, std.num.min(READ_BYTES, room)) catch {
+        e => fail trial_failure(std.sys.io_of(e.code, "offscreen").kind)
+    }
+}
+
+priv const REAP_NS: u64 = 1_000_000_000
+
+/// Capture can fail because ppoll is broken or descriptors ran out. The two
+/// readers are already closed. Use a fresh pidfd and an independent wait for
+/// the killed leader, with a single deadline even across interrupted calls.
+priv fn wait_killed(pid: u32, start: u64) needs { os.Exits, os.Polling, std.os.Libc } fails { std.os.Errno } {
+    let fd = os.exit_of(pid)?
+    defer std.os.close_quiet(move fd)
+    let watch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+    loop {
+        let left = REAP_NS.saturating_sub(os.Polling.now() - start)
+        if left == 0 { return }
+        let ms = ((left + 999_999) / 1_000_000).to_i32()
+        let ready = try std.os.Libc.poll(mut watch, std.ffi.CNfds.from_u64(1), ms)
+        if ready is .Err(e) {
+            if e.code == std.os.EINTR { continue }
+            fail e
+        }
+        return
+    }
+}
+
+/// A failed wait says nothing about whether the child can be reaped. Give
+/// SIGKILL the remainder of the shutdown budget, even without a descriptor.
+/// One futex deadline, then one final nonblocking reap. Never wait unboundedly
+/// for a task the kernel cannot yet interrupt.
+priv fn stop_worker(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.ProcSys, os.Exits, os.Polling, std.os.Libc } {
+    if (try child.try_wait()) is .Ok(.Some(_)) { child.abort(); return }
+    let start = os.Polling.now()
+    let pid = child.pid()
+    if pid > 1 && std.sys.ProcSys.kill(-pid.to_i32(), 9) < 0 {
+        std.sys.Process.kill(pid.to_u64(), 9) ?? ()
+    }
+    if (try wait_killed(pid, start)).is_ok() && (try child.try_wait()) is .Ok(.Some(_)) {
+        child.abort()
+        return
+    }
+    let timer = std.sync.WaitFlag.new()
+    let _ = timer.wait_timeout(REAP_NS.saturating_sub(os.Polling.now() - start))
+    timer.close()
+    if (try child.try_wait()) is .Ok(.Some(_)) { child.abort(); return }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; left.abort() }
+    }
+}

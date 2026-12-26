@@ -1,0 +1,417 @@
+namespace judge
+
+/// The kernel's report that a frame is on screen. `refresh` is its own count, or 0 from a driver that
+/// keeps none.
+@derive(Copy, Eq, Show) struct Flip { at: i64, refresh: i64 }
+
+/// Refreshes without a new frame between two flips, and how many of them something else explains. More
+/// flips may lie between, whose reports came at a time that doesn't tell which refresh they belong to.
+@derive(Copy, Eq, Show) struct Gap { from: i64, to: i64, count: u64, excused: u64 }
+
+/// Everything one monitor showed. A new run begins where it was dark, or away on another terminal. If only
+/// times tell, `line` is how many refreshes got no new frame by `by_line`, and `single` by single reports.
+/// Both leave out reports that came while Platelet shut down, which are often late.
+struct Shown { monitor: str, hz: f64, counted: bool, runs: Vec<Vec<Flip>>, gaps: Vec<Gap>, line: Option<u64> = .Some(0), single: u64 = 0 }
+
+/// The flips of one open card on one CRTC.
+struct Stream { file: u64, crtc: i64, flips: Vec<Flip> }
+
+/// A monitor that shows no new frame for this long is dark or frozen.
+const DARK: i64 = 350_000_000
+/// How soon a monitor must show a frame after a return from another terminal.
+const RETURN: i64 = 500_000_000
+/// The longest that lighting a monitor may take.
+priv const LIGHTING: i64 = 500_000_000
+/// Too few flips to tell a monitor by its rate.
+priv const FEW: u64 = 20
+/// How many flips from one on tell whether it was only reported late.
+priv const NEAR: u64 = 16
+/// How much of a refresh the earliest of them may be off.
+priv const JITTER: f64 = 0.05
+/// How much of a refresh a monitor's clock and this machine's may move apart at each one.
+priv const DRIFT: f64 = 0.0003
+
+/// How many numbers the kernel has for refreshes before it starts over at 0.
+priv const COUNTS: i64 = 4_294_967_296
+
+/// The kernel's own waits have no file, and say nothing about a frame.
+fn streams(t: Trace) -> Vec<Stream> {
+    let all: Vec<Stream> = []
+    for e in t.events {
+        if !t.is(e, "drm_vblank_event_delivered") { continue }
+        let rest = t.rest(e)
+        let file = std.num.parse_u64_radix(between(rest, "file=", ",") ?? "", 16) ?? 0
+        if file == 0 { continue }
+        let crtc = number(rest, "crtc=") ?? 0
+        let flip = Flip { at: e.at, refresh: number(rest, "seq=") ?? 0 }
+        let known = all.find_index { s => s.file == file && s.crtc == crtc }
+        if known is .Some(i) { all[i].flips.push(flip) } else { all.push(Stream { file, crtc, flips: [flip] }) }
+    }
+    all
+}
+
+/// Tells the monitors apart by their rates, and finds what each one missed. `calls` are Platelet's own
+/// words about what kept it waiting, or nothing if it ended too early to say. `ending` is its shutdown.
+fn shown(run: Run, streams: [Stream], calls: Option<[Call]>, ending: Option<Span>) -> (Vec<Shown>, Vec<Finding>) {
+    let ours: Vec<u64> = [i for i in 0..streams.len() if streams[i].flips[0].at >= run.switched]
+    let lights: Vec<i64> = []
+    for i in ours { for r in runs(streams[i].flips, run.away) { lights.push(r[0].at) } }
+    let (all, said): (Vec<Shown>, Vec<Finding>) = ([], [])
+    for i in 0..streams.len() {
+        let s = streams[i]
+        let who = "file ${std.text.fmt_hex_u64(s.file, 8)} crtc ${s.crtc}: ${s.flips.len()} flips from ${seconds(s.flips[0].at, 3)} to ${seconds(s.flips[s.flips.len() - 1].at, 3)}"
+        if !ours.contains(i) {
+            said.push(note("$who, another program's"))
+            continue
+        }
+        let .Some(m) = monitor(run, s.flips) else {
+            said.push(note("$who, too few to tell the monitor"))
+            continue
+        }
+        let hz = run.monitors[m].hz
+        let name = run.monitors[m].name
+        let pieces = runs(s.flips, run.away)
+        said.push(note("$who, $name, ${pieces.len() - 1} pauses"))
+        let counted = s.flips.any { f => f.refresh != 0 }
+        let held: Option<Vec<Span>> = if calls is .Some(c) { .Some(holding(c, run.monitors[m], counted)) } else { .None }
+        let gaps: Vec<Gap> = []
+        let (line, single): (Option<u64>, u64) = (.Some(0), 0)
+        let until = if ending is .Some(e) { e.from } else { std.i64.MAX }
+        for r in pieces {
+            if r.len() < 2 { continue }
+            if counted {
+                for g in left_out(r, hz) { gaps.push(Gap { excused: excused(g, hz, held, lights), ..g }) }
+                continue
+            }
+            let known = by_line([f for f in r.view_of()[1..] if f.at < until], hz)
+            let first = after_first(r, hz, known.map { move l => l.late })
+            line = if first is .Some(n) && !may_share_first(r, hz) { both(line, known.map { move l => l.missed + n }) } else { .None }
+            if first is .Some(n) && n > 0 {
+                let g = Gap { from: r[0].at, to: r[1].at, count: n, excused: 0 }
+                single += n
+                gaps.push(Gap { excused: excused(g, hz, held, lights), ..g })
+            }
+            for g in left_out(r.view_of()[1..], hz) {
+                gaps.push(Gap { excused: excused(g, hz, held, lights), ..g })
+                if g.to < until { single += g.count }
+            }
+        }
+        // What it lacks before another terminal took the display has no later flip to show it.
+        for a in run.away {
+            let next = s.flips.find_index({ f => f.at > std.num.min(a.from + GIVING_BACK, a.to) }) ?? s.flips.len()
+            if next == 0 { continue }
+            let last = s.flips[next - 1].at
+            let count = due(last, a.from, hz)
+            if count == 0 || run.away.any({ b => b.from < a.from && b.to > last }) { continue }
+            let g = Gap { from: last, to: a.from, count, excused: 0 }
+            gaps.push(Gap { excused: excused(g, hz, held, lights), ..g })
+        }
+        let known = all.find_index { x => x.monitor == name }
+        let at = known ?? all.len()
+        if known is .None { all.push(Shown { monitor: name.clone(), hz, counted, runs: [], gaps: [] }) }
+        all[at].runs.append_move(move pieces)
+        all[at].gaps.append_move(move gaps)
+        all[at].line = both(all[at].line, line)
+        all[at].single += single
+    }
+    // Without its cards, or killed, Platelet ends at once, and a driver may show a frame it still had only
+    // after that. No refresh since then was Platelet's to fill.
+    if run.expect.exit != "exited 0" && ending is .Some(e) {
+        for s in mut all { for g in mut s.gaps { g.excused = std.num.max(g.excused, g.count.saturating_sub(due(g.from, e.from, s.hz))) } }
+    }
+    (all, said)
+}
+
+/// How many refreshes came after a flip at `from` and before `to`.
+priv fn due(from: i64, to: i64, hz: f64) -> u64 { ((to - from).to_f64() * hz / 1e9 - JITTER).floor().max(0.0).to_u64() }
+
+priv fn both(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let (.Some(x), .Some(y)) = (a, b) else { return .None }
+    .Some(x + y)
+}
+
+fn Shown.flips(s: Shown) -> Vec<Flip> {
+    let all: Vec<Flip> = []
+    for r in s.runs { all.append_copy(r) }
+    all
+}
+
+/// Its flips, apart for each time that Platelet had the display.
+fn Shown.turns(s: Shown, away: [Span]) -> Vec<Vec<Flip>> {
+    let all: Vec<Vec<Flip>> = []
+    for i in 0..s.runs.len() {
+        let after = i > 0 && away.any { a => a.from < s.runs[i][0].at && a.to > s.runs[i - 1][0].at }
+        if i == 0 || after { all.push([]) }
+        let last = all.len() - 1
+        all[last].append_copy(s.runs[i])
+    }
+    all
+}
+
+/// When its first frame came.
+fn Shown.begin(s: Shown) -> i64 { s.runs[0][0].at }
+
+/// When its last frame came.
+fn Shown.end(s: Shown) -> i64 {
+    let last = s.runs[s.runs.len() - 1]
+    last[last.len() - 1].at
+}
+
+fn Shown.missed(s: Shown) -> u64 {
+    let n: u64 = 0
+    for g in s.gaps { n += g.count - g.excused }
+    n
+}
+
+fn Shown.excused(s: Shown) -> u64 {
+    let n: u64 = 0
+    for g in s.gaps { n += g.excused }
+    n
+}
+
+priv fn monitor(run: Run, flips: [Flip]) -> Option<u64> {
+    if flips.len() < FEW { return .None }
+    let gaps = [flips[i].at - flips[i - 1].at for i in 1..flips.len()]
+    gaps.sort()
+    let hz = 1e9 / std.num.max(gaps[gaps.len() / 2], 1).to_f64()
+    for i in 0..run.monitors.len() { if (run.monitors[i].hz / hz - 1.0).abs() < 0.03 { return .Some(i) } }
+    let .Some(slow) = run.expect.slow else { return .None }
+    run.monitors.find_index { m => m.name == slow }
+}
+
+fn runs(flips: [Flip], away: [Span]) -> Vec<Vec<Flip>> {
+    let all: Vec<Vec<Flip>> = []
+    for i in 0..flips.len() {
+        if i == 0 || flips[i].at - flips[i - 1].at > DARK || away.any({ a => flips[i - 1].at < a.to && a.to < flips[i].at }) { all.push([]) }
+        let last = all.len() - 1
+        all[last].push(flips[i])
+    }
+    all
+}
+
+/// The refreshes that got no new frame, by the kernel's count if the driver keeps one.
+fn left_out(flips: [Flip], hz: f64) -> Vec<Gap> {
+    let counted = flips.any { f => f.refresh != 0 }
+    let gaps: Vec<Gap> = []
+    if counted {
+        for i in 1..flips.len() {
+            // The kernel counts in 32 bits. Half of that and more is a step back.
+            let n = (flips[i].refresh - flips[i - 1].refresh + COUNTS / 2) & (COUNTS - 1)
+            n -= COUNTS / 2
+            if n > 1 { gaps.push(Gap { from: flips[i - 1].at, to: flips[i].at, count: (n - 1).to_u64(), excused: 0 }) }
+        }
+        return gaps
+    }
+    // A report is often late. NVIDIA reports a frame that was sent too late at once, up to a refresh
+    // before it can be seen. Either way the next ones are on time again, and only a refresh left out
+    // moves all the later ones.
+    let phase = [(flips[i].at - flips[0].at).to_f64() * hz / 1e9 - i.to_f64() for i in 0..flips.len()]
+    let (lost, earliest): (f64, f64) = (0.0, 0.0)
+    let punctual = flips[0].at
+    for i in 1..flips.len() {
+        let after = std.f64.INFINITY
+        for j in i..std.num.min(i + NEAR, flips.len()) { after = after.min(phase[j]) }
+        earliest += (1.0 + phase[i] - phase[i - 1]) * DRIFT
+        let n = (after - lost - earliest + JITTER).floor().max(0.0)
+        lost += n
+        earliest = earliest.min(phase[i] - lost)
+        if n > 0.0 { gaps.push(Gap { from: punctual, to: flips[i].at, count: n.to_u64(), excused: 0 }) }
+        if n > 0.0 || phase[i] - lost < earliest + JITTER { punctual = flips[i].at }
+    }
+    gaps
+}
+
+/// How long the second frame of a run may take, in refreshes. The first one that lights a monitor is
+/// reported at once, at any time between two refreshes, and the second can be sent as soon as it is. Real
+/// runs stay below 1. A longer time is a refresh left out, if it is more than a report's own inaccuracy.
+priv const SOON: f64 = 1.01
+priv const LATER: f64 = 1.05
+
+/// After a wait the driver may report a picture at once, then replace it before the next refresh.
+/// The same times fit a late report followed by a prompt one. The trace has no submission times.
+fn may_share_first(flips: [Flip], hz: f64) -> bool {
+    flips.len() >= 3 && (flips[1].at - flips[0].at).to_f64() * hz / 1e9 > SOON && (flips[2].at - flips[1].at).to_f64() * hz / 1e9 < 1.0 - JITTER
+}
+
+/// The refreshes left out between the first two frames of a run, if the time tells. `late` is how late the
+/// second one was reported.
+fn after_first(flips: [Flip], hz: f64, late: Option<f64>) -> Option<u64> {
+    let took = (flips[1].at - flips[0].at).to_f64() * hz / 1e9
+    if took <= SOON { return .Some(0) }
+    let own = took - late?
+    if own <= SOON { .Some(0) } else if own < LATER { .None } else { .Some(own.ceil().to_u64() - 1) }
+}
+/// How many frames make a stretch, of which at least one is taken to be reported at once.
+priv const STRETCH: u64 = 16
+/// How much of a refresh the earliest reports of two stretches may differ. Real runs need 0.01.
+priv const APART: f64 = 0.03
+/// How late the last report may be, as a part of a refresh, and how many reports before it may be off the
+/// line as well. NVIDIA's are 0.03 to 0.07 late when two monitors refresh at once.
+priv const LAST_LATE: f64 = 0.1
+priv const LAST_FEW: u64 = 3
+/// How far this machine's clock may be off per refresh. Real runs need 0.00002.
+priv const CLOCK: f64 = 0.00005
+
+/// What the line of a run says: the refreshes without a new frame, and how late its first report was, as a
+/// part of a refresh.
+@derive(Copy, Eq, Show) struct Line { missed: u64, late: f64 }
+
+/// A report comes at a refresh or late, never early. Its time minus as many refreshes as there were frames
+/// stays the same, except that each refresh left out moves all the later ones up by one. So the earliest
+/// reports of all stretches lie on one line, or whole refreshes above it. The line is where most of them
+/// lie, and may lean by as much as the clock is off over the whole run. The refreshes left out are those by
+/// which the run's end lies higher than its first report. Nothing is known if the last few reports all lie
+/// beside the line, or the last one lies well above it, because that can be late or show one refresh more. Nor if the start lies below,
+/// because it can be late and then miss a refresh, or be on time and the rest late. It can't see a miss
+/// after reports that were all late by a whole refresh.
+fn by_line(flips: [Flip], hz: f64) -> Option<Line> {
+    if flips.len() < 2 { return .Some(Line { missed: 0, late: 0.0 }) }
+    let above = [(flips[i].at - flips[0].at).to_f64() * hz / 1e9 - i.to_f64() for i in 0..flips.len()]
+    // The last report has nothing after it that could show whether it is only late.
+    let last = above.len() - 1
+    let lows: Vec<(f64, f64)> = []
+    let from: u64 = 0
+    while from < last {
+        // A short rest belongs to the stretch before it.
+        let to = if last - from < 2 * STRETCH { last } else { from + STRETCH }
+        let low = from
+        for i in from..to { if above[i] < above[low] { low = i } }
+        lows.push((low.to_f64(), above[low]))
+        from = to
+    }
+    let (most, lean, base): (u64, f64, f64) = (0, 0.0, 0.0)
+    let steps = (last.to_f64() * CLOCK / (APART / 4.0)).ceil().to_i64()
+    for n in 0..2 * steps + 1 {
+        // The smallest first: 0, 1, -1, 2, -2.
+        let k = if n % 2 == 1 { n / 2 + 1 } else { 0 - n / 2 }
+        let slope = if steps == 0 { 0.0 } else { k.to_f64() / steps.to_f64() * CLOCK }
+        let parts = [l.1 - slope * l.0 - (l.1 - slope * l.0).floor() for l in lows]
+        parts.sort()
+        let to: u64 = 0
+        for i in 0..parts.len() {
+            while to < i + parts.len() && (if to < parts.len() { parts[to] } else { parts[to - parts.len()] + 1.0 }) - parts[i] <= APART { to += 1 }
+            if to - i > most {
+                most = to - i
+                lean = slope
+                base = parts[i] + ((if to - 1 < parts.len() { parts[to - 1] } else { parts[to - 1 - parts.len()] + 1.0 }) - parts[i]) / 2.0
+            }
+        }
+    }
+    let height = [above[i] - lean * i.to_f64() - base for i in 0..above.len()]
+    if !height[last.saturating_sub(LAST_FEW)..].any({ h => (h - h.round()).abs() <= APART }) { return .None }
+    let late = height[last] - height[last].round()
+    if late < -APART || late > LAST_LATE { return .None }
+    let lowest = std.f64.INFINITY
+    for h in height { lowest = lowest.min(h) }
+    let first = (lowest + APART).floor()
+    let missed = height[last].round() - first
+    if missed > 0.0 && lowest - first > APART { return .None }
+    .Some(Line { missed: missed.max(0.0).to_u64(), late: (height[0] - first).max(0.0) })
+}
+/// The refreshes without a new frame from the first of these to the last, whatever explains them, and
+/// whether that is sure. Where the line doesn't tell, such as when the last report was late because of the
+/// shutdown, single reports do, but not surely.
+fn without_frame(flips: [Flip], hz: f64) -> (i64, bool) {
+    let counted = flips.any { f => f.refresh != 0 }
+    if !counted && flips.len() >= 2 {
+        // A mode set can land anywhere in a period. Only the reports after it lie on the line.
+        let rest = flips[1..]
+        let line = by_line(rest, hz)
+        let first = after_first(flips, hz, line.map { move l => l.late })
+        if first is .Some(n) && line is .Some(l) { return ((n + l.missed).to_i64(), !may_share_first(flips, hz)) }
+        let sum = first ?? 0
+        for g in left_out(rest, hz) { sum += g.count }
+        return (sum.to_i64(), false)
+    }
+    let n: u64 = 0
+    for g in left_out(flips, hz) { n += g.count }
+    (n.to_i64(), counted)
+}
+
+/// How much of a time was spent in calls. They don't overlap.
+fn busy(held: [Span], during: Span) -> i64 {
+    let sum: i64 = 0
+    for s in held { sum += during.within(s) }
+    sum
+}
+
+/// Whether a monitor got no frame in `pause` for too long while Platelet had the display. A stopped Platelet and
+/// lighting a monitor explain it. After every return Platelet has to begin again, and has more time for that.
+fn too_long(run: Run, pause: Span, held: [Span]) -> bool {
+    let had: Vec<(Span, i64)> = []
+    let (from, limit) = (pause.from, DARK)
+    for a in run.away {
+        if a.to <= pause.from || a.from >= pause.to { continue }
+        had.push((Span { from, to: a.from }, limit))
+        from = a.to
+        limit = RETURN
+    }
+    had.push((Span { from, to: pause.to }, limit))
+    for (h, most) in had {
+        let own = h.length() - busy(held, h)
+        for s in run.stopped { own -= h.within(s) }
+        if own > most { return true }
+    }
+    false
+}
+
+/// The pauses of one monitor that are too long for what explains them.
+fn frozen(run: Run, s: Shown, held: [Span]) -> Vec<Span> {
+    let all: Vec<Span> = []
+    for i in 1..s.runs.len() {
+        let before = s.runs[i - 1]
+        let pause = Span { from: before[before.len() - 1].at, to: s.runs[i][0].at }
+        if too_long(run, pause, held) { all.push(pause) }
+    }
+    all
+}
+
+/// How many refreshes of a gap would have been in time without the calls that light monitors or look
+/// for them. A call can't explain those before it, nor those long after it.
+priv fn excused(g: Gap, hz: f64, held: Option<Vec<Span>>, lights: [i64]) -> u64 {
+    let .Some(all) = held else {
+        return if lights.any({ t => g.from < t + 50_000_000 && g.to > t - LIGHTING }) { g.count } else { 0 }
+    }
+    let length = g.to - g.from
+    let slots = std.num.max((length.to_f64() * hz / 1e9).round().to_i64(), g.count.to_i64() + 1)
+    let touched: u64 = 0
+    for i in 1..slots { if busy(all, Span { from: g.from + length * (i - 1) / slots, to: g.from + length * i / slots }) > length / slots / 10 { touched += 1 } }
+    std.num.min(touched, explained(g, hz, busy(all, Span { from: g.from, to: g.to })))
+}
+
+/// How many refreshes of a gap would have been in time if Platelet hadn't been `blocked` for so long.
+/// Less than half a refresh explains none.
+priv fn explained(g: Gap, hz: f64, blocked: i64) -> u64 {
+    if blocked.to_f64() * hz / 1e9 < 0.5 { return 0 }
+    let refreshes = (g.to - g.from).to_f64() * hz / 1e9
+    let shown = refreshes.round() - g.count.to_f64()
+    let own = (refreshes - blocked.to_f64() * hz / 1e9 + 0.1).floor() - shown
+    g.count.saturating_sub(own.max(0.0).to_u64())
+}
+
+/// A laptop's panel that gets no frame for this long refreshes itself, and starts its time anew with the
+/// next. Its driver counts refreshes. Other monitors keep their time, so all of theirs must add up at once.
+priv const STEADY: i64 = 30_000_000
+
+/// Whether the refreshes with a frame and those without are as many as the monitor's rate makes. That
+/// needs no rule about single flips, so it catches a mistake in the one above.
+fn adds_up(s: Shown, flips: [Flip], gaps: [Gap]) -> Finding {
+    let (with, without, span): (u64, u64, i64) = (0, 0, 0)
+    // After a pause the first report is late by up to a refresh, or by more if the driver was stuck. The
+    // reports it owes then come all at once.
+    let settled = false
+    for i in 1..flips.len() {
+        let (a, b) = (flips[i - 1].at, flips[i].at)
+        let steady = !s.counted || b - a < STEADY
+        if !steady || !settled {
+            settled = steady && (b - a).to_f64() * s.hz / 1e9 > 0.5
+            continue
+        }
+        with += 1
+        span += b - a
+        for g in gaps { if g.to == b { without += g.count } }
+    }
+    if with == 0 { return note("${s.monitor}: no two frames came soon enough after each other to compare them with its rate") }
+    let want = span.to_f64() * s.hz / 1e9
+    right_if((want - (with + without).to_f64()).abs() < 2.0, "${s.monitor}: $with refreshes with a frame and $without without in the ${seconds(span, 1)} s that had frames, and its rate makes ${std.text.fmt_f64_fixed(want, 0)}")
+}

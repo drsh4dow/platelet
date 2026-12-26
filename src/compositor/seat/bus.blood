@@ -1,0 +1,177 @@
+namespace seat
+
+/// The services a live connection runs on. `main` provides them.
+pub bundle Host = { os.Memory, os.SocketSys, std.os.Libc }
+
+@derive(Copy, Eq, Show) pub enum BusError {
+    /// Nothing answers at the bus's address.
+    Missing { errno: i32 }
+    Refused
+    Closed
+    Failed { errno: i32 }
+    Garbled
+    Overloaded
+}
+
+pub fn BusError.text(e: BusError) -> str {
+    match e {
+        .Missing { errno } => "cannot reach the system bus at $SYSTEM_BUS: ${std.os.Errno { code: errno }.message()}"
+        .Refused => "the system bus refused to let us in"
+        .Closed => "the system bus closed the connection"
+        .Failed { errno } => "the connection to the system bus failed: ${std.os.Errno { code: errno }.message()}"
+        .Overloaded => "the login session cannot keep up with device requests"
+        .Garbled => "the system bus sent something that is not D-Bus"
+    }
+}
+
+/// A connection to a D-Bus message bus. No call ever waits: an event loop lists it with `watch`, then
+/// calls `next` until it returns nothing.
+pub linear struct Bus {
+    priv stream: os.UnixStream
+    priv outbox: Outbox
+    /// The message being read. Empty once it has been handed out.
+    priv incoming: std.bytes.Bytes
+    /// The descriptors that came with the message being read, or with the one handed out last.
+    priv descriptors: Vec<std.os.Fd>
+    priv reading: Reading
+    /// How many bytes went in and out.
+    priv moved: u64 = 0
+}
+
+pub const SYSTEM_BUS: str = "/run/dbus/system_bus_socket"
+
+priv const BUS_NAME: str = "org.freedesktop.DBus"
+
+priv const READS_PER_TURN: u64 = 64
+
+pub fn Bus.open(path: str) -> Bus needs { os.Memory, std.os.Libc } fails { BusError } {
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { code } => fail .Missing { errno: code } }
+    Bus.over(move fd)?
+}
+
+/// Greets the bus at the other end of a connected, non-blocking socket.
+pub fn Bus.over(move fd: std.os.Fd) -> Bus needs { os.Memory, std.os.Libc } fails { BusError } {
+    let stream = try { os.UnixStream.over(move fd)? } catch { std.os.Errno { code } => fail .Failed { errno: code } }
+    let b = Bus {
+        stream: move stream
+        outbox: Outbox.new()
+        incoming: std.bytes.Bytes.new()
+        descriptors: Vec.new_linear<std.os.Fd>()
+        reading: NEXT_MESSAGE
+    }
+    let _ = b.ask_bus("Hello", [])
+    b
+}
+
+pub fn Bus.close(move b: Bus) needs { os.Memory, std.os.Libc } {
+    let Bus { stream, descriptors, .. } = move b
+    descriptors.drain_with { move fd => std.os.close_quiet(move fd) }
+    stream.close()
+}
+
+pub fn Bus.fd(b: view Bus) -> std.os.BorrowedFd from { b } { b.stream.fd() }
+
+fn Bus.wants_write(b: Bus) -> bool { !b.outbox.waiting().is_empty() }
+
+/// Lists the connection for an event loop. `what` is as in `os.Listing.add`.
+pub fn Bus.watch(b: Bus, what: str, mut into: os.Listing) {
+    let fd = b.fd().raw_fd()
+    if b.wants_write() { into.add_both_ways(what, fd, b.moved) } else { into.add(what, fd, b.moved) }
+}
+
+/// Queues a call and returns its serial, which the answer carries as `reply_to`.
+pub fn Bus.call(mut b: Bus, move m: wire.dbus.Message) -> u32 { b.outbox.call(move m) }
+
+/// Queues a call to the bus itself.
+pub fn Bus.ask_bus(mut b: Bus, member: str, arguments: [str]) -> u32 {
+    let m = wire.dbus.Message { kind: .Call, destination: BUS_NAME.clone(), path: "/org/freedesktop/DBus", interface: BUS_NAME.clone(), member: member.clone() }
+    for a in arguments { m.push_text(a) }
+    b.call(move m)
+}
+
+/// Whether the bus itself sent `m`.
+pub fn Bus.sent(m: wire.dbus.Message) -> bool { m.sender == BUS_NAME }
+
+/// Sends what is queued, then reads the next message into `m`, whose memory it uses again. False once it
+/// would have to wait. Closes the previous message's descriptors, as `close_descriptors` does.
+pub fn Bus.next(mut b: Bus, mut m: wire.dbus.Message) -> bool needs { os.SocketSys, std.os.Libc } fails { BusError } {
+    if b.incoming.is_empty() { b.close_descriptors() }
+    b.flush()?
+    if !b.outbox.greeted() {
+        b.greet()?
+        b.flush()?
+    }
+    for _ in 0..READS_PER_TURN {
+        if !b.outbox.greeted() { return false }
+        let have = b.incoming.len()
+        if !b.read(b.reading.wants())? { return false }
+        match try { b.reading.got(b.incoming.len() - have, b.incoming)? } catch { _ => fail .Garbled } {
+            .Part => {}
+            .Unwanted => b.forget()
+            .Whole => {
+                let read = try m.read(b.incoming, b.descriptors.len_linear())
+                b.incoming.clear()
+                if read.is_ok() { return true }
+                b.close_descriptors()
+            }
+        }
+    }
+    false
+}
+
+/// Takes descriptor `index` of the message `next` just returned, if it has one, and closes its others.
+pub fn Bus.take(mut b: Bus, index: u64) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let taken = b.descriptors.try_remove(index)
+    b.close_descriptors()
+    taken
+}
+
+/// Closes the descriptors of the message `next` just returned that nobody took.
+pub fn Bus.close_descriptors(mut b: Bus) needs { std.os.Libc } {
+    while (try b.descriptors.pop_linear()).ok() is .Some(fd) { std.os.close_quiet(move fd) }
+}
+
+priv fn Bus.forget(mut b: Bus) needs { std.os.Libc } {
+    b.incoming.clear()
+    b.close_descriptors()
+}
+
+priv fn Bus.flush(mut b: Bus) needs { os.SocketSys } fails { BusError } {
+    while b.wants_write() {
+        let sent = try { b.stream.send(b.outbox.waiting(), [])? } catch {
+            std.os.Errno { code } if code == std.os.EAGAIN => return
+            std.os.Errno { code } => fail lost(code)
+        }
+        b.outbox.sent(sent)
+        b.moved += sent
+    }
+}
+
+/// Reads at most `max` bytes. False when nothing is waiting.
+priv fn Bus.read(mut b: Bus, max: u64) -> bool needs { os.SocketSys } fails { BusError } {
+    let count = try { b.stream.recv(max, mut b.incoming, mut b.descriptors)? } catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => return false
+        std.os.Errno { code } => fail lost(code)
+    }
+    if count == 0 { fail .Closed }
+    b.moved += count
+    true
+}
+
+priv fn Bus.greet(mut b: Bus) needs { os.SocketSys, std.os.Libc } fails { BusError } {
+    if !b.read(LARGEST_GREETING)? { return }
+    b.close_descriptors()
+    match greeted(b.incoming) {
+        .NotYet => {}
+        .Refused => fail .Refused
+        .Garbled => fail .Garbled
+        .Yes => {
+            b.forget()
+            b.outbox.let_in()
+        }
+    }
+}
+
+priv fn lost(errno: i32) -> BusError {
+    if errno == std.os.EPIPE || errno == std.os.ECONNRESET { .Closed } else { .Failed { errno } }
+}

@@ -1,0 +1,348 @@
+namespace seat
+
+/// logind asks for a card back and waits until we let go of it. This is seen from its side, and from the
+/// side of `main`, whose threads can still be using the card.
+///
+/// Left out:
+/// - keyboards, which nobody else uses. They are only asked back here, and answered at once
+/// - loss of both cards. This proof keeps one card; `lent_tests` also checks a desktop without one
+/// - `main` not asking for so long that the time to answer passes unnoticed. `Control.wake` tells it when
+///   to come, and each `Wait` here ends exactly then or half a second before
+///
+/// `main` asks for one change at a time. Until it asks for the next one, time passes and its threads let
+/// go of cards. Only a restart of logind makes more than one change at once. What logind says meanwhile is
+/// read after the last of them, as if it had come later.
+@derive(Copy, Eq, Hash, Show) struct BackState {
+    cards: [Back; 2] = [Back {}, Back {}]
+    /// Answers that went out in this step.
+    sent: [u8; 2] = [0; 2]
+    broken: Option<BackRule> = .None
+    /// `main` was told something else than what happened, was asked to come at another time, or the
+    /// keyboard was not answered once.
+    astray: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show) struct Back {
+    loan: Loan = .Ours
+    /// logind waits for an answer.
+    awaits: bool = false
+    /// For how many half seconds it has, or would have if it had not restarted.
+    waited: u64 = 0
+    /// logind restarted while it waited, and `main` has yet to hear that the card is back.
+    returning: bool = false
+    /// `main` did not say yet that the last pause is through.
+    used: bool = true
+    /// How many pauses there were. Two are enough for one whose answer comes too late.
+    pauses: u64 = 0
+}
+
+@derive(Copy, Eq, Hash, Show) enum BackRule { AnswersForNothing, AnswersTwice, AnswersWhileInUse, WaitsTooLong }
+
+/// `LetGo` is about the last pause, or about the one before. `Next` is `main` asking for the next change.
+@derive(Copy, Eq, Hash, Show) enum BackAct { Ask(u64), Force(u64), Resume(u64), Remove(u64), GiveUp(u64), LetGo { card: u64, last: bool }, Wait, Restart, Next, AskKeyboard }
+
+@derive(Copy, Eq) enum BackBug { None, AnswersAtOnce, NeverGivesUp, AnswersLate, AnswersAfterForce, AnswersAfterRestart }
+
+/// With `turns`, `main` asks until there is no change left, as `core.Lending` does.
+@derive(Copy) struct BackModel { bug: BackBug = .None, turns: bool = false }
+
+/// Half seconds until an answer is due.
+priv const PATIENCE: u64 = 2
+
+/// Whether logind or `main` can do `a` now, and what it means for them. Answers come after that.
+priv fn asked_back(s: BackState, a: BackAct) -> Option<BackState> {
+    let next = BackState { cards: s.cards }
+    if s.returning().is_some() { match a { .LetGo { .. } | .GiveUp(_) | .Wait | .Next => {}, _ => return .None } }
+    match a {
+        .Ask(i) | .Force(i) | .Resume(i) | .Remove(i) | .GiveUp(i) | .LetGo { card: i, .. } => {
+            let c = s.cards[i]
+            let given_up = c.loan == .GivenUp
+            if c.loan == .Gone && !(a is .LetGo { .. }) { return .None }
+            match a {
+                .Ask(_) | .Force(_) => {
+                    if given_up { if !c.awaits { c.used = false } } else {
+                        c.loan = .Stopped
+                        c.used = true
+                        c.pauses = std.num.min(c.pauses + 1, 2)
+                    }
+                    c.awaits = a is .Ask(_)
+                }
+                .Resume(_) => { if !given_up { c.loan = .Ours; c.used = true }; c.awaits = false }
+                .Remove(_) | .GiveUp(_) => {
+                    let other = s.cards[1 - i].loan
+                    if other == .Gone || other == .GivenUp || (given_up && a is .GiveUp(_)) { return .None }
+                    if a is .GiveUp(_) { c.loan = .GivenUp; c.returning = false } else { c.loan = .Gone; c.awaits = false }
+                }
+                .LetGo { last, .. } => {
+                    if c.pauses < (if last { 1 } else { 2 }) { return .None }
+                    if last && c.loan != .Ours { c.used = false }
+                }
+                _ => {}
+            }
+            if !c.awaits && !c.returning { c.waited = 0 }
+            next.cards[i] = c
+        }
+        .Wait => for i in 0..2u64 {
+            if s.cards[i].awaits { next.cards[i].waited += 1 }
+            if s.cards[i].returning { next.cards[i].waited = std.num.min(s.cards[i].waited + 1, PATIENCE) }
+        }
+        .Restart => {
+            for i in 0..2u64 {
+                if s.cards[i].awaits && s.cards[i].loan == .Stopped { next.cards[i].returning = true } else { next.cards[i].waited = 0 }
+                next.cards[i].awaits = false
+            }
+            if next.returning() is .Some(i) { next.cards[i] = next.cards[i].back() }
+        }
+        .Next => {
+            let .Some(i) = s.returning() else { return .None }
+            next.cards[i] = s.cards[i].back()
+        }
+        .AskKeyboard => {}
+    }
+    .Some(next)
+}
+
+fn BackModel.after(m: BackModel, s: BackState, a: BackAct) -> Option<BackState> {
+    let next = asked_back(s, a)?
+    while m.turns && next.returning() is .Some(i) { next.cards[i] = next.cards[i].back() }
+    .Some(next)
+}
+
+/// The card that `main` hears of next, because logind restarted while it waited for it.
+priv fn BackState.returning(s: BackState) -> Option<u64> { s.cards.find_index { c => c.returning } }
+
+priv fn Back.back(b: Back) -> Back { Back { loan: .Ours, pauses: b.pauses } }
+
+/// The state once `sent` went out.
+fn BackState.answers(move s: BackState, sent: [u8; 2]) -> BackState {
+    s.sent = sent
+    for i in 0..2u64 {
+        let c = s.cards[i]
+        if sent[i] > 1 { s.broken = .Some(.AnswersTwice) }
+        if sent[i] > 0 && !c.awaits { s.broken = .Some(.AnswersForNothing) }
+        if sent[i] > 0 && c.awaits && c.used && c.waited < PATIENCE { s.broken = .Some(.AnswersWhileInUse) }
+        if sent[i] > 0 { c.awaits = false; c.waited = 0 }
+        if c.awaits && c.waited >= PATIENCE { s.broken = .Some(.WaitsTooLong) }
+        s.cards[i] = c
+    }
+    s
+}
+
+impl Fixture<BackState, BackAct> for BackModel {
+    fn offers(_m: Self, s: BackState, a: BackAct) -> bool {
+        if s.returning().is_some() { match a { .LetGo { .. } | .GiveUp(_) | .Wait | .Next => {}, _ => return false } }
+        match a {
+            .LetGo { card, last } => s.cards[card].pauses >= (if last { 1 } else { 2 })
+            .GiveUp(i) | .Remove(i) => {
+                let other = s.cards[1 - i].loan
+                other != .Gone && other != .GivenUp && s.cards[i].loan != .Gone && !(a is .GiveUp(_) && s.cards[i].loan == .GivenUp)
+            }
+            .Ask(i) | .Force(i) | .Resume(i) => s.cards[i].loan != .Gone
+            .Wait | .Next | .Restart | .AskKeyboard => true
+        }
+    }
+}
+
+impl verify.Model<BackState, BackAct> for BackModel {
+    fn init(_m: Self, mut out: Vec<BackState>) { out.push(BackState {}) }
+
+    fn actions(_m: Self, _s: BackState, mut out: Vec<BackAct>) {
+        for i in 0..2u64 { for a in [BackAct.Ask(i), .Force(i), .Resume(i), .Remove(i), .GiveUp(i), .LetGo { card: i, last: true }, .LetGo { card: i, last: false }] { out.push(a) } }
+        for a in [BackAct.Wait, .Restart, .Next, .AskKeyboard] { out.push(a) }
+    }
+
+    fn step(m: Self, s: BackState, a: BackAct) -> Option<BackState> {
+        if s.broken.is_some() { return .None }
+        let .Some(next) = m.after(s, a) else { return .None }
+        let sent: [u8; 2] = [0; 2]
+        for i in 0..2u64 {
+            let c = next.cards[i]
+            let due = c.awaits && (!c.used || c.waited >= (if m.bug == .AnswersLate { PATIENCE + 1 } else { PATIENCE }) || m.bug == .AnswersAtOnce)
+            if (due && !(m.bug == .NeverGivesUp && c.used)) || (m.bug == .AnswersAfterForce && a == .Force(i) && s.cards[i].awaits) { sent[i] = 1 }
+            let was = s.cards[i]
+            if m.bug == .AnswersAfterRestart && a == .Next && was.returning && (!was.used || was.waited == PATIENCE) { sent[i] = 1 }
+        }
+        .Some(next.answers(sent))
+    }
+
+    fn check(_m: Self, s: BackState, mut broken: Vec<verify.FailureId>) { if s.broken is .Some(rule) { broken.push(verify.FailureId.invariant("back", .Custom(std.text.show(rule)))) } }
+}
+
+impl verify.Named<BackAct> for BackModel {
+    fn action_name(_m: Self, a: BackAct) -> str {
+        match a { .Ask(_) => "ask", .Force(_) => "force", .Resume(_) => "resume", .Remove(_) => "remove", .GiveUp(_) => "give up", .LetGo { .. } => "let go", .Wait => "wait", .Restart => "restart", .Next => "next", .AskKeyboard => "ask keyboard" }
+    }
+}
+
+@derive(Copy, Eq) enum BackWish { Asked, Settled }
+
+/// Time goes on. Nothing is asked of `main`, which may never let go.
+@derive(Copy, Eq) enum BackTrust { Time }
+
+impl verify.Temporal<BackState, BackAct, BackWish, BackTrust> for BackModel {
+    fn holds(_m: Self, w: BackWish, s: BackState) -> bool { (s.cards[0].awaits) == (w == .Asked) }
+    fn law(_m: Self, a: BackAct) -> Option<BackTrust> { if a == .Wait { .Some(.Time) } else { .None } }
+    fn law_bit(_m: Self, _t: BackTrust) -> u8 { 0 }
+}
+
+priv const HALF_SECOND: u64 = 500_000_000
+
+/// What `main` has to be told when `a` happens in `s`.
+priv fn told_back(s: BackState, a: BackAct) -> Vec<Told> {
+    match a {
+        .Ask(i) | .Force(i) if s.cards[i].loan != .GivenUp => [.Stopped(HOLD_CARDS[i])]
+        .Resume(i) if s.cards[i].loan != .GivenUp => [.Returned(HOLD_CARDS[i])]
+        .Remove(i) if s.cards[i].loan != .GivenUp => [.Lost(HOLD_CARDS[i])]
+        .Restart => if s.cards.find_index({ c => c.awaits && c.loan == .Stopped }) is .Some(i) { [.Returned(HOLD_CARDS[i])] } else { [] }
+        .Next => if s.returning() is .Some(i) { [.Returned(HOLD_CARDS[i])] } else { [] }
+        _ => []
+    }
+}
+
+/// Every step of the real `Control` on a real socket. What `rest` leaves out is what `play` in
+/// `hold_tests.blood` leaves out, and the numbers of pauses, which are only compared.
+priv fn give_back(script: [BackAct]) -> Played<BackState, BackAct> needs { Host, os.Waiting } fails { std.os.Errno, BusError, ControlError, wire.dbus.Fault, std.Malformed } {
+    let (c, peer, keys) = in_control([HOLD_CARDS[0], HOLD_CARDS[1]])?
+    defer c.close()
+    defer peer.close()
+    defer keys.close()
+    let _ = try heard(mut peer)
+    let (now, logind): (u64, FarLogind) = (7_000_000_000, FarLogind {})
+    let numbers: [Vec<u64>; 2] = [[], []]
+    let highest: u64 = 0
+    let s = BackState {}
+    let refused = false
+    for a in script {
+        if a == .Next && s.returning().is_none() {
+            let wake = c.wake()
+            refused = c.next(now)?.is_none() && c.event().is_none() && c.wake() == wake && !c.logind.wants_write() && (try heard(mut peer)) is .Err(e) && e.code == std.os.EAGAIN
+            break
+        }
+        let expected = told_back(s, a)
+        let asks = s.returning().is_none() || a == .Next
+        s = asked_back(s, a) ?? s
+        match a {
+            .GiveUp(i) => c.forget(HOLD_CARDS[i])
+            .LetGo { card, last } => c.let_go(HOLD_CARDS[card], numbers[card][numbers[card].len() - (if last { 1 } else { 2 })])
+            .Wait => { now += HALF_SECOND }
+            .Next => {}
+            _ => {
+                logind.says(mut peer, a)?
+                if !listed(c, now) { s.astray = true }
+            }
+        }
+        let told: Vec<Told> = []
+        while asks && c.next(now)? is .Some(change) {
+            match change {
+                .Stopped { card, pause } => {
+                    if pause <= highest { s.astray = true }
+                    highest = pause
+                    numbers[if card == HOLD_CARDS[0] { 0u64 } else { 1 }].push(pause)
+                    told.push(.Stopped(card))
+                }
+                .Returned { card } => told.push(.Returned(card))
+                .Lost { card, .. } => told.push(.Lost(card))
+                .Lent { .. } => { s.astray = true }
+            }
+            if s.returning().is_some() { break }
+        }
+        if told != expected { s.astray = true }
+        while c.event().is_some() {}
+        let (sent, keyboard) = logind.hears(mut peer, mut s)?
+        if keyboard != (if a == .AskKeyboard { 1 } else { 0 }) { s.astray = true }
+        s = s.answers(sent)
+        let wake: Option<u64> = .None
+        for b in s.cards { if b.awaits { wake = sooner_of(wake, now + (PATIENCE - std.num.min(b.waited, PATIENCE)) * HALF_SECOND) } }
+        if c.wake() != wake { s.astray = true }
+    }
+    // The answers to ours are still to be read.
+    if s.returning().is_none() && c.next(now)?.is_some() { s.astray = true }
+    if listed(c, now) != s.returning().is_some() { s.astray = true }
+    if c.next(now)?.is_some() != s.returning().is_some() { s.astray = true }
+    Played { state: s, refused, rest: [c.logind.talk.pending.len(), c.cards.len(), c.away.len(), c.owed.len(), c.back.len()] }
+}
+
+/// logind at the other end of `peer`. It has another address after each restart.
+struct FarLogind { address: str = OWNER, starts: u64 = 13 }
+
+fn FarLogind.says(mut l: FarLogind, mut peer: os.UnixStream, a: BackAct) needs { Host } fails { std.os.Errno } {
+    let m = match a {
+        .Ask(i) => device_paused(HOLD_CARDS[i], "pause")
+        .Force(i) => device_paused(HOLD_CARDS[i], "force")
+        .Remove(i) => device_paused(HOLD_CARDS[i], "gone")
+        .AskKeyboard => device_paused(KEYBOARD, "pause")
+        .Resume(i) => {
+            let m = device_resumed(HOLD_CARDS[i])
+            m.sender = l.address.clone()
+            say_with_descriptor(mut peer, m)?.close()
+            return
+        }
+        .Restart => {
+            l.starts += 1
+            let new = ":1.${l.starts}"
+            replace(mut peer, l.address, new)?
+            l.address = new
+            return
+        }
+        .GiveUp(_) | .LetGo { .. } | .Wait | .Next => return
+    }
+    m.sender = l.address.clone()
+    say(mut peer, m, [])?
+}
+
+/// Reads how often we said that we let go of each card and of the keyboard, and answers.
+fn FarLogind.hears(l: FarLogind, mut peer: os.UnixStream, mut s: BackState) -> ([u8; 2], u8) needs { Host } fails { std.os.Errno, wire.dbus.Fault } {
+    let (sent, keyboard): ([u8; 2], u8) = ([0; 2], 0)
+    for m in calls_in(heard(mut peer) ?? std.bytes.Bytes.new())? {
+        let args = m.arguments("uu")?
+        let device = os.Device { major: args.u32()?, minor: args.u32()? }
+        if m.member != "PauseDeviceComplete" { s.astray = true }
+        if device == KEYBOARD { keyboard += 1 } else if device == HOLD_CARDS[0] { sent[0] += 1 } else if device == HOLD_CARDS[1] { sent[1] += 1 } else { s.astray = true }
+        say(mut peer, wire.dbus.Message { kind: .Reply, serial: 9, reply_to: m.serial, sender: l.address.clone() }, [])?
+    }
+    (sent, keyboard)
+}
+
+/// The bus says that logind is gone, and then that there is a new one.
+priv fn replace(mut peer: os.UnixStream, old: str, new: str) needs { Host } fails { std.os.Errno } {
+    say(mut peer, owner_changed(old, ""), [])?
+    say(mut peer, owner_changed("", new), [])?
+}
+
+fn owner_changed(old: str, new: str) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Signal, serial: 9, sender: BUS_NAME, path: "/org/freedesktop/DBus", interface: BUS_NAME, member: "NameOwnerChanged" }
+    m.push_text(LOGIND)
+    m.push_text(old)
+    m.push_text(new)
+    m
+}
+
+priv fn sooner_of(a: Option<u64>, b: u64) -> Option<u64> { if a is .Some(x) && x < b { a } else { .Some(b) } }
+
+priv fn answered_in_time(m: BackModel) -> verify.Proof<BackAct> {
+    let props: Vec<verify.Property<BackWish>> = [.LeadsTo { trigger: .Asked, response: .Settled }]
+    let fair: Vec<verify.Fairness<BackTrust>> = [.Weak { law: .Time }]
+    let sp = verify.spec<BackModel, BackState, BackAct>(m)
+    sp.try_liveness_of(sp.try_explore(.{ name: "back" }).space, props, fair, .{ name: "back" })
+}
+
+test "logind hears once that we let go of a card, not while it is in use, and after a second at the latest" {
+    provide { Host, os.Waiting } {
+        let sp = verify.spec<BackModel, BackState, BackAct>(BackModel {})
+        let space = sp.explore(.{ name: "back" })
+        assert space.states_len() == 859
+        answered_in_time(BackModel {}).assert_proved()
+        let code = Replay<BackModel, BackState, BackAct> { model: BackModel {} }
+        while code.attempt() is .Some(script) { code.add(script.clone(), give_back(script)?) }
+        let runs = code.seen.clone()
+        assert code.refusals > 0
+        sp.refine(space, mut code, .{ name: "back" }) { i: u64 => runs[i].state }
+    }
+}
+
+test "the proof about giving cards back catches a bug against each rule" {
+    for (bug, rule) in [(BackBug.AnswersAtOnce, BackRule.AnswersWhileInUse), (.NeverGivesUp, .WaitsTooLong), (.AnswersLate, .WaitsTooLong), (.AnswersAfterForce, .AnswersForNothing), (.AnswersAfterRestart, .AnswersForNothing)] {
+        let found = verify.spec<BackModel, BackState, BackAct>(BackModel { bug }).try_explore(.{ name: "back" })
+        verify.breaks(std.text.show(rule), found.verdict, op: .Some("back"), kind: .Some(.Custom(std.text.show(rule)))).assert_caught()
+    }
+}

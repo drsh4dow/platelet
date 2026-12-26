@@ -1,0 +1,698 @@
+namespace painter
+
+bundle Sides = { GpuDriver, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Fs }
+
+/// Two GPUs, each with the worker of its thread on this one. Monitor 0 is NVIDIA's, and monitor 1 Intel's.
+priv fn both_sides() -> (Painting, Vec<Worker>) needs { Sides, os.Memory } fails { std.os.Errno } {
+    let (p, w) = two_sides()?
+    p.connect(monitor(0), "DP-1", NVIDIA, 64, 64, [LINEAR])
+    p.connect(monitor(1), "eDP-2", INTEL, 64, 64, [LINEAR])
+    for i in 0..2u64 { w[i].turn() }
+    (move p, move w)
+}
+
+/// The same without monitors.
+fn two_sides() -> (Painting, Vec<Worker>) needs { Sides, os.Memory } fails { std.os.Errno } {
+    let sides: Vec<Side> = [Side.over(NVIDIA, NVIDIA_AT)?, Side.over(INTEL, INTEL_AT)?]
+    let w = Vec.new_linear<Worker>()
+    for side in sides { w.push_linear(Worker.new(os.Helper.of(side.helper))) }
+    let p = Painting.new(Slow {})
+    p.sides = move sides
+    (move p, move w)
+}
+
+/// Ends all, which only a test does: the lines last as long as the program.
+fn end(move p: Painting, move w: Vec<Worker>) needs { Sides, os.Memory } {
+    p.listen()
+    w.drain_with { move ended => ended.close() }
+    // A thread that was silent did not read what it was sent. One that stopped has nothing of ours any more.
+    for side in p.sides {
+        let there = os.Helper.of(side.helper)
+        while !side.helper.has_given_up() { let o: Option<Order> = there.next(); if o is .Some(order) { order.discard() } else { break } }
+    }
+    for side in p.sides { side.helper.close() }
+    p.close()
+}
+
+priv const STILL: core.Scene = core.Scene { turn: .Upright, step: 0, quads: [] }
+
+priv fn what(e: Option<core.PaintEvent>) -> str {
+    match e {
+        .Some(.Made { output, .. }) => "${output.raw} has an image"
+        .Some(.Drawn { output, .. }) => "${output.raw} is drawn"
+        .Some(.Failed { output, error }) => "${output.raw} failed: $error"
+        .None => "nothing"
+    }
+}
+
+/// How many descriptors this process has open.
+fn open_now() -> u64 needs { std.os.Libc } {
+    let count: u64 = 0
+    for fd in 0..64i32 { if (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() { count += 1 } }
+    count
+}
+
+test "a GPU is asked and answers later, while the other one goes on" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let before = open_now()
+        let fence = std.os.into_raw(os.keep(events.Lent.over(2))?)
+        bench.with { mut b => b.fences.push(fence) }
+        let (p, w) = both_sides()?
+        for (late, early) in [(0u64, 1u64), (1, 0)] {
+            p.image(monitor(late.to_u32()), 0)
+            for _ in 0..3u8 {
+                p.image(monitor(early.to_u32()), 0)
+                w[early].turn()
+                p.listen()
+                assert what(p.next()) == "$early has an image" && what(p.next()) == "nothing"
+            }
+            w[late].turn()
+            p.listen()
+            let made = p.next()
+            assert what(made) == "$late has an image"
+            // Ours for now, although the thread keeps its own.
+            assert made is .Some(.Made { buffer, .. }) && (try std.os.Libc.fcntl(buffer.fd.raw(), 1, 0)).is_ok()
+        }
+        p.paint(monitor(0), 0, STILL)
+        w[0].turn()
+        p.listen()
+        assert what(p.next()) == "nothing"
+        // The kernel waits for Intel's drawing, so its answer comes at once.
+        for says in ["1 is drawn", "1 failed: PaintError.Busy"] {
+            p.paint(monitor(1), 0, STILL)
+            w[1].turn()
+            p.listen()
+            assert what(p.next()) == says
+        }
+        finish_drawings(bench, false)
+        w[0].turn()
+        p.listen()
+        assert what(p.next()) == "0 is drawn" && what(p.next()) == "nothing"
+        end(move p, move w)
+        assert open_now() == before && bench.with { b => b.wrong } == 0
+    } }
+}
+
+/// The real `poll`, where time passes only while a thread sleeps. It fails once nothing can wake one.
+priv layer SimPolling: os.Polling needs { os.Waiting, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        let ready = os.Waiting.poll(mut fds, std.ffi.CNfds.from_u64(fds.len()), 0) catch { e => fail .Failed(e.message()) }
+        if ready > 0 { return }
+        let .Some(ns) = limit_ns else { fail .Failed("nothing is left to do") }
+        std.sys.Clock.TestControl.advance(std.time.nanos(ns))
+    }
+}
+
+priv fn wait_and_turn(mut w: Worker) needs { GpuDriver, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Clock.TestControl } {
+    let listing = os.Listing.new()
+    w.watch(mut listing)
+    assert provide { SimPolling } { (try listing.rest(.None)).is_ok() }
+    w.turn()
+}
+
+test "a GPU's thread carries out what it was asked, waits for its drawing, and then sleeps" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let side = Side.over(NVIDIA, NVIDIA_AT)?
+        let worker = std.sync.Mutex.new(Worker.new(os.Helper.of(side.helper)))
+        let p = Painting.new(Slow {})
+        p.sides = [move side]
+        p.connect(monitor(0), "DP-1", NVIDIA, 64, 64, [LINEAR])
+        p.image(monitor(0), 0)
+        provide { SimPolling, Working(worker) } {
+            assert (try serve(worker)) is .Err(e) && e.reason == "nothing is left to do"
+            p.listen()
+            assert what(p.next()) == "0 has an image"
+        }
+        let w = Vec.new_linear<Worker>()
+        w.push_linear(std.sync.Mutex.into_inner(move worker))
+        end(move p, move w)
+    } }
+}
+
+test "a thread that waits for a drawing sleeps until the GPU rings" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let l = os.Line.open()?
+        defer l.close()
+        bench.with { mut b => { b.bell = l.fd() } }
+        let (p, w) = both_sides()?
+        p.image(monitor(0), 0)
+        w[0].turn()
+        p.listen()
+        assert what(p.next()) == "0 has an image"
+        p.paint(monitor(0), 0, STILL)
+        w[0].turn()
+        assert (try wakes(w[0].easel)) == .Ok(false)
+        finish_drawings(bench, false)
+        assert l.send(b"over")
+        wait_and_turn(mut w[0])
+        p.listen()
+        assert what(p.next()) == "0 is drawn"
+        end(move p, move w)
+    } }
+}
+
+test "a monitor whose GPU has no thread is told so, and the others draw" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        p.connect(monitor(2), "DP-9", core.GpuId { raw: 9 }, 64, 64, [LINEAR])
+        p.image(monitor(2), 0)
+        assert what(p.next()) == "2 failed: PaintError.Unsupported"
+        p.disconnect(monitor(2))
+        p.image(monitor(1), 0)
+        w[1].turn()
+        p.listen()
+        assert what(p.next()) == "1 has an image"
+        end(move p, move w)
+    } }
+}
+
+test "answers for a monitor that is gone are dropped wherever they are, and leave nothing open" {
+    for heard in [false, true] {
+        let bench = std.sync.Mutex.new(Bench.new())
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+            let before = open_now()
+            let (p, w) = both_sides()?
+            p.image(monitor(0), 0)
+            w[0].turn()
+            if heard { p.listen() }
+            p.disconnect(monitor(0))
+            p.listen()
+            assert what(p.next()) == "nothing"
+            w[0].turn()
+            end(move p, move w)
+            assert open_now() == before
+        } }
+    }
+}
+
+test "a monitor that is unplugged leaves the answers for the others" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        p.connect(monitor(2), "HDMI-A-1", NVIDIA, 64, 64, [LINEAR])
+        p.image(monitor(0), 0)
+        p.image(monitor(2), 0)
+        w[0].turn()
+        p.listen()
+        p.disconnect(monitor(0))
+        assert what(p.next()) == "2 has an image" && what(p.next()) == "nothing"
+        end(move p, move w)
+    } }
+}
+
+test "while the thread is stuck its monitors fail and the other GPU draws, and it hears of everything once it goes on" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let before = open_now()
+        let (p, w) = both_sides()?
+        p.image(monitor(0), 0)
+        w[0].turn()
+        p.listen()
+        let _ = p.next()
+        while !p.sides[0].helper.is_behind() { p.regained(NVIDIA) }
+        p.paint(monitor(0), 0, STILL)
+        assert what(p.next()) == "0 failed: PaintError.Busy"
+        p.image(monitor(1), 0)
+        w[1].turn()
+        p.listen()
+        assert what(p.next()) == "1 has an image"
+        // Monitors come and go meanwhile. However often, little is kept.
+        p.disconnect(monitor(0))
+        for i in 2..40u32 {
+            p.connect(monitor(i), "DP-1", NVIDIA, 64, 64, [LINEAR])
+            p.regained(NVIDIA)
+            if i < 39 { p.disconnect(monitor(i)) }
+        }
+        assert p.sides[0].unsent.len() <= 4
+        p.image(monitor(39), 0)
+        assert what(p.next()) == "39 failed: PaintError.Busy"
+        for _ in 0..2u8 { w[0].turn(); p.listen() }
+        assert p.sides[0].unsent.is_empty() && p.trouble().is_none() && w[0].easel.monitors.len() == 1
+        p.image(monitor(39), 0)
+        w[0].turn()
+        p.listen()
+        assert what(p.next()) == "39 has an image" && what(p.next()) == "nothing"
+        end(move p, move w)
+        assert open_now() == before
+    } }
+}
+
+/// A frame of monitor 0 there and back.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn there_and_back(mut p: Painting, mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>) -> bool needs { GpuDriver, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock } {
+    p.paint(monitor(0), 0, STILL)
+    w[0].turn()
+    finish_drawings(bench, false)
+    w[0].turn()
+    p.listen()
+    let drawn = p.next() is .Some(.Drawn { .. })
+    while p.call().is_some() {}
+    drawn && p.next().is_none()
+}
+
+test "asking for a frame and hearing that it is drawn allocates nothing, on either side" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        p.image(monitor(0), 0)
+        w[0].turn()
+        p.listen()
+        for _ in 0..4u8 {
+            let _ = p.next()
+            assert there_and_back(mut p, mut w, bench)
+        }
+        end(move p, move w)
+    } }
+}
+
+/// Both threads and the main one go on until nothing is left to do.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn all_go_on(mut p: Painting, mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>) needs { GpuDriver, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock } {
+    for _ in 0..4u8 {
+        for i in 0..2u64 { w[i].turn() }
+        finish_drawings(bench, false)
+        p.listen()
+        while p.call().is_some() {}
+    }
+}
+
+/// Asks for a picture of `step`, and whether that is the one answer.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn gets_picture(mut p: Painting, mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>, id: u32, slot: u32, scene: core.Scene) -> bool needs { GpuDriver, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock } {
+    p.paint(monitor(id), slot, scene)
+    all_go_on(mut p, mut w, bench)
+    let drawn = p.next() is .Some(.Drawn { output, slot: at, ready: .None }) && output == monitor(id) && at == slot
+    drawn && p.next().is_none()
+}
+
+/// The number of the image that monitor `id` gets in `slot`, for pictures of `route`.
+priv fn gets_image(mut p: Painting, mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>, id: u32, slot: u32, route: core.Route) -> Option<u64> needs { Sides } {
+    p.image(monitor(id), slot)
+    for _ in 0..4u8 { for i in 0..2u64 { w[i].turn() }; finish_drawings(bench, false); p.listen() }
+    let made: Option<u64> = if p.next() is .Some(.Made { buffer, .. }) && buffer.offset % 4 == mark(route) { .Some(buffer.offset.to_u64() / 4) } else { .None }
+    if p.next().is_none() { made } else { .None }
+}
+
+test "a monitor shows the very pictures that the other GPU drew, in either direction, and that allocates nothing" {
+    for (id, draws) in [(1u32, NVIDIA), (0, INTEL)] {
+        let bench = std.sync.Mutex.new(Bench.new())
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+            let before = open_now()
+            let (p, w) = both_sides()?
+            p.route(monitor(id), .Pulled(draws))
+            let images: Vec<u64> = []
+            for slot in 0..3u32 { images.push(gets_image(mut p, mut w, bench, id, slot, .Pulled(draws)) ?? 99) }
+            let name = short(if id == 1 { "eDP-2" } else { "DP-1" })
+            let steps: [u32; 8] = [5, 1, 9, 2, 7, 3, 3, 8]
+            for i in 0..8u64 {
+                let step = steps[i]
+                assert gets_picture(mut p, mut w, bench, id, (i % 3).to_u32(), core.Scene { step, ..STILL })
+                assert bench.with { mut b => b.frames[images[i % 3]].token } == look(name, 64, 64, .Upright, step).bar
+            }
+            end(move p, move w)
+            assert bench.with { mut b => b.wrong } == 0 && open_now() == before
+        } }
+    }
+}
+
+/// The threads and the GPUs go on by `steps`, until both GPUs have done their part.
+priv fn go_on_for(steps: u64, mut p: Painting, mut w: Vec<Worker>, bench: view std.sync.Mutex<Bench>) needs { Sides } {
+    for step in 0..steps {
+        match step % 4 { 0 | 2 => w[step / 4].turn(), 1 => finish_drawings(bench, false), _ => p.listen() }
+    }
+}
+
+test "a monitor that goes at any moment while two GPUs work for it gets no answer, leaves nothing open, and the next one gets its picture" {
+    // The next one is another monitor, or the same one again under its old number.
+    for (pictures, next) in [(false, 2u32), (true, 2), (false, 1), (true, 1)] {
+        for steps in 0..9u64 {
+            let bench = std.sync.Mutex.new(Bench.new())
+            defer { let _ = std.sync.Mutex.into_inner(move bench) }
+            provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+                let before = open_now()
+                let (p, w) = both_sides()?
+                p.route(monitor(1), .Pulled(NVIDIA))
+                if pictures { assert gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)).is_some(); p.paint(monitor(1), 0, STILL) } else { p.image(monitor(1), 0) }
+                go_on_for(steps, mut p, mut w, bench)
+                p.disconnect(monitor(1))
+                p.connect(monitor(next), "eDP-2", INTEL, 64, 64, [LINEAR])
+                p.route(monitor(next), .Pulled(NVIDIA))
+                for _ in 0..4u8 { for i in 0..2u64 { w[i].turn() }; finish_drawings(bench, false); p.listen() }
+                assert p.next().is_none() && w[0].easel.images.len_linear() == 0 && w[1].easel.images.len_linear() == 0
+                assert gets_image(mut p, mut w, bench, next, 0, .Pulled(NVIDIA)).is_some() && gets_picture(mut p, mut w, bench, next, 0, STILL)
+                end(move p, move w)
+                assert bench.with { mut b => b.wrong } == 0 && open_now() == before
+            } }
+        }
+    }
+}
+
+test "a GPU that stops at any moment while two work for a monitor makes for one answer, and the other GPU then draws alone" {
+    for stops in 0..2u64 {
+        for steps in 0..9u64 {
+            let bench = std.sync.Mutex.new(Bench.new())
+            defer { let _ = std.sync.Mutex.into_inner(move bench) }
+            provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+                let before = open_now()
+                let (p, w) = both_sides()?
+                p.route(monitor(1), .Pulled(NVIDIA))
+                p.image(monitor(1), 0)
+                go_on_for(steps, mut p, mut w, bench)
+                w[stops].helper.stop("it is over")
+                for _ in 0..4u8 { w[1 - stops].turn(); finish_drawings(bench, false); p.listen() }
+                let answer = p.next()
+                assert (answer is .Some(.Made { .. }) || answer is .Some(.Failed { error: .Unsupported, .. })) && p.next().is_none()
+                p.route(monitor(1), if stops == 0 { .Own } else { .Straight(NVIDIA) })
+                p.image(monitor(1), 0)
+                for _ in 0..2u8 { w[1 - stops].turn(); p.listen() }
+                assert what(p.next()) == "1 has an image" && p.next().is_none()
+                end(move p, move w)
+                assert open_now() == before
+            } }
+        }
+    }
+}
+
+/// Every route from the first to the last, `times` over.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn changes_routes(mut p: Painting, times: u32) needs { std.os.Libc } {
+    for _ in 0..times { for route in [core.Route.Straight(NVIDIA), .Copied(NVIDIA), .Pulled(NVIDIA), .Own] { p.route(monitor(1), route) } }
+}
+
+test "a monitor that changes its route holds up no frame with an allocation, and people hear of it afterwards" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        changes_routes(mut p, 1)
+        let told: Vec<str> = []
+        while p.trouble() is .Some(reason) { told.push(reason) }
+        assert told == [
+            "the monitor on eDP-2 now shows pictures that the GPU of card1 draws where its card reads them", "the monitor on eDP-2 now shows pictures that the GPU of card1 draws and copies"
+            "the monitor on eDP-2 now shows pictures that the GPU of card1 draws and its own GPU copies", "the monitor on eDP-2 now shows pictures of its own GPU"
+        ]
+        // Also while a thread is behind.
+        while !p.sides[0].helper.is_behind() { p.regained(NVIDIA) }
+        changes_routes(mut p, 10)
+        let count = 0u64
+        while p.trouble().is_some() { count += 1 }
+        assert count == 16
+        end(move p, move w)
+    } }
+}
+
+test "a GPU's memory is told anew when an image is made and when one goes" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        assert p.crew(NVIDIA) == Crew {}
+        // The first image opens the GPU. Its worker announces that once,
+        // then each image costs one answer and no separate memory message.
+        let with_opening = p.sides[0].helper.messages() + 1
+        for slot in 0..2u32 {
+            p.image(monitor(0), slot)
+            w[0].turn()
+            p.listen()
+            assert p.crew(NVIDIA) == Crew { open: true }
+            assert p.sides[0].helper.messages() == with_opening + slot.to_u64() + 1
+            assert p.used(NVIDIA) == (slot.to_u64() + 1) * 1000 && p.used(INTEL) == 0
+        }
+        p.disconnect(monitor(0))
+        w[0].turn()
+        p.listen()
+        assert p.crew(NVIDIA) == Crew { open: true }
+        assert p.sides[0].helper.messages() == with_opening + 2
+        assert p.used(NVIDIA) == 0
+        assert calls_of(mut p).count({ c => c.work == .Memory }) == 3
+        end(move p, move w)
+    } }
+}
+
+/// Whether an event loop would hear at once of what waits in `p`.
+priv fn wakes_loop(p: Painting) -> bool needs { os.Polling } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    p.watch(mut listing)
+    listing.has_news()?
+}
+
+test "whatever a GPU's thread says wakes the loop until the core has it, and then the loop sleeps" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } { provide { os.Polling.Live } {
+        let (p, w) = both_sides()?
+        errdefer end(move p, move w)
+        p.listen()
+        while p.next().is_some() || p.trouble().is_some() {}
+        assert !wakes_loop(p)?
+        p.image(monitor(0), 0)
+        assert !wakes_loop(p)?
+        w[0].turn()
+        assert wakes_loop(p)?
+        p.listen()
+        assert wakes_loop(p)? && p.next() is .Some(.Made { .. }) && p.next().is_none() && !wakes_loop(p)?
+        w[1].helper.tell(Word.Trouble { reason: "it is on fire" })
+        assert wakes_loop(p)?
+        p.listen()
+        assert wakes_loop(p)? && p.trouble().is_some() && !wakes_loop(p)?
+        end(move p, move w)
+    } } }
+}
+
+/// Waits for both real threads to say who they are and what is wrong, 5 s at most.
+priv fn first_words(mut p: Painting) -> (Vec<u64>, Vec<str>) needs { os.Polling, os.Slots, os.Waiting, std.os.Libc } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    let (threads, troubles): (Vec<u64>, Vec<str>) = ([], [])
+    for _ in 0..50u8 {
+        p.listen()
+        while p.started() is .Some(number) { threads.push(number) }
+        while p.trouble() is .Some(reason) { troubles.push(reason) }
+        if threads.len() == 2 && troubles.len() == 2 { break }
+        listing.clear()
+        p.watch(mut listing)
+        listing.rest(.Some(os.Polling.now() + 100_000_000))?
+    }
+    (threads, troubles)
+}
+
+test "each GPU gets a real thread of its own, which says who it is and tells of a GPU that is not there" {
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, os.Exits, DrawingThread, Linked, Loader.Live } { provide { os.Polling.Live, GpuDriver.Live } {
+        let p = Painting.new(Slow {})
+        defer p.close()
+        for gpu in [NVIDIA, INTEL] { p.add(gpu, "ffff:ff:1f.7"); p.warm(gpu) }
+        let (threads, troubles) = first_words(mut p)?
+        assert threads.len() == 2 && threads[0] != threads[1] && !threads.contains(os.thread_number())
+        assert troubles.len() == 2 && troubles.count { t => t.contains("there is no GPU at this address") } == 2
+    } } }
+}
+
+test "only the GPU that drew a pulled picture says that it drew it" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        p.route(monitor(1), .Pulled(NVIDIA))
+        assert gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)).is_some()
+        while p.call().is_some() {}
+        p.paint(monitor(1), 0, STILL)
+        for _ in 0..4u8 { for i in 0..2u64 { w[i].turn() }; finish_drawings(bench, false); p.listen() }
+        let work = [c for c in calls_of(mut p) if c.request != 0]
+        let output = monitor(1)
+        assert work.len() == 4 && work.all({ c => c.request == work[0].request })
+        assert [c.gpu for c in work] == [NVIDIA, NVIDIA, INTEL, INTEL]
+        assert [c.work for c in work] == [
+            Work.Frame { output, drawn: .None }, .Finished { output, drawn: true }
+            .Copy { output, copied: .None }, .CopyFinished { output, copied: true }
+        ]
+        assert what(p.next()) == "1 is drawn" && p.next().is_none()
+        end(move p, move w)
+    } }
+}
+
+test "a refused or lost copy keeps the source drawing and answers once for the copy" {
+    for when in 0..3u8 {
+        let bench = std.sync.Mutex.new(Bench.new())
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+            let (p, w) = both_sides()?
+            let output = monitor(1)
+            p.route(output, .Pulled(NVIDIA))
+            let image = gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)) ?? 99
+            assert image < 99
+            while p.call().is_some() {}
+            p.paint(output, 0, STILL)
+            for _ in 0..2u8 { w[0].turn(); finish_drawings(bench, false); p.listen() }
+            assert p.next().is_none()
+            let source = [c for c in calls_of(mut p) if c.request != 0]
+            assert source.len() == 2 && source[1].work == .Finished { output, drawn: true }
+            if when == 0 { bench.with { mut b => b.instant_copy = true } }
+            if when == 1 { bench.with { mut b => b.lost_ones.push(b.frames[image].gpu) } }
+            w[1].turn()
+            p.listen()
+            if when == 2 {
+                assert p.next().is_none()
+                bench.with { mut b => b.lost_ones.push(b.frames[image].gpu) }
+                w[1].turn()
+                p.listen()
+            }
+            let copy = [c for c in calls_of(mut p) if c.request != 0]
+            assert copy.all({ c => c.request == source[1].request && c.gpu == INTEL })
+            if when == 2 {
+                assert [c.work for c in copy] == [Work.Copy { output, copied: .None }, .CopyFinished { output, copied: false }]
+            } else { assert [c.work for c in copy] == [Work.Copy { output, copied: .Some(when == 0) }] }
+            let answer = p.next()
+            if when == 0 { assert answer is .Some(.Drawn { .. }) } else { assert answer is .Some(.Failed { .. }) }
+            assert p.next().is_none()
+            end(move p, move w)
+        } }
+    }
+}
+
+test "crossing a wake at either worker never delivers the other leg first" {
+    for early in [true, false] {
+        let bench = std.sync.Mutex.new(Bench.new())
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+            let (p, w) = both_sides()?
+            let output = monitor(1)
+            p.route(output, .Pulled(NVIDIA))
+            assert gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)).is_some()
+            while p.call().is_some() {}
+            p.paint(output, 0, STILL)
+            w[0].turn()
+            p.listen()
+            finish_drawings(bench, false)
+            w[0].turn()
+            let all: Vec<Took> = []
+            if early {
+                while p.call() is .Some(c) { if c.request != 0 { all.push(c) } }
+                assert [c.work for c in all] == [Work.Frame { output, drawn: .None }]
+                assert p.next().is_none()
+            }
+            p.listen()
+            w[1].turn()
+            finish_drawings(bench, false)
+            w[1].turn()
+            if early {
+                while p.call() is .Some(c) { if c.request != 0 { all.push(c) } }
+                assert [c.work for c in all] == [Work.Frame { output, drawn: .None }, .Finished { output, drawn: true }, .Copy { output, copied: .None }]
+                assert p.next().is_none()
+            }
+            p.listen()
+            while p.call() is .Some(c) { if c.request != 0 { all.push(c) } }
+            assert [c.work for c in all] == [Work.Frame { output, drawn: .None }, .Finished { output, drawn: true }, .Copy { output, copied: .None }, .CopyFinished { output, copied: true }]
+            assert all.all { c => c.request == all[0].request }
+            assert what(p.next()) == "1 is drawn" && p.next().is_none()
+            end(move p, move w)
+        } }
+    }
+}
+
+test "crossing a wake still fits the largest drawing and copy tickets" {
+    let (o, m) = (core.OutputId { raw: std.u32.MAX }, std.u64.MAX)
+    let works: Vec<Work> = [.Opening { compiling_ns: m }, .Frame { output: o, drawn: .Some(true) }, .Copy { output: o, copied: .Some(true) }, .CopyFinished { output: o, copied: true }]
+    let longest: u64 = 0
+    for work in works {
+        let bytes: Vec<u8> = []
+        bind.Pack.pack(Took { gpu: core.GpuId { raw: std.u32.MAX }, request: m, used: m, work, from_ns: m, until_ns: m }, mut bytes.items)
+        longest = std.num.max(longest, bytes.len())
+    }
+    assert longest > 0 && longest <= os.LONGEST_NOTE
+}
+
+test "a reader that vanishes after submission leaves its source untouched and the other monitor draws" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let before = open_now()
+        let (p, w) = both_sides()?
+        p.route(monitor(1), .Pulled(NVIDIA))
+        let target = gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)) ?? 99
+        assert target < 99
+        assert gets_image(mut p, mut w, bench, 0, 0, .Own).is_some()
+        p.paint(monitor(1), 0, STILL)
+        go_on_for(5, mut p, mut w, bench)
+        assert bench.with { mut b => b.frames[target].drawing }
+        w[1].helper.stop("lost while reading")
+        p.listen()
+        assert what(p.next()) == "1 failed: PaintError.Unsupported" && p.next().is_none()
+        p.paint(monitor(1), 0, STILL)
+        p.paint(monitor(0), 0, STILL)
+        w[0].turn()
+        // Only the other monitor has a writable image. The import still holds the old storage.
+        assert w[0].easel.images.len_linear() == 1
+        assert bench.with { mut b => b.wrong == 0 && b.frames[target].drawing && !b.frames[target].gone }
+        assert what(p.next()) == "1 failed: PaintError.Unsupported"
+        bench.with { mut b => for f in mut b.frames { if f.source.is_none() { f.drawing = false } } }
+        w[0].turn()
+        p.listen()
+        assert what(p.next()) == "0 is drawn" && p.next().is_none()
+        end(move p, move w)
+        assert open_now() == before
+    } }
+}
+
+test "an old answer cannot move a replacement route to its second leg" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let before = open_now()
+        let (p, w) = both_sides()?
+        p.route(monitor(1), .Pulled(NVIDIA))
+        p.image(monitor(1), 0)
+        w[0].turn()
+        p.route(monitor(1), .Pulled(NVIDIA))
+        p.listen()
+        assert p.next().is_none()
+        assert gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)).is_some()
+        assert gets_picture(mut p, mut w, bench, 1, 0, STILL)
+        end(move p, move w)
+        assert open_now() == before && bench.with { mut b => b.wrong } == 0
+    } }
+}
+
+test "a refused read or an uncertain one cannot release its storage to a new drawing" {
+    for submitted in [false, true] {
+        let bench = std.sync.Mutex.new(Bench.new())
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+            let before = open_now()
+            let (p, w) = both_sides()?
+            p.route(monitor(1), .Pulled(NVIDIA))
+            let target = gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)) ?? 99
+            assert target < 99
+            bench.with { mut b => b.read_error = .Some(submitted) }
+            p.paint(monitor(1), 0, STILL)
+            go_on_for(5, mut p, mut w, bench)
+            p.listen()
+            assert what(p.next()) == "1 failed: PaintError.OutOfMemory" && p.next().is_none()
+            assert bench.with { mut b => b.frames[target].drawing == submitted }
+            p.paint(monitor(1), 0, STILL)
+            w[0].turn()
+            assert what(p.next()) == "1 failed: PaintError.Unsupported"
+            w[1].turn()
+            assert bench.with { mut b => b.frames[target].gone != submitted && b.wrong == 0 }
+            bench.with { mut b => b.read_error = .None }
+            p.route(monitor(1), .Pulled(NVIDIA))
+            assert gets_image(mut p, mut w, bench, 1, 0, .Pulled(NVIDIA)).is_some()
+            assert gets_picture(mut p, mut w, bench, 1, 0, STILL)
+            assert bench.with { mut b => b.frames[target].gone && b.wrong == 0 }
+            end(move p, move w)
+            assert open_now() == before
+        } }
+    }
+}

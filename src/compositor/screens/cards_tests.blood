@@ -1,0 +1,1029 @@
+namespace screens
+
+/// What the thread of a card does in a turn without orders.
+fn Cards.look(mut cs: Cards, now_ns: u64) -> bool needs { Hotplug, Hardware } { let _ = cs.notice(now_ns); cs.listen(now_ns) }
+
+const FIRST_LIT: core.OutputId = core.OutputId { raw: 0 }
+const SECOND_LIT: core.OutputId = core.OutputId { raw: 1 }
+
+/// What the simulated cards run on.
+priv bundle Rig = { Hardware, Hotplug, os.Shm, std.os.Libc }
+
+/// Lends both cards to `cs` and lets it light everything.
+priv fn lend_both(mut cs: Cards, sim: view std.sync.Mutex<Sim>) needs { Rig } fails { std.os.Errno } {
+    for i in 0..2u64 { lend(mut cs, sim, i)? }
+    search(mut cs)
+}
+
+priv fn lend(mut cs: Cards, sim: view std.sync.Mutex<Sim>, card: u64) needs { Rig } fails { std.os.Errno } {
+    let fd = std.os.from_raw(os.shared_memory()?)
+    let raw = fd.borrow().raw_fd()
+    sim.with { mut s => { s.fds[card] = raw } }
+    cs.add([NVIDIA, INTEL][card], move fd, 0)
+}
+
+/// What the drivers were asked about since the last call.
+priv fn asked(sim: view std.sync.Mutex<Sim>) -> Vec<u32> { sim.with { mut s => { let all = s.asked.clone(); s.asked.clear(); all } } }
+
+/// Listens for as long as the cards say there is more to find.
+priv fn search(mut cs: Cards) needs { Rig } {
+    for _ in 0..50u8 {
+        let _ = cs.look(0)
+        if !cs.searching() { return }
+    }
+    assert !cs.searching()
+}
+
+/// All news and trouble since the last call. Monitors are numbered in the order they came.
+priv fn told(mut cs: Cards) -> str {
+    let all: Vec<str> = []
+    while cs.next() is .Some(e) {
+        match e {
+            .Connected { output, connector, .. } => all.push("${output.raw} is $connector")
+            .Gone { output } => all.push("${output.raw} is gone")
+            .Flipped { output, .. } => all.push("${output.raw} showed a frame")
+            .Unknown { output, .. } => all.push("${output.raw} unknown")
+            .Cleared { output, .. } => all.push("${output.raw} let the last one go")
+            .Failed { output, error, .. } => all.push("${output.raw} failed: $error")
+            .Imported { output, fb } => all.push("${output.raw} takes ${fb.raw}")
+        }
+    }
+    while cs.trouble() is .Some(t) {
+        match t {
+            .Card { card, reason } => all.push("card ${card.minor}: $reason")
+            .Silent { card } => all.push("card ${card.minor} is silent")
+            .Monitor { connector, reason } => all.push("$connector: $reason")
+        }
+    }
+    std.text.join(all, ", ")
+}
+
+fn change(sim: view std.sync.Mutex<Sim>, plugged: [u32], news: Changed) {
+    sim.with { mut s =>
+        s.plug(plugged)
+        s.news.push_back(news)
+    }
+}
+
+priv fn break_down(sim: view std.sync.Mutex<Sim>, of: Doing, id: u32, kind: core.ScreenError) { sim.with { mut s => s.faults.push(Fault { of, id, kind }) } }
+
+const PICTURE_OF_1920: core.DmaBuf = core.DmaBuf { fd: events.Lent.made_up(0), format: FORMAT, modifier: 0, w: 1920, h: 1200, stride: 7680, offset: 0 }
+priv const ONE: core.FbId = core.FbId { raw: 71 }
+priv const TWO: core.FbId = core.FbId { raw: 72 }
+
+/// Gives `output` two images.
+priv fn images(mut cs: Cards, output: core.OutputId) needs { std.sys.Clock, CardDriver } { for fb in [ONE, TWO] { import(mut cs, output, fb) } }
+
+/// Has the card take an image, which it says after everything else.
+priv fn import(mut cs: Cards, output: core.OutputId, fb: core.FbId) needs { std.sys.Clock, CardDriver } {
+    cs.import(output, fb, PICTURE_OF_1920)
+    assert cs.events.pop_back() is .Some(.Imported { .. })
+}
+
+/// As NVIDIA usually has it.
+const UNCOUNTED: Habits = Habits { counts: false, early: true }
+
+/// Hands over a frame that is already drawn.
+priv fn show(mut cs: Cards, output: core.OutputId, fb: core.FbId) needs { std.sys.Clock, CardDriver, std.os.Libc } { let _ = try cs.show(output, fb, .None) }
+
+/// The same with an image of its own. Returns whether its card took the frame.
+priv fn shows(mut cs: Cards, sim: view std.sync.Mutex<Sim>, output: core.OutputId) -> bool needs { std.sys.Clock, CardDriver, std.os.Libc } {
+    let before = sim.with { mut s => s.commits }
+    import(mut cs, output, ONE)
+    let _ = try cs.show(output, ONE, .None)
+    sim.with { mut s => s.commits == before + 1 }
+}
+
+/// The same on a monitor that is lit.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn show_next(mut cs: Cards, output: core.OutputId, fb: core.FbId) needs { std.sys.Clock, CardDriver, std.os.Libc } { let _ = try cs.show(output, fb, .None) }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hear(mut cs: Cards, bytes: [u8]) { cs.on_events(NVIDIA, bytes, Habits {}) }
+
+/// The kernel echoes the pending attempt on the original controller.
+fn Cards.reply(mut cs: Cards, output: core.OutputId, sequence: u32, at_ns: u64, habits: Habits) {
+    let .Some(i) = cs.heads.find_index({ h => h.id == output }) else { return }
+    let bytes = report(FLIP_COMPLETE, cs.heads[i].attempt(), sequence, at_ns)
+    cs.on_events(cs.heads[i].card, bytes, habits)
+}
+
+fn Head.attempt(h: Head) -> Attempt {
+    if h.flight.stage is .Sent(a) { a } else { Attempt { cookie: Cookie { raw: 0 }, crtc: h.route.crtc } }
+}
+
+/// A `struct drm_event_vblank`.
+fn report(kind: u32, attempt: Attempt, sequence: u32, at_ns: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(kind)
+    b.push_u32_le(32)
+    b.push_u64_le(attempt.cookie.raw)
+    b.push_u32_le((at_ns / 1_000_000_000).to_u32())
+    b.push_u32_le((at_ns % 1_000_000_000 / 1000).to_u32())
+    b.push_u32_le(sequence)
+    b.push_u32_le(attempt.crtc)
+    b
+}
+
+test "a monitor plugged in while running is lit, and one that is pulled goes, whatever the kernel names" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        assert told(mut cs) == "0 is DP-1, 1 is DP-4"
+        change(sim, [1, 3, 4], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "2 is DP-3"
+        change(sim, [3, 4], .Connector { card: NVIDIA, id: 1 })
+        search(mut cs)
+        assert told(mut cs) == "0 is gone"
+        change(sim, [3], .Any)
+        search(mut cs)
+        assert told(mut cs) == "1 is gone"
+    } }
+}
+
+test "a driver that notices monitors itself is asked only where something may be plugged in" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        sim.with { mut s => { s.unsure = [3]; for i in 0..2u64 { s.cards[i].notices = true } } }
+        lend_both(mut cs, sim)?
+        assert told(mut cs) == "0 is DP-1, 1 is DP-4" && asked(sim) == [1u32, 3, 4]
+        change(sim, [1, 2, 4], .Connector { card: NVIDIA, id: 2 })
+        search(mut cs)
+        assert told(mut cs) == "2 is DP-2" && asked(sim) == [2u32]
+        change(sim, [2, 4], .Connector { card: NVIDIA, id: 1 })
+        search(mut cs)
+        assert told(mut cs) == "0 is gone" && asked(sim).is_empty()
+        // Another monitor may be on the same connector.
+        change(sim, [2, 4], .Connector { card: NVIDIA, id: 2 })
+        search(mut cs)
+        assert told(mut cs) == "" && asked(sim) == [2u32]
+        // News was lost while another terminal had the card.
+        cs.pause(NVIDIA)
+        change(sim, [3, 4], .Any)
+        search(mut cs)
+        let _ = asked(sim)
+        cs.regain(NVIDIA, 0)
+        search(mut cs)
+        assert told(mut cs) == "2 is gone, 3 is DP-3" && asked(sim) == [3u32]
+    } }
+}
+
+test "a monitor that its card gave up sending to is lit anew, and the others stay as they are" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 2]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        assert told(mut cs) == "0 is DP-1, 1 is DP-2"
+        assert shows(mut cs, sim, FIRST_LIT)
+        sim.with { mut s => s.cards[0].cut_off[1] = true }
+        change(sim, [1, 2], .Connector { card: NVIDIA, id: 1 })
+        search(mut cs)
+        assert told(mut cs) == "0 is gone, 2 is DP-1"
+    } }
+}
+
+test "a monitor whose link keeps failing is lit again after ever longer rests, and then only once it was pulled" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let now: u64 = 0
+        let rests: Vec<u64> = []
+        for _ in 0..1000u64 {
+            while cs.next() is .Some(e) {
+                let .Connected { output, .. } = e else { continue }
+                assert shows(mut cs, sim, output)
+                sim.with { mut s => s.cards[0].cut_off[1] = true }
+                change(sim, [1], .Connector { card: NVIDIA, id: 1 })
+            }
+            let _ = cs.look(now)
+            if cs.wake(now) is .Some(at) && at > now { rests.push((at - now) / 1_000_000); now = at }
+        }
+        assert rests == [100u64, 200, 400, 800, 1600, 3200, 6400, 10000, 10000, 10000, 10000]
+        assert told(mut cs) == "DP-1: its connection keeps failing. Check the cable, then plug it in again" && cs.wake(now).is_none()
+        // Something happens to another monitor, and the driver tells late that the link failed once more.
+        change(sim, [1], .Connector { card: NVIDIA, id: 2 })
+        search(mut cs)
+        sim.with { mut s => s.cards[0].cut_off[1] = true }
+        change(sim, [1], .Connector { card: NVIDIA, id: 1 })
+        search(mut cs)
+        assert told(mut cs) == "" && cs.wake(now).is_none()
+        // The cable was pulled and is back before anyone asked.
+        change(sim, [1], .Connector { card: NVIDIA, id: 1 })
+        search(mut cs)
+        assert told(mut cs) == "13 is DP-1"
+    } }
+}
+
+test "a monitor that is dark because of its link is lit when the kernel names it, but not for that link" {
+    for (news, lit) in [
+        (Changed.Connector { card: NVIDIA, id: 1 }, true), (.Connector { card: NVIDIA, id: 2 }, false), (.Connector { card: INTEL, id: 1 }, false), (.Card(NVIDIA), false), (.Any, false)
+    ] {
+        let sim = std.sync.Mutex.new(Sim.new([1]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+            let cs = Cards.new(0)?
+            defer cs.close()
+            lend_both(mut cs, sim)?
+            for connected in ["0 is DP-1", "0 is gone, 1 is DP-1"] {
+                assert told(mut cs) == connected
+                let output = cs.heads[0].id
+                assert shows(mut cs, sim, output)
+                sim.with { mut s => { s.cards[0].cut_off[1] = true; s.echo = .Some(.Connector { card: NVIDIA, id: 1 }) } }
+                change(sim, [1], .Connector { card: NVIDIA, id: 1 })
+                search(mut cs)
+            }
+            // The driver told of the link once more while the monitor was turned off.
+            assert told(mut cs) == "1 is gone" && cs.wake(0) == .Some(100_000_000)
+            // Nothing can be done about it while another terminal has the card.
+            cs.pause(NVIDIA)
+            assert cs.wake(200_000_000).is_none() && !cs.look(200_000_000)
+            cs.away.clear()
+            assert cs.wake(0) == .Some(100_000_000)
+            change(sim, [1], news)
+            search(mut cs)
+            // The next look at the card changes nothing more.
+            change(sim, [1], .Connector { card: NVIDIA, id: 2 })
+            search(mut cs)
+            assert told(mut cs) == (if lit { "2 is DP-1" } else { "" }) && cs.wake(0).is_none() == lit
+        } }
+    }
+}
+
+test "a monitor that is dark because of its link is lit after it was pulled, also if its card could not say so" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        for connected in ["0 is DP-1", "0 is gone, 1 is DP-1"] {
+            assert told(mut cs) == connected
+            let output = cs.heads[0].id
+            assert shows(mut cs, sim, output)
+            sim.with { mut s => s.cards[0].cut_off[1] = true }
+            change(sim, [1], .Connector { card: NVIDIA, id: 1 })
+            search(mut cs)
+        }
+        assert told(mut cs) == "1 is gone"
+        // The driver tells late that the link failed, and it can't be marked good again.
+        sim.with { mut s => s.cards[0].cut_off[1] = true }
+        for (kind, said) in [(core.ScreenError.Paused, ""), (.Refused, "connector 1: it is broken")] {
+            sim.with { mut s => s.faults.clear() }
+            break_down(sim, .Darkening, 0, kind)
+            change(sim, [1], .Connector { card: NVIDIA, id: 1 })
+            search(mut cs)
+            assert told(mut cs) == said
+        }
+        sim.with { mut s => { s.faults.clear(); s.cards[0].cut_off[1] = false } }
+        break_down(sim, .Reading, 1, .Refused)
+        change(sim, [], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "connector 1: it is broken"
+        sim.with { mut s => s.faults.clear() }
+        change(sim, [1], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "2 is DP-1"
+    } }
+}
+
+test "a link counts as failed only while its monitor is lit, and is forgotten when a dock goes with it" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 3]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        assert shows(mut cs, sim, SECOND_LIT)
+        sim.with { mut s => s.cards[0].cut_off[3] = true }
+        change(sim, [1, 3], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "0 is DP-1, 1 is DP-3, 1 is gone, 2 is DP-3"
+        // The driver takes modes away that the slower link can't carry, and tells late that it failed.
+        sim.with { mut s => { s.cards[0].slower = true; s.cards[0].cut_off[3] = true } }
+        change(sim, [1, 3], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "0 is gone, 2 is gone, 3 is DP-1, 4 is DP-3"
+        let fourth = core.OutputId { raw: 4 }
+        assert shows(mut cs, sim, fourth)
+        sim.with { mut s => s.cards[0].cut_off[3] = true }
+        change(sim, [1, 3], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "4 is gone" && cs.wake(0).is_some()
+        sim.with { mut s => s.cards[0].last = 2 }
+        change(sim, [1], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "" && cs.wake(0).is_none()
+    } }
+}
+
+test "every monitor is lit in either order, whatever another program left on the card" {
+    let dark = SimCard { first: 1, last: 3, clocks: 3, roaming: true }
+    for left in [
+        // The same picture on two monitors.
+        SimCard { sockets: [0, 41, 41, 0, 0], planes: [41, 41, 0, 0, 0], ..dark }
+        // Each monitor with the clock or plane that the other one gets, and one that was pulled.
+        SimCard { sockets: [0, 0, 0, 41, 0], planes: [0, 42, 41, 0, 0], ..dark }
+        SimCard { sockets: [0, 0, 41, 42, 0], planes: [42, 42, 0, 41, 0], ..dark }
+    ] {
+        for order in [[FIRST_LIT, SECOND_LIT], [SECOND_LIT, FIRST_LIT]] {
+            let sim = std.sync.Mutex.new(Sim { cards: [left, SimCard { first: 4, last: 4, clocks: 1 }], ..Sim.new([]) })
+            defer { let _ = std.sync.Mutex.into_inner(move sim) }
+            sim.with { mut s => s.plug([1, 2]) }
+            provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+                let cs = Cards.new(0)?
+                defer cs.close()
+                lend_both(mut cs, sim)?
+                for output in order { assert shows(mut cs, sim, output) }
+                let now = sim.with { mut s => { assert !s.twice; s.cards[0] } }
+                assert now.sockets[1] != 0 && now.sockets[2] != 0 && now.sockets[1] != now.sockets[2] && now.planes[0] == 0
+            } }
+        }
+    }
+}
+
+test "a connector that was in the way and vanished keeps no monitor from being lit" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        sim.with { mut s => s.cards[0].sockets[3] = 41 }
+        lend_both(mut cs, sim)?
+        sim.with { mut s => { s.cards[0].sockets[3] = 0; s.cards[0].last = 2 } }
+        assert shows(mut cs, sim, FIRST_LIT)
+    } }
+}
+
+test "a monitor whose clock was taken away is lit again, whether the kernel says so or refuses a frame" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        assert shows(mut cs, sim, FIRST_LIT)
+        cs.reply(FIRST_LIT, 9, 3_000_500_000, Habits {})
+        sim.with { mut s => s.cards[0].lose(1) }
+        assert !shows(mut cs, sim, FIRST_LIT)
+        search(mut cs)
+        assert shows(mut cs, sim, FIRST_LIT)
+        let _ = told(mut cs)
+        sim.with { mut s => s.cards[0].lose(1) }
+        change(sim, [1], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "0 is gone, 1 is DP-1"
+    } }
+}
+
+test "a monitor that cannot be lit leaves its clock to the next one" {
+    for fault in [Doing.Routing, .Dressing] {
+        let sim = std.sync.Mutex.new(Sim.new([1, 2, 3]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+            let cs = Cards.new(0)?
+            defer cs.close()
+            sim.with { mut s => s.cards[0].clocks = 2 }
+            break_down(sim, fault, 1, .Refused)
+            lend_both(mut cs, sim)?
+            let news = told(mut cs)
+            assert news.contains("0 is DP-2, 1 is DP-3, DP-1: ") && !news.contains("another monitor")
+        } }
+    }
+}
+
+test "frames go out between any two questions to a driver" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        sim.with { mut s => s.asked.clear() }
+        change(sim, [1, 2], .Card(NVIDIA))
+        for asked in 1..4u64 { assert cs.look(0) && sim.with { mut s => s.asked.len() } == asked && cs.searching() }
+        assert cs.look(0) && !cs.searching() && !cs.look(0)
+    } }
+}
+
+test "while another terminal has a card its search waits, and nothing that happened meanwhile is lost" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        change(sim, [2, 4], .Card(NVIDIA))
+        let _ = cs.look(0)
+        sim.with { mut s => s.asked.clear() }
+        cs.pause(NVIDIA)
+        cs.pause(INTEL)
+        search(mut cs)
+        let listed = sim.with { mut s => s.listed }
+        for news in [Changed.Connector { card: NVIDIA, id: 3 }, .Card(NVIDIA), .Any] { change(sim, [2, 3, 4], news) }
+        search(mut cs)
+        assert sim.with { mut s => s.listed } == listed
+        assert !cs.look(0) && cs.wake(0).is_none() && sim.with { mut s => s.asked.is_empty() } && told(mut cs) == ""
+        cs.regain(NVIDIA, 0)
+        search(mut cs)
+        assert told(mut cs) == "0 is gone, 2 is DP-2, 3 is DP-3"
+    } }
+}
+
+test "a card that comes back is lit at once with what its driver knew, and asked after that" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 2]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        sim.with { mut s => { s.plug([2, 3]); s.asked.clear() } }
+        cs.pause(NVIDIA)
+        show(mut cs, FIRST_LIT, ONE)
+        assert sim.with { mut s => s.commits == 0 }
+        cs.regain(NVIDIA, 0)
+        assert sim.with { mut s => s.commits == 1 && s.lighting && s.asked.is_empty() }
+        search(mut cs)
+        assert told(mut cs) == "0 is gone, 2 is DP-3"
+    } }
+}
+
+test "everything is set again on a card that comes back, and only the picture changes after that" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        images(mut cs, FIRST_LIT)
+        for _ in 0..2u8 {
+            for lighting in [true, false] {
+                if lighting { assert shows(mut cs, sim, FIRST_LIT) } else { show_next(mut cs, FIRST_LIT, ONE) }
+                assert sim.with { mut s => s.lighting == lighting && (s.changes == 1) == !lighting }
+                cs.reply(FIRST_LIT, 9, 3_000_500_000, Habits {})
+            }
+            cs.pause(NVIDIA)
+            cs.regain(NVIDIA, 0)
+            search(mut cs)
+        }
+    } }
+}
+
+test "a monitor that shows something does not go dark when another is plugged in" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        images(mut cs, FIRST_LIT)
+        show(mut cs, FIRST_LIT, ONE)
+        cs.reply(FIRST_LIT, 9, 3_000_500_000, Habits {})
+        change(sim, [1, 2], .Card(NVIDIA))
+        search(mut cs)
+        show(mut cs, FIRST_LIT, TWO)
+        assert sim.with { mut s => !s.lighting && s.changes == 1 }
+    } }
+}
+
+test "a monitor its card cannot light is reported, and the others on the card are lit" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 2, 3, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        break_down(sim, .Routing, 1, .Refused)
+        break_down(sim, .Reading, 3, .Refused)
+        lend_both(mut cs, sim)?
+        assert told(mut cs).starts_with("0 is DP-2, 1 is DP-4") && cs.trouble().is_none()
+    } }
+}
+
+test "a connector that cannot be asked keeps no other from being found" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 2, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        break_down(sim, .Asking, 1, .Refused)
+        lend_both(mut cs, sim)?
+        assert told(mut cs) == "0 is DP-2, 1 is DP-4, connector 1: it is broken"
+    } }
+}
+
+test "a card that is gone when it is asked, read or settled takes only its own monitors along" {
+    for (of, id) in [(Doing.Asking, 2u32), (.Reporting, 1), (.Reading, 1)] {
+        let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+            let cs = Cards.new(0)?
+            defer cs.close()
+            lend_both(mut cs, sim)?
+            let _ = told(mut cs)
+            break_down(sim, of, id, .Gone)
+            change(sim, [1, 4], .Card(NVIDIA))
+            search(mut cs)
+            assert told(mut cs) == "0 is gone, card 1: it is broken" && cs.cards.len_linear() == 1
+            images(mut cs, SECOND_LIT)
+            show(mut cs, SECOND_LIT, ONE)
+            assert sim.with { mut s => s.commits == 1 }
+        } }
+    }
+}
+
+test "a failing card that cannot even clean up does not stop the other" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        break_down(sim, .Freeing, 1, .Refused)
+        cs.remove(NVIDIA)
+        assert told(mut cs) == "0 is gone, DP-1: its card did not free it: it is broken"
+        images(mut cs, SECOND_LIT)
+        show(mut cs, SECOND_LIT, ONE)
+        assert sim.with { mut s => s.commits == 1 }
+    } }
+}
+
+test "a monitor that cannot be turned off is reported and forgotten" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        images(mut cs, FIRST_LIT)
+        show(mut cs, FIRST_LIT, ONE)
+        let _ = told(mut cs)
+        break_down(sim, .Darkening, 0, .Refused)
+        change(sim, [4], .Card(NVIDIA))
+        search(mut cs)
+        assert told(mut cs) == "0 is gone, DP-1: it was unplugged, and its card would not turn it off: it is broken"
+    } }
+}
+
+test "a frame that its card refuses is answered, people hear why once, and the next one can go" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        for kind in [core.ScreenError.Busy, .Refused, .Gone] {
+            break_down(sim, .Showing, 0, kind)
+            show(mut cs, FIRST_LIT, ONE)
+            assert told(mut cs) == "0 failed: $kind${if kind == .Refused { ", DP-1: its card refused a frame: it is broken" } else { "" }}"
+            show(mut cs, FIRST_LIT, ONE)
+            assert told(mut cs) == "0 failed: $kind"
+            sim.with { mut s => s.faults.clear() }
+        }
+        show(mut cs, FIRST_LIT, ONE)
+        assert told(mut cs) == "" && sim.with { mut s => s.commits == 1 }
+        cs.reply(FIRST_LIT, 9, 3_000_500_000, Habits {})
+        let _ = told(mut cs)
+        break_down(sim, .Showing, 0, .Refused)
+        show(mut cs, FIRST_LIT, ONE)
+        assert told(mut cs) == "0 failed: ScreenError.Refused, DP-1: its card refused a frame: it is broken"
+    } }
+}
+
+test "a frame that meets a card just taken away goes out when the card is back" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        break_down(sim, .Showing, 0, .Paused)
+        let fence = std.os.from_raw(os.shared_memory()?)
+        let raw = fence.borrow().raw_fd()
+        cs.show(FIRST_LIT, TWO, .Some(move fence))?
+        assert told(mut cs) == "" && open(raw)
+        cs.pause(NVIDIA)
+        sim.with { mut s => s.faults.clear() }
+        cs.regain(NVIDIA, 0)
+        assert sim.with { mut s => s.commits == 1 && s.shown == 12 && s.fence == .Some(raw) } && !open(raw)
+        cs.reply(FIRST_LIT, 9, 3_000_500_000, Habits {})
+        assert told(mut cs) == "0 showed a frame, 0 let the last one go"
+    } }
+}
+
+priv fn open(fd: i32) -> bool needs { std.os.Libc } { (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() }
+
+test "a monitor that goes takes its images and the fence of its waiting frame along" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        cs.release(FIRST_LIT, ONE)
+        assert sim.with { mut s => s.images == [12u32] }
+        cs.pause(NVIDIA)
+        let fence = std.os.from_raw(os.shared_memory()?)
+        let raw = fence.borrow().raw_fd()
+        cs.show(FIRST_LIT, TWO, .Some(move fence))?
+        cs.remove(NVIDIA)
+        assert told(mut cs) == "0 is gone" && !open(raw) && sim.with { mut s => s.images.is_empty() }
+        let late = std.os.from_raw(os.shared_memory()?)
+        let late_raw = late.borrow().raw_fd()
+        assert (try cs.show(FIRST_LIT, TWO, .Some(move late))) is .Err(.Gone)
+        assert told(mut cs) == "" && !open(late_raw)
+    } }
+}
+
+test "core hears of each image whether its card took it, and people hear once of a card that keeps refusing" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        break_down(sim, .Importing, 0, .Refused)
+        for _ in 0..2u8 {
+            cs.import(FIRST_LIT, ONE, PICTURE_OF_1920)
+            assert told(mut cs) == "0 failed: ScreenError.Refused, DP-1: its card does not take the picture: it is broken"
+            cs.import(FIRST_LIT, ONE, PICTURE_OF_1920)
+            assert told(mut cs) == "0 failed: ScreenError.Refused"
+            sim.with { mut s => s.faults.clear() }
+            cs.import(FIRST_LIT, TWO, PICTURE_OF_1920)
+            assert told(mut cs) == "0 takes 72"
+            break_down(sim, .Importing, 0, .Refused)
+        }
+    } }
+}
+
+test "several refresh reports arrive at once, and strange ones are passed over" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 2]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        for output in [FIRST_LIT, SECOND_LIT] {
+            images(mut cs, output)
+            show(mut cs, output, ONE)
+        }
+        let _ = told(mut cs)
+        let bytes = report(99, SENT, 1, 0)
+        for part in [3u32, 24, 0, 0, 0, 0] { bytes.push_u32_le(part) }
+        let first = cs.heads[0].attempt()
+        let second = cs.heads[1].attempt()
+        let stale = Attempt { cookie: Cookie { raw: 7 }, crtc: FIRST_CRTC }
+        for (attempt, sequence) in [(second, 2u32), (stale, 3), (first, 4), (first, 5)] { bytes.append_move(report(FLIP_COMPLETE, attempt, sequence, 3_000_500_000)) }
+        hear(mut cs, bytes)
+        assert cs.next() is .Some(.Flipped { output, sequence, at_ns, .. }) && output == SECOND_LIT && sequence == .Some(2) && at_ns == 3_000_500_000
+        assert told(mut cs) == "1 let the last one go, 0 showed a frame, 0 let the last one go"
+    } }
+}
+
+test "trouble with a connector is not told of the other card's connector with the same number" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        sim.with { mut s => { s.cards[1] = SimCard { first: 1, last: 1, ..s.cards[1] }; s.plug([1]) } }
+        lend(mut cs, sim, 0)?
+        search(mut cs)
+        assert told(mut cs) == "0 is DP-1"
+        break_down(sim, .Asking, 1, .Refused)
+        lend(mut cs, sim, 1)?
+        search(mut cs)
+        assert told(mut cs) == "connector 1: it is broken"
+    } }
+}
+
+test "a driver that counts no refreshes is not believed when it says 0, and may read the last picture for another refresh" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        show(mut cs, FIRST_LIT, ONE)
+        cs.reply(FIRST_LIT, 0, 3_000_500_000, UNCOUNTED)
+        assert cs.next() is .Some(.Flipped { sequence, .. }) && sequence.is_none()
+        let .Some(at) = cs.wake(0) else { fail std.Malformed { at: 0 } }
+        assert at - 3_000_500_000 >= 1_000_000_000_000 / mode(FAST).refresh_millihertz.to_u64()
+        let _ = cs.look(at - 1)
+        assert told(mut cs) == ""
+        let _ = cs.look(at)
+        assert told(mut cs) == "0 let the last one go" && cs.wake(0).is_none()
+    } }
+}
+
+test "core hears whether a monitor's card reads on in the old picture, which is so if it reports early" {
+    for early in [false, true] {
+        let sim = std.sync.Mutex.new(Sim.new([1]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        sim.with { mut s => s.cards[0].early = early }
+        provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+            let cs = Cards.new(0)?
+            defer cs.close()
+            lend(mut cs, sim, 0)?
+            search(mut cs)
+            assert cs.next() is .Some(.Connected { reads_on, .. }) && reads_on == early
+        } }
+    }
+}
+
+test "a report that comes before the wait is over says first that the last picture is free" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        for fb in [ONE, TWO] {
+            show(mut cs, FIRST_LIT, fb)
+            // It can also be set to count refreshes, and still reports early.
+            cs.reply(FIRST_LIT, 0, 3_000_500_000, Habits { early: true })
+        }
+        assert told(mut cs) == "0 showed a frame, 0 let the last one go, 0 showed a frame"
+    } }
+}
+
+test "a card that is lost in the middle of a search ends it" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        change(sim, [1, 2], .Card(NVIDIA))
+        assert cs.look(0) && cs.searching()
+        cs.remove(NVIDIA)
+        assert !cs.searching()
+    } }
+}
+
+test "only a refusal that passes on its own is tried again soon" {
+    for (code, kind) in [(std.os.EACCES, core.ScreenError.Paused), (std.os.EBUSY, .Busy), (UNPLUGGED, .Gone), (std.os.EINVAL, .Refused)] {
+        assert refusal(std.os.Errno { code }).kind == kind
+    }
+}
+
+test "a commit lists each object once, with all its settings" {
+    provide { os.Memory } {
+        let b = Batch.open()?
+        defer b.close()
+        for (object, value) in [(5u32, 1u64), (5, 2), (9, 3)] { b.add(Setting { object, property: value.to_u32() + 100, value })? }
+        assert b.objects == [5u32, 9] && b.counts == [2u32, 1] && b.properties == [101u32, 102, 103] && b.values == [1u64, 2, 3]
+    }
+}
+
+/// A monitor needs 20 settings on 5 objects. Intel's cards have up to 8 planes for each CRTC, which
+/// may all have to go off, and 4 more monitors may show the same picture.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fill(mut b: Batch) fails { Refusal } {
+    for object in 0..5u32 { for value in 0..4u64 { b.add(Setting { object, property: 1, value })? } }
+    for object in 5..13u32 { for value in 0..2u64 { b.add(Setting { object, property: 1, value })? } }
+    for object in 13..17u32 { b.add(Setting { object, property: 1, value: 0 })? }
+}
+
+test "lighting a monitor on a card in full use fits in the room for a commit" {
+    provide { os.Memory } {
+        let b = Batch.open()?
+        defer b.close()
+        fill(mut b)?
+        assert b.objects.len() == 17
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn largest_request(mut b: Batch) fails { Refusal } {
+    for i in 0..MOST_SETTINGS { b.add(Setting { object: i.to_u32(), property: 1, value: i })? }
+    assert (try b.add(Setting { object: 0, property: 2, value: 0 })) is .Err(e) && e.kind == .Refused
+    b.check()
+}
+
+test "an extra property is refused before it can change the request" {
+    provide { os.Memory, std.Unsafe } {
+        let b = Batch.open()?
+        defer b.close()
+        largest_request(mut b)?
+        assert b.objects.len() == MOST_SETTINGS && b.values[MOST_SETTINGS - 1] == MOST_SETTINGS - 1
+        let _ = b.request.put_all(b.objects)
+        let _ = b.request.put_all(b.counts)
+        let _ = b.request.put_all(b.properties)
+        let _ = b.request.put_all(b.values)
+        b.clear()
+        fill(mut b)?
+        b.check()
+    }
+}
+
+test "a paused card takes no commit, even if a second request is refused" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        cs.pause(NVIDIA)
+        cs.show(FIRST_LIT, ONE, .None)?
+        assert (try cs.show(FIRST_LIT, TWO, .None)) is .Err(.Busy)
+        assert sim.with { mut s => s.commits == 0 }
+        cs.regain(NVIDIA, 0)
+        assert sim.with { mut s => s.commits == 1 && s.shown == 11 }
+    } }
+}
+
+test "a repeated report for the first picture cannot put the second on screen" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        assert told(mut cs) == "0 is DP-1"
+        images(mut cs, FIRST_LIT)
+        show(mut cs, FIRST_LIT, ONE)
+        let a = sim.with { mut s => s.cookie ?? Cookie { raw: 0 } }
+        let first = report(FLIP_COMPLETE, Attempt { cookie: a, crtc: FIRST_CRTC }, 9, 0)
+        hear(mut cs, first)
+        assert told(mut cs) == "0 showed a frame, 0 let the last one go"
+        show_next(mut cs, FIRST_LIT, TWO)
+        assert sim.with({ mut s => s.commits }) == 2
+        hear(mut cs, first)
+        assert told(mut cs) == ""
+        let b = sim.with { mut s => s.cookie ?? Cookie { raw: 0 } }
+        assert a != b
+        hear(mut cs, report(FLIP_COMPLETE, Attempt { cookie: b, crtc: FIRST_CRTC + 1 }, 10, 0))
+        let correct = report(FLIP_COMPLETE, Attempt { cookie: b, crtc: FIRST_CRTC }, 9, 0)
+        cs.on_events(INTEL, correct, Habits {})
+        assert told(mut cs) == ""
+        hear(mut cs, correct)
+        assert told(mut cs) == "0 showed a frame, 0 let the last one go"
+    } }
+}
+
+test "a permission retry and a new loan never accept the previous attempt" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        break_down(sim, .Showing, 0, .Paused)
+        show(mut cs, FIRST_LIT, ONE)
+        let refused = sim.with { mut s => s.cookie ?? Cookie { raw: 0 } }
+        cs.pause(NVIDIA)
+        sim.with { mut s => s.faults.clear() }
+        cs.regain(NVIDIA, 0)
+        let retry = sim.with { mut s => s.cookie ?? Cookie { raw: 0 } }
+        assert retry != refused
+        hear(mut cs, report(FLIP_COMPLETE, Attempt { cookie: refused, crtc: FIRST_CRTC }, 1, 0))
+        assert told(mut cs) == ""
+        cs.remove(NVIDIA)
+        lend(mut cs, sim, 0)?
+        search(mut cs)
+        assert told(mut cs) == "0 is gone, 1 is DP-1"
+        images(mut cs, SECOND_LIT)
+        show(mut cs, SECOND_LIT, ONE)
+        hear(mut cs, report(FLIP_COMPLETE, Attempt { cookie: retry, crtc: FIRST_CRTC }, 2, 0))
+        assert told(mut cs) == ""
+        cs.reply(SECOND_LIT, 2, 0, Habits {})
+        assert told(mut cs) == "1 showed a frame, 1 let the last one go"
+    } }
+}
+
+test "the last attempt uses all 64 bits and exhaustion cannot recycle a cookie" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let output = core.OutputId { raw: std.u32.MAX - 1 }
+        let cs = Cards.new(output.raw)?
+        defer cs.close()
+        lend(mut cs, sim, 0)?
+        search(mut cs)
+        assert cs.next() is .Some(.Connected { output: id, .. }) && id == output
+        images(mut cs, output)
+        cs.attempts = LAST_ATTEMPT - 1
+        show(mut cs, output, ONE)
+        assert sim.with({ mut s => s.cookie }) == .Some(Cookie { raw: std.u64.MAX })
+        hear(mut cs, report(FLIP_COMPLETE, Attempt { cookie: Cookie { raw: std.u32.MAX.to_u64() }, crtc: FIRST_CRTC }, 1, 0))
+        assert cs.next().is_none()
+        cs.reply(output, 1, 0, Habits {})
+        assert cs.next() is .Some(.Flipped { .. }) && cs.next() is .Some(.Cleared { .. })
+        show(mut cs, output, TWO)
+        assert cs.next() is .Some(.Failed { error: .Gone, .. }) && sim.with({ mut s => s.commits }) == 1
+        cs.remove(NVIDIA)
+        lend(mut cs, sim, 0)?
+        search(mut cs)
+        assert cs.next() is .Some(.Gone { .. }) && cs.next().is_none()
+        assert cs.trouble() is .Some(.Monitor { .. })
+    } }
+}
+
+test "a timeout after acceptance leaves the old and new images in use until the matching report and final read" {
+    let sim = std.sync.Mutex.new(Sim.new([1]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let cs = Cards.new(0)?
+        defer cs.close()
+        lend_both(mut cs, sim)?
+        let _ = told(mut cs)
+        images(mut cs, FIRST_LIT)
+        let a = core.Submission { raw: 8 }
+        let b = core.Submission { raw: 9 }
+        cs.show(FIRST_LIT, ONE, .None, a)?
+        assert sim.with { mut s => s.lighting && s.commits == 1 }
+        assert cs.next().is_none()
+        cs.reply(FIRST_LIT, 1, 0, UNCOUNTED)
+        assert cs.next() is .Some(.Flipped { submission, .. }) && submission == a
+        sim.with { mut s => s.timeout_after_accept = true }
+        cs.show(FIRST_LIT, TWO, .None, b)?
+        assert sim.with { mut s => !s.lighting && s.commits == 2 && s.shown == 12 }
+        assert cs.next() is .Some(.Unknown { submission, .. }) && submission == b
+        assert cs.next().is_none() && (try cs.show(FIRST_LIT, ONE, .None, a)) is .Err(.Busy)
+        for fb in [ONE, TWO] { cs.release(FIRST_LIT, fb) }
+        assert sim.with { mut s => s.images == [11u32, 12] }
+        let cookie = sim.with { mut s => s.cookie ?? Cookie { raw: 0 } }
+        let bytes = report(FLIP_COMPLETE, Attempt { cookie, crtc: FIRST_CRTC }, 2, 0)
+        let received: u64 = 3_000_000_000
+        cs.on_events(NVIDIA, bytes, UNCOUNTED, received)
+        assert cs.next() is .Some(.Cleared { submission, .. }) && submission == a
+        assert cs.next() is .Some(.Flipped { submission, at_ns, .. }) && submission == b && at_ns == 0
+        cs.on_events(NVIDIA, bytes, UNCOUNTED, received)
+        assert cs.next().is_none()
+        let until = cs.wake(received) ?? 0
+        assert until > received
+        let _ = cs.look(until - 1)
+        for fb in [ONE, TWO] { cs.release(FIRST_LIT, fb) }
+        assert cs.next().is_none() && sim.with({ mut s => s.images.len() }) == 2
+        let _ = cs.look(until)
+        assert cs.next() is .Some(.Cleared { submission, .. }) && submission == b
+        for fb in [ONE, TWO] { cs.release(FIRST_LIT, fb) }
+        assert sim.with { mut s => s.images == [12u32] }
+    } }
+}
+
+test "a failed enable stays in doubt only if it could have reached hardware" {
+    for code in [std.os.EACCES, std.os.EBUSY, std.os.EINVAL] { assert !atomic_error(std.os.Errno { code }, true).uncertain }
+    for code in [5i32, 110, UNPLUGGED] {
+        assert atomic_error(std.os.Errno { code }, true).uncertain
+        assert !atomic_error(std.os.Errno { code }, false).uncertain
+    }
+}
+
+test "a blocking disable cannot turn a drained flip into evidence of displacement" {
+    for fails_off in [false, true] {
+        let sim = std.sync.Mutex.new(Sim.new([1]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+            let cs = Cards.new(0)?
+            defer cs.close()
+            lend_both(mut cs, sim)?
+            let _ = told(mut cs)
+            images(mut cs, FIRST_LIT)
+            show(mut cs, FIRST_LIT, ONE)
+            cs.reply(FIRST_LIT, 1, 0, Habits {})
+            let _ = told(mut cs)
+            show_next(mut cs, FIRST_LIT, TWO)
+            let cookie = sim.with { mut s => s.cookie ?? Cookie { raw: 0 } }
+            if fails_off { break_down(sim, .Darkening, 0, .Refused) }
+            change(sim, [], .Card(NVIDIA))
+            search(mut cs)
+            // A timeout can return success and drain the outstanding event.
+            // The reader of the fd sees the drained bytes after the ioctl.
+            assert sim.with { mut s => s.cookie.is_none() }
+            cs.on_events(NVIDIA, report(FLIP_COMPLETE, Attempt { cookie, crtc: FIRST_CRTC }, 2, 0), UNCOUNTED)
+            assert cs.next() is .Some(.Gone { output }) && output == FIRST_LIT
+            assert cs.next().is_none() && cs.trouble().is_some() == fails_off
+        } }
+    }
+}

@@ -32,6 +32,10 @@ _Avoid_: Direct scanout, bypass, unredirect
 A hidden **workspace** that a key shows over the current one.
 _Avoid_: Special workspace, dropdown
 
+**Login session**:
+One person's stay at one screen and keyboard, from logging in to logging out, as systemd-logind records it. The **compositor** takes over the display on its behalf.
+_Avoid_: Seat, user session
+
 **Login screen**:
 What people see before a session starts. It exits once the session is running. The **shell**'s lock screen is something else: it guards a session that is already running.
 _Avoid_: Greeter, display manager
@@ -47,3 +51,19 @@ _Avoid_: Adapter, implementation, handler, backend
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
+
+**Route**:
+How a picture gets from the GPU that draws it to the graphics card that its monitor is plugged into. It is drawn straight where the card reads it, copied there by the drawing GPU, read into a local image by the monitor's GPU, or drawn locally. When one is refused, the next one takes over.
+_Avoid_: Path, PRIME, offload
+
+**Lookout**:
+The thread that waits for one GPU, so that the thread that draws on it never has to. It rings that thread's bell whenever the GPU is done with something, and sleeps while nothing is drawn.
+_Avoid_: Waiter, watcher, fence thread
+
+**Drawing ahead**:
+Drawing a monitor's next picture while the one before it is still on its way to the screen. It gives a slow GPU a second refresh of time, and shows every picture one refresh later.
+_Avoid_: Triple buffering, prerendering
+
+**Display submission**:
+One request from the **compositor** to show a picture on a particular monitor. Showing the same image again is a new submission, even if the monitor reports the same refresh number.
+_Avoid_: Flip, refresh, kernel attempt
