@@ -1,0 +1,188 @@
+namespace screens
+
+/// One private foreign trial, starting before the first import on fresh Displays.
+@derive(Copy, Eq) struct PanelTrial { panel: Panel, card: os.Device, route: core.Route }
+
+@derive(Copy, Eq, Show) struct PanelImage {
+    dev: u64
+    inode: u64
+    extent_bytes: u64
+    width: u32
+    height: u32
+    format: u32
+    modifier: u64
+    pitch_bytes: u32
+    offset_bytes: u32
+}
+
+fn PanelImage.fits(i: PanelImage) -> bool {
+    if i.dev == 0 || i.inode == 0 || i.width != 1920 || i.height != 1200 || i.format != FORMAT || i.modifier != 0 { return false }
+    if i.pitch_bytes < 7680 || i.pitch_bytes % 4 != 0 || i.offset_bytes % 4 != 0 { return false }
+    let end = i.offset_bytes.to_u64() + 1199 * i.pitch_bytes.to_u64() + 7680
+    end <= i.extent_bytes && i.extent_bytes <= 16 * 1024 * 1024
+}
+
+fn panel_image(b: core.DmaBuf) -> Option<PanelImage> needs { std.os.Libc } {
+    // Linux x86-64 struct stat: st_dev, st_ino and st_size.
+    let stat = std.sys.CStat { words: [0; 18] }
+    if (try std.os.Libc.fstat(b.fd.raw(), mut stat)).is_err() { return .None }
+    if stat.words[0] <= 0 || stat.words[1] <= 0 || stat.words[6] <= 0 { return .None }
+    let i = PanelImage {
+        dev: stat.words[0].to_u64(), inode: stat.words[1].to_u64(), extent_bytes: stat.words[6].to_u64()
+        width: b.w, height: b.h, format: b.format, modifier: b.modifier, pitch_bytes: b.stride, offset_bytes: b.offset
+    }
+    if i.fits() { .Some(i) } else { .None }
+}
+
+/// Made on the card side during import. Never recover this from a framebuffer number.
+@derive(Copy) struct PanelImport { trial: PanelTrial, image: Image, allocation: PanelImage }
+
+fn Cards.import_panel(mut cs: Cards, trial: PanelTrial, output: core.OutputId, fb: core.FbId, buffer: core.DmaBuf) -> Option<PanelImport> needs { std.sys.Clock, CardDriver, std.os.Libc } {
+    let .Some(i) = cs.heads.find_index({ h => h.id == output }) else { return .None }
+    let allocation: Option<PanelImage> = if cs.heads[i].matches_trial(trial) { panel_image(buffer) } else { .None }
+    let .Some(info) = allocation else {
+        cs.events.push_back(.Failed { output, submission: .None, error: .Refused })
+        return .None
+    }
+    let .Some(image) = cs.take_image(output, fb, buffer) else { return .None }
+    .Some(PanelImport { trial, image, allocation: info })
+}
+
+priv fn Head.matches_trial(h: Head, trial: PanelTrial) -> bool {
+    h.id == trial.panel.output && h.card == trial.card && h.route.crtc == trial.panel.crtc && h.route.plane == trial.panel.plane &&
+        h.route.timings.hdisplay == 1920 && h.route.timings.vdisplay == 1200 && h.route.layouts.contains(0)
+}
+
+@derive(Copy, Eq, Show) enum PinState { Building, Waiting, Sealed, Failed, Revoked, Released }
+
+fn PinState.stop(mut s: PinState) {
+    match s {
+        .Building | .Waiting => s = .Failed
+        .Sealed => s = .Revoked
+        _ => {}
+    }
+}
+
+@derive(Copy, Eq, Show) enum PinAction { Admit, Answer, Seal, Stop, Release { settled: bool, drained: bool } }
+
+/// Before sealing, no descriptor could have left for the reader. After sealing,
+/// the actual queue must also attest disable and the end of its last read.
+fn PinState.apply(mut s: PinState, action: PinAction) -> bool {
+    match action {
+        .Admit if s == .Building => s = .Waiting
+        .Answer if s == .Waiting => s = .Building
+        .Seal if s == .Building => s = .Sealed
+        .Release { settled, drained } => {
+            if !settled || s == .Released || (s == .Sealed || s == .Revoked) && !drained { return false }
+            s = .Released
+        }
+        _ => { s.stop(); return false }
+    }
+    true
+}
+
+priv const PANEL_CAPACITY: u64 = 3
+
+/// A queue refusal leaves no new pin. Once admitted, even an unanswered
+/// import keeps its duplicate until teardown of the exact trial.
+linear struct PanelPins {
+    trial: PanelTrial
+    state: PinState = .Building
+    priv files: Vec<std.os.Fd>
+    priv images: Vec<PanelImage> = Vec.with_capacity<PanelImage>(PANEL_CAPACITY)
+    priv slots: Vec<PanelSlot> = Vec.with_capacity<PanelSlot>(PANEL_CAPACITY)
+}
+
+fn PanelPins.new(trial: PanelTrial) -> PanelPins {
+    PanelPins { trial, files: Vec.new_linear<std.os.Fd>() }
+}
+
+priv fn PanelPins.ready(p: PanelPins, d: Displays) -> bool {
+    let t = p.trial
+    let source = match t.route { .Straight(g) | .Copied(g) | .Pulled(g) => g, .Own => return false }
+    if source.raw == t.card.minor || d.fbs.to_u64() != p.images.len() { return false }
+    let a = t.panel
+    if a.trial == 0 || a.group == 0 || a.file == 0 || a.loan == 0 || a.crtc == 0 || a.plane == 0 { return false }
+    for side in d.sides {
+        if side.card != t.card || side.briefing.grant != (Grant { loan: .Held }) { continue }
+        return side.pictures.any { pic => pic.output == a.output && pic.w == 1920 && pic.h == 1200 }
+    }
+    false
+}
+
+fn PanelPins.import(mut p: PanelPins, mut d: Displays, buffer: core.DmaBuf) needs { std.os.Libc } fails { core.ScreenError } {
+    errdefer p.state.stop()
+    if p.state != .Building || p.images.len() >= PANEL_CAPACITY || !p.ready(d) { fail .Refused }
+    let fd = os.keep(buffer.fd) catch { _ => fail .Refused }
+    errdefer std.os.close_quiet(move fd)
+    let kept = core.DmaBuf { fd: events.Lent.of(fd), ..buffer }
+    let .Some(i) = panel_image(kept) else { fail .Refused }
+    if p.images.any({ old => old.dev == i.dev && old.inode == i.inode }) { fail .Refused }
+    d.import(p.trial.panel.output, kept)?
+    p.files.push_linear(move fd)
+    p.images.push(i)
+    assert d.fbs.to_u64() == p.images.len()
+    let admitted = p.state.apply(.Admit)
+    assert admitted
+}
+
+fn PanelPins.answer(mut p: PanelPins, receipt: Option<PanelImport>, event: core.ScreenEvent) -> bool {
+    let .Some(r) = receipt else { p.state.stop(); return false }
+    let .Imported { output, fb } = event else { p.state.stop(); return false }
+    let n = p.images.len()
+    let same = r.trial == p.trial && output == p.trial.panel.output && r.image.output == output && r.image.fb == fb &&
+        fb.raw.to_u64() == n && n > 0 && r.allocation == p.images[n - 1] && r.image.raw != 0 && !p.slots.any({ s => s.raw == r.image.raw })
+    if !same { p.state.stop(); return false }
+    if !p.state.apply(.Answer) { return false }
+    p.slots.push(PanelSlot { storage: n, fb, raw: r.image.raw })
+    assert p.slots.len() == p.files.view_linear().len()
+    true
+}
+
+fn PanelPins.seal(mut p: PanelPins, d: Displays) -> bool {
+    if p.slots.len() < 2 || !p.ready(d) { p.state.stop(); return false }
+    p.state.apply(.Seal)
+}
+
+/// Recheck at queue boundaries, including ordinary imports which bypassed
+/// the isolated owner. Revocation is sticky, even on a later matching grant.
+fn PanelPins.valid(mut p: PanelPins, d: Displays, active: Option<PanelTrial>) -> bool {
+    if p.state != .Sealed { return false }
+    if active != .Some(p.trial) || !p.ready(d) { p.state.stop(); return false }
+    true
+}
+
+fn PanelPins.sealed(p: view PanelPins) -> [PanelSlot] from { p } {
+    let count = if p.state == .Sealed { p.slots.len() } else { 0 }
+    p.slots.view_of()[..count]
+}
+
+/// Borrow only during the sealed handoff. Check the file again before transfer.
+fn PanelPins.borrow(mut p: PanelPins, slot: PanelSlot) -> Option<(PanelImage, events.Lent)> needs { std.os.Libc } {
+    if p.state != .Sealed { return .None }
+    let .Some(at) = p.slots.find_index({ s => s == slot }) else { p.state.stop(); return .None }
+    let i = p.images[at]
+    let fd = events.Lent.of(p.files.view_linear()[at])
+    let buffer = core.DmaBuf { fd, w: i.width, h: i.height, format: i.format, modifier: i.modifier, stride: i.pitch_bytes, offset: i.offset_bytes }
+    if panel_image(buffer) != .Some(i) { p.state.stop(); return .None }
+    .Some((i, fd))
+}
+
+/// `settled` is independent confirmation of producer, worker, peer and
+/// display quiescence for this loan, including any unanswered import.
+fn PanelPins.release(mut p: PanelPins, settled: Option<PanelTrial>, queue: Option<ReadWindow>) -> bool needs { std.os.Libc } {
+    let drained = queue is .Some(w) && w.can_unpin(p.trial.panel) && p.slots.len() >= 2 &&
+        p.slots[0] == w.first && p.slots[1] == w.second && p.slots.get_cloned(2) == w.third
+    if !p.state.apply(.Release { settled: settled == .Some(p.trial), drained }) { return false }
+    for _ in 0..PANEL_CAPACITY {
+        let .Ok(fd) = try p.files.pop_linear() else { break }
+        std.os.close_quiet(move fd)
+    }
+    assert p.files.len_linear() == 0
+    true
+}
+
+fn PanelPins.close(move p: PanelPins) needs { std.os.Libc } requires p.state == .Released {
+    let PanelPins { files, .. } = move p
+    files.drain_with { move fd => std.os.close_quiet(move fd) }
+}
