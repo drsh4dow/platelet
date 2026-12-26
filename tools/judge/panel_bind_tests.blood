@@ -129,7 +129,26 @@ struct Exchange {
     ended: PanelRead, status: EndStatus, discharged: PanelRead
 }
 
+/// One independent receipt per non-lighting replacement, before any
+/// queue suppression. NONBLOCK changes ioctl return, not scan timing.
+@derive(Copy, Eq) enum ClearSource { AtomicFlip, Timer, Forwarded, Unknown }
+struct PhysicalClear {
+    custody: Custody, token: u64, previous: Use, successor: Assignment
+    flags: u32, layers: u32, vrr: bool, reads_on: bool, result: i32, source: ClearSource
+    event_type: u32, event_len: u32, cookie: u64, crtc: u32, sequence: u32, at_ns: u64, by: u64, ns: u64
+}
+
+/// Only the isolated trial producer is stopped. Its last
+/// Painter answer is held until the moving backdrop has been stopped.
+@derive(Copy, Eq) enum DrainEvent { Asked, MotionStopped, Answered, Submitted, Finish }
+struct TerminalDrain {
+    custody: Custody, terminal: Assignment, request: u64, order: [DrainEvent; 5]
+    asked: u64, completed: u64, submitted: u64, outstanding: u64, lost: u64
+    stopped_ns: u64, answered_ns: u64, submitted_ns: u64, finish_ns: u64
+}
+
 struct PanelEvidence {
+    clears: Vec<PhysicalClear>, drain: TerminalDrain
     opening: PacketRecord, prepared: PacketRecord, stopping: PacketRecord, packets: u64
     keeper: Keeper, open: PanelId, slabs: Vec<SealedSlab>, ready: PanelId
     unread: Vec<Drawing>, exchanges: Vec<Exchange>, stop: PanelId, packed_bytes: u64
@@ -206,6 +225,42 @@ priv fn Keeper.complete(k: Keeper, n: u64) -> bool {
     true
 }
 
+/// DRM atomic flip_done releases the previous scanout, including
+/// during blanking. It says nothing about when a new read can start.
+priv fn PanelEvidence.cleared(e: PanelEvidence, plan: Trial, frames: [Presentation], events: [Delivery]) -> bool {
+    let k = e.keeper
+    let error = plan.error_ns
+    if e.clears.len() != frames.len() - 1 || !plan.qualified || plan.driver != "i915" { return false }
+    for i in 1u64..frames.len() {
+        let c = e.clears[i - 1]
+        let f = frames[i]
+        let old = frames[i - 1]
+        let .Some(slot) = e.slabs.find_index({ s => s.imported.fb.to_u64() == old.fb }) else { return false }
+        let s = e.slabs[slot].imported
+        let previous = Use { storage: s.storage, fb: s.fb, raw: s.raw, submission: old.submission, step: old.step.to_u32() }
+        if c.custody != k.origin.custody || c.token != plan.file || c.previous != previous ||
+            !c.successor.matches(f) || !e.slabs.any({ p => p.imported == c.successor.slot }) ||
+            c.flags != 0x201 || c.layers != 1 || c.vrr || c.reads_on || c.result != 0 || c.source != .AtomicFlip ||
+            c.event_type != 2 || c.event_len != 32 || c.cookie != f.attempt || c.crtc.to_u64() != plan.crtc || c.sequence.to_u64() != f.sequence ||
+            c.at_ns != f.at_ns || c.by != f.submission || c.by != old.retired_by ||
+            c.ns <= events[i].at_ns + error + 1000 || c.ns > std.i64.MAX.to_u64() { return false }
+        if i + 1 < frames.len() && c.ns + error + 1000 >= events[i + 1].at_ns { return false }
+    }
+    true
+}
+
+/// Require observed closure of the admission path before the answer
+/// can cause another paint. Counts are independently sealed at teardown.
+priv fn TerminalDrain.closed(d: TerminalDrain, k: Keeper, f: Presentation, total: u64, writer: Drawing, delivery: Delivery) -> bool {
+    let error = k.origin.custody.panel.error_ns
+    d.custody == k.origin.custody && d.terminal == k.terminal && d.request == f.request &&
+        d.order == [DrainEvent.Asked, .MotionStopped, .Answered, .Submitted, .Finish] &&
+        d.asked == total && d.completed == total && d.submitted == total && d.outstanding == 0 && d.lost == 0 &&
+        writer.begin_ns + 2 * error < d.stopped_ns && d.stopped_ns < d.answered_ns &&
+        writer.done_ns + 2 * error < d.answered_ns && d.answered_ns < d.submitted_ns &&
+        d.submitted_ns < d.finish_ns && d.finish_ns < delivery.at_ns.saturating_sub(error + 1000)
+}
+
 /// All pictures including warm-up and drain must refer to the sealed ring.
 /// Re-read the bounded source to recover both endpoints omitted by the
 /// window API; a warm assignment is an independent keeper observation.
@@ -230,7 +285,10 @@ priv fn PanelEvidence.covers(e: PanelEvidence, plan: Trial, run: Run, report: st
         imported_ns = s.added_ns
         prior_ns = s.mapped_ns
     }
-    if !e.drawn(plan, frames, events, first.frame.step) { return false }
+    if !e.cleared(plan, frames, events) || !e.drawn(plan, frames, events, first.frame.step) ||
+        !e.drain.closed(k, frames[last], frames.len(), e.unread[e.unread.len() - 1], events[last]) ||
+        e.drain.submitted_ns <= events[last - 1].at_ns + plan.error_ns + 1000 ||
+        e.clears[last - 1].ns + 2 * plan.error_ns >= k.marks[k.written - 5].ns { return false }
     let .Some(b) = plan.boundary(frames[warm].sequence, frames[warm].at_ns, events[warm]) else { return false }
     let .Some(z) = plan.boundary(frames[last].sequence, frames[last].at_ns, events[last]) else { return false }
     k.marks[1].ns > b.latest_ns + plan.error_ns &&
@@ -276,11 +334,10 @@ priv fn PanelEvidence.drawn(e: PanelEvidence, plan: Trial, frames: [Presentation
             let .Some(r) = d.replaced else { return false }
             let old = frames[next - 1]
             let successor = frames[next]
-            let .Some(edge) = plan.boundary(successor.sequence, successor.at_ns, events[next]) else { return false }
             if next >= i || r.custody != d.custody || r.previous != (Use { submission: old.submission, step: old.step.to_u32(), ..identity }) ||
                 r.by != successor.submission || old.retired_by != r.by ||
                 r.clear_ns <= events[next].at_ns + error + 1000 || r.clear_ns >= d.begin_ns.saturating_sub(2 * error) ||
-                d.begin_ns <= edge.latest_ns + error { return false }
+                r.clear_ns != e.clears[next - 1].ns { return false }
             if next > first && next <= first + n &&
                 d.begin_ns <= e.exchanges[next - 1 - first].times[3].saturating_add(2 * error) { return false }
         }
