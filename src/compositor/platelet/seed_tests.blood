@@ -5,11 +5,17 @@ namespace platelet
 priv const RECOVERY_NS: u64 = 16 * REFRESH
 priv const LEAVE_NS: u64 = RECOVERY_NS + 16 * REFRESH
 
-@derive(Copy, Eq, Show) priv enum Scenario { Normal, Reverse, Pressure, Refusal }
+@derive(Copy, Eq, Show) priv enum Scenario { Normal, Reverse, Pressure, Refusal, Rebuild }
 
-priv struct Trial { late_refusal: bool = false, frozen_card: u32 = 0, cards: Vec<core.GpuId>, backdrop: core.Backdrop, faults: u64, first: core.Route, script: Vec<(u64, Happening)> }
+priv struct Trial { rebuild: bool = false, late_refusal: bool = false, frozen_card: u32 = 0, cards: Vec<core.GpuId>, backdrop: core.Backdrop, faults: u64, first: core.Route, script: Vec<(u64, Happening)> }
 
 priv fn Trial.of(seed: u64, backdrop: core.Backdrop, scenario: Scenario) -> Trial {
+    if scenario == .Rebuild {
+        return Trial {
+            cards: [gpu_id(0), gpu_id(1), gpu_id(2)], backdrop, faults: 1, first: .Own, rebuild: true
+            script: [(0, .Card(0)), (0, .Card(1)), (0, .Card(2)), (68 * MS, .Leaves), (82 * MS, .Back), (140 * MS, .Worker(.LoseAndRefuse(2)))]
+        }
+    }
     if scenario == .Refusal {
         // No pause, resume or fresh input can rescue this monitor after refusal.
         return Trial {
@@ -78,7 +84,7 @@ priv fn Trial.play(t: Trial, ending: Ending, m: view std.sync.Mutex<Sim>, record
         machine = Sim.new(t.script)
         machine.recording = true
         for card in t.cards {
-            let period_ns = if card.raw != t.frozen_card && card.raw < 2 { REFRESH / 2 } else { REFRESH }
+            let period_ns = if t.rebuild || card.raw != t.frozen_card && card.raw < 2 { REFRESH / 2 } else { REFRESH }
             machine.samples.push(Samples {})
             machine.panels.push(Panel {
                 period_ns, accepted: ending == .After, moving: t.backdrop == .Moving, reads_ns: if card.raw == t.frozen_card { 4 * MS } else { 0 }
@@ -86,6 +92,7 @@ priv fn Trial.play(t: Trial, ending: Ending, m: view std.sync.Mutex<Sim>, record
             })
         }
         if frozen { machine.at(RECOVERY_NS, .Hangs(t.frozen_card)) }
+        if t.rebuild && !frozen { machine.at(LEAVE_NS - MS, .Worker(.StopAnswering(2))) }
         machine.at(FLOOD_NS + 4 * MS, .Press(30))
         machine.at(FLOOD_NS + 5 * MS, .Release(30))
         machine.at(LEAVE_NS, .Press(29))
@@ -107,7 +114,8 @@ priv fn Trial.check(t: Trial, after: Sim, counts: Record, result: Option<core.En
     if frozen && t.backdrop == .Moving { assert after.now <= LEAVE_NS + 2 * REFRESH }
     after.check_images()
     assert !counts.missing_calls
-    after.burst(1 - t.frozen_card)
+    if t.rebuild { after.rebuilt(!frozen) }
+    after.burst()
     let pauses: u64 = if t.backdrop == .Still { 2 } else { 1 }
     assert after.let_go.len() == pauses * t.cards.len() && after.late.is_empty() && counts.switches == pauses
     assert counts.runs.len() == t.cards.len()
@@ -166,9 +174,30 @@ priv fn Trial.check(t: Trial, after: Sim, counts: Record, result: Option<core.En
     History { events: after.history.clone(), visible: after.frames.clone(), turns: after.sleeps, elapsed_ns: after.now }
 }
 
-/// The first flip during the burst may already have been submitted. Follow a
-/// fresh drawing through its answer, submission and appearance on the monitor.
-priv fn Sim.burst(m: Sim, healthy: u32) {
+/// No further resume comes to restart the output. Loss costs a 10 ms
+/// backoff, the refused import a further 20 ms, then two imports and a draw.
+priv fn Sim.rebuilt(m: Sim, wait: bool) {
+    let output = core.OutputId { raw: 2 }
+    let panel = m.panels[2]
+    let .Some(lost) = m.history.find_index({ e => e.1 == .Observed(.Lost(output)) }) else { assert false; return }
+    let .Some(refused) = m.history.find_index({ e => e.1 == .Observed(.RefusedReplacement(output)) }) else { assert false; return }
+    let retry = m.history[refused].0
+    assert m.history[lost].0 >= 140 * MS && retry >= m.history[lost].0 + 10 * MS
+    assert m.frames.any({ f => f.0 == 2 && f.1 >= retry + 20 * MS && f.1 <= 208 * MS })
+    if !wait { return }
+    // The worker never answers the last submission. An old Unknown cannot
+    // shorten the wait, and an unanswered frame cannot extend it.
+    let .Some(current) = panel.pending else { assert false; return }
+    let .Some(old) = panel.reported else { assert false; return }
+    assert old.submission != current && panel.unknown.is_none() && panel.proposal.is_some()
+    assert m.history.contains((LEAVE_NS - MS, Happening.Observed(.OldUnknown(old.submission, current))))
+    assert m.now == LEAVE_NS + 100 * MS
+}
+
+/// Every live moving monitor gets a fresh picture at each refresh during the
+/// burst. The first one may already be in flight, so also follow the drawings
+/// started under load to their own refreshes.
+priv fn Sim.burst(m: Sim) {
     assert m.flushed == REQUESTS
     let drained = m.history[m.history.find_index({ e => e.1 == .Observed(.Rejected(REQUESTS)) }) ?? 0].0
     assert drained > FLOOD_NS && drained <= FLOOD_NS + 25 * MS
@@ -176,25 +205,56 @@ priv fn Sim.burst(m: Sim, healthy: u32) {
         let at = FLOOD_NS + (if down { 4 } else { 5 }) * MS
         assert m.history.any({ e => e.0 >= at && e.0 <= at + 100_000 && e.1 == .Observed(.Key(30, down)) })
     }
-    if !m.panels[healthy.to_u64()].moving { return }
+    for i in 0..m.panels.len() {
+        let panel = m.panels[i]
+        if !m.ours[i] || m.hangs[i] || !panel.moving { continue }
+        let id = i.to_u32()
+        let period = panel.period_ns
+        let first = (FLOOD_NS / period + 1) * period
+        assert first < drained
+        for tick in (first / period)..=((drained - 1) / period) {
+            let at = tick * period
+            assert m.frames.contains((id, at))
+            // The 8 ms monitor can show a new drawing before drain. A 16 ms
+            // monitor next refreshes at 320 ms, just after the last batch.
+            let due = at + (if panel.route == .Own { 1 } else { 2 }) * period
+            if at == first && period == REFRESH / 2 { assert due < drained }
+            m.fresh_picture(id, at, drained, due)
+        }
+    }
+}
+
+/// A foreign route has one more picture already queued. The next draw may
+/// wait for the previous reader, but must finish while requests still arrive.
+priv fn Sim.fresh_picture(m: Sim, id: u32, at: u64, drained: u64, due: u64) {
+    let period = m.panels[id.to_u64()].period_ns
     let asked: Option<Job> = .None
     let finished: Option<core.FbId> = .None
     let committed = false
-    for (at, action) in m.history {
-        if at <= FLOOD_NS || at >= drained { continue }
+    let visible = false
+    for (now, action) in m.history {
+        if now < at || now > due { continue }
         match action {
-            .Observed(.Request(job)) if job.step.is_some() && job.ticket.output.raw == healthy && asked.is_none() => { asked = .Some(job) }
-            .Observed(.Finished(job, fb)) if asked == .Some(job) => { finished = .Some(fb) }
-            .Observed(.Commit(output, fb, _, .None)) if output.raw == healthy && finished == .Some(fb) => { committed = true }
-            .Observed(.Visible(output, fb, step)) if output.raw == healthy && committed && finished == .Some(fb) => {
-                assert asked is .Some(job) && job.step == .Some(step)
-                return
+            .Observed(.Request(job)) if job.step.is_some() && job.ticket.output.raw == id && asked.is_none() => {
+                assert now < drained && now < at + period
+                asked = .Some(job)
+            }
+            .Observed(.Finished(job, fb)) if asked is .Some(start) && start.ticket == job.ticket => {
+                assert now < drained && now < at + period
+                finished = .Some(fb)
+            }
+            .Observed(.Commit(output, fb, _, .None)) if output.raw == id && finished == .Some(fb) => {
+                assert now < due
+                committed = true
+            }
+            .Observed(.Visible(output, fb, step)) if output.raw == id && committed && finished == .Some(fb) => {
+                assert now == due && asked is .Some(job) && job.step == .Some(step)
+                visible = true
             }
             _ => {}
         }
     }
-    // A completed frame requested within this burst must already be visible.
-    assert false
+    assert asked.is_some() && finished.is_some() && committed && visible
 }
 
 /// Run the fixed trials by default. The optional selector only changes which
@@ -217,10 +277,10 @@ test "fixed seeds: a frozen display leaves the other monitors and keyboard respo
             SimNotices(m), SimPainters(m), SimDisplays(m), SeedClients(m), NotedCalls(record), SeedScreens(m)
             SeedDrawing(m), SeedEchoes(m), NotedScreens(record), NotedSeat(record), SeedInput(m), NotedPainter(record), SimRest(listing), SeedRest(m)
         } {
-            for scenario in [Scenario.Normal, .Reverse, .Pressure, .Refusal] {
+            for scenario in [Scenario.Normal, .Reverse, .Pressure, .Refusal, .Rebuild] {
                 if seed != 0 && scenario != .Normal { continue }
                 for backdrop in [core.Backdrop.Moving, .Still] {
-                    if scenario == .Refusal && backdrop == .Still { continue }
+                    if (scenario == .Refusal || scenario == .Rebuild) && backdrop == .Still { continue }
                     provide { std.sys.Host } {
                         std.sys.Stdio.eprintln("seed $seed $backdrop $scenario build $build: PLATELET_REPLAY_SEED=$seed BLOOD_NO_VERDICT_CACHE=1 blood test src/compositor/platelet/seed_tests.blood --show-output")
                     }
