@@ -23,12 +23,11 @@ fn route_worker(cmd: std.sys.Command) -> Result<std.sys.Output, str> needs { std
     }
     std.os.close_quiet(std.os.from_raw(check))
     let (out, to_out) = worker_pipe() catch { e => return .Err("cannot open trial stdout: ${e.message()}") }
-    defer std.os.close_quiet(move out)
     let (err, to_err) = worker_pipe() catch { e => {
+        std.os.close_quiet(move out)
         std.os.close_quiet(move to_out)
         return .Err("cannot open trial stderr: ${e.message()}")
     } }
-    defer std.os.close_quiet(move err)
     let options = std.sys.SpawnOptions {
         stdin: .Null, stdout: worker_stream(to_out), stderr: worker_stream(to_err), own_group: true, reset_sigpipe: true
     }
@@ -38,11 +37,17 @@ fn route_worker(cmd: std.sys.Command) -> Result<std.sys.Output, str> needs { std
     std.os.close_quiet(move to_err)
     let child = match move started {
         .Ok(c) => move c
-        .Err(e) => return .Err("cannot start offscreen trial: ${e.kind.message()}")
+        .Err(e) => {
+            std.os.close_quiet(move out)
+            std.os.close_quiet(move err)
+            return .Err("cannot start offscreen trial: ${e.kind.message()}")
+        }
     }
     let bytes = std.bytes.Bytes.new()
     let reason = std.bytes.Bytes.new()
     let result = try capture(mut child, out, err, mut bytes, mut reason, start, cmd.timeout_ns)
+    std.os.close_quiet(move out)
+    std.os.close_quiet(move err)
     stop_worker(move child)
     let stderr = diagnostic(reason)
     let text = bytes.to_str() catch {
@@ -161,16 +166,46 @@ priv fn read_block(pipe: std.os.Fd, mut bytes: std.bytes.Bytes, room: u64) -> u6
     }
 }
 
-/// `abort` kills helpers in the child's process group, even
-/// after its leader exits. Do not ask it to wait for an unresponsive leader.
+priv const REAP_NS: u64 = 1_000_000_000
+
+/// Capture can fail because ppoll is broken or descriptors ran out. The two
+/// readers are already closed. Use a fresh pidfd and an independent wait for
+/// the killed leader, with a single deadline even across interrupted calls.
+priv fn wait_killed(pid: u32, start: u64) needs { os.Waiting, os.Polling, std.os.Libc } fails { std.os.Errno } {
+    let fd = os.Waiting.pidfd_open(pid.to_i32(), 0)?
+    defer std.os.close_quiet(std.os.from_raw(fd))
+    let watch = std.os.poll_batch(fd, std.os.POLLIN)
+    loop {
+        let left = REAP_NS.saturating_sub(os.Polling.now() - start)
+        if left == 0 { return }
+        let ms = ((left + 999_999) / 1_000_000).to_i32()
+        let ready = try std.os.Libc.poll(mut watch, std.ffi.CNfds.from_u64(1), ms)
+        if ready is .Err(e) {
+            if e.code == std.os.EINTR { continue }
+            fail e
+        }
+        return
+    }
+}
+
+/// A failed wait says nothing about whether the child can be reaped. Give
+/// SIGKILL the remainder of the shutdown budget, even without a descriptor.
+/// One futex deadline, then one final nonblocking reap. Never wait unboundedly
+/// for a task the kernel cannot yet interrupt.
 priv fn stop_worker(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.ProcSys, os.Waiting, os.Polling, std.os.Libc } {
     if (try child.try_wait()) is .Ok(.Some(_)) { child.abort(); return }
-    if child.pid() > 0 { std.sys.Process.kill(child.pid().to_u64(), 9) ?? () }
-    if (try await_exit(mut child, os.Polling.now(), 1_000_000_000)) is .Ok(_) { child.abort(); return }
-    // Even if the leader is stuck in the kernel, don't leave live helpers.
-    if child.pid() > 1 && std.sys.ProcSys.kill(-child.pid().to_i32(), 9) < 0 {
-        std.sys.Process.kill(child.pid().to_u64(), 9) ?? ()
+    let start = os.Polling.now()
+    let pid = child.pid()
+    if pid > 1 && std.sys.ProcSys.kill(-pid.to_i32(), 9) < 0 {
+        std.sys.Process.kill(pid.to_u64(), 9) ?? ()
     }
+    if (try wait_killed(pid, start)).is_ok() && (try child.try_wait()) is .Ok(.Some(_)) {
+        child.abort()
+        return
+    }
+    let timer = std.sync.WaitFlag.new()
+    let _ = timer.wait_timeout(REAP_NS.saturating_sub(os.Polling.now() - start))
+    timer.close()
     if (try child.try_wait()) is .Ok(.Some(_)) { child.abort(); return }
     match move child.detach() {
         .Ok(_) => {}
