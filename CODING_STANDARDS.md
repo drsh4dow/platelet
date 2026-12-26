@@ -29,6 +29,15 @@ Policy we expect to swap or extend goes in one of two places:
 - A layer that acquires a resource releases it, with `defer` or by ownership.
 - Whatever can wake an event loop is a layer over `os.Sources`. Test that everything that waits in it is listed: a loop sleeps through what isn't.
 
+## Release checks
+
+- Use types to rule out mistakes. State what a function needs and promises with `requires` and `ensures`. Use `assert` for internal rules in between. Keep checks on in release.
+- Refuse bad data from apps, people, files, the network or drivers with `fails` or a protocol error before it reaches a check. A missing reply proves nothing about who still uses a buffer.
+- Check important rules independently at both ends, before an effect can escape and again when it finishes. Plant real mistakes in disposable release builds. Measure CPU time, wakes, allocations and copies with checks on.
+- Name the limit and the action at it for each loop, queue, table and wait. Say what wakes a wait and who cleans up. Bound recovery separately. Never recurse over app input.
+- Let the caller decide. Keep calculations pure and functions within 70 lines. Name units (`size_bytes`, `delay_ns`). Check ranges before arithmetic and narrowing. Avoid blanket `@overflow(wrap)`.
+- Before merging, `blood run purity.main` checks function length in production, arithmetic mode and both zero budgets. Run the fixed simulations, proofs and failure controls too.
+
 ## Pure Blood
 
 - The only C we use is libc and the GPU vendors' Vulkan drivers. `src/helpers/` may also use libpam and libpipewire until Blood versions prove worth it. `tools/purity/libraries.blood` lists what each program may be linked with and which functions may open a library, and `blood run purity.main` checks every finished program against it. Ask the maintainer before adding to it.
@@ -38,7 +47,7 @@ Policy we expect to swap or extend goes in one of two places:
 
 Input, frames and client messages are the hot path.
 
-- Allocate nothing. Reuse buffers and prove it with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` in a test.
+- Reserve memory at startup or when the app or monitor arrives. Reuse buffers and prove it with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` in a test.
 - Never wait for an app, the shell, a GPU or the disk.
 - Try direct display before building any drawing work.
 - Bound everything an app can grow, and decide what happens at the limit.
