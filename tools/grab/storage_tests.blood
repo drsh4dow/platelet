@@ -1,0 +1,165 @@
+namespace grab
+
+/// The receiver chooses once, before Open. A sealed test file never qualifies
+/// as an export. Only the local service can produce a mapping address.
+@derive(Copy, Eq) enum Backing { Sealed, Dma }
+service Storage {
+    fn backing() -> Backing
+    fn owns(s: wire.panel.Slot, fd: i32) -> bool
+    fn map(s: wire.panel.Slot, fd: i32) -> Option<u64>
+}
+
+fn read_only(fd: i32, image: Allocation) -> Option<u64> needs { os.Memory } {
+    if !linear_image(image) { return .None }
+    let size = std.ffi.CSize.from_u64(image.extent)
+    let .Ok(at) = try os.Memory.mmap(0, size, 1, 1, fd, std.ffi.COff.from_i64(0)) else { return .None }
+    .Some(at.to_u64())
+}
+
+layer Sealed: Storage needs { os.Memory, std.os.Libc } {
+    fn backing() -> Backing { .Sealed }
+    fn owns(s: wire.panel.Slot, fd: i32) -> bool { matches_file(fd, slot(s).image) }
+    fn map(s: wire.panel.Slot, fd: i32) -> Option<u64> { read_only(fd, slot(s).image) }
+}
+
+/// Local, per-trial copies from the allocator, held independently of SCM_RIGHTS.
+/// Keep the owner alive and exclusively borrowed until receiver teardown.
+linear struct LocalPins {
+    priv files: Vec<std.os.Fd>
+    priv slots: Vec<wire.panel.Slot>
+}
+
+fn LocalPins.new(move files: Vec<std.os.Fd>, slots: [wire.panel.Slot]) -> LocalPins needs { std.os.Libc } {
+    let bytes = Vec.with_capacity<u8>(wire.panel.FRAME_BYTES)
+    let ok = slots.len() >= 2 && slots.len() <= 3 && files.len_linear() == slots.len() &&
+        manifest(slots[0].trial, slots, mut bytes) && distinct(files, slots)
+    LocalPins { files: move files, slots: if ok { slots.to_vec() } else { [] } }
+}
+
+/// The independently held descriptors must themselves be distinct. Do not
+/// rely on different slot numbers or a claim about the file behind a pin.
+priv fn distinct(files: Vec<std.os.Fd>, slots: [wire.panel.Slot]) -> bool needs { std.os.Libc } {
+    for i in 0..files.len_linear() {
+        let fd = files.view_linear()[i].borrow().raw_fd()
+        let stat = std.sys.CStat { words: [0; 18] }
+        if (try std.os.Libc.fstat(fd, mut stat)).is_err() || !same_allocation(stat, slot(slots[i]).image) { return false }
+        for j in 0..i {
+            let prior = files.view_linear()[j].borrow().raw_fd()
+            if (std.os.Libc.fcntl(fd, SAME_FILE, prior) ?? -1) != 0 { return false }
+        }
+    }
+    true
+}
+
+fn close_files(move files: Vec<std.os.Fd>) -> bool needs { std.os.Libc } {
+    let ok = true
+    files.drain_with { move fd => if (try std.os.close(move fd)).is_err() { ok = false } }
+    ok
+}
+
+fn LocalPins.close(move pins: LocalPins) -> bool needs { std.os.Libc } {
+    let LocalPins { files, .. } = move pins
+    close_files(move files)
+}
+
+fn LocalPins.number(pins: LocalPins, i: u64) -> i32 {
+    if i >= pins.slots.len() { return -1 }
+    pins.files.view_linear()[i].borrow().raw_fd()
+}
+
+/// Linux F_DUPFD_QUERY compares open file descriptions, including across
+/// SCM_RIGHTS. An unsupported query never falls back to inode equality.
+priv const SAME_FILE: i32 = 1027
+
+fn LocalPins.original(pins: LocalPins, s: wire.panel.Slot, fd: i32) -> Option<i32> needs { std.os.Libc } {
+    for i in 0..pins.slots.len() {
+        if pins.slots[i] != s { continue }
+        let local = pins.number(i)
+        if local != fd && (std.os.Libc.fcntl(local, SAME_FILE, fd) ?? -1) == 1 { return .Some(local) }
+    }
+    .None
+}
+
+/// A future supervisor must attest the final one-plane export at import,
+/// including route, loan, producer and storage generation, and latch loss.
+/// Neither a packet nor descriptor metadata can implement this service.
+service Provenance {
+    fn export_of(local: i32) -> Option<wire.panel.Slot>
+    fn active() -> Option<wire.panel.Trial>
+    fn assignment(fd: i32) -> Check
+}
+
+priv fn LocalPins.corroborates(pins: LocalPins, s: wire.panel.Slot, fd: i32) -> bool needs { std.os.Libc, Provenance, DmaKernel } {
+    let .Some(local) = pins.original(s, fd) else { return false }
+    let .Some(held) = DmaKernel.stat(local) else { return false }
+    let .Some(received) = DmaKernel.stat(fd) else { return false }
+    let image = slot(s).image
+    exact_stat(held, image, .Dma) && exact_stat(received, image, .Dma) &&
+        Provenance.active() == .Some(s.trial) && Provenance.export_of(local) == .Some(s)
+}
+
+/// Only the kernel answers vary in the DMA fixture. File description
+/// equality, the mapping, closure, packets and the receiver stay real.
+service DmaKernel {
+    fn stat(fd: i32) -> Option<std.sys.CStat>
+    fn ioctl(fd: i32, request: u64, mut arg: std.os.SockValue) -> i32
+    fn stamp() -> Stamp
+}
+
+layer LinuxDma: DmaKernel needs { std.os.Libc, os.CpuClocks, std.sys.Clock } {
+    fn stat(fd: i32) -> Option<std.sys.CStat> {
+        let value = std.sys.CStat { words: [0; 18] }
+        if (try std.os.Libc.fstat(fd, mut value)).is_err() { return .None }
+        .Some(value)
+    }
+    fn ioctl(fd: i32, request: u64, mut arg: std.os.SockValue) -> i32 {
+        std.os.Libc.ioctl(fd, request, mut arg) catch { std.os.Errno { code } => -code }
+    }
+    fn stamp() -> Stamp { cost_stamp() }
+}
+
+/// Linux DMA_BUF_IOCTL_EXPORT_SYNC_FILE, READ. A type check only, never
+/// a wait or permission to access pixels. No CPU START during setup.
+priv const EXPORT_FENCE: u64 = 0xC0086202
+priv const DMA_SYNC: u64 = 0x40086200
+
+fn dma_export(fd: i32) -> bool needs { std.os.Libc, DmaKernel } {
+    let arg = std.os.SockValue { bytes: [0; 128] }
+    arg.bytes[0] = 1
+    for i in 4..8u64 { arg.bytes[i] = 255 }
+    if DmaKernel.ioctl(fd, EXPORT_FENCE, mut arg) != 0 { return false }
+    let fence = arg.load_u32_le(4)
+    if fence > 0x7FFF_FFFF { return false }
+    (try std.os.close(std.os.from_raw(fence.to_i32()))).is_ok()
+}
+
+fn cost_stamp() -> Stamp needs { os.CpuClocks, std.sys.Clock } {
+    let (process_ns, thread_ns) = os.cpu_ns() ?? (0u64, 0u64)
+    Stamp { ns: std.sys.Clock.now(), process_ns, thread_ns }
+}
+
+/// No live caller. A successful START obliges END on the same held file
+/// even if evidence goes away. Never retry an uncertain ioctl.
+layer DmaStorage(pins: view LocalPins): Storage, Reader, Authority needs { Provenance, DmaKernel, std.os.Libc, os.Memory } {
+    fn backing() -> Backing { .Dma }
+    fn owns(s: wire.panel.Slot, fd: i32) -> bool { pins.corroborates(s, fd) }
+    fn map(s: wire.panel.Slot, fd: i32) -> Option<u64> {
+        if !pins.corroborates(s, fd) || !dma_export(fd) { return .None }
+        read_only(fd, slot(s).image)
+    }
+    fn boundary() -> Boundary { Boundary { active: Provenance.active(), stamp: DmaKernel.stamp() } }
+    fn time() -> Stamp { DmaKernel.stamp() }
+    fn confirm(fd: i32) -> Check {
+        let c = Provenance.assignment(fd)
+        for s in pins.slots {
+            if c.observed.panel == trial(s.trial) && c.observed.slot == slot(s) && pins.corroborates(s, fd) { return c }
+        }
+        Check { error: std.os.EINVAL, ..c }
+    }
+    fn sync(fd: i32, flags: u64) -> i32 {
+        if flags != 1 && flags != 5 { return -std.os.EINVAL }
+        let arg = std.os.SockValue { bytes: [0; 128] }
+        arg.bytes[0] = flags.to_u8()
+        DmaKernel.ioctl(fd, DMA_SYNC, mut arg)
+    }
+}
