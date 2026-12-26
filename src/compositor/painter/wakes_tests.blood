@@ -1,0 +1,199 @@
+namespace painter
+
+/// A driver that answers in 2 µs whether it has finished.
+priv layer Brisk: GpuDriver needs { GpuDriver, std.sys.Clock.TestControl } {
+    fn finished(gpu: Gpu, mut frame: Frame) -> bool fails { DriverError } {
+        std.sys.Clock.TestControl.advance(std.time.nanos(2000))
+        GpuDriver.finished(gpu, mut frame)?
+    }
+    ..
+}
+
+/// Each message on the line wakes the main thread by itself if it sleeps again in between.
+priv fn messages(mut p: Painting) -> u64 needs { Sides } {
+    let count: u64 = 0
+    while true {
+        let heard: Option<os.Heard<Word>> = p.sides[0].helper.hear()
+        if heard is .None { return count }
+        count += 1
+    }
+    count
+}
+
+test "a finished drawing sends the main thread one message, however often the GPU was asked about it" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } { provide { Brisk } {
+        let (p, w) = both_sides()?
+        p.image(monitor(0), 0)
+        w[0].turn()
+        p.listen()
+        assert what(p.next()) == "0 has an image"
+        p.paint(monitor(0), 0, STILL)
+        w[0].turn()
+        assert messages(mut p) == 0
+        for _ in 0..20u32 { w[0].turn() }
+        assert messages(mut p) == 0
+        finish_drawings(bench, false)
+        w[0].turn()
+        let sent = messages(mut p)
+        end(move p, move w)
+        assert sent == 1
+    } } }
+}
+
+test "a result stays with its answer when the worker finishes between the two reads" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } { provide { Brisk } {
+        let fence = std.os.into_raw(os.keep(events.Lent.over(2))?)
+        bench.with { mut b => b.fences.push(fence) }
+        let (p, w) = both_sides()?
+        for i in 0..2u64 {
+            let output = monitor(i.to_u32())
+            p.image(output, 0)
+            w[i].turn()
+            p.listen()
+            assert p.next() is .Some(.Made { .. })
+            let _ = calls_of(mut p)
+            p.paint(output, 0, STILL)
+            p.listen()
+            w[i].turn()
+            if i == 0 {
+                let pending = calls_of(mut p)
+                assert pending.count({ c => c.work == .Frame { output, drawn: .None } }) == 1
+                finish_drawings(bench, false)
+                w[i].turn()
+            }
+            // A last drain here can see the checks but must not claim a picture.
+            let calls = calls_of(mut p)
+            assert calls.any { c => c.work == .Checking }
+            assert !calls.any { c => c.work is .Finished { .. } | .Frame { .. } }
+            assert p.next().is_none()
+            p.listen()
+            let result: Work = if i == 0 { .Finished { output, drawn: true } } else { .Frame { output, drawn: .Some(true) } }
+            if i == 1 { assert p.next() is .Some(.Drawn { .. }) }
+            assert [c.work for c in calls_of(mut p)] == [result]
+            if i == 0 { assert p.next() is .Some(.Drawn { .. }) }
+            assert p.next().is_none() && p.call().is_none()
+        }
+        p.paint(monitor(1), 0, STILL)
+        w[1].turn()
+        assert !calls_of(mut p).any { c => c.work is .Frame { .. } }
+        p.listen()
+        assert [c.work for c in calls_of(mut p)] == [Work.Frame { output: monitor(1), drawn: .Some(false) }]
+        assert p.next() is .Some(.Failed { error: .Busy, .. })
+        end(move p, move w)
+    } } }
+}
+
+test "a drawing worker reports its own overflow once before the next answer" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        w[0].easel.overflow = true
+        p.image(monitor(0), 0)
+        w[0].turn()
+        p.listen()
+        assert [c.work for c in calls_of(mut p)] == [Work.Missing, .Image { output: monitor(0), made: true }, .Memory]
+        assert p.next() is .Some(.Made { .. })
+        w[0].turn()
+        assert p.call().is_none()
+        end(move p, move w)
+    } }
+}
+
+priv const ANSWERS: u64 = 2000
+priv extern service AnswerThread {
+    @c_symbol("platelet_test_answers") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// A real thread, one answer per order. The check can arrive during any read.
+@c_fn("platelet_test_answers")
+priv fn answers(given: u64) -> u64 {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let w = Worker.new(os.Helper.received(given))
+        let sent: u64 = 0
+        while sent < ANSWERS {
+            let next: Option<Order> = w.helper.next()
+            if next is .None { assert (try w.sleep()).is_ok(); continue }
+            if next is .Some(.Paint { ticket, .. }) {
+                let (output, slot) = (ticket.output, ticket.slot)
+                w.easel.calls.push_back(Took { gpu: NVIDIA, work: .Checking, from_ns: sent, until_ns: sent + 1 })
+                w.reply(ticket, .Drawn { output, slot, ready: .None }, Took { gpu: NVIDIA, request: ticket.request, work: .Finished { output, drawn: true }, from_ns: sent, until_ns: sent + 1 })
+                sent += 1
+            }
+        }
+        w.helper.stop("done")
+        w.close()
+    } }
+    0
+}
+
+test "a racing worker's results and its pictures agree on every pass" {
+    provide { os.Memory, os.Pairs, os.Slots, os.Threads, AnswerThread, os.Waiting, std.os.Libc, os.Polling.Live, std.sys.Clock.Live } {
+        let p = Painting.new(Slow {})
+        defer p.close()
+        let side = Side.over(NVIDIA, NVIDIA_AT)?
+        side.helper.start(AnswerThread.body())?
+        p.sides.push(move side)
+        p.connect(monitor(0), "DP-1", NVIDIA, 64, 64, [LINEAR])
+        let listing = os.Listing.new()
+        let (checked, told, drawn) = (0u64, 0u64, 0u64)
+        p.paint(monitor(0), 0, STILL)
+        while !p.sides[0].helper.has_given_up() {
+            listing.clear()
+            p.watch(mut listing)
+            listing.rest(.Some(os.Polling.now() + 200_000))?
+            p.listen()
+            while p.call() is .Some(c) {
+                if c.work == .Checking { assert c.from_ns == checked; checked += 1 }
+                else {
+                    assert c.work == .Finished { output: monitor(0), drawn: true }
+                    assert c.from_ns == told && checked == told + 1
+                    told += 1
+                }
+            }
+            while p.next() is .Some(e) {
+                assert e is .Drawn { slot, .. } && slot == (drawn % 3).to_u32()
+                drawn += 1
+                if drawn < ANSWERS { p.paint(monitor(0), (drawn % 3).to_u32(), STILL) }
+            }
+            assert told == drawn
+        }
+        assert drawn == ANSWERS && checked == ANSWERS && p.sides[0].helper.messages() == ANSWERS + 1
+        p.sides[0].helper.close()
+    }
+}
+
+test "delivering two replies together keeps each one's own calls before its result" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        errdefer end(move p, move w)
+        p.connect(monitor(2), "DP-2", NVIDIA, 64, 64, [LINEAR])
+        w[0].turn()
+        for n in 1..3u64 {
+            let output = monitor(if n == 1 { 0 } else { 2 })
+            p.paint(output, n.to_u32(), STILL)
+            let order: Option<Order> = w[0].helper.next()
+            let .Some(.Paint { ticket, .. }) = order else { fail std.os.Errno { code: std.os.EINVAL } }
+            assert ticket.output == output && ticket.slot == n.to_u32()
+            w[0].easel.calls.push_back(Took { gpu: NVIDIA, work: .Checking, from_ns: 0, until_ns: n })
+            w[0].reply(ticket, .Drawn { output, slot: n.to_u32(), ready: .None }, Took { gpu: NVIDIA, request: ticket.request, work: .Finished { output, drawn: true }, from_ns: 0, until_ns: n })
+        }
+        p.listen()
+        for n in 1..3u64 {
+            let output = monitor(if n == 1 { 0 } else { 2 })
+            assert p.call() is .Some(c) && c.work == .Checking && c.until_ns == n
+            assert p.call() is .Some(c) && c.work == .Finished { output, drawn: true } && c.until_ns == n
+            assert p.next() is .Some(.Drawn { output: shown, slot, .. }) && shown == output && slot == n.to_u32()
+        }
+        assert p.next().is_none() && p.call().is_none()
+        end(move p, move w)
+    } }
+}
