@@ -1,0 +1,417 @@
+namespace screens
+
+@derive(Copy, Eq) priv enum Boundary { Seal, Finish, Commit }
+@derive(Copy, Eq) priv enum Neighbour { Flip, Import, Connect, Fail }
+@derive(Copy, Eq) priv enum Interruption { None, Target, TargetCall, Source, Display, WrongCard }
+
+priv fn neighbour_output(side: u64) -> core.Output {
+    core.Output {
+        id: if side == 0 { NVIDIA_FIRST } else { PANEL_SIBLING }
+        area: core.Rect { x: 0, y: 0, w: 1920, h: 1200 }, turn: .Upright, images: core.Images { reads_on: false }
+    }
+}
+
+/// Leave both workers' answers unread. Their submissions intentionally
+/// overlap the target's; the full output generation distinguishes them.
+priv fn prepare_neighbours(mut s: PanelSession, mut d: Displays, mut w: Vec<Worker>, mut outputs: [core.Output; 2], a: PanelAccess, fd: events.Lent, kind: Neighbour) needs { PinRig } fails { core.ScreenError } {
+    if kind == .Connect { return }
+    for i in 0..2u64 {
+        outputs[i].took(0)
+        d.import(outputs[i].id, pin_buffer(fd))?
+        if kind == .Import { continue }
+        turn_once(mut w, i)
+        s.listen(mut d, a)
+        let .Some(e) = s.next(mut d, a) else { fail .Refused }
+        assert e.to_core && e.physical is .Imported { output, .. } && output == outputs[i].id
+        neighbour_event(mut outputs[i], e.physical, a)
+        let .Some(fb) = outputs[i].images.at(0) else { fail .Refused }
+        d.commit(outputs[i].id, pin_plan(fb.raw, 1))?
+        if kind == .Flip { s.release(mut d, outputs[i].id, fb) }
+        outputs[i].submission = core.Submission { raw: 1 }
+        outputs[i].sent(0, .Moving)
+    }
+}
+
+priv fn neighbour_event(mut o: core.Output, e: core.ScreenEvent, a: PanelAccess) {
+    let _ = o.on_screen(e, core.Moment { now: a.now_ns, locked: false, held_back: false, backdrop: .Moving })
+}
+
+priv fn leave_news(mut d: Displays, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>, kind: Neighbour, loss: Interruption) needs { PinRig } {
+    if kind == .Fail { sim.with { mut m => m.faults.push(Fault { of: .Showing, id: 0, kind: .Busy }) } }
+    for i in 0..2u64 {
+        let id = neighbour_output(i).id
+        if kind == .Connect {
+            w.items[i].tell(.Event(.Connected {
+                output: core.OutputId { raw: id.raw + 1 }, connector: "spare", gpu: core.GpuId { raw: d.sides[i].card.minor }
+                w: 1920, h: 1200, millihertz: 60_000, layouts: [0u64, 1], reads_on: false
+            }))
+        } else {
+            turn_once(mut w, i)
+            if kind == .Flip {
+                w.items[i].cards.reply(id, 7, 4_500_000, Habits {})
+                turn_once(mut w, i)
+            }
+        }
+        w.items[i].tell(.Took { work: .Frame(id), from_ns: 1, until_ns: 2 })
+    }
+    if kind == .Fail { sim.with { mut m => { assert m.hit; m.faults.clear() } } }
+    match loss {
+        .None => {}
+        .TargetCall => w.items[1].tell(.Took { work: .Frame(INTEL_FIRST), from_ns: 2, until_ns: 3 })
+        .Target => w.items[1].tell(.Event(.Imported { output: INTEL_FIRST, fb: core.FbId { raw: 1 } }))
+        .Source => { d.pause(NVIDIA, 1); d.regain(NVIDIA) }
+        .Display => { d.pause(INTEL, 2); d.regain(INTEL) }
+        .WrongCard => w.items[0].tell(.Event(.Flipped { output: INTEL_FIRST, submission: core.Submission { raw: 1 }, sequence: .Some(7), at_ns: 4_500_000 }))
+    }
+}
+
+priv fn deliver_neighbour(mut s: PanelSession, mut d: Displays, mut o: core.Output, a: PanelAccess, kind: Neighbour) needs { PinRig } fails { core.ScreenError } {
+    let .Some(e) = s.next(mut d, a) else { fail .Refused }
+    assert e.to_core
+    match kind {
+        .Flip => assert e.physical is .Flipped { output, submission, .. } && output == o.id && submission == o.submission
+        .Fail => assert e.physical is .Failed { output, submission, error: .Busy } && output == o.id && submission == .Some(o.submission)
+        .Import => assert e.physical is .Imported { output, .. } && output == o.id
+        .Connect => {
+            assert e.physical is .Connected { output, layouts, .. } && output.raw == o.id.raw + 1 && layouts.len() == 2
+            return
+        }
+    }
+    neighbour_event(mut o, e.physical, a)
+    assert o.card == .Idle
+    if kind == .Flip {
+        let .Some(clear) = s.next(mut d, a) else { fail .Refused }
+        assert clear.to_core && clear.physical is .Cleared { output, submission } && output == o.id && submission == o.submission
+        neighbour_event(mut o, clear.physical, a)
+        assert o.images.at(0).is_none()
+    } else { assert o.images.at(0).is_some() }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn admit_beside(mut s: PanelSession, mut d: Displays, a: PanelAccess, work: PanelWork, plan: core.Plan, op: Boundary) -> bool needs { os.Waiting, std.os.Libc } {
+    match op {
+        .Seal => s.seal(mut d, a)
+        .Finish => s.finish(d, a, work)
+        .Commit => (try s.commit(mut d, a, work.frame, plan, .None)).is_ok()
+    }
+}
+
+priv fn beside_panel(mut trials: PanelTrials, sim: view std.sync.Mutex<Sim>, files: [events.Lent], route: core.Route, op: Boundary, kind: Neighbour, loss: Interruption) needs { PinRig } fails { std.os.Errno, core.ScreenError } {
+    let (d, w) = three_monitors(sim)?
+    defer end(move d, move w)
+    let t = PanelTrial { route, ..assigned_trial(mut w.items[1], INTEL_FIRST, trials.last + 1) }
+    d.witness = .Some(INTEL_FIRST)
+    let s = PanelSession.new(mut trials, t)
+    defer s.close()
+    for i in 0..3u64 {
+        s.import(mut d, access(t, 0), pin_buffer(files[i]))?
+        let receipt = pin_order(mut d, mut w.items[1], t)
+        let .Some(e) = d.next() else { fail .Refused }
+        assert s.answer(d, access(t, 0), receipt, e)
+    }
+    let _ = display_panel(mut s, mut d, mut w, sim, files, 1, .Normal)?
+    let a = access(t, 5_000_000)
+    let f = frame_at(s, 2)
+    let work = painted(t, f, files)?
+    if op != .Seal {
+        assert s.seal(mut d, a) && s.start(mut d, a, f, work.drawn)
+        if op == .Commit { assert s.finish(d, a, work) }
+    }
+    let outputs = [neighbour_output(0), neighbour_output(1)]
+    prepare_neighbours(mut s, mut d, mut w, mut outputs, a, files[4], kind)?
+    leave_news(mut d, mut w, sim, kind, loss)
+    if op == .Finish || kind == .Connect { s.listen(mut d, a) }
+    let allowed = admit_beside(mut s, mut d, a, work, pin_plan(f.slot.fb.raw, 2), op)
+    assert allowed == (loss == .None)
+    for i in 0..2u64 {
+        deliver_neighbour(mut s, mut d, mut outputs[i], a, kind)?
+        let .Some(call) = d.call() else { fail .Refused }
+        assert call.card == d.sides[i].card && call.work == .Frame(outputs[i].id)
+    }
+    if loss == .TargetCall { assert d.call() is .Some(c) && c.work == .Frame(INTEL_FIRST) }
+    if loss == .Target { assert s.next(mut d, a) is .Some(e) && e.physical is .Imported { output, .. } && output == INTEL_FIRST }
+    assert s.next(mut d, a).is_none() && d.call().is_none()
+    if allowed {
+        assert s.pins.state == .Sealed
+        if op == .Commit {
+            turn_once(mut w, 1)
+            w.items[1].cards.reply(INTEL_FIRST, 92, 10_000_000, Habits {})
+            turn_once(mut w, 1)
+            let .Some(id) = sim.with({ mut m => m.cookie }) else { fail .Refused }
+            collect_panel(mut s, mut d, access(t, RECEIVED), f, id.raw, false)
+        }
+    } else { assert s.writer == .Stopped && s.pins.files.len_linear() == 3 }
+    settle_panel(mut s, mut d, mut w, sim, .None)
+}
+
+test "two neighbours keep their events in order through panel admission and either card's loss" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Polling.Live, os.Waiting, std.os.Libc } {
+        let a = slab()?
+        defer std.os.close_quiet(move a)
+        let b = slab()?
+        defer std.os.close_quiet(move b)
+        let c = slab()?
+        defer std.os.close_quiet(move c)
+        let source = slab()?
+        defer std.os.close_quiet(move source)
+        let spare = slab()?
+        defer std.os.close_quiet(move spare)
+        let files = [events.Lent.of(a), events.Lent.of(b), events.Lent.of(c), events.Lent.of(source), events.Lent.of(spare)]
+        let trials = PanelTrials {}
+        let gpu = core.GpuId { raw: 1 }
+        for route in [core.Route.Straight(gpu), .Copied(gpu), .Pulled(gpu)] {
+            for overlap in [true, false] {
+                let sim = std.sync.Mutex.new(panel_machine())
+                defer { let _ = std.sync.Mutex.into_inner(move sim) }
+                provide { SimDriver(sim), SimHotplug(sim) } { overlapping_samples(mut trials, sim, files, route, overlap)? }
+            }
+            for op in [Boundary.Seal, .Finish, .Commit] {
+                for kind in [Neighbour.Flip, .Import, .Connect, .Fail] {
+                    for loss in [Interruption.None, .Target, .TargetCall, .Source, .Display, .WrongCard] {
+                        if loss == .TargetCall && op != .Seal { continue }
+                        let sim = std.sync.Mutex.new(panel_machine())
+                        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+                        provide { SimDriver(sim), SimHotplug(sim) } { beside_panel(mut trials, sim, files, route, op, kind, loss)? }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn warm_connection(mut s: PanelSession, mut d: Displays, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>, files: [events.Lent]) needs { PinRig } fails { core.ScreenError } {
+    let t = s.pins.trial
+    d.witness = .Some(t.panel.output)
+    for i in 0..3u64 {
+        s.import(mut d, access(t, 0), pin_buffer(files[i]))?
+        let receipt = pin_order(mut d, mut w.items[1], t)
+        let .Some(e) = d.next() else { fail .Refused }
+        assert s.answer(d, access(t, 0), receipt, e)
+    }
+    let _ = display_panel(mut s, mut d, mut w, sim, files, 1, .Normal)?
+    assert s.seal(mut d, access(t, 4_000_001))
+}
+
+priv fn restart_panel(sim: view std.sync.Mutex<Sim>, files: [events.Lent], route: core.Route) needs { PinRig } fails { std.os.Errno, core.ScreenError } {
+    let (d, w) = pin_desk(sim)?
+    defer end(move d, move w)
+    let trials = PanelTrials {}
+    let first = PanelTrial { route, ..assigned_trial(mut w.items[1], INTEL_FIRST, 1) }
+    let old = PanelSession.new(mut trials, first)
+    defer old.close()
+    warm_connection(mut old, mut d, mut w, sim, files)?
+    let ids = old.pins.ids
+    settle_panel(mut old, mut d, mut w, sim, .None)
+    turn_once(mut w, 1)
+    d.listen()
+    // Outside disable settles the trial but does not manufacture a clear.
+    assert d.sides[1].spent.any { o => o is .Release { output, fb } && output == INTEL_FIRST && fb.raw == ids[0] }
+    let same = PanelTrial { panel: Panel { trial: 2, group: 3, ..first.panel }, ..first }
+    let retry = PanelSession.new(mut trials, same)
+    defer retry.close()
+    assert (try retry.import(mut d, access(same, 0), pin_buffer(files[0]))) is .Err(.Refused)
+    assert d.panel_hold.is_none() && retry.pins.files.len_linear() == 0 && retry.writer == .Stopped
+    assert sim.with { mut m => !m.cards[1].on(first.panel.crtc) }
+    retry.disable(same)
+    assert retry.shutdown(mut d, PanelShutdown { worker: .Some(same), producer: .Some(same), peer: .Some(same) })
+    for connected in [false, true] {
+        sim.with { mut m => {
+            if connected { m.plug([4]) } else { m.plug([]) }
+            m.news.push_back(.Card(INTEL))
+        } }
+        for _ in 0..12u8 { w.items[1].turn(); d.listen() }
+        if !connected { assert sim.with { mut m => m.images.is_empty() } }
+    }
+    assert d.next() is .Some(.Gone { output }) && output == INTEL_FIRST
+    let .Some(.Connected { output, .. }) = d.next() else { fail .Refused }
+    assert output != INTEL_FIRST && d.sides[1].spent.is_empty()
+    let fresh = PanelTrial { route, ..assigned_trial(mut w.items[1], output, 3) }
+    let next = PanelSession.new(mut trials, fresh)
+    defer next.close()
+    warm_connection(mut next, mut d, mut w, sim, files)?
+    for id in ids { next.release(mut d, INTEL_FIRST, core.FbId { raw: id }) }
+    assert !old.shutdown(mut d, PanelShutdown { worker: .Some(first), producer: .Some(first), peer: .Some(first) })
+    let slot = next.pins.slots[0]
+    assert slot.fb.raw != ids[0] && next.borrow(mut d, access(fresh, 4_000_002), slot).is_some()
+    assert d.panel_hold is .Some(h) && h.trial == fresh && !h.revoked
+    settle_panel(mut next, mut d, mut w, sim, .None)
+}
+
+test "shutdown cannot reopen the same connection and its late releases leave the replugged panel alone" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Polling.Live, os.Waiting, std.os.Libc } {
+        let a = slab()?
+        defer std.os.close_quiet(move a)
+        let b = slab()?
+        defer std.os.close_quiet(move b)
+        let c = slab()?
+        defer std.os.close_quiet(move c)
+        let source = slab()?
+        defer std.os.close_quiet(move source)
+        let files = [events.Lent.of(a), events.Lent.of(b), events.Lent.of(c), events.Lent.of(source)]
+        let gpu = core.GpuId { raw: 1 }
+        for route in [core.Route.Straight(gpu), .Copied(gpu), .Pulled(gpu)] {
+            let sim = std.sync.Mutex.new(Sim.new([4]))
+            defer { let _ = std.sync.Mutex.into_inner(move sim) }
+            provide { SimDriver(sim), SimHotplug(sim) } { restart_panel(sim, files, route)? }
+        }
+    }
+}
+
+/// A newer sampled flip is already due while the previous grant is live.
+/// Its alarm cannot displace that reader, even after both neighbours ran.
+priv fn overlapping_samples(mut trials: PanelTrials, sim: view std.sync.Mutex<Sim>, files: [events.Lent], route: core.Route, overlap: bool) needs { PinRig } fails { std.os.Errno, core.ScreenError } {
+    let (d, w) = three_monitors(sim)?
+    defer end(move d, move w)
+    let t = PanelTrial { route, ..assigned_trial(mut w.items[1], INTEL_FIRST, trials.last + 1) }
+    let s = PanelSession.new(mut trials, t)
+    defer s.close()
+    warm_connection(mut s, mut d, mut w, sim, files)?
+    let f = frame_at(s, 2)
+    let attempt = display_panel(mut s, mut d, mut w, sim, files, 2, .Normal)?
+    let scan = ActiveScan { frame: f, attempt, sequence: 92, at_ns: 10_000_000, observed_ns: DUE }
+    let .Some(first) = timed_grant(mut s, mut d, access(t, DUE), scan) else { fail .Refused }
+    let next = frame_at(s, 3)
+    let b = ScanBounds { frame: next, sequence: 93, after_ns: 13_001_000, before_ns: 18_000_000, ..BOUNDS }
+    let work = painted(t, next, files)?
+    submit_panel(mut s, mut d, access(t, DUE + 1), work, pin_plan(next.slot.fb.raw, 3), .Some(b), false)?
+    turn_once(mut w, 1)
+    let .Some(id) = sim.with({ mut m => m.cookie }) else { fail .Refused }
+    w.items[1].cards.reply(INTEL_FIRST, 93, 13_000_000, Habits {})
+    turn_once(mut w, 1)
+    collect_panel(mut s, mut d, access(t, 12_900_000), next, id.raw, true)
+    // The physical clear has landed. Only the reader's own slot still waits.
+    let fourth = PanelFrame { slot: s.pins.slots[0], submission: core.Submission { raw: 4 }, step: 85, panel: t.panel }
+    let more = painted(t, fourth, files)?
+    let a = access(t, 12_900_001)
+    assert !s.start(mut d, a, PanelFrame { slot: first.slot, ..fourth }, more.drawn)
+    assert s.start(mut d, a, fourth, more.drawn) && s.finish(d, a, more) && s.can_submit(fourth)
+    other_frames(mut s, mut d, mut w, access(t, 12_950_000), files[4], 1)?
+    if !overlap { finish_sample(mut s, mut d, access(t, 12_999_000), first) }
+    let due = b.after_ns + 1
+    let active = ActiveScan { frame: next, attempt: id.raw, sequence: 93, at_ns: 13_000_000, observed_ns: due }
+    let second = timed_grant(mut s, mut d, access(t, due), active)
+    if overlap {
+        assert second.is_none() && s.writer == .Stopped && s.pins.state == .Revoked
+        assert s.feed.queue[0].window.reader is .Some(r) && r.read == first
+        settle_panel(mut s, mut d, mut w, sim, .Some(first))
+    } else {
+        assert second is .Some(r) && r.slot == next.slot && r.primary.attempt == id.raw
+        settle_panel(mut s, mut d, mut w, sim, second)
+    }
+}
+
+@derive(Copy, Eq) priv enum Split { BeforeFlip, Together, BeforeFinish, InsideCommit, BeforeClear, Duplicate, Wrong, Source, Display }
+
+/// Pause Worker.answer between its first tell and the rest. Both messages
+/// come from one normal driver reply; no early-report mode or fake clear.
+priv fn split_flip(mut worker: Worker, mut s: PanelSession, mut d: Displays, a: PanelAccess, f: PanelFrame, g: PanelWork, together: bool) needs { PinRig } fails { core.ScreenError } {
+    worker.cards.reply(f.panel.output, 92, 10_000_000, Habits {})
+    if together {
+        worker.answer()
+        s.listen(mut d, a)
+        assert s.finish(d, a, g) && !s.can_submit(g.frame)
+    } else {
+        send_flip(mut worker, f)?
+        s.listen(mut d, a)
+    }
+    assert d.call() is .Some(c) && c.work is .Primary(p) && p.submission == f.submission
+    assert d.call().is_none()
+    assert s.next(mut d, a) is .Some(x) && x.to_core && x.physical is .Flipped { submission, .. } && submission == f.submission
+    if !together { assert s.next(mut d, a).is_none() }
+}
+
+priv fn send_flip(mut worker: Worker, f: PanelFrame) needs { PinRig } fails { core.ScreenError } {
+    let .Some(e) = worker.cards.next() else { fail .Refused }
+    assert e is .Flipped { output, submission, .. } && output == f.panel.output && submission == f.submission
+    worker.tell(.Event(move e))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn wait_for_clear(mut s: PanelSession, mut d: Displays, a: PanelAccess, f: PanelFrame, plan: core.Plan, lost: bool) needs { os.Waiting, std.os.Libc } {
+    assert !s.can_submit(f)
+    let result = try s.commit(mut d, a, f, plan, .None)
+    if lost {
+        assert result is .Err(.Refused) && s.writer == .Stopped && s.pins.state == .Revoked
+    } else {
+        assert result is .Err(.Busy) && s.writer == .Ready(f) && s.pins.state == .Sealed
+        assert !s.can_submit(f) && s.feed.queue[0].window.display.pending.is_none()
+    }
+}
+
+priv fn split_panel(mut trials: PanelTrials, sim: view std.sync.Mutex<Sim>, files: [events.Lent], route: core.Route, cut: Split) needs { PinRig } fails { std.os.Errno, core.ScreenError } {
+    let (d, w) = three_monitors(sim)?
+    defer end(move d, move w)
+    let t = PanelTrial { route, ..assigned_trial(mut w.items[1], INTEL_FIRST, trials.last + 1) }
+    let s = PanelSession.new(mut trials, t)
+    defer s.close()
+    warm_connection(mut s, mut d, mut w, sim, files)?
+    let f = frame_at(s, 2)
+    submit_panel(mut s, mut d, access(t, 5_000_000), painted(t, f, files)?, pin_plan(f.slot.fb.raw, 2), .None, false)?
+    turn_once(mut w, 1)
+    let g = frame_at(s, 3)
+    let work = painted(t, g, files)?
+    let plan = pin_plan(g.slot.fb.raw, 3)
+    let a = access(t, 10_100_000)
+    if cut == .BeforeFlip {
+        assert s.start(mut d, a, g, work.drawn) && s.finish(d, a, work)
+        assert !s.can_submit(g)
+        assert (try s.commit(mut d, a, g, plan, .None)) is .Err(.Busy)
+    }
+    if cut == .Together { assert s.start(mut d, a, g, work.drawn) }
+    split_flip(mut w.items[1], mut s, mut d, a, f, work, cut == .Together)?
+    if cut != .BeforeFlip && cut != .Together {
+        let old = PanelFrame { slot: s.pins.slots[0], ..g }
+        assert !s.start(mut d, a, old, work.drawn)
+        assert s.start(mut d, a, g, work.drawn)
+        if cut == .BeforeFinish { w.items[1].answer(); s.listen(mut d, a) }
+        assert s.finish(d, a, work)
+    }
+    if cut == .BeforeClear { wait_for_clear(mut s, mut d, a, g, plan, false) }
+    if cut != .BeforeFinish && cut != .Together { w.items[1].answer() }
+    match cut {
+        .Source => { d.pause(NVIDIA, 1); d.regain(NVIDIA) }
+        .Display => { d.pause(INTEL, 2); d.regain(INTEL) }
+        .Duplicate | .Wrong => w.items[1].tell(.Event(.Cleared { output: INTEL_FIRST, submission: if cut == .Duplicate { f.submission } else { g.submission } }))
+        _ => {}
+    }
+    let lost = cut == .Duplicate || cut == .Wrong || cut == .Source || cut == .Display
+    if cut == .BeforeClear { s.listen(mut d, a) } else { wait_for_clear(mut s, mut d, a, g, plan, lost) }
+    assert !s.can_submit(g)
+    let .Some(clear) = s.next(mut d, a) else { fail .Refused }
+    assert clear.physical is .Cleared { output, submission } && output == INTEL_FIRST && submission == f.submission
+    assert s.next(mut d, a).is_none()
+    if !lost {
+        assert clear.to_core && s.can_submit(g) && !s.can_submit(f)
+        s.commit(mut d, a, g, plan, .None)?
+        assert !s.can_submit(g)
+        turn_once(mut w, 1)
+        let .Some(id) = sim.with({ mut m => m.cookie }) else { fail .Refused }
+        w.items[1].cards.reply(INTEL_FIRST, 93, 15_300_000, Habits {})
+        turn_once(mut w, 1)
+        collect_panel(mut s, mut d, access(t, 15_300_001), g, id.raw, false)
+    } else { assert !s.can_submit(g) && s.pins.files.len_linear() == 3 }
+    settle_panel(mut s, mut d, mut w, sim, .None)
+}
+
+test "a split panel clear delays submission while a free slot can be painted" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Polling.Live, os.Waiting, std.os.Libc } {
+        let a = slab()?
+        defer std.os.close_quiet(move a)
+        let b = slab()?
+        defer std.os.close_quiet(move b)
+        let c = slab()?
+        defer std.os.close_quiet(move c)
+        let source = slab()?
+        defer std.os.close_quiet(move source)
+        let files = [events.Lent.of(a), events.Lent.of(b), events.Lent.of(c), events.Lent.of(source)]
+        let trials = PanelTrials {}
+        let gpu = core.GpuId { raw: 1 }
+        for route in [core.Route.Straight(gpu), .Copied(gpu), .Pulled(gpu)] {
+            for cut in [Split.BeforeFlip, .Together, .BeforeFinish, .InsideCommit, .BeforeClear, .Duplicate, .Wrong, .Source, .Display] {
+                let sim = std.sync.Mutex.new(panel_machine())
+                defer { let _ = std.sync.Mutex.into_inner(move sim) }
+                provide { SimDriver(sim), SimHotplug(sim) } { split_panel(mut trials, sim, files, route, cut)? }
+            }
+        }
+    }
+}

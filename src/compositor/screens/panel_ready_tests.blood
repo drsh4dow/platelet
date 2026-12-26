@@ -1,0 +1,368 @@
+namespace screens
+
+@derive(Copy, Eq) priv enum JoinedTurn { EndFirst, Together, ClearFirst, BeforeGrant, WithEnd, WithoutEnd }
+
+priv fn joined_keeper(mut trials: PanelTrials, t: PanelTrial, move endpoint: os.Packet) -> PanelKeeper {
+    let sampling = PanelSampling { period_ns: 1_000_000_000, divisor: 165, error_ns: 1000, portion: .Whole, count: 1 }
+    PanelKeeper { session: PanelSession.new(mut trials, t), sender: PanelSender.new(move endpoint), sampling }
+}
+
+priv fn no_command(mut peer: os.Packet) -> bool needs { os.SocketSys, std.os.Libc } {
+    match move (try peer.receive(wire.panel.decode)) {
+        .Err(e) => e == .Empty
+        .Ok(pair) => {
+            let (_, file) = move pair
+            if move file is .Some(fd) { std.os.close_quiet(move fd) }
+            false
+        }
+    }
+}
+
+priv fn send_end(mut peer: os.Packet, mut bytes: Vec<u8>, read: wire.panel.Read) needs { os.SocketSys } {
+    let end = wire.panel.Message.End { read, status: .Observed }
+    assert end.encode(mut bytes) && peer.send(bytes)
+}
+
+/// Both neighbours report between the last service turn and grant. Grant
+/// requires an empty delivery queue even though painting can proceed.
+priv fn news_at_grant(mut k: PanelKeeper, mut d: Displays, mut w: Vec<Worker>, mut peer: os.Packet, spare: events.Lent, scan: ActiveScan) needs { PinRig, os.SocketSys } fails { core.ScreenError } {
+    let t = k.session.pins.trial
+    let a = access(t, DUE)
+    let outputs = [neighbour_output(0), neighbour_output(1)]
+    prepare_neighbours(mut k.session, mut d, mut w, mut outputs, access(t, RECEIVED + 1), spare, .Flip)?
+    assert k.hear(mut d, a).is_none()
+    for i in 0..2u64 {
+        turn_once(mut w, i)
+        w.items[i].cards.reply(outputs[i].id, 12, DUE, Habits {})
+        turn_once(mut w, i)
+    }
+    assert !k.grant(mut d, a, scan) && k.sender.phase == .Ready(1) && no_command(mut peer)
+    assert k.session.feed.queue[0].window.reader.is_none() && k.session.feed.queue[0].alarm.is_some()
+    assert d.events.len() == 4
+    for i in 0..2u64 { deliver_neighbour(mut k.session, mut d, mut outputs[i], a, .Flip)? }
+    assert k.session.next(mut d, a).is_none()
+    for _ in 0..MOST_CALLS {
+        let .Some(c) = d.call() else { break }
+        assert !(c.work is .Primary(p) && p.output == t.panel.output)
+    }
+    assert d.call().is_none() && k.session.pins.state == .Sealed
+}
+
+/// Start Core at the already witnessed second picture. From here on
+/// every flip and clear comes directly from the session or keeper.
+priv fn reading_output(s: PanelSession) -> core.Output {
+    let o = core.Output {
+        id: s.pins.trial.panel.output, area: core.Rect { x: 0, y: 0, w: 1920, h: 1200 }
+        turn: .Upright, images: core.Images { reads_on: true }, submission: core.Submission { raw: 2 }
+    }
+    for i in 0..3u64 { o.images.fill(i.to_u32(), s.pins.slots[i].fb) }
+    o.images.sent(1)
+    o.images.flipped(o.submission)
+    o
+}
+
+priv fn split_replacement(mut k: PanelKeeper, mut d: Displays, mut w: Vec<Worker>, mut o: core.Output, files: [events.Lent]) -> PanelFrame needs { PinRig, os.SocketSys } fails { core.ScreenError } {
+    let t = k.session.pins.trial
+    let f = frame_at(k.session, 3)
+    // The reader owns the second slot. The third is immediately writable.
+    let work = painted(t, f, files)?
+    assert (try submit_panel(mut k.session, mut d, access(t, DUE + 2), work, pin_plan(f.slot.fb.raw, 3), .None, false)).is_ok()
+    o.submission = f.submission
+    o.sent(2, .Moving)
+    turn_once(mut w, 1)
+    w.items[1].cards.reply(o.id, 93, 15_300_000, Habits {})
+    send_flip(mut w.items[1], f)?
+    let a = access(t, 14_900_000)
+    assert k.hear(mut d, a).is_none()
+    assert d.call() is .Some(c) && c.work is .Primary(p) && p.submission == f.submission && p.fb == f.slot.fb && p.answer == .Accepted
+    assert d.call().is_none()
+    let .Some(flip) = k.session.next(mut d, a) else { fail .Refused }
+    assert flip.to_core && flip.physical is .Flipped { output, submission, .. } && output == o.id && submission == f.submission
+    neighbour_event(mut o, flip.physical, a)
+    assert o.card == .Idle && o.images.at(1).is_none() && o.images.next() == .Some(0)
+    assert k.session.next(mut d, a).is_none()
+    let fourth = PanelFrame { panel: t.panel, slot: k.session.pins.slots[0], submission: core.Submission { raw: 4 }, step: 85 }
+    let work = painted(t, fourth, files)?
+    assert k.session.start(mut d, a, fourth, work.drawn) && k.session.finish(d, a, work)
+    assert !k.session.can_submit(fourth)
+    fourth
+}
+
+/// Put another real flip ahead of the pending panel clear. It must reach
+/// Core even when the early submission dispatches both workers itself.
+priv fn flip_before_clear(mut s: PanelSession, mut d: Displays, mut w: Vec<Worker>, a: PanelAccess, spare: events.Lent) -> core.Output needs { PinRig } fails { core.ScreenError } {
+    let o = neighbour_output(0)
+    o.took(0)
+    d.import(o.id, pin_buffer(spare))?
+    turn_once(mut w, 0)
+    s.listen(mut d, a)
+    let .Some(e) = s.next(mut d, a) else { fail .Refused }
+    assert e.to_core && e.physical is .Imported { output, .. } && output == o.id
+    neighbour_event(mut o, e.physical, a)
+    let .Some(fb) = o.images.at(0) else { fail .Refused }
+    d.commit(o.id, pin_plan(fb.raw, 2))?
+    s.release(mut d, o.id, fb)
+    o.submission = core.Submission { raw: 2 }
+    o.sent(0, .Moving)
+    turn_once(mut w, 0)
+    w.items[0].cards.reply(o.id, 13, a.now_ns, Habits {})
+    turn_once(mut w, 0)
+    o
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn resume_fourth(mut k: PanelKeeper, mut d: Displays, mut o: core.Output, mut neighbour: core.Output, a: PanelAccess, f: PanelFrame, plan: core.Plan, held: bool) needs { PinRig } fails { core.ScreenError } {
+    let before = d.sides[1].patience.sent
+    // One deliberately early attempt. Dispatch sees the clear but only
+    // next can consume it. No further attempt until that exact progress.
+    wait_for_clear(mut k.session, mut d, a, f, plan, false)
+    assert d.sides[1].patience.sent == before
+    deliver_neighbour(mut k.session, mut d, mut neighbour, a, .Flip)?
+    assert !k.session.can_submit(f) && d.call().is_none()
+    let .Some(e) = k.session.next(mut d, a) else { fail .Refused }
+    assert e.physical is .Cleared { output, submission } && output == o.id && submission.raw == 3
+    assert e.to_core != held
+    if e.to_core { neighbour_event(mut o, e.physical, a) }
+    assert o.images.at(1).is_none() == held && k.session.next(mut d, a).is_none()
+    assert k.session.can_submit(f) && !k.session.can_submit(PanelFrame { step: f.step + 1, ..f })
+    k.session.commit(mut d, a, f, plan, .None)?
+    assert d.sides[1].patience.sent == before + 1 && !k.session.can_submit(f)
+    o.submission = f.submission
+    o.sent(0, .Moving)
+    if held {
+        assert k.session.feed.queue[0].window.reader is .Some(h) && h.withheld == .Some(core.Submission { raw: 3 })
+        assert o.images.next().is_none()
+    }
+}
+
+priv fn finish_fourth(mut k: PanelKeeper, mut d: Displays, mut w: Vec<Worker>, mut o: core.Output, f: PanelFrame) needs { PinRig } fails { core.ScreenError } {
+    let a = access(k.session.pins.trial, 20_900_000)
+    turn_once(mut w, 1)
+    w.items[1].cards.reply(o.id, 94, a.now_ns, Habits {})
+    turn_once(mut w, 1)
+    k.session.listen(mut d, a)
+    assert d.call() is .Some(c) && c.work is .Primary(p) && p.fb == f.slot.fb && p.submission == f.submission && p.answer == .Accepted
+    assert d.call().is_none()
+    let .Some(flip) = k.session.next(mut d, a) else { fail .Refused }
+    let .Some(clear) = k.session.next(mut d, a) else { fail .Refused }
+    assert flip.physical is .Flipped { output, submission, .. } && output == o.id && submission == f.submission
+    assert clear.physical is .Cleared { output, submission } && output == o.id && submission == f.submission
+    assert flip.to_core && clear.to_core
+    neighbour_event(mut o, flip.physical, a)
+    neighbour_event(mut o, clear.physical, a)
+    assert o.card == .Idle && o.images.at(2).is_some() && o.images.at(1).is_some() && o.images.at(0).is_none()
+    assert k.session.next(mut d, a).is_none()
+}
+
+priv fn joined_read(mut k: PanelKeeper, mut d: Displays, mut w: Vec<Worker>, mut peer: os.Packet, mut bytes: Vec<u8>, files: [events.Lent], r: wire.panel.Read, turn: JoinedTurn, side: u64) needs { PinRig, os.SocketSys } fails { core.ScreenError } {
+    let t = k.session.pins.trial
+    let o = reading_output(k.session)
+    let f = split_replacement(mut k, mut d, mut w, mut o, files)?
+    let a = access(t, 14_900_001)
+    let early = turn == .EndFirst || turn == .Together
+    if turn == .WithEnd || turn == .WithoutEnd {
+        w.items[1].answer()
+        k.session.listen(mut d, a)
+        assert k.session.next(mut d, a) is .Some(e) && !e.to_core && e.physical is .Cleared { submission, .. } && submission.raw == 3
+        assert k.session.can_submit(f)
+        w.items[side].helper.stop("lost after grant")
+        if turn == .WithEnd { send_end(mut peer, mut bytes, r) }
+        assert k.hear(mut d, a).is_none() && k.sender.failed() && o.images.at(1).is_none()
+        assert k.session.feed.queue[0].window.reader.is_some() == (turn == .WithoutEnd)
+        return
+    }
+    let neighbour = flip_before_clear(mut k.session, mut d, mut w, a, files[4])?
+    if turn != .EndFirst { w.items[1].answer() }
+    if early {
+        send_end(mut peer, mut bytes, r)
+        assert k.hear(mut d, a).is_none() && k.session.feed.queue[0].window.reader.is_none()
+        assert !k.session.can_submit(f) && o.images.at(1).is_none()
+    }
+    if turn == .EndFirst { w.items[1].answer() }
+    resume_fourth(mut k, mut d, mut o, mut neighbour, a, f, pin_plan(f.slot.fb.raw, 4), !early)?
+    if !early {
+        let reuse = PanelFrame { submission: core.Submission { raw: 5 }, step: 86, ..frame_at(k.session, 2) }
+        let work = painted(t, reuse, files)?
+        assert !k.session.start(mut d, a, reuse, work.drawn)
+        send_end(mut peer, mut bytes, r)
+        let .Some(e) = k.hear(mut d, a) else { fail .Refused }
+        assert e is .Cleared { output, submission } && output == o.id && submission.raw == 3
+        neighbour_event(mut o, e, a)
+    }
+    assert k.session.feed.queue[0].window.reader.is_none() && o.images.at(1) == .Some(k.session.pins.slots[1].fb)
+    assert k.session.feed.queue[0].window.writable(t.panel, k.session.pins.slots[1])
+    assert k.hear(mut d, a).is_none() && k.session.next(mut d, a).is_none()
+    assert k.sender.stop() && take_message(mut peer, .None)? == .Stop(r.slot.trial) && no_command(mut peer)
+    finish_fourth(mut k, mut d, mut w, mut o, f)?
+}
+
+priv fn joined_turn(mut trials: PanelTrials, sim: view std.sync.Mutex<Sim>, files: [events.Lent], route: core.Route, turn: JoinedTurn, side: u64) needs { PinRig, os.SocketSys } fails { std.os.Errno, core.ScreenError } {
+    let (d, w) = three_monitors(sim)?
+    defer end(move d, move w)
+    let t = PanelTrial { route, ..assigned_trial(mut w.items[1], INTEL_FIRST, trials.last + 1) }
+    let (endpoint, peer) = os.Packet.pair(wire.panel.FRAME_BYTES)?
+    defer peer.close()
+    let k = joined_keeper(mut trials, t, move endpoint)
+    defer k.close()
+    let bytes = Vec.with_capacity<u8>(wire.panel.FRAME_BYTES)
+    warm_connection(mut k.session, mut d, mut w, sim, files)?
+    let slot = exchange_slots(mut k, mut d, mut peer, files, mut bytes, .Good)?
+    let attempt = display_panel(mut k.session, mut d, mut w, sim, files, 2, .Normal)?
+    // Even a refused turn must settle the read before closing its owner.
+    defer {
+        let held = k.session.feed.queue[0].window.reader
+        let pending: Option<PanelRead> = if held is .Some(h) { .Some(h.read) } else { .None }
+        settle_panel(mut k.session, mut d, mut w, sim, pending)
+    }
+    let scan = ActiveScan { frame: frame_at(k.session, 2), attempt, sequence: 92, at_ns: 10_000_000, observed_ns: DUE }
+    news_at_grant(mut k, mut d, mut w, mut peer, files[4], scan)?
+    let a = access(t, DUE + 1)
+    if turn == .BeforeGrant { w.items[side].helper.stop("lost before retry") }
+    let sent = k.grant(mut d, a, ActiveScan { observed_ns: a.now_ns, ..scan })
+    if turn == .BeforeGrant {
+        assert !sent && k.sender.failed() && no_command(mut peer) && k.session.feed.queue[0].window.reader.is_none()
+    } else {
+        assert sent
+        let .Read(r) = take_message(mut peer, .None)? else { fail .Refused }
+        assert r.slot == slot && r.granted_ns == a.now_ns && r.attempt == attempt && no_command(mut peer)
+        joined_read(mut k, mut d, mut w, mut peer, mut bytes, files, r, turn, side)?
+    }
+}
+
+/// Each successful connection has its own endpoint, manifest and grants.
+/// A late answer from the first connection cannot settle the fresh use.
+priv fn connection_read(mut trials: PanelTrials, mut d: Displays, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>, files: [events.Lent], t: PanelTrial, previous: Option<wire.panel.Read>, replay: bool) -> wire.panel.Read needs { PinRig, os.SocketSys } fails { std.os.Errno, core.ScreenError } {
+    let (endpoint, peer) = os.Packet.pair(wire.panel.FRAME_BYTES)?
+    defer peer.close()
+    let k = joined_keeper(mut trials, t, move endpoint)
+    defer k.close()
+    let bytes = Vec.with_capacity<u8>(wire.panel.FRAME_BYTES)
+    warm_connection(mut k.session, mut d, mut w, sim, files)?
+    let slot = exchange_slots(mut k, mut d, mut peer, files, mut bytes, .Good, t.panel.output)?
+    let attempt = display_panel(mut k.session, mut d, mut w, sim, files, 2, .Normal)?
+    let scan = ActiveScan { frame: frame_at(k.session, 2), attempt, sequence: 92, at_ns: 10_000_000, observed_ns: DUE }
+    assert k.grant(mut d, access(t, DUE), scan)
+    let .Read(r) = take_message(mut peer, .None)? else { fail .Refused }
+    assert r.slot == slot && r.attempt == attempt && r.submission == 2 && r.granted_ns == DUE
+    if previous is .Some(old) {
+        let a = old.slot.trial
+        let b = r.slot.trial
+        assert a.trial < b.trial && a.group != b.group && a.loan != b.loan && a.file != b.file && a.output != b.output
+        assert old.slot.fb != slot.fb && (old.slot.dev != slot.dev || old.slot.inode != slot.inode)
+        k.session.release(mut d, core.OutputId { raw: a.output }, core.FbId { raw: old.slot.fb })
+        assert d.panel_hold is .Some(h) && h.trial == t && !h.revoked
+    }
+    let _ = display_panel(mut k.session, mut d, mut w, sim, files, 3, .Normal)?
+    let .Some(held) = k.session.feed.queue[0].window.reader else { fail .Refused }
+    assert held.read.panel == t.panel && held.read.primary.attempt == attempt && held.withheld == .Some(core.Submission { raw: 3 })
+    send_end(mut peer, mut bytes, if replay { previous ?? r } else { r })
+    let event = k.hear(mut d, access(t, 14_900_001))
+    if replay {
+        assert event.is_none() && k.sender.failed() && k.session.feed.queue[0].window.reader == .Some(held)
+        settle_panel(mut k.session, mut d, mut w, sim, .Some(held.read))
+    } else {
+        assert event is .Some(.Cleared { output, submission }) && output == t.panel.output && submission.raw == 3
+        assert k.session.feed.queue[0].window.reader.is_none() && k.sender.stop()
+        assert take_message(mut peer, .None)? == .Stop(slot.trial) && no_command(mut peer)
+        settle_panel(mut k.session, mut d, mut w, sim, .None)
+    }
+    r
+}
+
+priv fn same_connection(mut trials: PanelTrials, mut d: Displays, t: PanelTrial, fd: events.Lent) needs { PinRig, os.SocketSys } fails { std.os.Errno } {
+    let (endpoint, peer) = os.Packet.pair(wire.panel.FRAME_BYTES)?
+    defer peer.close()
+    let k = joined_keeper(mut trials, t, move endpoint)
+    defer k.close()
+    let a = access(t, 0)
+    assert (try k.session.import(mut d, a, pin_buffer(fd))) is .Err(.Refused)
+    assert k.session.writer == .Stopped && d.panel_hold.is_none() && k.session.pins.files.len_linear() == 0
+    assert !k.offer(mut d, a) && k.sender.failed() && no_command(mut peer)
+    k.session.disable(t)
+    assert k.session.shutdown(mut d, PanelShutdown { producer: .Some(t), worker: .Some(t), peer: .Some(t) })
+}
+
+priv fn joined_restart(sim: view std.sync.Mutex<Sim>, files: [events.Lent], fresh: [events.Lent], route: core.Route, replay: bool) needs { PinRig, os.SocketSys } fails { std.os.Errno, core.ScreenError } {
+    let (d, w) = pin_desk(sim)?
+    defer end(move d, move w)
+    let trials = PanelTrials {}
+    let first = PanelTrial { route, ..assigned_trial(mut w.items[1], INTEL_FIRST, 1) }
+    let old = connection_read(mut trials, mut d, mut w, sim, files, first, .None, false)?
+    turn_once(mut w, 1)
+    d.listen()
+    assert sim.with { mut m => !m.cards[1].on(first.panel.crtc) }
+    let same = PanelTrial { route, ..assigned_trial(mut w.items[1], INTEL_FIRST, 2) }
+    same_connection(mut trials, mut d, same, fresh[0])?
+    assert trials.last == 2
+    for connected in [false, true] {
+        sim.with { mut m => {
+            if connected { m.plug([4]) } else { m.plug([]) }
+            m.news.push_back(.Card(INTEL))
+        } }
+        for _ in 0..12u8 { w.items[1].turn(); d.listen() }
+        if !connected { assert sim.with { mut m => m.images.is_empty() } }
+    }
+    assert d.next() is .Some(.Gone { output }) && output == INTEL_FIRST
+    let .Some(.Connected { output, .. }) = d.next() else { fail .Refused }
+    assert output != first.panel.output && d.sides[1].spent.is_empty()
+    let next = PanelTrial { route, ..assigned_trial(mut w.items[1], output, 3) }
+    let _ = connection_read(mut trials, mut d, mut w, sim, fresh, next, .Some(old), replay)?
+    assert trials.last == 3 && !trials.claim(first) && d.panel_hold.is_none()
+}
+
+test "the keeper drains both neighbours before grant and resumes the finished frame on physical clear alone" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.SocketSys, os.Polling.Live, os.Waiting, std.os.Libc } {
+        let a = slab()?
+        defer std.os.close_quiet(move a)
+        let b = slab()?
+        defer std.os.close_quiet(move b)
+        let c = slab()?
+        defer std.os.close_quiet(move c)
+        let source = slab()?
+        defer std.os.close_quiet(move source)
+        let spare = slab()?
+        defer std.os.close_quiet(move spare)
+        let files = [events.Lent.of(a), events.Lent.of(b), events.Lent.of(c), events.Lent.of(source), events.Lent.of(spare)]
+        let trials = PanelTrials {}
+        let gpu = core.GpuId { raw: 1 }
+        let before = open_now()
+        for route in [core.Route.Straight(gpu), .Copied(gpu), .Pulled(gpu)] {
+            for turn in [JoinedTurn.EndFirst, .Together, .ClearFirst, .BeforeGrant, .WithEnd, .WithoutEnd] {
+                let sides = if turn == .BeforeGrant || turn == .WithEnd || turn == .WithoutEnd { 2u64 } else { 1 }
+                for side in 0..sides {
+                    let sim = std.sync.Mutex.new(panel_machine())
+                    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+                    provide { SimDriver(sim), SimHotplug(sim) } { joined_turn(mut trials, sim, files, route, turn, side)? }
+                }
+            }
+        }
+        assert open_now() == before
+    }
+}
+
+test "a keeper restart requires a new connection and an answer for its own trial" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.SocketSys, os.Polling.Live, os.Waiting, std.os.Libc } {
+        let old = Vec.new_linear<std.os.Fd>()
+        defer old.drain_with { move fd => std.os.close_quiet(move fd) }
+        let fresh = Vec.new_linear<std.os.Fd>()
+        defer fresh.drain_with { move fd => std.os.close_quiet(move fd) }
+        let files: Vec<events.Lent> = []
+        let next: Vec<events.Lent> = []
+        for i in 0..4u64 {
+            old.push_linear(slab()?)
+            fresh.push_linear(slab()?)
+            files.push(events.Lent.of(old.view_linear()[i]))
+            next.push(events.Lent.of(fresh.view_linear()[i]))
+        }
+        let gpu = core.GpuId { raw: 1 }
+        let before = open_now()
+        for route in [core.Route.Straight(gpu), .Copied(gpu), .Pulled(gpu)] {
+            for replay in [false, true] {
+                let sim = std.sync.Mutex.new(Sim.new([4]))
+                defer { let _ = std.sync.Mutex.into_inner(move sim) }
+                provide { SimDriver(sim), SimHotplug(sim) } { joined_restart(sim, files, next, route, replay)? }
+            }
+        }
+        assert open_now() == before
+    }
+}
