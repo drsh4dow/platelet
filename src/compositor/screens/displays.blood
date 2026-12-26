@@ -12,11 +12,13 @@ linear struct Displays {
     priv left: std.VecDeque<Left>
     priv stalls: std.VecDeque<str>
     priv fbs: u32 = 0
+    priv workers: u32 = 0
 }
 
 /// One card, as logind has it, and the monitors plugged into it.
 struct CardSide {
     card: os.Device
+    life: Life = .Serving
     helper: os.Caller
     priv ledger: os.Ledger
     priv thread: Option<u64> = .None
@@ -25,6 +27,12 @@ struct CardSide {
     priv spent: Vec<Order>
     patience: Patience = Patience {}
 }
+
+@derive(Copy, Eq) enum Life { Serving, Draining, Retired }
+
+/// Retired sides stay charged until a worker reports that it stopped.
+const MOST_WORKERS: u64 = 64
+const PLACES: u32 = 256
 
 /// How many calls wait to be read, at most.
 const MOST_CALLS: u64 = 256
@@ -51,18 +59,25 @@ fn Displays.new() -> Displays {
     Displays { events: std.VecDeque.with_capacity<core.ScreenEvent>(64), troubles: std.VecDeque.with_capacity<Trouble>(4), calls: std.VecDeque.with_capacity<Took>(MOST_CALLS), left: std.VecDeque.with_capacity<Left>(4), stalls: std.VecDeque.with_capacity<str>(4) }
 }
 
-priv fn Displays.start(mut d: Displays, card: os.Device) needs { os.Pairs, os.Threads, CardThread, std.os.Libc } fails { std.os.Errno } {
+fn Displays.start(mut d: Displays, card: os.Device) needs { os.Pairs, os.Threads, CardThread, std.os.Libc } fails { std.os.Errno } {
+    if !d.room(card) { fail std.os.Errno { code: std.os.ENOBUFS } }
     let helper = os.Caller.open()?
     errdefer helper.close()
     helper.start(CardThread.body())?
     d.add(card, move helper)
 }
 
+fn Displays.room(d: Displays, card: os.Device) -> bool {
+    d.sides.len() < MOST_WORKERS && d.workers < PLACES && d.of(card).is_none()
+}
+
 /// Looks after `card` with `helper`.
 fn Displays.add(mut d: Displays, card: os.Device, move helper: os.Caller) needs { std.os.Libc } {
+    assert d.room(card)
     d.sides.push(CardSide { card, helper: move helper, ledger: os.Ledger.new(), spent: Vec.with_capacity<Order>(8) })
     let i = d.sides.len() - 1
-    let _ = d.order(i, .Begin { first: i.to_u32() << PLACE })
+    let _ = d.order(i, .Begin { first: d.workers << PLACE })
+    d.workers += 1
 }
 
 /// For the end of the program. The threads are left alone, because a driver may never answer: the process
@@ -100,6 +115,24 @@ fn Displays.remove(mut d: Displays, card: os.Device) needs { std.os.Libc } {
     let .Some(i) = d.of(card) else { return }
     shut(d.sides[i].briefing.grant.unsent())
     d.change(i, Grant {})
+}
+
+/// Withdraw routes now, even if the driver is stuck. Old news cannot name a new
+/// loan of the same number. Keep the old line until all queued work reaches it.
+fn Displays.retire(mut d: Displays, card: os.Device) needs { std.os.Libc } {
+    for _ in 0..d.troubles.len() {
+        let .Some(t) = d.troubles.pop_front() else { break }
+        if t is .Card { card: old, .. } && old == card { continue }
+        if t is .Silent { card: old } && old == card { continue }
+        d.troubles.push_back(move t)
+    }
+    let .Some(i) = d.of(card) else { return }
+    d.lose_monitors(i)
+    shut(d.sides[i].briefing.grant.unsent())
+    let access = d.sides[i].briefing.grant.access
+    d.sides[i].briefing = Briefing { grant: Grant { access } }
+    d.sides[i].life = .Draining
+    d.send_waiting(i)
 }
 
 /// Brings in what the threads said.
@@ -198,7 +231,7 @@ fn Displays.commit(mut d: Displays, output: core.OutputId, plan: core.Plan) need
     d.ask(i, output, .Show { output, fb: h.fb, fence }, fence)?
 }
 
-priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_index { s => s.card == card } }
+priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_index { s => s.life == .Serving && s.card == card } }
 
 /// The card that has this monitor.
 priv fn Displays.with(d: Displays, output: core.OutputId) -> Option<u64> { d.sides.find_index { s => s.ledger.knows(output.raw) } }
@@ -233,13 +266,16 @@ priv fn Displays.change(mut d: Displays, i: u64, grant: Grant) needs { std.os.Li
 
 /// Sends the thread of card `i` what waits for it, as far as that can go now.
 priv fn Displays.send_waiting(mut d: Displays, i: u64) needs { std.os.Libc } {
+    if d.sides[i].life == .Retired { return }
     if d.sides[i].briefing.next() is .Some(grant) && d.order(i, .Follow { card: d.sides[i].card, grant }) { d.sides[i].briefing.sent() }
     while !d.sides[i].briefing.changed && d.sides[i].briefing.grant.access == .Ours && d.sides[i].spent.len() > 0 && d.order(i, d.sides[i].spent[0]) { let _ = d.sides[i].spent.try_remove(0) }
+    if d.sides[i].life == .Draining && d.order(i, .Retire) { d.sides[i].life = .Retired }
 }
 
 priv fn Displays.lose_monitors(mut d: Displays, i: u64) { while d.sides[i].ledger.take() is .Some(raw) { d.events.push_back(.Gone { output: core.OutputId { raw } }) } }
 
-priv fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
+fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
+    if d.sides[i].life != .Serving { return }
     match move w {
         .Event(e) => { note(mut d.sides[i].ledger, e); d.events.push_back(move e) }
         .Trouble(t) => {
@@ -270,7 +306,7 @@ priv fn Displays.clean_up(mut d: Displays, i: u64, reason: str) needs { std.os.L
     shut(s.briefing.grant.unsent())
     // The thread let go of its card before it stopped.
     if s.briefing.unanswered() is .Some(pause) { d.left.push_back(Left { card: s.card, pause }) }
-    d.troubles.push_back(.Card { card: s.card, reason: reason.clone() })
+    if s.life == .Serving { d.troubles.push_back(.Card { card: s.card, reason: reason.clone() }) }
     while true {
         let order: Option<Order> = s.helper.unread()
         match order {
