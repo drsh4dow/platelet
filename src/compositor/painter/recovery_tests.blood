@@ -1,0 +1,229 @@
+namespace painter
+
+/// One replacement per open or regain. The worker sees terminal messages in
+/// order. A failed start leaves the same acknowledgement to retry on regain.
+/// A disconnected worker never acknowledges, and only driver loss can
+/// justify freeing the entire device. Idle and repeated orders are unbounded.
+@derive(Copy, Eq, Hash) priv struct Cover { spare: bool = true }
+@derive(Copy, Eq, Show) priv enum Incident { Turn(WatchState, bool), Idle }
+priv struct Repairs {}
+
+impl verify.Model<Cover, Incident> for Repairs {
+    fn init(_m: Self, mut out: Vec<Cover>) { out.push(Cover {}) }
+    fn actions(_m: Self, _s: Cover, mut out: Vec<Incident>) {
+        out.push(.Idle)
+        for state in [WatchState.Running, .Ended, .Unchanged, .Disconnected, .Lost] {
+            for regained in [false, true] { out.push(.Turn(state, regained)) }
+        }
+    }
+    fn step(_m: Self, s: Cover, a: Incident) -> Option<Cover> {
+        let .Turn(state, regained) = a else { return .Some(s) }
+        .Some(Cover { spare: (s.spare || regained) && state != .Ended && state != .Unchanged })
+    }
+    fn check(_m: Self, _s: Cover, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Incident> for Repairs { fn action_name(_m: Self, a: Incident) -> str { "$a" } }
+
+@derive(Copy, Eq) priv enum Mistake { None, Cycle, Release, Never }
+priv struct Tried { recovery: Recovery = Recovery {}, result: Repair = .Leave, bug: Mistake }
+
+impl verify.Snapshot<Recovery> for Tried {
+    fn save(c: Self) -> Recovery { c.recovery }
+    fn restore(mut c: Self, move saved: Recovery) { c.recovery = saved }
+}
+
+impl verify.Sut<Cover, Incident> for Tried {
+    fn reset(mut c: Self) { c.recovery = Recovery {} }
+    fn observe(c: Self) -> Cover { Cover { spare: !c.recovery.used } }
+    fn apply(mut c: Self, a: Incident) fails { verify.Refused } {
+        c.result = .Leave
+        let .Turn(state, regained) = a else { return }
+        c.result = c.recovery.decide(state, regained && c.bug != .Never)
+        if c.bug == .Release && state == .Disconnected { c.result = .Lost }
+        if c.bug == .Cycle && state == .Ended { c.result = .Replace }
+    }
+}
+
+priv fn lawful(s: Cover, a: Incident, c: Tried) -> bool {
+    let .Turn(state, regained) = a else { return c.result == .Leave }
+    if state == .Lost { return c.result == .Lost }
+    if !s.spare && !regained {
+        return if state == .Unchanged { c.result == .CheckOnly } else { c.result == .Leave }
+    }
+    if state == .Ended { return c.result == .Replace }
+    if state == .Unchanged { return c.result == .Check }
+    c.result == .Leave
+}
+
+test "a lookout is replaced once after an acknowledged stop and can be tried again on regain" {
+    let sp = verify.spec<Repairs, Cover, Incident>(Repairs {})
+    let space = sp.explore(.{ name: "recovery" })
+    assert space.states_len() == 2
+    for bug in [Mistake.None, .Cycle, .Release, .Never] {
+        let code = Tried { bug }
+        let proof = sp.try_refine_out(space, mut code, .{ name: "recovery" }, { s: Cover => s }, lawful)
+        if bug == .None { proof.assert_proved() } else { verify.breaks("wrong repair", proof, .{}).assert_caught() }
+    }
+}
+
+/// For the real lookout thread. Only the selected lane finishes, and only
+/// when asked for the exact next value. Others can stay frozen indefinitely.
+@c_fn("platelet_test_resume_wait")
+fn resume_wait(device: u64, info: u64, limit: u64) -> i32 {
+    provide { std.Unsafe } {
+        put(device + 8, number(device + 8) + 1)
+        let lane = number(device)
+        if lane == 5 { return OUT_OF_DEVICE_MEMORY }
+        if lane == 6 { return 0 }
+        if number(info + 16) != (5u64 << 32 | 1) || limit != std.u64.MAX { return DEVICE_LOST }
+        let counter = number(number(info + 24) + lane * 8)
+        let threshold = number(number(info + 32) + lane * 8)
+        if threshold != number(counter) + 1 { return DEVICE_LOST }
+        if lane == 3 && threshold > 1 { return OUT_OF_HOST_MEMORY }
+        put(counter, threshold)
+        0
+    }
+}
+
+/// Distinguish a real loss from success and from memory pressure on a
+/// diagnostic submission. No commands, waits, signals or fence are allowed.
+@c_fn("platelet_test_empty_submit")
+fn empty_submit(queue: u64, count: u32, info: u64, fence: u64) -> i32 {
+    provide { std.Unsafe } {
+        if count != 1 || fence != 0 || std.ffi.Ptr.from_raw<u32>(info + 16).read() != 0 || std.ffi.Ptr.from_raw<u32>(info + 40).read() != 0 || std.ffi.Ptr.from_raw<u32>(info + 56).read() != 0 { return OUT_OF_HOST_MEMORY }
+        put(queue + 8, number(queue + 8) + 1)
+        match number(queue) { 1 => OUT_OF_HOST_MEMORY, 2 => DEVICE_LOST, _ => 0 }
+    }
+}
+
+@c_fn("platelet_test_no_budget")
+fn no_budget(instance: u64, name: std.ffi.CStr) -> u64 { let _ = (instance, name); 0 }
+
+priv extern service Resumes {
+    @c_symbol("platelet_test_no_budget") fn lookup() -> std.ffi.CFn<fn(u64, std.ffi.CStr) -> u64>;
+    @c_symbol("platelet_test_resume_wait") fn wait() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("platelet_test_empty_submit") fn submit() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
+}
+
+priv fn restartable(mut page: os.Pinned, lane: u64) -> Easel needs { os.Memory, std.Unsafe, Obedient, Resumes, Post, GpuDriver, std.sys.Fs } fails { DriverError } {
+    let calls = obedient()
+    calls.wait = Resumes.wait().raw()
+    calls.submit = Resumes.submit().raw()
+    let gpu = a_gpu(move calls, false)?
+    let es = Easel.new()
+    errdefer es.close()
+    gpu.connection.destroy = gpu.calls.destroy_device
+    gpu.connection.lookup = Resumes.lookup().raw()
+    gpu.device = page.address(512)
+    gpu.queues[0] = page.address(768)
+    put(gpu.device, lane)
+    for i in 0..5u64 { gpu.counters[i].semaphore = page.put(0u64) }
+    gpu.counters[0].sent = 1
+    es.open.push_linear(move gpu)
+    es.connect(plug_of(0, .Own))
+    es.images.push_linear(Image { output: monitor(0), slot: 0, frame: submitted(false) })
+    es.open[0].hang_bell()?
+    es
+}
+
+priv fn stopped(mut es: Easel) -> bool needs { GpuDriver, os.Waiting } {
+    for _ in 0..4u64 {
+        if es.open[0].bell[0].unavailable() { return true }
+        if !rings_within(es.open[0].bell[0], 3000) { return false }
+        es.hear()
+    }
+    es.open[0].bell[0].unavailable()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn still_stopped(mut es: Easel) -> bool needs { GpuDriver, std.sys.Clock } {
+    for _ in 0..50u64 { es.recover(false) }
+    es.open[0].bell[0].unavailable()
+}
+
+test "shortage spends two pauses and one replacement, then regain recovers outstanding work without resubmission" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, os.Exits, os.Memory, os.Pairs, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
+        let page = map(4096)?
+        defer page.close()
+        let es = restartable(mut page, 5)?
+        defer es.close()
+        let d = es.open[0].device
+        let begin = provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+        assert stopped(mut es) && number(d + 8) == 3
+        es.recover(false)
+        assert stopped(mut es) && number(d + 8) == 6
+        assert (provide { std.sys.Clock.Live } { std.sys.Clock.now() } - begin) >= 200_000_000
+        assert still_stopped(mut es) && !rings(es.open[0].bell[0])
+        es.disconnect(monitor(0))
+        assert es.images.len_linear() == 1 && es.open[0].counters[0].sent == 1
+        put(d, 0u64)
+        es.regained()
+        for _ in 0..3u64 {
+            if !rings_within(es.open[0].bell[0], 3000) { break }
+            es.hear()
+            if es.sweep() { break }
+        }
+        assert es.images.len_linear() == 0 && es.open[0].counters[0].sent == 1
+        assert es.open[0].bell[0].take_down()
+        assert number(d + 8) == 7 && number(d + 264) == 0
+    } } }
+}
+
+test "a wait with no progress needs independent proof of loss before releasing a pending image" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, os.Exits, os.Memory, os.Pairs, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
+        for outcome in [0u64, 1, 2, 3] {
+            let page = map(4096)?
+            defer page.close()
+            let es = restartable(mut page, 6)?
+            defer es.close()
+            let queue = es.open[0].queues[0]
+            put(queue, outcome)
+            assert stopped(mut es) && !es.open[0].bell[0].tells_loss()
+            es.recover(false)
+            assert number(queue + 8) == 1
+            if outcome == 2 {
+                assert es.open.len_linear() == 0 && es.images.len_linear() == 0
+                assert (try es.image(at(0, 0), .None)) is .Err(.DeviceLost)
+                assert (try es.image(at(0, 0), .None)) is .Err(.Busy)
+                continue
+            }
+            assert stopped(mut es)
+            if outcome == 3 {
+                put(queue, 2u64)
+                es.recover(false)
+                assert es.open.len_linear() == 0 && number(queue + 8) == 2
+                continue
+            }
+            assert still_stopped(mut es)
+            assert number(queue + 8) == 2
+            es.disconnect(monitor(0))
+            assert es.images.len_linear() == 1 && number(es.open[0].counters[0].semaphore) == 0
+            assert es.open[0].bell[0].take_down()
+        }
+    } } }
+}
+
+test "the worker restores notifications for a later lane while the first lane still owns its image" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, os.Exits, os.Memory, os.Pairs, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live } {
+        let page = map(4096)?
+        defer page.close()
+        let caller = os.Caller.open()?
+        defer caller.close()
+        let w = Worker { easel: restartable(mut page, 5)?, helper: os.Helper.of(caller), watched: os.Watched.new() }
+        defer w.close()
+        assert stopped(mut w.easel)
+        let d = w.easel.open[0].device
+        put(d, 3u64)
+        let later = submitted(false)
+        later.drawn = Mark { counter: 3, value: 1 }
+        w.easel.open[0].counters[3].sent = 1
+        w.easel.images.push_linear(Image { output: monitor(3), slot: 0, frame: move later, gone: true })
+        w.turn()
+        assert w.easel.open[0].recovery.used && stopped(mut w.easel)
+        w.turn()
+        assert w.easel.images.len_linear() == 1 && w.easel.images.view_linear()[0].output == monitor(0)
+        assert number(w.easel.open[0].counters[0].semaphore) == 0 && number(w.easel.open[0].counters[3].semaphore) == 1
+        assert w.easel.open[0].bell[0].take_down()
+    } } }
+}
