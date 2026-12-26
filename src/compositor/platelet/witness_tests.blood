@@ -30,6 +30,7 @@ priv fn prepared(p: screens.Primary) -> core.Plan {
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn drawn_for(mut r: Record, p: screens.Primary, slot: u32, request: u64, step: u32) {
     let buffer = core.DmaBuf { fd: events.Lent.made_up(0), format: 0, modifier: 0, w: 1920, h: 1200, stride: 7680, offset: 0 }
+    r.on_image(TARGET, slot)
     r.on_paint(.Made { output: TARGET, slot, buffer })
     r.on_import(TARGET, p.fb)
     r.on_ask(TARGET, step, slot)
@@ -105,25 +106,53 @@ test "the numbered trial preserves the prefix and marks loss instead of growing 
     assert r.trace.frames[0].submission.raw == 0 && r.trace.frames[16_383].submission.raw == 16_383
 }
 
-/// One accepted proposal over one settled predecessor. Older rows are read only
-/// through the displaced index. Use equal low words to expose narrowed identities.
+/// A settled predecessor, one later proposal, and the service and driver reports
+/// in either order. Earlier rows are immutable. Cookie values stand for an older,
+/// equal or newer attempt; a permission retry is the only legal second attempt.
 @derive(Copy, Eq, Hash, Show) priv enum Position { Waiting, Replaced, Retired, Refused, Closed }
-@derive(Copy, Eq, Hash, Show) priv struct History { position: Position = .Waiting, unknown: bool = false }
-@derive(Copy, Eq, Show) priv enum Notice { Idle, Other, Stale, Timeout, Flip, Fail, Clear, OldClear, Gone, Advance }
+@derive(Copy, Eq, Hash, Show) priv enum Assignment { None, Retry, Accepted, Uncertain, Rejected }
+@derive(Copy, Eq, Hash, Show) priv struct History {
+    position: Position = .Waiting
+    driver: Assignment = .None
+    old_clear: bool = false
+    unknown: bool = false
+}
+
+@derive(Copy, Eq, Show) priv enum Notice {
+    Idle, Other, Stale, Timeout, Flip, Fail, Clear, OldClear, Gone, Advance
+    Retry, Accept, Uncertain, Reject, Repeat, Earlier, Controller, Plane
+}
 @derive(Copy) priv struct Histories {}
 
 impl verify.Model<History, Notice> for Histories {
     fn init(_m: Self, mut out: Vec<History>) { out.push(History {}) }
     fn actions(_m: Self, _s: History, mut out: Vec<Notice>) {
-        for a in [Notice.Idle, .Other, .Stale, .Timeout, .Flip, .Fail, .Clear, .OldClear, .Gone, .Advance] { out.push(a) }
+        for a in [Notice.Idle, .Other, .Stale, .Timeout, .Flip, .Fail, .Clear, .OldClear, .Gone, .Advance,
+            .Retry, .Accept, .Uncertain, .Reject, .Repeat, .Earlier, .Controller, .Plane] { out.push(a) }
     }
     fn step(_m: Self, s: History, a: Notice) -> Option<History> {
         let next = s
+        if s.position == .Closed { return .Some(s) }
+        let can_flip = s.driver == .Accepted || s.driver == .Uncertain
         match (s.position, a) {
             (_, .Gone) => next.position = .Closed
+            (_, .OldClear) => next.old_clear = true
             (.Waiting, .Timeout) => next.unknown = true
             (.Waiting, .Fail) => next.position = .Refused
-            (.Waiting, .Flip) | (.Waiting, .Advance) => next.position = .Replaced
+            (.Waiting, .Repeat) | (.Waiting, .Earlier) | (.Waiting, .Controller) | (.Waiting, .Plane) => next.position = .Closed
+            (.Waiting, .Retry) | (.Waiting, .Accept) | (.Waiting, .Uncertain) | (.Waiting, .Reject) => {
+                if s.driver == .None || s.driver == .Retry && a != .Retry {
+                    next.driver = match a { .Retry => .Retry, .Accept => .Accepted, .Uncertain => .Uncertain, _ => .Rejected }
+                    if a == .Uncertain { next.unknown = true }
+                } else { next.position = .Closed }
+            }
+            (.Waiting, .Flip) => next.position = if s.old_clear && can_flip { .Replaced } else { .Closed }
+            (.Waiting, .Advance) => {
+                if !s.old_clear { next.old_clear = true }
+                else if can_flip { next.position = .Replaced }
+                else if s.driver == .Rejected { next.position = .Refused }
+                else { next.driver = .Accepted }
+            }
             (.Replaced, .Clear) | (.Replaced, .Advance) => next.position = .Retired
             _ => {}
         }
@@ -137,8 +166,7 @@ impl verify.Named<Notice> for Histories { fn action_name(_m: Self, a: Notice) ->
 @derive(Copy, Eq) priv enum OutcomeDue { Unsettled, Answered }
 @derive(Copy, Eq) priv enum Delivery { Next }
 
-/// If service answers keep coming, either the replacement settles or the
-/// proposal ends without retirement. A silent driver has no such guarantee.
+/// A fair worker finishes a retry and delivers pending answers and clears.
 impl verify.Temporal<History, Notice, OutcomeDue, Delivery> for Histories {
     fn holds(_m: Self, w: OutcomeDue, s: History) -> bool {
         (w == .Unsettled) == (s.position == .Waiting || s.position == .Replaced)
@@ -150,39 +178,65 @@ impl verify.Temporal<History, Notice, OutcomeDue, Delivery> for Histories {
     }
 }
 
-priv struct LogBook { trace: Witness = Witness {}, replay: bool = false }
+priv struct LogBook { trace: Witness = Witness {}, replace: Option<(Notice, Notice)> = .None }
 
 impl verify.Snapshot<Witness> for LogBook {
     fn save(c: Self) -> Witness { c.trace.clone() }
     fn restore(mut c: Self, move saved: Witness) { c.trace = move saved }
 }
 
+priv fn LogBook.next(c: LogBook) -> Notice {
+    if c.trace.frames[1].result != .Pending { return .Clear }
+    if !c.trace.frames[0].cleared { return .OldClear }
+    let .Some(p) = c.trace.frames[1].primary else { return .Accept }
+    match p.answer { .Refused(.Paused) => .Accept, .Refused(_) => .Fail, _ => .Flip }
+}
+
+priv fn LogBook.tell(mut c: LogBook, a: Notice) {
+    let output = if a == .Other { core.OutputId { raw: 26 } } else { TARGET }
+    let submission = if a == .OldClear || a == .Stale { FIRST_ID } else { SECOND_ID }
+    let b = assignment(SECOND_ID)
+    let event: core.ScreenEvent = match a {
+        .Idle | .Advance => return
+        .Gone => .Gone { output }
+        .Fail => .Failed { output, submission: .Some(submission), error: .Refused }
+        .Timeout => .Unknown { output, submission }
+        .OldClear | .Clear => .Cleared { output, submission }
+        .Other | .Stale | .Flip => .Flipped { output, submission, sequence: .Some(5), at_ns: 2 }
+        _ => {
+            let p = match a {
+                // A fresh 56 must still be refused after rejection or uncertainty.
+                .Retry => screens.Primary { attempt: 53, answer: .Refused(.Paused), ..b }
+                .Uncertain => screens.Primary { attempt: 55, answer: .Uncertain, ..b }
+                .Reject => screens.Primary { attempt: 54, answer: .Refused(.Busy), ..b }
+                .Repeat => screens.Primary { attempt: 51, ..b }
+                .Earlier => screens.Primary { attempt: 50, ..b }
+                .Controller => screens.Primary { crtc: 10, ..b }
+                .Plane => screens.Primary { plane: 11, ..b }
+                _ => b
+            }
+            c.trace.primary(0, p)
+            return
+        }
+    }
+    c.trace.screen(event)
+}
+
 impl verify.Sut<History, Notice> for LogBook {
     fn reset(mut c: Self) {
-        c.trace = Witness { output: .Some(TARGET), current: .Some(0) }
-        let old = Witnessed {
-            submission: FIRST_ID, fb: assignment(FIRST_ID).fb, draw: .None, step: .Some(0)
-            result: .Flipped { sequence: .Some(4), at_ns: 1 }, cleared: true
+        c.trace = Witness { output: .Some(TARGET) }
+        for id in [FIRST_ID, SECOND_ID] {
+            c.trace.frames.push(Witnessed { submission: id, fb: assignment(id).fb, draw: .None, step: .Some(1) })
+            if id == FIRST_ID {
+                c.trace.primary(0, assignment(id))
+                c.trace.screen(.Flipped { output: TARGET, submission: id, sequence: .Some(4), at_ns: 1 })
+            }
         }
-        c.trace.frames.push(move old)
-        c.trace.frames.push(Witnessed {
-            submission: SECOND_ID, fb: assignment(SECOND_ID).fb, draw: .None, step: .Some(1)
-        })
-        c.trace.primary(0, assignment(SECOND_ID))
     }
     fn apply(mut c: Self, a: Notice) fails { verify.Refused } {
-        let output = if a == .Other { core.OutputId { raw: 26 } } else { TARGET }
-        let submission = if a == .OldClear || a == .Stale && !c.replay { FIRST_ID } else { SECOND_ID }
-        let event: core.ScreenEvent = match a {
-            .Idle => return
-            .Gone => .Gone { output }
-            .Fail => .Failed { output, submission: .Some(submission), error: .Refused }
-            .Timeout => .Unknown { output, submission }
-            .OldClear | .Clear => .Cleared { output, submission }
-            .Advance if c.trace.current == .Some(1) => .Cleared { output, submission }
-            _ => .Flipped { output, submission, sequence: .Some(5), at_ns: 2 }
-        }
-        c.trace.screen(event)
+        let notice = if a == .Advance { c.next() } else { a }
+        if c.replace is .Some((from, to)) { if notice == from { c.tell(to); return } }
+        c.tell(notice)
     }
     fn observe(c: Self) -> History {
         let result = c.trace.frames[1].result
@@ -194,19 +248,26 @@ impl verify.Sut<History, Notice> for LogBook {
             .Failed => .Refused
             .Flipped { .. } => if retired.is_some() { .Retired } else { .Replaced }
         } }
-        History { position, unknown: c.trace.frames[1].unknown }
+        let driver: Assignment = if c.trace.frames[1].primary is .Some(p) {
+            match p.answer { .Accepted => .Accepted, .Uncertain => .Uncertain, .Refused(.Paused) => .Retry, .Refused(_) => .Rejected }
+        } else { .None }
+        History { position, driver, unknown: c.trace.frames[1].unknown, old_clear: c.trace.frames[0].cleared }
     }
 }
 
 test "only an exact replacement followed by its own clear retires the earlier picture" {
     let sp = verify.spec<Histories, History, Notice>(Histories {})
     let space = sp.explore(.{ name: "witnessed replacements" })
-    assert space.states_len() == 10
+    assert space.states_len() == 60
     sp.liveness(space, .{ name: "witnessed replacements" })
     let book = LogBook {}
     sp.refine(space, mut book, .{ name: "witnessed replacements" }) { s: History => s }
-    let broken = LogBook { replay: true }
-    verify.breaks("replayed flip", sp.try_refine(space, mut broken, .{ name: "witnessed replacements" }) { s: History => s }, .{}).assert_caught()
+    for swap in [(Notice.Stale, Notice.Flip), (.Other, .Flip), (.Gone, .Idle), (.Fail, .Idle),
+        (.Clear, .Idle), (.OldClear, .Clear), (.Timeout, .Idle), (.Retry, .Accept), (.Reject, .Accept),
+        (.Uncertain, .Accept), (.Repeat, .Accept), (.Earlier, .Accept), (.Controller, .Accept), (.Plane, .Accept)] {
+        let broken = LogBook { replace: .Some(swap) }
+        verify.breaks("${swap.0}", sp.try_refine(space, mut broken, .{ name: "witnessed replacements" }) { s: History => s }, .{}).assert_caught()
+    }
 }
 
 test "a source receipt without its matching destination copy never supplies a pulled picture" {
@@ -217,6 +278,8 @@ test "a source receipt without its matching destination copy never supplies a pu
         r.on_screen(plugged_into(2, TARGET, "eDP-2", 165000))
         r.on_route(TARGET, route)
         let p = assignment(FIRST_ID)
+        r.on_image(TARGET, 0)
+        r.on_paint(.Made { output: TARGET, slot: 0, buffer: core.DmaBuf { fd: events.Lent.made_up(0), format: 0, modifier: 0, w: 1920, h: 1200, stride: 7680, offset: 0 } })
         r.on_import(TARGET, p.fb)
         r.on_ask(TARGET, 0)
         r.on_drawing(painter.Took { gpu: gpu_id(3), request: 51, work: .Frame { output: TARGET, drawn: .Some(true) }, from_ns: 10, until_ns: 15 })

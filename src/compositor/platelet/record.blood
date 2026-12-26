@@ -33,6 +33,8 @@ namespace platelet
     priv steady: Vec<Call> = Vec.with_capacity<Call>(16)
 }
 
+@derive(Copy, Eq) priv enum PendingPaint { Idle, Image(u32), Picture(u32) }
+
 /// One monitor from when it was plugged in until it was unplugged.
 @derive(Eq) struct Run {
     output: core.OutputId
@@ -58,7 +60,8 @@ namespace platelet
     /// The step that the core last asked to be drawn, the slot that it last had an image for, and the step in the last
     /// frame that was sent.
     priv asked: u32 = 0
-    priv made: u64 = 0
+    priv made: Option<u64> = .None
+    priv pending: PendingPaint = .Idle
     priv shown: Option<u32> = .None
     gone: bool = false
     commits: u64 = 0
@@ -229,6 +232,10 @@ layer NotedPainter(record: view std.sync.Mutex<Record>): core.Painter needs { co
         let event = core.Painter.next()
         if event is .Some(e) { record.with { mut r => r.on_paint(e) } }
         event
+    }
+    fn image(output: core.OutputId, slot: u32) {
+        core.Painter.image(output, slot)
+        record.with { mut r => r.on_image(output, slot) }
     }
     fn paint(output: core.OutputId, slot: u32, scene: core.Scene) {
         core.Painter.paint(output, slot, scene)
@@ -410,6 +417,7 @@ fn Record.on_drawing(mut r: Record, call: painter.Took) {
         .Finished { output, .. } | .Frame { output, .. } | .Copy { output, .. } | .CopyFinished { output, .. } => {
             let .Some(i) = r.runs.find_index { run => run.output == output } else { r.missing_calls = true; return }
             r.on_result(i, call)
+            if r.trace.output == .Some(output) && r.runs[i].receipt.bad { r.trace.invalid = true }
             if call.work is .Finished { .. } | .CopyFinished { .. } { return }
             if call.work is .Copy { .. } { .Copying(i) } else { .Drawing(i) }
         }
@@ -424,15 +432,20 @@ priv fn Record.on_result(mut r: Record, i: u64, call: painter.Took) {
     match call.work {
         .Frame { output, drawn } => {
             r.drawn[g].longest_ns = std.num.max(r.drawn[g].longest_ns, took)
-            if drawn != .Some(false) { r.reached(output, ASKED, call.until_ns) }
+            if !r.runs[i].gone && drawn != .Some(false) { r.reached(output, ASKED, call.until_ns) }
         }
         .Finished { .. } => { r.drawn[g].longest_finish_ns = std.num.max(r.drawn[g].longest_finish_ns, took) }
         .Copy { .. } => { r.drawn[g].longest_copy_ns = std.num.max(r.drawn[g].longest_copy_ns, took) }
         .CopyFinished { .. } => { r.drawn[g].longest_copy_finish_ns = std.num.max(r.drawn[g].longest_copy_finish_ns, took) }
         _ => return
     }
+    // An unplug can overtake the timing. Keep the cost, but never answer a later output.
+    if r.runs[i].gone { return }
     if call.work is .Copy { .. } | .CopyFinished { .. } {
-        if call.gpu != r.runs[i].gpu { r.runs[i].receipt.bad = true; return }
+        if !(route is .Pulled(_)) || call.gpu != r.runs[i].gpu { r.runs[i].receipt.bad = true; return }
+    } else if route is .Pulled(source) && (source != call.gpu || source == r.runs[i].gpu) {
+        r.runs[i].receipt.bad = true
+        return
     }
     match r.runs[i].receipt.take(call, route is .Pulled(_)) {
         .None => {}
@@ -446,7 +459,6 @@ priv fn Record.on_result(mut r: Record, i: u64, call: painter.Took) {
             r.drawn[g].frames += 1
             r.runs[i].drew(call.gpu)
             if r.trace.output == .Some(r.runs[i].output) { r.trace.draw = .Some(Draw { gpu: call.gpu, request: call.request }) }
-            if route is .Pulled(source) && (source != call.gpu || source == r.runs[i].gpu) { r.runs[i].receipt.bad = true }
         }
         .Some(.Drawn(false)) => { r.drawn[g].failed += 1; r.runs[i].draw_failures += 1 }
     }
@@ -467,30 +479,62 @@ fn Run.drawings(run: Run) -> u64 {
 /// The core asks for a picture of this step. It has one question about a monitor open at a time.
 fn Record.on_ask(mut r: Record, output: core.OutputId, step: u32, slot: u32 = 0) {
     if r.trace.output == .Some(output) { r.trace.slot = slot; r.trace.draw = .None }
-    for run in mut r.runs { if run.output == output { run.receipt.ask(); run.asked = step } }
+    for run in mut r.runs { if run.output == output && !run.gone { run.receipt.ask(); run.asked = step; run.pending = .Picture(slot); run.made = .None } }
+}
+
+/// The recorder observes requests independently. A bogus reply must never
+/// choose an image or turn an earlier gap into a successful picture.
+fn Record.on_image(mut r: Record, output: core.OutputId, slot: u32) {
+    for run in mut r.runs { if run.output == output && !run.gone { run.pending = .Image(slot); run.made = .None } }
 }
 
 fn Record.on_paint(mut r: Record, e: core.PaintEvent) {
-    match e {
-        .Made { output, slot, .. } => for run in mut r.runs { if run.output == output { run.made = slot.to_u64() } }
-        .Drawn { output, slot, .. } => for run in mut r.runs { if run.output == output {
-            run.receipt.answer(true)
-            if r.trace.output == .Some(output) {
-                if slot != r.trace.slot || run.receipt.bad { r.trace.invalid = true }
-                r.trace.draws[slot.to_u64()] = std.mem.replace(mut r.trace.draw, .None)
+    let id = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output }
+    for run in mut r.runs {
+        if run.output != id { continue }
+        // The reply carries no generation beyond the output number.
+        if run.gone { return }
+        let pending = std.mem.replace(mut run.pending, .Idle)
+        let watched = r.trace.output == .Some(id)
+        match e {
+            .Made { slot, .. } => {
+                if pending == .Image(slot) && slot.to_u64() < run.images.len() { run.made = .Some(slot.to_u64()); return }
             }
-            run.drawn += 1
-            if run.route is .Pulled(_) { run.pulled += 1 }
-            run.images[slot.to_u64()].step = .Some(run.asked)
-        } }
-        .Failed { output, .. } => for run in mut r.runs {
-            if run.output == output && run.receipt.stage != .Idle { run.receipt.answer(false) }
+            .Drawn { slot, .. } => {
+                if pending == .Picture(slot) && slot.to_u64() < run.images.len() && slot.to_u64() < r.trace.draws.len() {
+                    run.receipt.answer(true)
+                    // A gap spoils the proof, not the step of a matching picture.
+                    if watched && run.receipt.bad { r.trace.invalid = true }
+                    if !watched || r.trace.slot == slot {
+                        if watched { r.trace.draws[slot.to_u64()] = std.mem.replace(mut r.trace.draw, .None) }
+                        run.drawn += 1
+                        if run.route is .Pulled(_) { run.pulled += 1 }
+                        run.images[slot.to_u64()].step = .Some(run.asked)
+                        return
+                    }
+                }
+            }
+            .Failed { error, .. } => {
+                if run.receipt.stage != .Idle { run.receipt.answer(false) }
+                if error != .Malformed { return }
+            }
         }
+        run.receipt.bad = true
+        run.receipt.stage = .Idle
+        run.made = .None
+        if watched { r.trace.invalid = true }
     }
 }
 
-/// The card can show the image that was made last.
-fn Record.on_import(mut r: Record, output: core.OutputId, fb: core.FbId) { for run in mut r.runs { if run.output == output { run.images[run.made] = Image { fb: .Some(fb) } } } }
+/// Only the first import after a matching image can supply its framebuffer.
+fn Record.on_import(mut r: Record, output: core.OutputId, fb: core.FbId) {
+    for run in mut r.runs {
+        if run.output != output || run.gone { continue }
+        if std.mem.replace(mut run.made, .None) is .Some(slot) && slot < run.images.len() {
+            run.images[slot] = Image { fb: .Some(fb) }
+        }
+    }
+}
 
 /// The card took this frame.
 fn Record.on_sent(mut r: Record, output: core.OutputId, plan: core.Plan) {
@@ -745,7 +789,10 @@ fn Record.saw_one(r: Record) -> bool { r.runs.find_index({ run => run.frames > 0
 
 fn Record.report(r: Record) -> str {
     let out = ""
+    // A contradictory request or failure can arrive after the last submission.
+    let bad_receipt = false
     for run in r.runs {
+        if run.receipt.bad && r.trace.output == .Some(run.output) { bad_receipt = true }
         out.push("${run.title}${if run.gone { ", unplugged" } else { "" }}\n  frames     ${run.frames} shown, ${run.commits} sent, ${run.refused} refused, ${run.early} too early, ${run.strays} sent while paused\n")
         if run.unknowns > 0 { out.push("  unknown    ${run.unknowns} submissions initially reported unknown\n") }
         if run.unresolved() { out.push("  uncertain  the last submission has no known outcome\n") }
@@ -778,7 +825,7 @@ fn Record.report(r: Record) -> str {
     for call in r.slow { out.push("waited ${ms(call.span.took())} ms at ${call.span.from_ns} ns: ${r.name(call)}${if call.span.on == .Main { "" } else { "  on ${call.span.on.name()}" }}\n") }
     if r.unlisted > 0 { out.push("waited ${r.unlisted} more times\n") }
     out.push("woke up ${r.wakeups} times\nallocated memory in ${r.allocating} turns, the last after ${r.allocated_at ?? 0} wakeups, ${r.allocated_for.name()}\n")
-    r.trace.write(mut out, r.missing_calls)
+    r.trace.write(mut out, r.missing_calls || bad_receipt)
     out
 }
 
