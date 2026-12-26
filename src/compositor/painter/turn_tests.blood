@@ -1,0 +1,152 @@
+namespace painter
+
+@derive(Copy) priv struct Loads {
+    opens: [u64; 2] = [0, 0]
+    attempts: [u64; 2] = [0, 0]
+    refuse_open: bool = false
+    refuse_setup: bool = false
+}
+
+priv layer Loading(count: view std.sync.Mutex<Loads>): Initializer {
+    fn open(maker: Maker) -> u64 fails { DriverError } {
+        let index: u64 = match maker { .Intel => 0, .Nvidia => 1 }
+        if count.with({ mut c => c.opens[index] += 1; c.refuse_open }) { fail .NoMemory }
+        index + 1
+    }
+    fn negotiate(library: u64) -> u64 fails { DriverError } {
+        if count.with({ mut c => c.attempts[library - 1] += 1; c.refuse_setup }) { fail .MissingCall { name: "lookup" } }
+        library + 10
+    }
+}
+
+test "a failed load and a partial load release the same turn without publishing an unfinished driver" {
+    provide { os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock.Test } {
+        let before = open_now()
+        let turns = Turns.open()
+        let count = std.sync.Mutex.new(Loads { refuse_open: true })
+        defer { let _ = std.sync.Mutex.into_inner(move count) }
+        provide { Loading(count), Loader.Shared(turns) } {
+            assert (try Loader.load(.Nvidia)) == .Err(.NoMemory)
+            count.with { mut c => c.refuse_open = false; c.refuse_setup = true }
+            assert (try Loader.load(.Nvidia)) is .Err(.MissingCall { .. })
+            count.with { mut c => c.refuse_setup = false }
+            for _ in 0..32u8 { assert Loader.load(.Nvidia)? == 12 && Loader.load(.Intel)? == 11 }
+        }
+        turns.close()
+        let c = count.with { c => c }
+        assert c.opens == [1, 2] && c.attempts == [1, 2] && open_now() == before
+    }
+}
+
+test "the worker and the caller share one load even if either arrives first" {
+    for caller_first in [true, false] { provide { os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock.Test } {
+        let turns = Turns.open()
+        defer turns.close()
+        let count = std.sync.Mutex.new(Loads {})
+        defer { let _ = std.sync.Mutex.into_inner(move count) }
+        provide { Loading(count), Loader.Shared(turns) } {
+            let side = Side.over(NVIDIA, NVIDIA_AT, Startup.shared())?
+            defer side.helper.close()
+            let helper = os.Helper.of(side.helper)
+            let b = startup(mut helper)?
+            if caller_first { assert Loader.load(.Nvidia)? == 12 }
+            provide { Loader.Shared(b.turns) } { assert Loader.load(.Nvidia)? == 12 }
+            assert Loader.load(.Nvidia)? == 12
+        }
+        let c = count.with { c => c }
+        assert c.opens == [0, 1] && c.attempts == [0, 1]
+    } }
+}
+
+test "a stuck owner times out only its own vendor and never yields a second turn" {
+    provide { os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.set_step(std.time.seconds(11))
+        let turns = Turns.open()
+        defer turns.close()
+        let count = std.sync.Mutex.new(Loads {})
+        defer { let _ = std.sync.Mutex.into_inner(move count) }
+        provide { Loading(count), Loader.Shared(turns) } {
+            let .Some(line) = turns.nvidia else { assert false; return }
+            assert take(line, 0)? == .Cold
+            assert (try Loader.load(.Nvidia)) == .Err(.StillLoading { seconds: 10 })
+            assert Loader.load(.Intel)? == 11
+            assert (try take(line, 0)) == .Err(.StillLoading { seconds: 0 })
+            assert publish(line, .Ready(12))
+            assert Loader.load(.Nvidia)? == 12
+        }
+        let c = count.with { c => c }
+        assert c.opens == [1, 0] && c.attempts == [1, 0]
+    }
+}
+
+test "no startup line fails closed and a rejected first order leaves no thread or open descriptors" {
+    provide { os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock.Test } {
+        let before = open_now()
+        let count = std.sync.Mutex.new(Loads {})
+        defer { let _ = std.sync.Mutex.into_inner(move count) }
+        provide { Loading(count), Loader.Shared(Turns {}) } {
+            assert (try Loader.load(.Nvidia)) is .Err(.CannotLoad { .. })
+            assert (try Side.over(NVIDIA, "too long for a PCI address", Startup.shared())).is_err()
+        }
+        let c = count.with { c => c }
+        assert c.opens == [0, 0] && open_now() == before
+    }
+}
+
+test "an invalid first handoff is discarded and can never open a GPU" {
+    provide { os.Pairs, std.os.Libc } {
+        let line = os.Caller.open()?
+        defer line.close()
+        let helper = os.Helper.of(line)
+        assert (try startup(mut helper)).is_err()
+        let before = open_now()
+        let fd = events.Lent.over(std.os.into_raw(os.keep(events.Lent.over(2))?))
+        let buffer = core.DmaBuf { fd, format: FORMAT, modifier: LINEAR, w: 32, h: 32, stride: 128, offset: 0 }
+        assert line.order(Order.Bind { ticket: at(1, 0), buffer })
+        assert (try startup(mut helper)).is_err() && open_now() == before
+    }
+}
+
+test "a loss after opening during warm-up leaves no partially started GPU" {
+    let bench = std.sync.Mutex.new(Bench { lost_below: 1, ..Bench.new() })
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = an_easel()
+        defer es.close()
+        let _ = es.warmed()
+        assert bench.with { b => b.opened == 1 && b.closed == 1 && b.frames.is_empty() }
+        es.connect(plug_of(0, .Own))
+        assert show(mut es, 0, 0) == .Some(.Busy)
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        assert show(mut es, 0, 0).is_none()
+        assert bench.with { b => b.opened == 2 && b.wrong == 0 && b.broken.is_none() }
+    } }
+}
+
+test "a real wait for a driver ends even if the holder stays silent" {
+    provide { os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock.Live } {
+        let turns = Turns.open()
+        defer turns.close()
+        let .Some(line) = turns.intel else { assert false; return }
+        assert take(line, 0)? == .Cold
+        assert (try take(line, 1_000_000)) == .Err(.StillLoading { seconds: 0 })
+    }
+}
+
+test "an unreadable startup message cannot start another load or block the other vendor" {
+    provide { os.Pairs, os.Waiting, std.os.Libc, std.sys.Clock.Test } {
+        let turns = Turns.open()
+        defer turns.close()
+        let count = std.sync.Mutex.new(Loads {})
+        defer { let _ = std.sync.Mutex.into_inner(move count) }
+        provide { Loading(count), Loader.Shared(turns) } {
+            let .Some(line) = turns.nvidia else { assert false; return }
+            assert take(line, 0)? == .Cold
+            assert line.send([255])
+            assert (try Loader.load(.Nvidia)) is .Err(.CannotLoad { .. })
+            assert (try take(line, 0)) is .Err(.StillLoading { .. })
+            assert Loader.load(.Intel)? == 11
+        }
+        assert count.with { c => c.opens == [1, 0] && c.attempts == [1, 0] }
+    }
+}
