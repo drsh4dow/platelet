@@ -1,0 +1,657 @@
+namespace screens
+
+/// The independent fixture supplies a phase and rational period per head.
+/// The driver's microsecond field is a separate, truncated observation.
+priv const RATES: [u64; 4] = [75, 144, 165, 165]
+priv const PHASE_NS: [u64; 4] = [2_000_000, 3_000_000, 5_000_000, 20_000_000]
+priv const LAST_PICTURE: u64 = 8
+
+@derive(Copy, Eq) priv enum MotionCut { Complete, StaleScan, Uncertain }
+
+priv fn active_ns(i: u64, n: u64) -> u64 { PHASE_NS[i] + (n - 1) * 1_000_000_000 / RATES[i] }
+priv fn head_index(id: core.OutputId) -> u64 { if id == INTEL_FIRST { 3 } else { id.raw.to_u64() } }
+
+@derive(Copy, Eq, Show) struct Drawing {
+    output: core.OutputId
+    slot: u32
+    step: u32
+    route: core.Route
+}
+
+@derive(Copy, Eq, Show) enum Drain {
+    Moving
+    Held(Drawing)
+    Stopped(Drawing)
+    Answered(Drawing)
+    Submitted
+    Finishing
+    Done
+    Failed
+}
+
+@derive(Copy, Eq, Show) enum DrainEvent { Hold(Drawing), Stop(Drawing), Answer(Drawing), Submit(Drawing), Finish, Present, Abort }
+
+/// One terminal drawing. Failed or reordered handoffs permanently close
+/// admission. Idle turns do not touch the held answer.
+fn Drain.advance(mut phase: Drain, e: DrainEvent) -> bool {
+    phase = match (phase, e) {
+        (.Moving, .Hold(q)) => .Held(q)
+        (.Held(q), .Stop(r)) if q == r => .Stopped(q)
+        (.Stopped(q), .Answer(r)) if q == r => .Answered(q)
+        (.Answered(q), .Submit(r)) if q == r => .Submitted
+        (.Submitted, .Finish) => .Finishing
+        (.Finishing, .Present) => .Done
+        _ => .Failed
+    }
+    phase != .Failed
+}
+
+@derive(Copy) priv struct Movement {
+    asked: u64 = 0
+    answered: u64 = 0
+    submitted: u64 = 0
+    flipped: u64 = 0
+    cleared: u64 = 0
+    forwarded: u64 = 0
+    previous: Option<core.FbId> = .None
+    current: Option<core.FbId> = .None
+}
+
+/// Keep the actual displaced and replacing assignments, their sealed
+/// storage identities and the observed Cleared event, even if withheld.
+priv struct Displacement {
+    old: Primary
+    old_slot: PanelSlot
+    successor: Primary
+    slot: PanelSlot
+    output: core.OutputId
+    by: core.Submission
+    received_ns: u64
+}
+
+/// One bounded journal per simulated drawing-card head. A delivery
+/// bucket and the fixture's active clock are separate observations.
+@derive(Copy) priv struct NeighbourSample {
+    step: u32
+    submission: core.Submission
+    sequence: u32
+    delivery: u64
+    active: u64
+}
+
+priv struct NeighbourJournal {
+    scene_step: u32 = 0
+    opened: u64 = 0
+    closed: u64 = 0
+    rows: Vec<NeighbourSample> = Vec.with_capacity<NeighbourSample>(16)
+}
+
+priv fn NeighbourJournal.brackets(j: NeighbourJournal, grant: u64, discharge: u64, stop: u64, error: u64) -> bool {
+    if j.rows.len() < 2 || grant >= discharge || j.closed + 2 * error >= stop { return false }
+    let first = j.rows[0]
+    let last = j.rows[j.rows.len() - 1]
+    let margin = 2 * error
+    j.opened + margin < first.active && j.opened + margin + 1000 < first.delivery &&
+        first.active + margin < grant && first.delivery + margin + 1000 < grant &&
+        discharge + margin < last.active && discharge + margin + 1000 < last.delivery &&
+        last.active + margin < j.closed && last.delivery + margin + 1000 < j.closed
+}
+
+priv linear struct MovingPanel {
+    journals: [NeighbourJournal; 3] = [NeighbourJournal {}, NeighbourJournal {}, NeighbourJournal {}]
+    first_grant: u64 = 0
+    last_discharge: u64 = 0
+    keeper: PanelKeeper
+    d: Displays
+    workers: Vec<Worker>
+    peer: os.Packet
+    files: Vec<events.Lent>
+    bytes: Vec<u8> = Vec.with_capacity<u8>(wire.panel.FRAME_BYTES)
+    events: std.VecDeque<core.ScreenEvent> = std.VecDeque.with_capacity<core.ScreenEvent>(16)
+    answers: std.VecDeque<core.PaintEvent> = std.VecDeque.with_capacity<core.PaintEvent>(8)
+    motion: [Movement; 4] = [Movement {}; 4]
+    pending: [Option<Drawing>; 4] = [.None; 4]
+    route: core.Route = .Own
+    phase: Drain = .Moving
+    now: u64 = 0
+    ready_ns: u64 = 0
+    held: Option<core.PaintEvent> = .None
+    submitted: Option<PanelFrame> = .None
+    reading: Option<wire.panel.Read> = .None
+    discharges: u64 = 0
+    physical: Vec<Displacement> = Vec.with_capacity<Displacement>(LAST_PICTURE)
+    shown: Option<Primary> = .None
+    driver_cookie: u64 = 0
+    terminal_ns: [u64; 5] = [0; 5]
+}
+
+priv fn MovingPanel.at(mut m: MovingPanel, ns: u64) -> PanelAccess {
+    assert ns >= m.now
+    m.now = ns
+    access(m.keeper.session.pins.trial, ns)
+}
+
+priv fn MovingPanel.frame(m: MovingPanel, q: Drawing) -> PanelFrame {
+    PanelFrame { panel: m.keeper.session.pins.trial.panel, slot: m.keeper.session.pins.slots[q.slot.to_u64()], step: q.step, submission: core.Submission { raw: q.step.to_u64() + 1 } }
+}
+
+priv fn MovingPanel.import(mut m: MovingPanel, id: core.OutputId, buffer: core.DmaBuf) needs { PinRig } fails { core.ScreenError } {
+    let t = m.keeper.session.pins.trial
+    let a = access(t, m.now)
+    if id == t.panel.output {
+        m.keeper.session.import(mut m.d, a, buffer)?
+        let receipt = pin_order(mut m.d, mut m.workers.items[1], t)
+        let .Some(e) = m.d.next() else { fail .Refused }
+        if !m.keeper.session.answer(m.d, a, receipt, e) { fail .Refused }
+        m.events.push_back(move e)
+    } else {
+        m.d.import(id, buffer)?
+        turn_once(mut m.workers, 0)
+        m.keeper.session.listen(mut m.d, a)
+        let .Some(e) = m.keeper.session.next(mut m.d, a) else { fail .Refused }
+        assert e.to_core && e.physical is .Imported { output, .. } && output == id
+        m.events.push_back(move e.physical)
+    }
+}
+
+/// Use the actual Core plan, and check the accepted worker assignment
+/// independently of the renderer and of the later packet.
+priv fn MovingPanel.submit(mut m: MovingPanel, id: core.OutputId, plan: core.Plan) needs { PinRig } fails { core.ScreenError } {
+    let i = head_index(id)
+    let n = plan.submission.raw
+    let .Some(q) = m.pending[i] else { fail .Refused }
+    assert n == m.motion[i].submitted + 1 && n == m.motion[i].answered && q.output == id && q.step.to_u64() + 1 == n
+    assert plan.hardware_layers.len() == 1 && plan.hardware_layers[0].ready.is_none() && !plan.vrr && !plan.tearing
+    if i == 3 {
+        let a = access(m.keeper.session.pins.trial, m.now)
+        let f = m.frame(q)
+        assert f.submission == plan.submission && m.keeper.session.can_submit(f)
+        let active = active_ns(3, n)
+        let b = ScanBounds { frame: f, sequence: 90 + n.to_u32(), max_lead_ns: 400_000, after_ns: active + 2_000, before_ns: active + 5_980_000 }
+        m.keeper.session.commit(mut m.d, a, f, plan, if n == 2 || n == 3 { .Some(b) } else { .None })?
+        turn_once(mut m.workers, 1)
+        assert m.submitted.is_none()
+        m.submitted = .Some(f)
+        if n == LAST_PICTURE { assert m.phase.advance(.Submit(q)); m.terminal_ns[3] = m.now }
+    } else {
+        m.d.commit(id, plan)?
+        m.journals[i].scene_step = q.step
+        turn_once(mut m.workers, 0)
+    }
+    m.motion[i].submitted = n
+    m.motion[i].previous = m.motion[i].current
+    m.motion[i].current = .Some(plan.hardware_layers[0].fb)
+    m.pending[i] = .None
+}
+
+priv layer MovingScreens(rig: view std.sync.Mutex<MovingPanel>): core.Screens needs { PinRig } {
+    fn next() -> Option<core.ScreenEvent> {
+        rig.with { mut m =>
+            let e = m.events.pop_front()?
+            if e is .Cleared { output, submission } {
+                let i = head_index(output)
+                assert submission.raw == m.motion[i].forwarded + 1
+                m.motion[i].forwarded += 1
+            }
+            .Some(move e)
+        }
+    }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) fails { core.ScreenError } {
+        let result = rig.with { mut m => try m.import(output, buffer) }
+        if result is .Err(e) { fail e }
+    }
+    fn release(output: core.OutputId, fb: core.FbId) { rig.with { mut m => m.keeper.session.release(mut m.d, output, fb) } }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { let _ = output; let _ = plan; false }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        let result = rig.with { mut m => try m.submit(output, plan) }
+        if result is .Err(e) { fail e }
+    }
+}
+
+priv layer MovingPainter(rig: view std.sync.Mutex<MovingPanel>): core.Painter {
+    fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) {
+        let _ = connector; let _ = gpu; let _ = layouts
+        assert head_index(output) < 4 && w == 1920 && h == 1200
+    }
+    fn disconnect(output: core.OutputId) { let _ = output; assert false }
+    fn route(output: core.OutputId, route: core.Route) {
+        rig.with { mut m =>
+            assert output == INTEL_FIRST && m.route == .Own && route == m.keeper.session.pins.trial.route
+            m.route = route
+        }
+    }
+    fn image(output: core.OutputId, slot: u32) {
+        rig.with { mut m =>
+            let i = head_index(output)
+            let index = if i == 3 { slot.to_u64() } else { 4 + 2 * i + slot.to_u64() }
+            m.answers.push_back(.Made { output, slot, buffer: pin_buffer(m.files[index]) })
+        }
+    }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) -> core.TextureId { let _ = output; let _ = buffer; core.TextureId { raw: 1 } }
+    fn upload(texture: core.TextureId, pixels: [u8], damage: [core.Rect]) { let _ = texture; let _ = pixels; let _ = damage }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene) {
+        rig.with { mut m =>
+            let i = head_index(output)
+            assert m.pending[i].is_none() && m.motion[i].asked == scene.step.to_u64()
+            let q = Drawing { output, slot, step: scene.step, route: if i == 3 { m.route } else { .Own } }
+            m.pending[i] = .Some(q)
+            m.motion[i].asked += 1
+            if i != 3 { m.answers.push_back(.Drawn { output, slot, ready: .None }) }
+            else {
+                assert m.phase == .Moving && m.motion[i].asked <= LAST_PICTURE
+                if m.motion[i].asked == LAST_PICTURE { m.terminal_ns[0] = m.now }
+            }
+        }
+    }
+    fn next() -> Option<core.PaintEvent> {
+        rig.with { mut m =>
+            let e = m.answers.pop_front()?
+            if e is .Drawn { output, slot, ready } {
+                let i = head_index(output)
+                let .Some(q) = m.pending[i] else { assert false; return .None }
+                assert q.output == output && q.slot == slot && ready.is_none() && m.motion[i].answered + 1 == m.motion[i].asked
+                if i == 3 && m.motion[i].asked == LAST_PICTURE { assert m.phase.advance(.Answer(q)); m.terminal_ns[2] = m.now }
+                m.motion[i].answered += 1
+            }
+            .Some(e)
+        }
+    }
+}
+
+priv layer MovingSeat: core.Seat {
+    fn next() -> Option<core.SeatEvent> { .None }
+    fn switch_vt(vt: u32) { let _ = vt; assert false }
+}
+
+priv bundle MovingIO = { PinRig, os.SocketSys }
+priv bundle MovingTurn = { MovingIO, core.Screens, core.Painter, core.Seat, core.Clients }
+
+/// A request during warm-up waits outside the writer. A completed final
+/// answer waits outside Painter.next, with the matching writer still Ready.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn MovingPanel.draw(mut m: MovingPanel) needs { PinRig } fails { core.ScreenError } {
+    let progress = m.motion[3]
+    if progress.asked == progress.answered || m.held.is_some() { return }
+    let .Some(q) = m.pending[3] else { fail .Refused }
+    if q.step > 0 && m.ready_ns == 0 { return }
+    let _ = m.at(m.now + 10_000)
+    assert q.step == 0 || m.now > m.ready_ns
+    let t = m.keeper.session.pins.trial
+    let f = m.frame(q)
+    let work = painted(t, f, m.files)?
+    let a = access(t, m.now)
+    assert q.output == t.panel.output && q.route == t.route && f.submission.raw == progress.submitted + 1
+    assert m.keeper.session.start(mut m.d, a, f, work.drawn)
+    assert m.keeper.session.finish(m.d, a, work)
+    let answer = core.PaintEvent.Drawn { output: q.output, slot: q.slot, ready: .None }
+    if progress.asked == LAST_PICTURE {
+        assert m.phase.advance(.Hold(q))
+        m.held = .Some(answer)
+    } else { m.answers.push_back(answer) }
+}
+
+/// Independently drive the simulated device using the outstanding cookie.
+/// Journal the physical replacement before any decision to forward it.
+priv fn MovingPanel.land(mut m: MovingPanel, i: u64, n: u64, received: u64) needs { PinRig } fails { core.ScreenError } {
+    let a = m.at(received)
+    let id = if i == 3 { INTEL_FIRST } else { core.OutputId { raw: i.to_u32() } }
+    let card = if i == 3 { 1u64 } else { 0 }
+    let active = active_ns(i, n)
+    let seq = if i == 3 { 90 + n.to_u32() } else { 0u32 }
+    assert m.motion[i].submitted == n && m.motion[i].flipped + 1 == n
+    let .Some(j) = m.workers[card].cards.heads.find_index({ h => h.id == id }) else { fail .Refused }
+    let attempt = m.workers[card].cards.heads[j].attempt()
+    assert attempt.cookie.raw != 0 && m.workers[card].cards.heads[j].proposed == m.motion[i].current
+    if i == 3 { m.driver_cookie = attempt.cookie.raw }
+    m.workers.items[card].cards.reply(id, seq, active, Habits { counts: i == 3 })
+    turn_once(mut m.workers, card)
+    m.keeper.session.listen(mut m.d, a)
+    let .Some(flip) = m.keeper.session.next(mut m.d, a) else { fail .Refused }
+    let .Some(clear) = m.keeper.session.next(mut m.d, a) else { fail .Refused }
+    assert flip.to_core && flip.physical is .Flipped { output, submission, sequence, at_ns } && output == id && submission.raw == n &&
+        sequence == (if i == 3 { .Some(seq) } else { .None }) && at_ns == active / 1000 * 1000
+    let .Cleared { output, submission } = clear.physical else { fail .Refused }
+    assert output == id && submission.raw == n
+    assert m.keeper.session.next(mut m.d, a).is_none()
+    if i == 3 {
+        let .Some(f) = std.mem.replace(mut m.submitted, .None) else { fail .Refused }
+        let .Some(c) = m.d.call() else { fail .Refused }
+        let .Primary(p) = c.work else { fail .Refused }
+        assert c.card == INTEL && p.output == id && p.submission == f.submission && p.fb == f.slot.fb && p.raw == f.slot.raw
+        assert p.answer == .Accepted && p.lighting == (n == 1)
+        assert p.attempt == attempt.cookie.raw && p.crtc == attempt.crtc && p.submission.raw == n
+        if m.shown is .Some(old) {
+            assert old.submission.raw + 1 == n && old.fb != p.fb && m.motion[i].previous == .Some(old.fb)
+            let .Some(old_slot) = m.keeper.session.feed.queue[0].window.slot(old.fb) else { fail .Refused }
+            assert old_slot.raw == old.raw && old_slot.storage != f.slot.storage
+            m.physical.push(Displacement { old, old_slot, successor: p, slot: f.slot, output, by: submission, received_ns: received })
+        } else { assert n == 1 && p.lighting }
+        m.shown = .Some(p)
+        if n == LAST_PICTURE {
+            assert m.phase.advance(.Present)
+            for j in 1..5u64 { assert m.terminal_ns[j - 1] + 2_000 < m.terminal_ns[j] }
+            assert m.terminal_ns[4] + 2_000 < m.now
+        }
+    } else if n == 1 {
+        let open = m.at(received + 10_000)
+        assert received + 2 * m.keeper.sampling.error_ns + 1000 < open.now_ns
+        m.journals[i].opened = open.now_ns
+    } else if m.journals[i].closed == 0 {
+        let step = m.journals[i].scene_step
+        let count = m.journals[i].rows.len()
+        assert count < 16 && count + 2 == n && seq == 0 && received == active
+        if count > 0 {
+            let prev = m.journals[i].rows[count - 1]
+            assert step == prev.step + 1 && submission.raw > prev.submission.raw && seq == prev.sequence
+            assert active > prev.active && received / 1000 * 1000 > prev.delivery
+        }
+        m.journals[i].rows.push(NeighbourSample { step, submission, sequence: seq, active, delivery: received / 1000 * 1000 })
+    } else { assert m.now > m.terminal_ns[1] && m.terminal_ns[1] > 0 }
+    assert m.d.call().is_none()
+    m.motion[i].flipped += 1
+    m.motion[i].cleared += 1
+    m.events.push_back(move flip.physical)
+    assert clear.to_core == !(i == 3 && n == 4)
+    if clear.to_core { m.events.push_back(move clear.physical) }
+}
+
+priv fn MovingPanel.handshake(mut m: MovingPanel) needs { PanelIO } fails { core.ScreenError } {
+    let waiting = m.pending[3]
+    assert waiting is .Some(q) && q.step == 1 && m.motion[3].answered == 1
+    let seal = m.at(active_ns(3, 1) + 20_000)
+    assert m.keeper.session.seal(mut m.d, seal)
+    let offer = m.at(seal.now_ns + 10_000)
+    assert m.keeper.offer(mut m.d, offer)
+    let .Open(t) = take_message(mut m.peer, .None)? else { fail .Refused }
+    assert t.output == INTEL_FIRST.raw && t.slots == 3 && t.count == 2 && t.portion == .Centers
+    for i in 0..3u64 {
+        let .Slot(s) = take_message(mut m.peer, .Some(m.files[i]))? else { fail .Refused }
+        assert s.trial == t && s.storage == i + 1 && s.raw == m.keeper.session.pins.slots[i].raw
+    }
+    assert wire.panel.Message.Ready(t).encode(mut m.bytes) && m.peer.send(m.bytes)
+    let ready = m.at(offer.now_ns + 100_000)
+    assert m.keeper.hear(mut m.d, ready).is_none() && m.keeper.sender.phase == .Ready(2)
+    assert m.pending[3] == waiting && m.keeper.session.writer == .Free
+    m.ready_ns = ready.now_ns
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn MovingPanel.reserve(mut m: MovingPanel, n: u64, stale: bool) needs { PanelIO } fails { core.ScreenError } {
+    let .Some(p) = m.shown else { fail .Refused }
+    let .Some(j) = m.workers[1].cards.heads.find_index({ h => h.id == INTEL_FIRST }) else { fail .Refused }
+    let head = m.workers[1].cards.heads[j]
+    let t = m.keeper.session.pins.trial
+    assert head.state == .Lit && head.flight.stage == .Landed && head.submission == p.submission && head.current == .Some(p.fb)
+    assert head.route.crtc == t.panel.crtc && head.route.plane == t.panel.plane && head.proposed.is_none()
+    let .Some(slot) = m.keeper.session.pins.slots.find_index({ s => s.fb == p.fb && s.raw == p.raw }) else { fail .Refused }
+    let f = PanelFrame { panel: t.panel, slot: m.keeper.session.pins.slots[slot], submission: p.submission, step: n.to_u32() - 1 }
+    let active = active_ns(3, n)
+    let a = m.at(active + 50_000)
+    let scan = ActiveScan {
+        frame: f, attempt: m.driver_cookie, sequence: 90 + n.to_u32(), at_ns: active / 1000 * 1000
+        observed_ns: if stale { a.now_ns - 1 } else { a.now_ns }
+    }
+    assert m.reading.is_none() && m.keeper.hear(mut m.d, a).is_none()
+    let granted = m.keeper.grant(mut m.d, a, scan)
+    if stale {
+        assert !granted && m.keeper.sender.failed() && no_command(mut m.peer)
+        assert m.keeper.session.feed.queue[0].window.reader.is_none() && !m.phase.advance(.Abort)
+        return
+    }
+    assert granted
+    let .Read(r) = take_message(mut m.peer, .None)? else { fail .Refused }
+    assert r.submission == n && r.step == f.step && r.slot.fb == p.fb.raw && r.slot.raw == p.raw && r.attempt == p.attempt
+    assert r.sequence == scan.sequence && r.at_ns == scan.at_ns && r.granted_ns == a.now_ns && r.deadline_ns == active + 5_980_000
+    assert m.keeper.session.feed.queue[0].window.reader is .Some(h) && h.read.primary == p && h.read.slot == f.slot
+    if n == 2 { m.first_grant = r.granted_ns }
+    m.reading = .Some(r)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn MovingPanel.discharge(mut m: MovingPanel, uncertain: bool) needs { PanelIO } fails { core.ScreenError } {
+    let .Some(r) = m.reading else { fail .Refused }
+    let .Some(held) = m.keeper.session.feed.queue[0].window.reader else { fail .Refused }
+    let displaced = r.submission == 3
+    if displaced {
+        assert held.withheld == .Some(core.Submission { raw: 4 }) && m.motion[3].forwarded == 3
+        assert !m.keeper.session.feed.queue[0].window.writable(held.read.panel, held.read.slot)
+    }
+    let end = wire.panel.Message.End { read: r, status: if uncertain { .Uncertain } else { .Observed } }
+    assert end.encode(mut m.bytes) && m.peer.send(m.bytes)
+    let a = m.at(m.now + 50_000)
+    assert a.now_ns < r.deadline_ns
+    let result = m.keeper.hear(mut m.d, a)
+    if uncertain {
+        assert result.is_none() && m.keeper.sender.failed() && m.keeper.session.pins.state == .Revoked
+        assert m.keeper.session.feed.queue[0].window.reader == .Some(held) && m.keeper.session.pins.files.len_linear() == 3
+        assert !m.phase.advance(.Abort)
+        return
+    }
+    assert !m.keeper.sender.failed() && m.keeper.session.feed.queue[0].window.reader.is_none()
+    if displaced {
+        let .Some(e) = result else { fail .Refused }
+        assert e is .Cleared { output, submission } && output == INTEL_FIRST && submission.raw == 4
+        m.events.push_back(move e)
+        assert m.keeper.sender.stop() && take_message(mut m.peer, .None)? == .Stop(r.slot.trial) && no_command(mut m.peer)
+    } else { assert result.is_none() }
+    m.last_discharge = a.now_ns
+    m.discharges += 1
+    m.reading = .None
+}
+
+priv fn moving_turn(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>) needs { MovingTurn } {
+    let now = rig.with { mut m => m.now }
+    c.turn(now)
+}
+
+priv fn complete_drawing(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>) needs { MovingTurn } fails { core.ScreenError } {
+    let result = rig.with { mut m => try m.draw() }
+    if result is .Err(e) { fail e }
+    moving_turn(mut c, rig)
+}
+
+/// Select the earliest outstanding neighbour directly from its own clock.
+/// No accumulated rounding, interpolation from panel events or idle polling.
+priv fn neighbours_until(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>, limit: u64) needs { MovingTurn } fails { core.ScreenError } {
+    for _ in 0..48u64 {
+        let next = rig.with { mut m =>
+            let at = limit
+            let index = 3u64
+            for i in 0..3u64 {
+                let h = m.motion[i]
+                if h.submitted == h.flipped { continue }
+                let ns = active_ns(i, h.submitted)
+                if ns < at { at = ns; index = i }
+            }
+            (index, at)
+        }
+        let (i, at) = next
+        if i == 3 { return }
+        let result = rig.with { mut m =>
+            let n = m.motion[i].submitted
+            try m.land(i, n, at)
+        }
+        if result is .Err(e) { fail e }
+        moving_turn(mut c, rig)
+    }
+    fail .Refused
+}
+
+priv fn stop_drawing(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>) needs { MovingTurn } fails { core.ScreenError } {
+    let (held, before) = rig.with { mut m =>
+        assert m.motion[3].asked == LAST_PICTURE && m.motion[3].answered == LAST_PICTURE - 1
+        (m.pending[3], m.motion[1].flipped)
+    }
+    let .Some(q) = held else { fail .Refused }
+    assert q.step.to_u64() + 1 == LAST_PICTURE && q.output == INTEL_FIRST
+    neighbours_until(mut c, rig, 54_990_000)?
+    rig.with { mut m =>
+        let close = m.at(54_990_000)
+        assert m.phase == .Held(q) && m.pending[3] == held && m.motion[1].flipped > before
+        assert m.keeper.session.writer == .Ready(m.frame(q)) && m.discharges == 2
+        assert m.held is .Some(.Drawn { output, slot, ready: .None }) && output == q.output && slot == q.slot
+        for i in 0..3u64 {
+            let h = m.motion[i]
+            assert m.journals[i].rows.len() + 1 == h.flipped && active_ns(i, h.flipped + 1) > 55_000_000
+            m.journals[i].closed = close.now_ns
+            assert active_ns(i, h.flipped) < m.now && h.flipped == h.cleared && h.cleared == h.forwarded
+        }
+        let stop = m.at(55_000_000)
+        let error = m.keeper.sampling.error_ns
+        for j in m.journals {
+            assert j.brackets(m.first_grant, m.last_discharge, stop.now_ns, error)
+            assert !j.brackets(m.first_grant, m.last_discharge, close.now_ns, error)
+            assert !j.brackets(m.first_grant, j.rows[j.rows.len() - 1].delivery, stop.now_ns, error)
+        }
+    }
+    assert !c.stop_trial_motion(NVIDIA_FIRST, q.route, q.step, q.slot)
+    assert !c.stop_trial_motion(q.output, .Own, q.step, q.slot)
+    assert !c.stop_trial_motion(q.output, q.route, q.step + 1, q.slot)
+    assert !c.stop_trial_motion(q.output, q.route, q.step, q.slot + 1)
+    assert c.stop_trial_motion(q.output, q.route, q.step, q.slot)
+    rig.with { mut m =>
+        assert m.phase.advance(.Stop(q))
+        m.terminal_ns[1] = m.now
+        let _ = m.at(55_050_000)
+        let .Some(answer) = std.mem.replace(mut m.held, .None) else { assert false; return }
+        m.answers.push_back(answer)
+    }
+    moving_turn(mut c, rig)
+    assert rig.with { mut m => m.phase == .Answered(q) && m.motion[3].submitted == LAST_PICTURE - 1 }
+}
+
+priv fn moving_schedule(mut c: core.Core, rig: view std.sync.Mutex<MovingPanel>, cut: MotionCut) needs { MovingTurn } fails { core.ScreenError } {
+    // Connection and three imports, each answer wakes a separate turn.
+    for _ in 0..4u64 { moving_turn(mut c, rig) }
+    complete_drawing(mut c, rig)?
+    assert rig.with { mut m => m.motion[3].submitted == 1 && m.motion[3].asked == 2 }
+    for n in 1..=LAST_PICTURE {
+        let active = active_ns(3, n)
+        let received = if n == 4 { active - 300_000 } else { active + 10_000 }
+        neighbours_until(mut c, rig, received)?
+        let delivery = rig.with { mut m => try m.land(3, n, received) }
+        if delivery is .Err(e) { fail e }
+        if n == 1 {
+            let opened = rig.with { mut m => try m.handshake() }
+            if opened is .Err(e) { fail e }
+        }
+        if n == 2 || n == 3 {
+            let read = rig.with { mut m => try m.reserve(n, n == 3 && cut == .StaleScan) }
+            if read is .Err(e) { fail e }
+        }
+        if n == 4 && cut == .Complete {
+            // Core can submit the already completed fifth frame. With the
+            // third image still held it has no slot for a sixth drawing.
+            moving_turn(mut c, rig)
+            assert rig.with { mut m =>
+                let panel = m.motion[3]
+                panel.submitted == 5 && panel.asked == 5 && panel.forwarded == 3 && m.reading.is_some()
+            }
+        }
+        if n == 2 || n == 4 {
+            let answer = rig.with { mut m => try m.discharge(cut == .Uncertain && n == 4) }
+            if answer is .Err(e) { fail e }
+        }
+        if n == 4 && cut == .Uncertain || n == 3 && cut == .StaleScan {
+            c.finish()
+            moving_turn(mut c, rig)
+            neighbours_until(mut c, rig, 80_000_000)?
+            assert c.is_still() && rig.with({ mut m => m.phase == .Failed && m.discharges == 1 && m.motion[3].forwarded == 3 })
+            return
+        }
+        moving_turn(mut c, rig)
+        if n == 4 { assert rig.with { mut m => m.motion[3].asked == 6 && m.motion[3].forwarded == 4 } }
+        if n == LAST_PICTURE - 1 {
+            assert rig.with { mut m => m.phase == .Submitted && m.motion[3].submitted == LAST_PICTURE }
+            rig.with { mut m => { let _ = m.at(active + 100_000) } }
+            c.finish()
+            assert !c.is_still()
+            rig.with { mut m =>
+                m.terminal_ns[4] = m.now
+                assert m.phase.advance(.Finish)
+            }
+        } else if n < LAST_PICTURE {
+            complete_drawing(mut c, rig)?
+            if n == 1 { complete_drawing(mut c, rig)? }
+            if n == LAST_PICTURE - 2 { stop_drawing(mut c, rig)? }
+        }
+    }
+    neighbours_until(mut c, rig, 80_000_000)?
+    assert c.is_still() && c.wake().is_none()
+}
+
+priv fn MovingPanel.close(move m: MovingPanel, sim: view std.sync.Mutex<Sim>, cut: MotionCut) needs { PinRig } {
+    let MovingPanel { keeper, d, workers, peer, motion, pending, phase, events, answers, physical, held, reading, submitted, .. } = move m
+    peer.close()
+    assert events.is_empty() && answers.is_empty() && held.is_none() && submitted.is_none()
+    if cut == .Complete {
+        assert phase == .Done && reading.is_none() && keeper.sender.phase == .Stopped && keeper.session.writer == .Free
+        assert physical.len() == LAST_PICTURE - 1 && motion[3].flipped == LAST_PICTURE
+        for i in 0..physical.len() {
+            let old = physical[i].old
+            let successor = physical[i].successor
+            let ns = physical[i].received_ns
+            assert physical[i].output == INTEL_FIRST && physical[i].by == successor.submission
+            assert old.submission.raw == i + 1 && successor.submission.raw == i + 2 && old.attempt < successor.attempt
+            assert ns == (if i == 2 { active_ns(3, 4) - 300_000 } else { active_ns(3, i + 2) + 10_000 })
+            if i > 0 { assert physical[i - 1].successor == old && physical[i - 1].slot == physical[i].old_slot }
+        }
+        for i in 0..4u64 {
+            let h = motion[i]
+            assert h.asked == h.answered && h.answered == h.submitted && pending[i].is_none()
+            assert h.submitted == h.flipped && h.flipped == h.cleared && h.cleared == h.forwarded
+        }
+    }
+    for i in 0..2u64 { assert !workers[i].cards.reports_soon() }
+    let recovery: Option<PanelRead> = if keeper.session.feed.queue[0].window.reader is .Some(h) { .Some(h.read) } else { .None }
+    assert recovery.is_some() == (cut == .Uncertain)
+    settle_panel(mut keeper.session, mut d, mut workers, sim, recovery)
+    keeper.close()
+    end(move d, move workers)
+}
+
+priv fn progress_run(mut trials: PanelTrials, sim: view std.sync.Mutex<Sim>, files: [events.Lent], route: core.Route, cut: MotionCut) needs { MovingIO } fails { core.ScreenError, std.os.Errno } {
+    let (d, workers) = both_lent(sim)?
+    let (packet, peer) = os.Packet.pair(wire.panel.FRAME_BYTES) catch { e => { end(move d, move workers); fail e } }
+    settle_down(mut d, mut workers)
+    let t = PanelTrial { route, ..assigned_trial(mut workers.items[1], INTEL_FIRST, trials.last + 1) }
+    d.witness = .Some(INTEL_FIRST)
+    let sampling = PanelSampling { period_ns: 1_000_000_000, divisor: 165, error_ns: 1000, portion: .Centers, count: 2 }
+    let keeper = PanelKeeper { session: PanelSession.new(mut trials, t), sender: PanelSender.new(move packet), sampling }
+    let m = MovingPanel { keeper, d, workers, peer, files: [f for f in files] }
+    for _ in 0..4u64 {
+        let .Some(e) = m.d.next() else { assert false; break }
+        assert e is .Connected { .. }
+        m.events.push_back(move e)
+    }
+    let rig = std.sync.Mutex.new(move m)
+    defer { let owned = std.sync.Mutex.into_inner(move rig); owned.close(sim, cut) }
+    let c = core.Core.new(settings.Settings {}, .Moving)
+    c.detour(core.Detour { connector: "DP-4", route })
+    provide { MovingScreens(rig), MovingPainter(rig), MovingSeat, NoApps } { moving_schedule(mut c, rig, cut)? }
+}
+
+test "Core stops with the terminal answer held while three neighbours move and every panel read stays charged until discharge" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.SocketSys, os.Polling.Live, os.Waiting, std.os.Libc } {
+        let pins = Vec.new_linear<std.os.Fd>()
+        defer pins.drain_with { move fd => std.os.close_quiet(move fd) }
+        let files: Vec<events.Lent> = []
+        for i in 0..10u64 {
+            pins.push_linear(slab()?)
+            files.push(events.Lent.of(pins.view_linear()[i]))
+        }
+        let trials = PanelTrials {}
+        let gpu = core.GpuId { raw: 1 }
+        let before = open_now()
+        for route in [core.Route.Straight(gpu), .Copied(gpu), .Pulled(gpu)] {
+            for cut in [MotionCut.Complete, .StaleScan, .Uncertain] {
+                let machine = Sim.new([1, 2, 3, 4])
+                machine.cards[0].early = false
+                let sim = std.sync.Mutex.new(move machine)
+                defer { let _ = std.sync.Mutex.into_inner(move sim) }
+                provide { SimDriver(sim), SimHotplug(sim) } { progress_run(mut trials, sim, files, route, cut)? }
+            }
+        }
+        assert open_now() == before
+    }
+}
