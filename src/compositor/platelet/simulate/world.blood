@@ -1,0 +1,233 @@
+namespace platelet.simulate
+
+/// Everything outside of the compositor: the time, the machine, the apps and the person. It keeps what is really so,
+/// which the compositor only hears about.
+struct World {
+    plan: Plan
+    /// The next step, and when it happens.
+    at: u64 = 0
+    step_ns: u64 = 0
+    now: u64 = START_NS
+    phase: Phase = .Storm
+    /// When it has to be at rest at the latest, once nothing goes wrong any more.
+    limit_ns: u64 = 0
+    /// Nothing is left to happen. The turn after that must do nothing either.
+    quiet: bool = false
+    /// What the compositor asked for since its last turn ended, and the turns at one time.
+    asked: u64 = 0
+    turns: u64 = 0
+    paused: bool = false
+    /// Whether the compositor has heard that it is.
+    knows_paused: bool = false
+    /// Another terminal is shown at that time, because the compositor asked for it.
+    leaves_ns: Option<u64> = .None
+    seat: std.VecDeque<core.SeatEvent> = std.VecDeque.new<core.SeatEvent>()
+    /// What the compositor heard last of keys, and which app it told.
+    key: Option<(u32, bool)> = .None
+    held: Vec<u32> = []
+    screens: std.VecDeque<core.ScreenEvent> = std.VecDeque.new<core.ScreenEvent>()
+    monitors: Vec<Monitor> = []
+    outputs: u32 = 0
+    answers: std.VecDeque<core.PaintEvent> = std.VecDeque.new<core.PaintEvent>()
+    gpus: Vec<Gpu> = []
+    images: u32 = 0
+    street: Street = Street {}
+    apps: Vec<App> = []
+    clients: u32 = 0
+    windows: u64 = 0
+    drawings: u64 = 0
+    memories: Vec<Memory> = []
+    names: u32 = 10
+    /// The descriptors that Platelet has.
+    open: Vec<u32> = []
+    lines: Vec<str> = []
+    broken: Option<Broken> = .None
+}
+
+/// First everything goes wrong that the plan says. Then nothing does any more, and what is still alive has to settle.
+/// Then all apps leave, and nothing of them may stay.
+@derive(Copy, Eq, Show) enum Phase { Storm, Calm, Empty, Over }
+
+const START_NS: u64 = 1_000_000_000
+const MAX_TASKS: u64 = 128
+const MAX_TURNS: u64 = 4096
+priv const MAX_LINES: u64 = 32768
+/// Charge runnable turns too. Even an unending stream of requests cannot stop the clock.
+priv const TURN_NS: u64 = 50_000
+/// A maximum retry, a resize, two full queues and six opportunities at the slowest refresh.
+priv const CALM_NS: u64 = (10240 + 100 + 2 * MAX_TASKS * 5 + 6 * 17) * MS
+
+fn World.new(move plan: Plan) -> World {
+    let w = World { plan: move plan }
+    for _ in 0..w.plan.setup.gpus { w.gpus.push(Gpu {}) }
+    for _ in 0..w.plan.setup.apps { w.apps.push(App {}) }
+    w.step_ns = w.now + (if w.plan.steps.is_empty() { 0 } else { w.plan.steps[0].wait_ns })
+    w
+}
+
+fn World.note(mut w: World, what: str, a: u64 = 0, b: u64 = 0) { w.tell("$what $a $b") }
+
+fn World.tell(mut w: World, move line: str) {
+    if w.lines.len() >= MAX_LINES { w.must(false, .Limit) { => "history full" }; return }
+    w.lines.push("${w.now} ns turn ${w.turns}: $line")
+}
+
+/// The compositor asked something of the world, other than what is new.
+fn World.asks(mut w: World, what: str, a: u64 = 0, b: u64 = 0) { w.asked += 1; w.note(what, a, b) }
+
+/// Whether anything waits for the compositor.
+priv fn World.has_news(w: World) -> bool { !w.seat.is_empty() || !w.screens.is_empty() || !w.answers.is_empty() || !w.street.waiting.is_empty() }
+
+/// When the next thing happens by itself.
+priv fn World.next_ns(w: World) -> Option<u64> {
+    let first: Option<u64> = w.leaves_ns
+    if w.phase == .Storm && w.at < w.plan.steps.len() { first = events.sooner(first, .Some(w.step_ns)) }
+    for g in w.gpus { first = events.sooner(first, g.next_ns()) }
+    for m in w.monitors { first = events.sooner(first, m.next_ns()) }
+    for a in w.apps { first = events.sooner(first, a.wakes_ns) }
+    first
+}
+
+/// Lets time pass until the compositor has to do something. It sleeps until `until` at the latest.
+fn World.sleep(mut w: World, until: Option<u64>) -> events.Woke fails { events.Sleepless } {
+    if w.broken.is_some() { fail events.Sleepless { reason: "a rule is broken" } }
+    if w.phase == .Over { return .Asked }
+    if w.turns > 0 { w.now += TURN_NS }
+    let next = events.sooner(w.next_ns(), until)
+    if !w.has_news() && next is .Some(at) { w.now = std.num.max(w.now, at) }
+    if w.phase != .Storm && w.now > w.limit_ns {
+        w.must(false, .Restless) { => "recovery deadline passed" }
+        fail events.Sleepless { reason: "recovery deadline passed" }
+    }
+    w.quiet = !w.has_news() && next.is_none()
+    w.turns += 1
+    w.asked = 0
+    w.tell("wake $until")
+    w.happen()
+    .Again
+}
+
+/// Everything that is due by now.
+priv fn World.happen(mut w: World) {
+    if w.leaves_ns is .Some(at) && at <= w.now { w.leaves_ns = .None; w.pauses() }
+    for g in 0..w.gpus.len() { w.gpu_works(g) }
+    for m in 0..w.monitors.len() { w.refreshes(m) }
+    for a in 0..w.apps.len() { if w.apps[a].wakes_ns is .Some(at) && at <= w.now { w.app_wakes(a) } }
+    while w.phase == .Storm && w.at < w.plan.steps.len() && w.step_ns <= w.now {
+        let event = w.plan.steps[w.at].event
+        w.at += 1
+        if w.at < w.plan.steps.len() { w.step_ns += w.plan.steps[w.at].wait_ns }
+        if w.does(event) { w.tell("event $event") }
+    }
+}
+
+/// Which one of `count` a number means.
+fn nth(n: u32, count: u64) -> u64 { n.to_u64() % std.num.max(count, 1) }
+
+/// Has an event happen. False if it can't now.
+priv fn World.does(mut w: World, e: Event) -> bool {
+    match e {
+        .Idle => true
+        .Plug(m) => w.plugs(nth(m, w.plan.setup.monitors.len()))
+        .Unplug(m) => w.unplugs(nth(m, w.plan.setup.monitors.len()))
+        .Pause => w.pauses()
+        .Resume => w.resumes()
+        .Key { code, down } => if down { w.presses(code) } else { w.releases(code) }
+        .Join(a) => w.app_joins(nth(a, w.apps.len()))
+        .Draw { app, from, to } => w.app_draws(nth(app, w.apps.len()), 0, from, to)
+        .Crash(a) => w.app_quits(nth(a, w.apps.len()), false)
+        .Freeze(a) => { let i = nth(a, w.apps.len()); if !w.apps[i].here || w.apps[i].frozen { return false }; w.apps[i].frozen = true; w.apps[i].wakes_ns = .None; true }
+        .Thaw(a) => { let i = nth(a, w.apps.len()); if !w.apps[i].frozen { return false }; w.apps[i].frozen = false; w.apps[i].wakes_ns = .Some(w.now); true }
+        .Slow { gpu, task_ns } => { let i = nth(gpu, w.gpus.len()); w.gpus[i].task_ns = task_ns; true }
+        .RefuseCopy(g) => { let i = nth(g, w.gpus.len()); w.gpus[i].no_room = true; true }
+        .RefusePaint(gpu) => { let i = nth(gpu, w.gpus.len()); w.gpus[i].fails = .Some(.Busy); true }
+        .RefuseImage(m) => { if w.monitors.is_empty() { return false }; let i = nth(m, w.monitors.len()); w.monitors[i].no_image = true; true }
+        .RefuseFrame { monitor, later } => {
+            if w.monitors.is_empty() { return false }
+            let i = nth(monitor, w.monitors.len())
+            w.monitors[i].no_frame = .Some((.Busy, later))
+            true
+        }
+        .Miss { monitor, refreshes } => { if w.monitors.is_empty() { return false }; let i = nth(monitor, w.monitors.len()); w.monitors[i].misses = refreshes; true }
+    }
+}
+
+priv fn World.presses(mut w: World, code: u32) -> bool {
+    if w.paused || w.held.contains(code) { return false }
+    w.held.push(code)
+    w.seat.push_back(.Key { code, down: true, at_ns: w.now })
+    true
+}
+
+priv fn World.releases(mut w: World, code: u32) -> bool {
+    let .Some(i) = w.held.find_index { k => k == code } else { return false }
+    let _ = w.held.try_remove(i)
+    if !w.paused { w.seat.push_back(.Key { code, down: false, at_ns: w.now }) }
+    true
+}
+
+/// Another terminal has the screen and the keyboard. What is let go from now on is let go there.
+fn World.pauses(mut w: World) -> bool {
+    if w.paused { return false }
+    w.paused = true
+    w.held.clear()
+    w.seat.push_back(.Paused)
+    true
+}
+
+fn World.resumes(mut w: World) -> bool {
+    if !w.paused { return false }
+    w.paused = false
+    w.seat.push_back(.Resumed)
+    true
+}
+
+/// From here on nothing goes wrong.
+priv fn World.calm_down(mut w: World) {
+    w.phase = .Calm
+    w.limit_ns = w.now + CALM_NS
+    w.note("calm")
+    let _ = w.resumes()
+    while !w.held.is_empty() { let _ = w.releases(w.held[0]) }
+    for g in mut w.gpus { g.task_ns = 100_000; g.no_room = false; g.fails = .None }
+    for m in mut w.monitors { m.no_image = false; m.no_frame = .None; m.misses = 0 }
+    if w.monitors.is_empty() { let _ = w.plugs(0) }
+    for a in mut w.apps { if a.frozen { a.frozen = false; a.wakes_ns = .Some(w.now) } }
+}
+
+/// A turn is over.
+fn World.turned(mut w: World) {
+    if w.phase == .Storm && w.at == w.plan.steps.len() { w.calm_down(); return }
+    if w.broken.is_some() || !std.mem.replace(mut w.quiet, false) { return }
+    let asked = w.asked
+    w.must(asked == 0, .Spins) { => "it asked for $asked things although nothing happened" }
+    match w.phase {
+        .Calm => {
+            w.settled()
+            w.phase = .Empty
+            w.limit_ns = w.now + CALM_NS
+            w.note("empty")
+            for a in 0..w.apps.len() { let _ = w.app_quits(a, true) }
+        }
+        .Empty => { w.settled(); w.emptied(); w.phase = .Over }
+        _ => {}
+    }
+}
+
+/// Everything that is still there shows its newest state, and every app got its answers.
+priv fn World.settled(mut w: World) {
+    for m in 0..w.monitors.len() { w.shows_newest(m) }
+    for a in 0..w.apps.len() { let _ = w.app_settled(a) }
+}
+
+/// Whether nothing of the apps is left.
+priv fn World.emptied(mut w: World) {
+    let open = w.open.clone()
+    w.must(open.is_empty(), .DescriptorKept) { => "descriptors $open are still open" }
+    for g in 0..w.gpus.len() {
+        let left = w.gpus[g].textures.len()
+        w.must(left == 0, .TextureKept) { => "GPU $g still has $left textures" }
+    }
+}
+
+fn World.empty() -> World { World.new(Plan.of(0)) }

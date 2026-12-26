@@ -1,0 +1,145 @@
+namespace platelet.simulate
+
+/// A GPU, by the rules of `core.Painter`. It does one thing after the other.
+struct Gpu {
+    tasks: std.VecDeque<Task> = std.VecDeque.new<Task>()
+    task_ns: u64 = 500_000
+    /// When the task it is at is done.
+    done_ns: u64 = 0
+    textures: Vec<Texture> = []
+    no_room: bool = false
+    fails: Option<core.PaintError> = .None
+}
+
+/// What a surface shows is known at one pixel in the middle of each of 16 parts.
+@derive(Copy) struct Texture { id: core.TextureId, w: u32, h: u32, cells: [u64; 16] = [0; 16] }
+
+enum Task {
+    Image { output: u32, slot: u32 }
+    Copy { texture: core.TextureId, from: core.Pixels, areas: core.Region, seen: [u64; 16] }
+    Paint { output: u32, image: u32, scene: core.Scene, areas: core.Region, told: bool }
+    Forget { texture: core.TextureId }
+    Finish { texture: core.TextureId }
+}
+
+/// What nobody drew.
+const GARBAGE: u64 = 0xdead
+
+fn Gpu.next_ns(g: Gpu) -> Option<u64> { if g.tasks.is_empty() { .None } else { .Some(g.done_ns) } }
+
+fn World.gpu_asked(mut w: World, gpu: u64, move t: Task) {
+    if w.gpus[gpu].tasks.is_empty() { w.gpus[gpu].done_ns = w.now + w.gpus[gpu].task_ns }
+    if w.gpus[gpu].tasks.len() >= MAX_TASKS { w.must(false, .Limit) { => "GPU queue full" }; return }
+    w.gpus[gpu].tasks.push_back(move t)
+}
+
+/// Does what is done by now.
+fn World.gpu_works(mut w: World, g: u64) {
+    while !w.gpus[g].tasks.is_empty() && w.gpus[g].done_ns <= w.now {
+        let .Some(t) = w.gpus[g].tasks.pop_front() else { return }
+        w.gpus[g].done_ns += w.gpus[g].task_ns
+        w.gpu_does(g, move t)
+    }
+}
+
+priv fn World.gpu_does(mut w: World, g: u64, move t: Task) {
+    let gpu = core.GpuId { raw: g.to_u32() }
+    match move t {
+        .Image { output, slot } => {
+            let .Some(m) = w.monitor(output) else { return }
+            w.images += 1
+            let number = w.images
+            w.monitors[m].images.push(Image { number, slot })
+            w.answers.push_back(.Made { output: core.OutputId { raw: output }, slot, buffer: core.DmaBuf { fd: events.Lent.made_up(1), format: 0, modifier: 0, w: number, h: 0, stride: 0, offset: 0 } })
+        }
+        .Copy { texture, from, areas, seen } => {
+            let error: Option<core.PaintError> = if std.mem.replace(mut w.gpus[g].no_room, false) { .Some(.OutOfMemory) } else { .None }
+            let now = w.pixels(from)
+            w.must(now == .Some(seen), .BufferFreeTooEarly) { => "an app drew into a buffer that a GPU was still copying" }
+            let i = w.gpus[g].textures.find_index { x => x.id == texture } ?? w.gpus[g].textures.len()
+            // One that isn't there is made, and gets all of the picture.
+            let whole = i == w.gpus[g].textures.len()
+            if i == w.gpus[g].textures.len() {
+                if error.is_some() { w.answers.push_back(.Refused { gpu, texture, error: .OutOfMemory }); return }
+                w.gpus[g].textures.push(Texture { id: texture, w: from.w, h: from.h })
+            }
+            for c in 0..16u64 {
+                let (x, y) = middle(c, from.w.to_i32(), from.h.to_i32())
+                // One that was refused may have some of it.
+                if (error.is_none() || c % 2 == 0) && (whole || has(areas, x, y)) { w.gpus[g].textures[i].cells[c] = seen[c] }
+            }
+            w.answers.push_back(if error is .Some(error) { .Refused { gpu, texture, error } } else { .Taken { gpu, texture } })
+        }
+        .Paint { output, image, scene, areas, told } => w.gpu_paints(g, output, image, move scene, areas, told)
+        .Forget { texture } => { w.gpus[g].textures.retain { x => x.id != texture }; w.answers.push_back(.Freed { gpu, texture }) }
+        .Finish { texture } => w.answers.push_back(.Unused { gpu, texture })
+    }
+}
+
+priv fn World.gpu_paints(mut w: World, g: u64, output: u32, number: u32, move scene: core.Scene, areas: core.Region, told: bool) {
+    let .Some(m) = w.monitor(output) else { return }
+    let .Some(i) = w.monitors[m].images.find_index { x => x.number == number } else { return }
+    let kind = w.monitors[m].kind
+    let pattern = painter.look(painter.short(CONNECTORS[w.monitors[m].place]), kind.w.to_u32(), kind.h.to_u32(), scene.turn, 0)
+    let wrong: u64 = 0
+    for p in 0..POINTS {
+        let (x, y) = point(p, kind.w, kind.h)
+        let all = w.gpus[g].looks(scene, x, y, pattern)
+        let was = w.monitors[m].images[i].points[p]
+        if has(areas, x, y) { w.monitors[m].images[i].points[p] = all } else if was != all { wrong += 1 }
+    }
+    w.must(wrong == 0, .StalePart) { => "$wrong of $POINTS pixels of monitor $output were left as they were, and should have changed" }
+    w.monitors[m].images[i].drawing = false
+    w.monitors[m].images[i].drawn = true
+    if !told { w.drawn(output, w.monitors[m].images[i].slot, false) }
+}
+
+fn World.drawn(mut w: World, output: u32, slot: u32, early: bool) { w.answers.push_back(.Drawn { output: core.OutputId { raw: output }, slot, ready: if early { .Some(events.Lent.made_up(2)) } else { .None } }) }
+
+/// What a scene shows at one pixel. A mix of colors is a number that stands for all of them.
+priv fn Gpu.looks(g: Gpu, scene: core.Scene, x: i32, y: i32, pattern: painter.Look) -> u64 {
+    let color: u64 = 0
+    for item in scene.items {
+        if !item.seen.holds(x.to_f64(), y.to_f64()) || item.opacity == 0 { continue }
+        let its: u64 = match item.fill {
+            .Pattern { .. } => pattern.held(x.to_u32(), y.to_u32()).to_u64()
+            .Color(c) => c.argb.to_u64()
+            .Border { width, color } => {
+                let b = width.to_i32()
+                let inside = core.Rect { x: item.to.x + b, y: item.to.y + b, w: item.to.w - 2 * b, h: item.to.h - 2 * b }
+                if inside.holds(x.to_f64(), y.to_f64()) { continue }
+                color.argb.to_u64()
+            }
+            .Texture { texture, from } => {
+                let .Some(i) = g.textures.find_index({ t => t.id == texture }) else { return GARBAGE }
+                let t = g.textures[i]
+                let px = (from.x.to_i64() + (x - item.to.x).to_i64() * from.w.to_i64() / item.to.w.to_i64()) / 256
+                let py = (from.y.to_i64() + (y - item.to.y).to_i64() * from.h.to_i64() / item.to.h.to_i64()) / 256
+                t.cells[cell(px, t.w.to_i64()) + 4 * cell(py, t.h.to_i64())]
+            }
+        }
+        color = if item.opacity == 255 { its } else { std.hash.wymix(color ^ 11, its ^ item.opacity.to_u64()) }
+    }
+    color
+}
+
+/// Which quarter a pixel lies in. The quarters begin at whole pixels.
+fn cell(at: i64, length: i64) -> u64 { std.num.clamp((at * 4 + 3) / std.num.max(length, 1), 0i64, 3i64).to_u64() }
+
+/// The part `c` of 16.
+fn part(c: u64, w: i32, h: i32) -> core.Rect {
+    let (i, j) = ((c % 4).to_i32(), (c / 4).to_i32())
+    let (x, y) = (w * i / 4, h * j / 4)
+    core.Rect { x, y, w: w * (i + 1) / 4 - x, h: h * (j + 1) / 4 - y }
+}
+
+fn has(r: core.Region, x: i32, y: i32) -> bool { r.rects().any { p => p.holds(x.to_f64(), y.to_f64()) } }
+
+priv fn middle(c: u64, w: i32, h: i32) -> (i32, i32) { let r = part(c, w, h); (r.x + r.w / 2, r.y + r.h / 2) }
+
+/// How many pixels of a monitor are looked at, spread evenly.
+const POINTS: u64 = 48
+
+fn point(p: u64, w: i32, h: i32) -> (i32, i32) { ((((p * 40503 + 1700) % 65536) * w.to_u64() / 65536).to_i32(), (((p * 28057 + 900) % 65536) * h.to_u64() / 65536).to_i32()) }
+
+fn World.paint_fails(mut w: World, output: u32, error: core.PaintError) { w.answers.push_back(.Failed { output: core.OutputId { raw: output }, error }) }
