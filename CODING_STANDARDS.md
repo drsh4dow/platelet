@@ -3,6 +3,7 @@
 ## Design
 
 - Write pure Blood. New native dependencies require approval.
+- Keep code free of comments. Use names and tests to explain behavior and commit bodies to record important decisions.
 - Organize code around responsibilities.
 - Give each piece of state one owner.
 - Separate decisions from effects.
