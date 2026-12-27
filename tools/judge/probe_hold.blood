@@ -1,70 +1,153 @@
 namespace judge
 
-/// A hold is a definite loss. The shutdown allowance and the guesses about
-/// lighting used for incomplete traces are not evidence of a blocked worker.
+/// Each credit must belong to one verified pending submission. Even a
+/// possible wait with no credit must agree with the worker's history.
 priv fn supported_holds(p: wire.probe.Report, m: wire.probe.Monitor, s: Shown, run: Run, node: str, log: str, period: u64) -> bool {
-    let problems = [why.clone() for why in p.problems if why.starts_with("${m.name}: it missed ")]
-    if m.held_up == 0 { return !problems.any({ why => why.contains("of them while") }) }
-    let reason = ", ${m.held_up} of them while a monitor was lit or looked for"
-    if problems.len() != 1 || !problems[0].ends_with(reason) || s.runs.len() != 1 || node.is_empty() { return false }
-    let .Some(misses) = listed_misses(log, m) else { return false }
-    if !misses.is_empty() && !problems[0].ends_with(", the first after ${misses[0].at} ns$reason") { return false }
-    let calls = read_calls(log)
-    let worker: Vec<Span> = []
-    for c in calls {
-        if !(c.on is .Cards(card) && card == node) || !requested(c, run, node) { continue }
-        // One worker cannot execute two calls at once. Durations in the
-        // log are rounded to the nearest microsecond.
-        if !worker.is_empty() && c.from < worker[worker.len() - 1].to - 500 { return false }
-        worker.push(Span { from: c.from, to: c.to })
+    let .Some(losses) = listed_misses(log, m) else { return false }
+    if !loss_reason(losses, p, m) || !wait_lines(log, m) { return false }
+    if m.waits.is_empty() {
+        if m.held_up != 0 { return false }
+    } else {
+        if s.runs.len() != 1 || node.is_empty() { return false }
+        let .Some(calls) = verified_calls(run, p, log) else { return false }
+        if !receipts(m, p, s, calls, run, node, period) { return false }
     }
-    if worker.is_empty() { return false }
-    let flips = s.runs[0]
-    let (i, listed, held, lost) = (0u64, 0u64, 0u64, 0u64)
-    for g in s.gaps {
-        while i < flips.len() && flips[i].at < g.from { i += 1 }
-        if i + 1 >= m.frames || i + 1 >= flips.len() || flips[i].at != g.from || flips[i + 1].at != g.to { return false }
-        if s.counted && ((flips[i + 1].refresh - flips[i].refresh) & 4_294_967_295).to_u64() != g.count + 1 { return false }
-        let sequence = if s.counted { flips[i].refresh.to_u64() } else { (i + 1 + lost) % 4_294_967_296 }
-        let ordinary: u64 = 0
-        if listed < misses.len() {
-            let entry = misses[listed]
-            if entry.sequence == sequence && g.from >= entry.at && (g.from - entry.at).to_u64() <= period / 10 {
-                ordinary = entry.count
-                listed += 1
-            }
-        }
-        if ordinary > g.count { return false }
-        let need = g.count - ordinary
-        if need > 0 && !blocked(g, worker, period, need) { return false }
-        held += need
-        lost += g.count
-        i += 1
-    }
-    listed == misses.len() && held == m.held_up
+    accounted(losses, m, s, p.stopped_ns, run, period)
 }
 
-/// Reserve the losses which Record attributes to no call. When the list is
-/// truncated we cannot tell which of the remaining gaps the calls explain.
-priv struct MissedAfter { count: u64, sequence: u64, at: i64 }
+/// A kernel sequence identifies the picture even where vblank ends just
+/// after delivery. Time-derived ordinals count previous gaps as well as
+/// frames. In both cases the listed picture must be the one before the gap.
+priv fn matches_picture(entry: MissedAfter, flip: Flip, ordinal: u64, counted: bool, period: u64) -> bool {
+    let sequence = if counted { flip.refresh.to_u64() } else { ordinal % 4_294_967_296 }
+    if entry.sequence != sequence || entry.at % 1000 != 0 { return false }
+    if entry.at > flip.at { return counted && (entry.at - flip.at).to_u64() <= period / 10 }
+    (flip.at - entry.at).to_u64() <= period / 10
+}
 
-priv fn listed_misses(log: str, m: wire.probe.Monitor) -> Option<Vec<MissedAfter>> {
-    let all: Vec<MissedAfter> = []
-    let remaining = m.missed
-    for b in blocks(log) {
-        if !b.head.starts_with("${m.name}  ") { continue }
-        for line in b.lines {
-            if !line.starts_with("  missed") { continue }
-            let count = number(line, "  missed     ")?
-            let sequence = number(line, "after refresh ")?
-            let at = number(line, " at ")?
-            if count <= 0 || count.to_u64() > remaining || sequence < 0 || at < 0 { return .None }
-            if line != "  missed     $count after refresh $sequence at $at ns" { return .None }
-            all.push(MissedAfter { count: count.to_u64(), sequence: sequence.to_u64(), at })
-            remaining -= count.to_u64()
+/// A time-derived gap starts at the last punctual delivery, which may
+/// precede several late ones. Locate the actual predecessor of the closing
+/// delivery. The span checks picture order only. Neither delivery marks
+/// a worker deadline. A kernel gap is already adjacent.
+priv fn adjacent(g: Gap, heard: [Flip], start: u64, counted: bool, period: u64) -> Option<u64> {
+    let i = start
+    while i < heard.len() && heard[i].at < g.from { i += 1 }
+    if i >= heard.len() || heard[i].at != g.from || g.to <= g.from { return .None }
+    let anchor = i
+    while i + 1 < heard.len() && heard[i + 1].at < g.to { i += 1 }
+    if i == anchor { return .Some(i) }
+    if counted || i + 1 >= heard.len() || heard[i + 1].at != g.to { return .None }
+    let step = (g.to - g.from).to_u64() / (i - anchor + g.count + 1)
+    if step == 0 { return .None }
+    for j in anchor + 1..=i {
+        let expected = g.to - ((i + 1 - j + g.count) * step).to_i64()
+        if (heard[j].at - expected).abs().to_u64() > period / 10 { return .None }
+    }
+    .Some(i)
+}
+
+/// Consume the next ordinary entry only at its own predecessor. A
+/// remainder is permitted only when all subsequent losses are ordinary.
+priv fn ordinary_count(losses: Losses, listed: u64, m: wire.probe.Monitor, counted: bool, flips: [Flip], i: u64, lost: u64, next: bool, g: Gap, period: u64) -> Option<u64> {
+    if listed == losses.entries.len() { return .Some(if losses.more > 0 { g.count } else { 0u64 }) }
+    let entry = losses.entries[listed]
+    if !matches_picture(entry, flips[i], i + 1 + lost, counted, period) { return .Some(0) }
+    if i == 0 && entry.at.to_u64() != m.first_ns { return .None }
+    if i > 0 && flips[i - 1].at >= entry.at || next && flips[i + 1].at <= entry.at { return .None }
+    let cutoff = m.certain_until_ns
+    let last_sure = flips[i].at.to_u64() >= cutoff && (i == 0 || flips[i - 1].at.to_u64() < cutoff)
+    if !m.certain && last_sure && entry.at.to_u64() != cutoff { return .None }
+    // An early report may add one possible miss to a real gap.
+    if entry.count > g.count {
+        if m.certain || !last_sure || !next || entry.count != g.count + 1 || m.missed != losses.known + 1 { return .None }
+    }
+    .Some(entry.count)
+}
+
+priv fn accounted(losses: Losses, m: wire.probe.Monitor, s: Shown, stopped: u64, run: Run, period: u64) -> bool {
+    if m.missed == 0 && m.held_up == 0 { return s.gaps.is_empty() && m.waits.all({ w => w.held == 0 }) }
+    let flips = s.flips()
+    if m.frames == 0 || m.frames > flips.len() { return false }
+    let heard = flips.view_of()[..m.frames]
+    let schedule: Option<RefreshClock> = .None
+    if m.held_up > 0 {
+        let .Some(timing) = refresh_period(run, m) else { return false }
+        if !s.counted {
+            schedule = refresh_clock(timing, m, heard, s, losses, period)
+            if schedule.is_none() { return false }
         }
     }
-    if remaining == 0 { .Some(all) } else { .None }
+    let receipt = 0u64
+    let (cursor, listed, held, lost, extra) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    for g in s.gaps {
+        if g.count == 0 { return false }
+        // A send still unheard when the probe stopped can close a
+        // possible final loss only. Match its entry in possible_losses.
+        if !m.certain && !s.counted && m.frames + 1 == flips.len() && g.to == flips[m.frames].at {
+            let .Some(i) = adjacent(g, flips, cursor, false, period) else { return false }
+            if i + 1 != m.frames || g.count != 1 || listed + 1 != losses.entries.len() { return false }
+            cursor = i
+            continue
+        }
+        let .Some(i) = adjacent(g, heard, cursor, s.counted, period) else { return false }
+        let next = i + 1 < m.frames && flips[i + 1].at == g.to
+        if !next && !run.away.any({ a => a.from == g.to }) { return false }
+        if next && s.counted && ((flips[i + 1].refresh - flips[i].refresh) & 4_294_967_295).to_u64() != g.count + 1 { return false }
+        let .Some(ordinary) = ordinary_count(losses, listed, m, s.counted, flips, i, lost, next, g, period) else { return false }
+        extra += ordinary.saturating_sub(g.count)
+        let need = g.count.saturating_sub(ordinary)
+        // Receipt picture numbers count shown frames. The time-derived
+        // ordinal also counts every preceding loss, including holds.
+        while receipt < m.waits.len() && m.waits[receipt].picture < i + 2 {
+            if m.waits[receipt].held != 0 { return false }
+            receipt += 1
+        }
+        let start = receipt
+        while receipt < m.waits.len() && m.waits[receipt].picture == i + 2 { receipt += 1 }
+        let waits = m.waits[start..receipt]
+        if ordinary > 0 && listed < losses.entries.len() {
+            if !waits.is_empty() && waits[0].previous_ns != losses.entries[listed].at.to_u64() { return false }
+            listed += 1
+        }
+        if need > 0 {
+            if !next || waits.is_empty() || waits[0].shown_ns > m.certain_until_ns { return false }
+            if !blocked(g, waits, schedule, i + lost, period, need) { return false }
+        } else if waits.any({ w => w.held != 0 }) { return false }
+        held += need
+        lost += g.count
+        cursor = i + 1
+    }
+    if m.waits[receipt..].any({ w => w.held != 0 }) { return false }
+    if held != m.held_up || lost - held < losses.known { return false }
+    if listed == losses.entries.len() { return lost - held + extra == m.missed }
+    if m.certain || s.counted || extra != 0 || lost - held != losses.known { return false }
+    if losses.more != 0 { return false }
+    possible_losses(losses.entries.view_of()[listed..], heard, cursor, lost, m.certain_until_ns, stopped, period)
+}
+
+/// A late submission can raise the upper bound by one even without a
+/// gap. Run.flipped includes that increase in the next picture's ordinal.
+/// A second increase must follow a different picture.
+priv fn possible_losses(entries: [MissedAfter], flips: [Flip], start: u64, lost: u64, cutoff: u64, stopped: u64, period: u64) -> bool {
+    let i = start
+    while i < flips.len() && flips[i].at.to_u64() < cutoff { i += 1 }
+    if entries.is_empty() || entries[0].at.to_u64() != cutoff { return false }
+    let prior = lost
+    for tail in entries {
+        if i >= flips.len() || tail.count != 1 { return false }
+        if !matches_picture(tail, flips[i], i + 1 + prior, false, period) { return false }
+        if i > 0 && flips[i - 1].at >= tail.at { return false }
+        // With no later picture, Ticks.left_out adds nothing at the
+        // picture itself. Beyond one period Run.problems must also report
+        // that no picture was shown in the last period.
+        if i + 1 == flips.len() {
+            let since = stopped.saturating_sub(tail.at.to_u64())
+            if since == 0 || since > period { return false }
+        }
+        prior += tail.count
+        i += 1
+    }
+    true
 }
 
 priv fn requested(c: Call, run: Run, node: str) -> bool {
@@ -73,19 +156,123 @@ priv fn requested(c: Call, run: Run, node: str) -> bool {
         run.monitors.any({ m => m.node == node && c.what == "lighting ${m.name}" })
 }
 
-/// Count missing refreshes, not calls. Between consecutive deliveries
-/// there are exactly count + 1 periods. A call must still be in progress
-/// at the missing refresh and finish before the following picture.
-priv fn blocked(g: Gap, calls: [Span], period: u64, need: u64) -> bool {
-    let duration = (g.to - g.from).to_u64()
-    let step = duration / (g.count + 1)
-    if step == 0 || step > period + period / 10 || step < period - period / 10 { return false }
-    let held: u64 = 0
-    for i in 1..=g.count {
-        let at = g.to - (i * step).to_i64()
-        // As in Record, the frame needs a millisecond of its own.
-        // Do not rely on the last half-microsecond of a printed duration.
-        if calls.any({ c => c.from < at - 1_000_000 && c.to - 500 >= at && c.to < g.to - 500 }) { held += 1 }
+/// Read only receipts belonging to this monitor. In particular the summary
+/// cannot add a wait for which the worker block or the JSON has no record.
+priv fn wait_lines(log: str, m: wire.probe.Monitor) -> bool {
+    if m.waits.len() > wire.probe.MAX_WAITS { return false }
+    let n = 0u64
+    let orders = false
+    for b in blocks(log) {
+        if !b.head.starts_with("${m.name}  ") { continue }
+        for line in b.lines {
+            if line.starts_with("  orders") {
+                if orders || line != "  orders     output ${m.output}, last submission ${m.last_submission}" { return false }
+                orders = true
+            }
+            if !line.starts_with("  waiting") { continue }
+            if n >= m.waits.len() || line != m.waits[n].line() { return false }
+            n += 1
+        }
     }
-    held >= need
+    orders == !m.waits.is_empty() && n == m.waits.len()
+}
+
+priv fn near_picture(at: u64, delivered: i64, period: u64) -> bool {
+    delivered >= 0 && at <= std.i64.MAX.to_u64() && (at.to_i64() - delivered).abs().to_u64() <= period / 10
+}
+
+/// The kernel sent the event before the receipt or the next delivery.
+priv fn Source.matches(s: Source, at: u64, through: u64) -> bool {
+    match s {
+        .Absent => true
+        .Invalid => false
+        .Kernel { ns, traced } => ns == at && traced >= 0 && traced.to_u64() <= through
+    }
+}
+
+/// A late delivery can identify a counted gap only with independent
+/// kernel times for both adjacent pictures. The delivery stays in trace
+/// order; only the source pair supplies the worker deadline.
+priv fn closing_picture(m: wire.probe.Monitor, w: wire.probe.Wait, s: Shown, run: Run, period: u64, charged: u64) -> bool {
+    let flips = s.runs[0]
+    let i = w.picture - 1
+    let (before, after) = (flips[i - 1], flips[i])
+    if !near_picture(w.previous_ns, before.at, period) { return false }
+    let near = near_picture(w.shown_ns, after.at, period)
+    if !s.counted || m.counted_by != .Kernel { return near }
+    let through = charged
+    if i + 1 < flips.len() {
+        if flips[i + 1].at <= 0 { return false }
+        through = std.num.min(through, flips[i + 1].at.to_u64() - 1)
+    }
+    if !before.source.matches(w.previous_ns, w.received_ns) || !after.source.matches(w.shown_ns, through) { return false }
+    if near { return true }
+    if !m.certain || before.source == .Absent || after.source == .Absent { return false }
+    if after.at <= before.at || after.at.to_u64() < w.shown_ns { return false }
+    let step = (after.refresh - before.refresh) & 4_294_967_295
+    if step < 2 || step >= 2_147_483_648 { return false }
+    let blank = panel_blank(run, m)
+    picture_at(flips, i - 1, w.previous_ns, blank) && picture_at(flips, i, w.shown_ns, blank)
+}
+
+/// Match even the possible waits to the actual worker history. They can
+/// advance the worker boundary, but only a proven loss can earn credit.
+priv fn receipts(m: wire.probe.Monitor, p: wire.probe.Report, s: Shown, calls: [Call], run: Run, node: str, period: u64) -> bool {
+    let flips = s.runs[0]
+    let i = 0u64
+    while i < m.waits.len() {
+        let w = m.waits[i]
+        if w.picture < 2 || w.picture > m.frames || w.picture > flips.len() || w.picture > m.sent { return false }
+        if w.output != m.output || w.submission < w.picture || w.submission > m.last_submission { return false }
+        if m.last_submission - w.submission < m.sent - w.picture || w.begin_ns > p.stopped_ns { return false }
+        if i > 0 {
+            let prior = m.waits[i - 1]
+            // Refusals consume submission numbers without showing pictures.
+            if w.picture <= prior.picture || w.submission.saturating_sub(prior.submission) < w.picture - prior.picture { return false }
+            if prior.picture + 1 == w.picture && prior.shown_ns != w.previous_ns { return false }
+        }
+        let before = flips[w.picture - 2].at
+        if !closing_picture(m, w, s, run, period, p.charged_until_ns) { return false }
+        if w.received_ns < before.to_u64() || w.previous_ns >= w.shown_ns { return false }
+        if w.picture == 2 && w.previous_ns != m.first_ns { return false }
+        if w.picture == m.frames && m.certain && w.shown_ns != m.certain_until_ns { return false }
+        let start = i
+        while i < m.waits.len() && m.waits[i].picture == w.picture { i += 1 }
+        let slots: Option<CountedSlots> = .None
+        if s.counted {
+            let distance = (flips[w.picture - 1].refresh - flips[w.picture - 2].refresh) & 4_294_967_295
+            if distance < 2 || distance >= COUNTS / 2 { return false }
+            slots = counted_slots(w, distance.to_u64() - 1, period)
+            if slots.is_none() { return false }
+        }
+        if !pending(m.waits[start..i], calls, run, node, m.name, slots) { return false }
+    }
+    true
+}
+
+/// Replay the queue independently of the ordinary count. Record trims
+/// trailing calls without credit. A trimmed call that covers another
+/// counted slot would contradict the reported split.
+priv fn pending(waits: [wire.probe.Wait], calls: [Call], run: Run, node: str, name: str, slots: Option<CountedSlots>) -> bool {
+    let first = waits[0]
+    let available = first.begin_ns
+    let n = 0u64
+    for c in calls {
+        if !(c.on is .Cards(card) && card == node) || c.to <= 0 || c.to.to_u64() <= first.sent_ns { continue }
+        // The worker has taken this order when its own frame or lighting starts.
+        if c.from < 0 || c.what == "a frame for $name" || c.what == "lighting $name" { break }
+        let listed = n < waits.len()
+        if !listed && slots.is_none() { break }
+        let held = if listed { waits[n].held } else { 0u64 }
+        let w = wire.probe.Wait { from_ns: c.from.to_u64(), until_ns: c.to.to_u64(), held, ..first }
+        if !w.continues(available) { break }
+        if listed && w != waits[n] { return false }
+        if held > 0 && w.served_ns.is_none() { return false }
+        if requested(c, run, node) {
+            if slots is .Some(s) && held != covered_slots(s, w) { return false }
+        } else if held != 0 { return false }
+        available = w.until_ns
+        if listed { n += 1 }
+    }
+    n == waits.len()
 }

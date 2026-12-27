@@ -1,0 +1,213 @@
+namespace screens
+
+/// Only the isolated foreign picture trial can supply this binding. The owner
+/// pins the exact allocations passed to ADDFB2 and excludes aliases and writers.
+/// File, group and loan are generations, never reusable descriptor numbers.
+@derive(Copy, Eq, Show) struct Panel {
+    trial: u64
+    group: u64
+    loan: u64
+    file: u64
+    output: core.OutputId
+    crtc: u32
+    index: u32
+    plane: u32
+}
+
+@derive(Copy, Eq, Show) struct PanelSlot { storage: u64, fb: core.FbId, raw: u32 }
+
+@derive(Copy, Eq, Show) struct PanelRead {
+    panel: Panel
+    slot: PanelSlot
+    primary: Primary
+    step: u32
+    sequence: u32
+    at_ns: u64
+    received_ns: u64
+    granted_ns: u64
+    deadline_ns: u64
+}
+
+@derive(Copy, Eq, Show) enum ReadFailure { Evidence, Hardware, Pause, Gone, Peer, Timeout, Teardown }
+@derive(Copy, Eq, Show) enum DeliveryOfClear { Forward, Withhold, Rejected }
+@derive(Copy, Eq, Show) struct Reservation { read: PanelRead, withheld: Option<core.Submission> = .None }
+
+/// Keep outside the monitor list: losing that list cannot discharge a use.
+/// Presentation consumes each physical clear in order. Core's Images can
+/// represent several Replaced slots, so only the reader's clear need wait.
+@derive(Copy, Eq, Show) struct ReadWindow {
+    panel: Panel
+    first: PanelSlot
+    second: PanelSlot
+    third: Option<PanelSlot>
+    display: Presentation
+    step: u32 = 0
+    last_attempt: u64 = 0
+    accepted: Option<Primary> = .None
+    reader: Option<Reservation> = .None
+    failure: Option<ReadFailure> = .None
+    disabled: bool = false
+}
+
+fn ReadWindow.open(panel: Panel, slots: [PanelSlot]) -> Option<ReadWindow> {
+    if panel.trial == 0 || panel.group == 0 || panel.loan == 0 || panel.file == 0 || panel.crtc == 0 || panel.plane == 0 { return .None }
+    if slots.len() < 2 || slots.len() > 3 { return .None }
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if s.storage == 0 || s.raw == 0 { return .None }
+        for j in 0..i {
+            if s.storage == slots[j].storage || s.fb == slots[j].fb || s.raw == slots[j].raw { return .None }
+        }
+    }
+    .Some(ReadWindow {
+        panel, first: slots[0], second: slots[1], third: if slots.len() == 3 { .Some(slots[2]) } else { .None }
+        display: Presentation { output: panel.output, w: 1920, h: 1200 }
+    })
+}
+
+fn ReadWindow.slot(w: ReadWindow, fb: core.FbId) -> Option<PanelSlot> {
+    if w.first.fb == fb { return .Some(w.first) }
+    if w.second.fb == fb { return .Some(w.second) }
+    if w.third is .Some(s) && s.fb == fb { return .Some(s) }
+    .None
+}
+
+fn ReadWindow.stop(mut w: ReadWindow, reason: ReadFailure) {
+    if w.failure.is_none() { w.failure = .Some(reason) }
+}
+
+/// A failure closes admission permanently, including across resume.
+fn ReadWindow.writable(w: ReadWindow, panel: Panel, slot: PanelSlot) -> bool {
+    if panel != w.panel || w.failure.is_some() || w.slot(slot.fb) != .Some(slot) { return false }
+    if w.reader is .Some(r) && r.read.slot == slot { return false }
+    !w.display.holds(slot.fb)
+}
+
+/// Prepare on a copy before queueing. Publish it only on successful admission.
+fn ReadWindow.reserve(mut w: ReadWindow, panel: Panel, slot: PanelSlot, id: core.Submission, step: u32) -> bool ensures { sent => !sent || w.display.holds(slot.fb) && w.step == step } {
+    if id.raw == 0 || !w.writable(panel, slot) { return false }
+    if (try w.display.reserve(id, slot.fb)).is_err() { return false }
+    w.step = step
+    true
+}
+
+/// From the card's ordered witness stream. A definite permission refusal
+/// consumes its cookie. Even a successful retry cannot resume this trial.
+fn ReadWindow.attempt(mut w: ReadWindow, panel: Panel, p: Primary) {
+    if panel != w.panel || p.output != panel.output || p.crtc != panel.crtc || p.plane != panel.plane ||
+        p.attempt <= w.last_attempt || w.accepted.is_some() || w.disabled {
+        w.stop(.Evidence)
+        return
+    }
+    let .Some(q) = w.display.pending else { w.stop(.Evidence); return }
+    let .Some(s) = w.slot(q.fb) else { w.stop(.Evidence); return }
+    if p.submission != q.submission || p.fb != s.fb || p.raw != s.raw { w.stop(.Evidence); return }
+    w.last_attempt = p.attempt
+    match p.answer {
+        .Accepted => w.accepted = .Some(p)
+        .Uncertain => w.stop(.Hardware)
+        .Refused(.Paused) => w.stop(.Pause)
+        .Refused(_) => w.stop(.Hardware)
+    }
+}
+
+/// Upper bound for the isolated 165 Hz trial. The owner may shorten it.
+const READ_NS: u64 = 1_000_000_000 / 165
+
+/// Only the validated event from the same worker generation. Nothing can
+/// request a read retroactively. A missing deadline denotes an unsampled flip.
+fn ReadWindow.flipped(mut w: ReadWindow, panel: Panel, event: core.ScreenEvent, received_ns: u64, deadline_ns: Option<u64>) -> Option<PanelRead> {
+    w.expire(received_ns)
+    let .Flipped { output, submission, sequence, at_ns } = event else { w.stop(.Evidence); return .None }
+    if panel != w.panel || output != panel.output || w.disabled || !w.display.report(submission, true) {
+        w.stop(.Evidence)
+        return .None
+    }
+    let accepted = std.mem.replace(mut w.accepted, .None)
+    let .Some(p) = accepted else { w.stop(.Evidence); return .None }
+    let .Some(until) = deadline_ns else { return .None }
+    if w.failure.is_some() { return .None }
+    if p.lighting || w.reader.is_some() || at_ns == 0 || at_ns > received_ns || received_ns >= until || until - at_ns > READ_NS {
+        w.stop(.Evidence)
+        return .None
+    }
+    let .Some(count) = sequence else { w.stop(.Evidence); return .None }
+    let .Some(slot) = w.slot(p.fb) else { w.stop(.Evidence); return .None }
+    assert w.display.current == .Some(Picture { submission: p.submission, fb: slot.fb }) && p.raw == slot.raw
+    let read = PanelRead { panel, slot, primary: p, step: w.step, sequence: count, at_ns, received_ns, granted_ns: received_ns, deadline_ns: until }
+    w.begin(read)
+}
+
+/// Both immediate and alarm-driven reads acquire the same exclusive use.
+fn ReadWindow.begin(mut w: ReadWindow, read: PanelRead) -> Option<PanelRead> ensures { result => result.is_none() || w.reader.is_some() } {
+    let p = read.primary
+    if w.failure.is_some() || w.reader.is_some() || read.panel != w.panel || p.output != w.panel.output ||
+        p.answer != .Accepted || p.lighting || p.submission.raw == 0 || p.attempt == 0 || p.fb != read.slot.fb ||
+        p.raw != read.slot.raw || p.crtc != w.panel.crtc || p.plane != w.panel.plane || w.slot(p.fb) != .Some(read.slot) ||
+        w.display.current != .Some(Picture { submission: p.submission, fb: p.fb }) || read.at_ns == 0 ||
+        read.granted_ns < read.received_ns || read.granted_ns < read.at_ns || read.granted_ns >= read.deadline_ns {
+        w.stop(.Evidence)
+        return .None
+    }
+    w.reader = .Some(Reservation { read })
+    .Some(read)
+}
+
+fn ReadWindow.cleared(mut w: ReadWindow, panel: Panel, event: core.ScreenEvent) -> DeliveryOfClear {
+    let .Cleared { output, submission } = event else { return .Rejected }
+    let .Some(old) = w.display.displaced else { return .Rejected }
+    if panel != w.panel || output != panel.output || w.disabled || !w.display.clear(submission) { return .Rejected }
+    if w.reader is .Some(r) && old.picture is .Some(pic) && pic.submission == r.read.primary.submission {
+        assert pic.fb == r.read.slot.fb && r.withheld.is_none()
+        w.reader = .Some(Reservation { withheld: .Some(submission), ..r })
+        return .Withhold
+    }
+    .Forward
+}
+
+fn ReadWindow.lost(mut w: ReadWindow, panel: Panel, event: core.ScreenEvent) {
+    if panel != w.panel { w.stop(.Evidence); return }
+    match event {
+        .Failed { output, submission: .Some(id), .. } if output == panel.output && w.accepted.is_none() => {
+            let _ = w.display.report(id, false)
+            w.stop(.Hardware)
+        }
+        .Gone { output } if output == panel.output => w.stop(.Gone)
+        .Unknown { output, .. } if output == panel.output => w.stop(.Hardware)
+        _ => w.stop(.Evidence)
+    }
+}
+
+fn ReadWindow.wake(w: ReadWindow) -> Option<u64> {
+    if w.failure.is_none() && w.reader is .Some(r) { return .Some(r.read.deadline_ns) }
+    .None
+}
+
+fn ReadWindow.expire(mut w: ReadWindow, now_ns: u64) {
+    if w.wake() is .Some(deadline) && now_ns >= deadline { w.stop(.Timeout) }
+}
+
+/// Only after the authenticated peer has finished its last access and sync.
+/// A late end can discharge the obligation but cannot repair trial evidence.
+fn ReadWindow.ended(mut w: ReadWindow, read: PanelRead, now_ns: u64) -> Option<core.ScreenEvent> {
+    w.expire(now_ns)
+    let .Some(r) = w.reader else { w.stop(.Evidence); return .None }
+    if r.read != read || now_ns < read.granted_ns { w.stop(.Evidence); return .None }
+    w.reader = .None
+    if w.failure.is_none() && r.withheld is .Some(submission) {
+        return .Some(.Cleared { output: w.panel.output, submission })
+    }
+    .None
+}
+
+/// Requires independent proof the exact loan stopped scanning AND no queued
+/// work can latch later. Gone, pause and closing a descriptor never suffice.
+fn ReadWindow.confirm_disable(mut w: ReadWindow, panel: Panel) {
+    if panel != w.panel { w.stop(.Evidence); return }
+    w.stop(.Teardown)
+    w.disabled = true
+}
+
+fn ReadWindow.can_unpin(w: ReadWindow, panel: Panel) -> bool {
+    panel == w.panel && w.disabled && w.reader.is_none()
+}

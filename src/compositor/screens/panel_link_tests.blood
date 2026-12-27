@@ -1,0 +1,197 @@
+namespace screens
+
+/// The supervisor gives this link to just the two owners of one isolated trial.
+/// The queue owns reservations. This side remembers only what went on the wire.
+linear struct PanelSender {
+    priv packet: os.Packet
+    priv bytes: Vec<u8>
+    priv slots: Vec<wire.panel.Slot>
+    priv phase: PanelPhase = .New
+    priv last: Option<wire.panel.Read> = .None
+    priv clock: PanelClock = PanelClock {}
+    priv moved: u64 = 0
+}
+
+/// The decision thread may observe the same instant twice, never an earlier
+/// one. A grant must follow the last observation, including an Empty receive.
+@derive(Copy, Eq) struct PanelClock { latest_ns: u64 = 0 }
+
+fn PanelClock.note(mut c: PanelClock, now_ns: u64, grant: Option<u64> = .None) -> bool {
+    let first = grant ?? now_ns
+    if first < c.latest_ns || now_ns < first { return false }
+    c.latest_ns = now_ns
+    true
+}
+
+@derive(Copy, Eq, Show) enum PanelReply {
+    Empty
+    Ready
+    End { read: wire.panel.Read, status: wire.panel.Status }
+    Failed
+}
+
+@derive(Copy, Eq, Show) enum PanelPhase { New, Slots(u8), Waiting, Ready(u32), Reading(u32), Finished, Stopped, Failed }
+@derive(Copy, Eq, Show) enum PanelAction { Open(u8), Slot, Ready(u32), Read, End, Stop, Fault }
+
+/// Count down the declared slots, then the reads. A bad command or reply
+/// ends the trial even when the next one would have been right.
+fn PanelPhase.take(mut phase: PanelPhase, action: PanelAction) -> bool {
+    phase = match (phase, action) {
+        (.New, .Open(n)) if n == 2 || n == 3 => .Slots(n)
+        (.Slots(1), .Slot) => .Waiting
+        (.Slots(n), .Slot) if n > 1 => .Slots(n - 1)
+        (.Waiting, .Ready(n)) if n > 0 && n <= 16384 => .Ready(n)
+        (.Ready(n), .Read) => .Reading(n)
+        (.Reading(1), .End) => .Finished
+        (.Reading(n), .End) if n > 1 => .Ready(n - 1)
+        (.Finished, .Stop) => .Stopped
+        _ => .Failed
+    }
+    phase != .Failed
+}
+
+fn PanelSender.new(move packet: os.Packet) -> PanelSender {
+    let phase: PanelPhase = if packet.frame_bytes() == wire.panel.FRAME_BYTES { .New } else { .Failed }
+    PanelSender { packet, phase, bytes: Vec.with_capacity<u8>(wire.panel.FRAME_BYTES), slots: Vec.with_capacity<wire.panel.Slot>(3) }
+}
+
+fn PanelSender.close(move s: PanelSender) needs { os.Memory, std.os.Libc } {
+    let PanelSender { packet, .. } = move s
+    packet.close()
+}
+
+fn PanelSender.failed(s: PanelSender) -> bool { s.phase == .Failed }
+
+fn PanelSender.abort(mut s: PanelSender) { let _ = s.phase.take(.Fault) }
+
+fn PanelSender.list(s: PanelSender, mut into: os.Listing) {
+    if !s.failed() && s.phase != .Stopped && s.phase != .New { into.add("panel reader", s.packet.fd().raw_fd(), s.moved) }
+}
+
+priv fn PanelSender.accept(mut s: PanelSender, ok: bool) -> bool {
+    if !ok { s.abort() }
+    ok
+}
+
+/// Nothing may be waiting before a command, even a well-formed answer to
+/// that command. One receive attempt, never a drain or retry loop.
+priv fn PanelSender.prepare(mut s: PanelSender, action: PanelAction, message: wire.panel.Message) -> bool needs { os.SocketSys, std.os.Libc } {
+    if !s.phase.take(action) { return false }
+    let ok = message.encode(mut s.bytes) && s.next() == .Empty
+    s.accept(ok)
+}
+
+priv fn PanelSender.send(mut s: PanelSender) -> bool needs { os.SocketSys } {
+    let sent = s.packet.send(s.bytes)
+    s.accept(sent)
+}
+
+/// Bind the whole sealed manifest before any file can leave. Logical
+/// framebuffer ids are global and can have gaps between imports.
+fn PanelSender.open(mut s: PanelSender, trial: wire.panel.Trial, sealed: [wire.panel.Slot]) -> bool needs { os.SocketSys, std.os.Libc } {
+    if sealed.len() != trial.slots.to_u64() || trial.portion == .Centers && trial.count < 2 { return s.accept(false) }
+    if s.phase != .New || sealed.len() < 2 || sealed.len() > 3 { return s.accept(false) }
+    for slot in sealed {
+        if slot.trial != trial || slot.fb == 0 || slot.dev == 0 || slot.pitch_bytes % 4 != 0 || slot.offset_bytes % 4 != 0 ||
+            !wire.panel.Message.Slot(slot).encode(mut s.bytes) { return s.accept(false) }
+        for other in s.slots {
+            if slot.storage == other.storage || slot.fb == other.fb || slot.raw == other.raw ||
+                slot.dev == other.dev && slot.inode == other.inode { return s.accept(false) }
+        }
+        s.slots.push(slot)
+    }
+    s.prepare(.Open(trial.slots), .Open(trial)) && s.send()
+}
+
+priv fn same_storage(file: std.os.BorrowedFd, slot: wire.panel.Slot) -> bool needs { std.os.Libc } {
+    let stat = std.sys.CStat { words: [0; 18] }
+    if (try std.os.Libc.fstat(file.raw_fd(), mut stat)).is_err() { return false }
+    let size = std.sys.stat_size(stat)
+    size > 0 && size.to_u64() == slot.extent_bytes && std.sys.stat_dev(stat) == slot.dev && std.sys.stat_ino(stat) == slot.inode
+}
+
+/// Take a temporary copy of the current pin so the descriptor checked
+/// against the manifest is exactly the one passed to sendmsg.
+fn PanelSender.slot(mut s: PanelSender, slot: wire.panel.Slot, file: events.Lent) -> bool needs { os.SocketSys, std.os.Libc } {
+    let .Slots(left) = s.phase else { return s.accept(false) }
+    if s.slots[s.slots.len() - left.to_u64()] != slot { return s.accept(false) }
+    let .Ok(copy) = move (try os.keep(file)) else { return s.accept(false) }
+    defer std.os.close_quiet(move copy)
+    if !same_storage(copy.borrow(), slot) { return s.accept(false) }
+    if !s.prepare(.Slot, .Slot(slot)) { return false }
+    let sent = s.packet.attach(s.bytes, copy.borrow())
+    s.accept(sent)
+}
+
+priv fn PanelSender.eligible(s: PanelSender, r: wire.panel.Read, now_ns: u64) -> bool {
+    if !s.slots.contains(r.slot) || now_ns >= r.deadline_ns { return false }
+    if r.granted_ns <= r.at_ns || r.granted_ns - r.at_ns <= r.slot.trial.error_ns ||
+        r.deadline_ns - now_ns <= r.slot.trial.error_ns || r.deadline_ns - r.at_ns > 1_000_000_000 / 165 { return false }
+    if s.last is .Some(old) {
+        if r.received_ns < old.received_ns { return false }
+        if r.submission <= old.submission || r.attempt <= old.attempt || r.at_ns <= old.at_ns { return false }
+        if r.slot.trial.portion == .Centers && (old.step == std.u32.MAX || r.step != old.step + 1 ||
+            r.sequence != (if old.sequence == std.u32.MAX { 0 } else { old.sequence + 1 })) { return false }
+    }
+    true
+}
+
+/// Only after the owner has reserved the exact accepted, active assignment.
+/// Even false cannot discharge that reservation.
+fn PanelSender.read(mut s: PanelSender, read: wire.panel.Read, now_ns: u64) -> bool needs { os.SocketSys, std.os.Libc } {
+    if !s.clock.note(now_ns, .Some(read.granted_ns)) || !s.eligible(read, now_ns) { return s.accept(false) }
+    if !s.prepare(.Read, .Read(read)) { return false }
+    s.last = .Some(read)
+    s.send()
+}
+
+fn PanelSender.stop(mut s: PanelSender) -> bool needs { os.SocketSys, std.os.Libc } {
+    if s.phase != .Finished { return s.accept(false) }
+    let trial = s.slots[0].trial
+    s.prepare(.Stop, .Stop(trial)) && s.send()
+}
+
+priv fn PanelSender.next(mut s: PanelSender) -> PanelReply needs { os.SocketSys, std.os.Libc } {
+    let result = try s.packet.receive(wire.panel.decode)
+    match move result {
+        .Err(.Empty) => .Empty
+        .Err(.Broken) => .Failed
+        .Ok(pair) => {
+            let (message, held) = move pair
+            if move held is .Some(fd) { std.os.close_quiet(move fd); return .Failed }
+            match message {
+                .Ready(t) if !s.slots.is_empty() && t == s.slots[0].trial => .Ready
+                .End { read, status } if s.last == .Some(read) => .End { read, status }
+                _ => .Failed
+            }
+        }
+    }
+}
+
+/// Forward an exact final answer even if the sample failed or arrived late.
+/// Only the queue can settle its matching use. Uncertain never settles it.
+fn PanelSender.hear(mut s: PanelSender, now_ns: u64) -> PanelReply needs { os.SocketSys, std.os.Libc } {
+    if s.failed() || s.phase == .Stopped { return .Failed }
+    let reply = s.next()
+    let ordered = s.clock.note(now_ns)
+    match reply {
+        .Empty => {
+            if !ordered || (s.phase is .Reading(_) && s.last is .Some(r) && now_ns >= r.deadline_ns) {
+                s.abort()
+                return .Failed
+            }
+            return .Empty
+        }
+        .Ready => {
+            if !ordered { s.abort(); return .Failed }
+            if !s.phase.take(.Ready(s.slots[0].trial.count)) { return .Failed }
+        }
+        .End { read, status } => {
+            if !s.phase.take(.End) { return .Failed }
+            if status != .Observed || !ordered || now_ns >= read.deadline_ns { s.abort() }
+        }
+        .Failed => { s.abort(); return .Failed }
+    }
+    s.moved += 1
+    reply
+}

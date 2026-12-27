@@ -1,5 +1,7 @@
 namespace screens
 
+const MOST_CALLS: u64 = 256
+
 /// Every graphics card, as the main thread sees them. Each is on a thread of its own, and nothing here
 /// ever waits for one.
 linear struct Displays {
@@ -9,10 +11,15 @@ linear struct Displays {
     /// The last calls of threads that stopped.
     priv last: std.VecDeque<Took>
     priv retired_allocations: u64 = 0
+    /// Offline observation keeps the recorder's copy until call consumes it.
+    priv calls: std.VecDeque<Took> = std.VecDeque.with_capacity<Took>(MOST_CALLS)
+    priv missing: Option<Took> = .None
+    priv observing: bool = false
     priv reading: u64 = 0
     priv left: std.VecDeque<Left>
     priv stalls: std.VecDeque<str>
     priv fbs: u32 = 0
+    priv panel_hold: Option<PanelHold> = .None
     witness: Option<core.OutputId> = .None
     priv workers: u32 = 0
 }
@@ -108,14 +115,34 @@ fn Displays.remove(mut d: Displays, card: os.Device) needs { std.os.Libc } {
     d.change(i, Grant {})
 }
 
+/// The ordinary path has no observer state or run-time dispatch.
+trait DisplayFeed {
+    fn observing(feed: Self) -> bool;
+    fn timing(mut feed: Self, card: os.Device, work: Work, room: bool);
+    fn heard(mut feed: Self, card: os.Device, pictures: [Presentation], word: Word, now_ns: u64);
+}
+priv struct Ordinary {}
+impl DisplayFeed for Ordinary {
+    fn observing(feed: Self) -> bool { let _ = feed; false }
+    fn timing(mut feed: Self, card: os.Device, work: Work, room: bool) { let _ = feed; let _ = card; let _ = work; let _ = room }
+    fn heard(mut feed: Self, card: os.Device, pictures: [Presentation], word: Word, now_ns: u64) { let _ = feed; let _ = card; let _ = pictures; let _ = word; let _ = now_ns }
+}
+
 /// Brings in what the threads said.
 fn Displays.listen(mut d: Displays) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    let feed = Ordinary {}
+    d.listen_with(mut feed, 0)
+}
+
+fn Displays.listen_with<T: DisplayFeed>(mut d: Displays, mut feed: T, now_ns: u64) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    d.observing = feed.observing()
     let i: u64 = 0
-    while i < d.sides.len() { if d.hear_all(i) { i += 1 } }
+    while i < d.sides.len() { if d.hear_all(i, mut feed, now_ns) { i += 1 } }
 }
 
 /// Returns whether the thread of card `i` still works.
-priv fn Displays.hear_all(mut d: Displays, i: u64) -> bool needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+priv fn Displays.hear_all<T: DisplayFeed>(mut d: Displays, i: u64, mut feed: T, now_ns: u64) -> bool needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    let drained = false
     for _ in 0..os.LINE_BATCH {
         let heard: Option<os.Heard<Said>> = d.sides[i].helper.hear()
         match move heard {
@@ -124,16 +151,38 @@ priv fn Displays.hear_all(mut d: Displays, i: u64) -> bool needs { os.Memory, os
                 d.sides[i].thread = .Some(thread)
             }
             .Some(.Stopped { reason }) => { d.clean_up(i, reason); return false }
-            .Some(.Word(Said { read, word })) => {
+            .Some(.Word(Said { read, through, word })) => {
                 d.sides[i].patience.hear(read)
+                if feed.observing() { d.observe_calls(i, mut feed, .Some(through)) }
+                feed.heard(d.sides[i].card, d.sides[i].pictures, word, now_ns)
                 d.hear(i, move word)
             }
-            .None => break
+            .None => { drained = true; break }
+        }
+    }
+    if feed.observing() {
+        // A possible unread revocation prevents admission. Never extend the batch.
+        if !drained { feed.timing(d.sides[i].card, .Missing, false) } else {
+            // A neighbour can wake us between the witnessed commit and its reply.
+            // Keep that worker's assignment in its ring until the reply arrives.
+            let witness = d.witness
+            if !d.sides[i].pictures.any({ p => witness == .Some(p.output) && p.pending.is_some() }) {
+                d.observe_calls(i, mut feed, .None)
+            }
         }
     }
     let _ = d.sides[i].helper.caught_up()
     d.send_waiting(i)
     true
+}
+
+/// Join each reply only to notes published before that reply on this worker.
+priv fn Displays.observe_calls<T: DisplayFeed>(mut d: Displays, i: u64, mut feed: T, through: Option<u64>) needs { os.Slots } {
+    while d.sides[i].call(through) is .Some(call) {
+        let room = d.calls.len() < MOST_CALLS
+        feed.timing(call.card, call.work, room)
+        if room { d.calls.push_back(call) } else { d.missing = .Some(Took { work: .Missing, ..call }) }
+    }
 }
 
 fn Displays.next(mut d: Displays) -> Option<core.ScreenEvent> { d.events.pop_front() }
@@ -146,7 +195,11 @@ fn Displays.stall(mut d: Displays) -> Option<str> { d.stalls.pop_front() }
 
 /// Every call to a driver since the last time, one at a time.
 fn Displays.call(mut d: Displays) -> Option<Took> needs { os.Slots } {
+    if d.calls.pop_front() is .Some(call) { return .Some(call) }
+    if d.missing.is_some() { return std.mem.replace(mut d.missing, .None) }
     if d.last.pop_front() is .Some(call) { return .Some(call) }
+    // During a trial, only the feed may consume new notes from a live worker.
+    if d.observing { return .None }
     while d.reading < d.sides.len() {
         if d.sides[d.reading].call() is .Some(call) { return .Some(call) }
         d.reading += 1
@@ -155,8 +208,8 @@ fn Displays.call(mut d: Displays) -> Option<Took> needs { os.Slots } {
     .None
 }
 
-priv fn CardSide.call(mut s: CardSide) -> Option<Took> needs { os.Slots } {
-    let noted: Option<os.Noted<Timing>> = s.helper.noted()
+priv fn CardSide.call(mut s: CardSide, through: Option<u64> = .None) -> Option<Took> needs { os.Slots } {
+    let noted: Option<os.Noted<Timing>> = s.helper.noted(through)
     match noted? {
         .Note(t) => .Some(Took { card: s.card, work: t.work, from_ns: t.from_ns, until_ns: t.until_ns })
         .LeftOut => .Some(Took { card: s.card, work: .Missing, from_ns: 0, until_ns: 0 })
@@ -190,7 +243,10 @@ fn Displays.wake(mut d: Displays, now_ns: u64) -> Option<u64> {
             }
         }
         if d.sides[i].briefing.grant.loan == .None { continue }
-        if d.sides[i].patience.runs_out(now_ns) { d.troubles.push_back(.Silent { card: d.sides[i].card }) }
+        if d.sides[i].patience.runs_out(now_ns) {
+            d.revoke_panel(i)
+            d.troubles.push_back(.Silent { card: d.sides[i].card })
+        }
         first = events.sooner(first, d.sides[i].patience.wake())
     }
     if d.events.is_empty() && d.troubles.is_empty() && d.left.is_empty() { first } else { .Some(now_ns) }
@@ -209,13 +265,24 @@ fn Displays.watch(mut d: Displays, now_ns: u64, mut into: os.Listing) {
 fn Displays.import(mut d: Displays, output: core.OutputId, buffer: core.DmaBuf) needs { std.os.Libc } fails { core.ScreenError } {
     let .Some(i) = d.with(output) else { fail .Gone }
     if d.sides[i].briefing.grant.access != .Ours { fail .Paused }
+    let .Some(at) = d.sides[i].pictures.find_index({ p => p.output == output }) else { fail .Gone }
     if d.fbs == std.u32.MAX { fail .Refused }
     d.fbs += 1
     let kept = keep(buffer.fd)?
     d.ask(i, output, .Import { output, fb: core.FbId { raw: d.fbs }, buffer: SentBuffer.with_copy(buffer, kept) }, .Some(kept))?
+    d.sides[i].pictures[at].imported = d.fbs
+}
+
+fn Displays.revoke_held(mut d: Displays, output: core.OutputId, fb: core.FbId) -> bool {
+    if d.panel_hold is .Some(h) && h.trial.panel.output == output && h.holds(fb) {
+        d.panel_hold = .Some(PanelHold { revoked: true, ..h })
+        return true
+    }
+    false
 }
 
 fn Displays.release(mut d: Displays, output: core.OutputId, fb: core.FbId) needs { std.os.Libc } {
+    if d.revoke_held(output, fb) { return }
     let .Some(i) = d.with(output) else { return }
     if d.sides[i].spent.any({ o => o is .Release { output: id, fb: image } && id == output && image == fb }) { return }
     d.sides[i].spent.push(.Release { output, fb })
@@ -240,7 +307,7 @@ fn Displays.commit(mut d: Displays, output: core.OutputId, plan: core.Plan) need
 priv fn Displays.of(d: Displays, card: os.Device) -> Option<u64> { d.sides.find_index { s => s.card == card } }
 
 /// The card that has this monitor.
-priv fn Displays.with(d: Displays, output: core.OutputId) -> Option<u64> { d.sides.find_index { s => s.ledger.knows(output.raw) } }
+fn Displays.with(d: Displays, output: core.OutputId) -> Option<u64> { d.sides.find_index { s => s.ledger.knows(output.raw) } }
 
 priv fn keep(lent: events.Lent) -> i32 needs { std.os.Libc } fails { core.ScreenError } {
     let kept = os.keep(lent) catch { _ => fail .Refused }
@@ -266,6 +333,7 @@ priv fn Displays.ask(mut d: Displays, i: u64, output: core.OutputId, o: Order, f
 }
 
 priv fn Displays.change(mut d: Displays, i: u64, grant: Grant) needs { std.os.Libc } {
+    d.revoke_panel(i)
     d.sides[i].briefing.change(grant)
     d.send_waiting(i)
 }
@@ -307,6 +375,7 @@ priv fn Displays.event(mut d: Displays, i: u64, move e: core.ScreenEvent) {
         let .Some(at) = index else { return }
         match e {
             .Gone { .. } => {
+                if d.panel_hold is .Some(h) && h.trial.panel.output == id { d.revoke_panel(i) }
                 if d.sides[i].pictures[at].unknown() is .Some(lost) { d.events.push_back(lost) }
                 let _ = d.sides[i].pictures.try_remove(at)
             }
@@ -330,6 +399,7 @@ priv fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
         .Event(e) => d.event(i, move e)
         .Trouble(t) => {
             if t is .Card { .. } {
+                d.revoke_panel(i)
                 if d.sides[i].briefing.grant.loan != .Held { return }
                 if d.sides[i].briefing.lost() is .Some(pause) { d.left.push_back(Left { card: d.sides[i].card, pause }) }
             }
@@ -347,6 +417,7 @@ priv fn Displays.hear(mut d: Displays, i: u64, move w: Word) {
 
 /// Goes on without card `i`, whose thread stopped, and closes the descriptors in what that never read.
 priv fn Displays.clean_up(mut d: Displays, i: u64, reason: str) needs { os.Memory, os.Slots, std.os.Libc } {
+    d.revoke_panel(i)
     d.lose_monitors(i)
     let .Some(s) = d.sides.try_remove(i) else { return }
     shut(s.briefing.grant.unsent())

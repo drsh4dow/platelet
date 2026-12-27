@@ -1,0 +1,130 @@
+namespace screens
+
+/// Only the independent timing and sampling plan comes from outside the session.
+@derive(Copy) struct PanelSampling {
+    period_ns: u64
+    divisor: u32
+    error_ns: u64
+    portion: wire.panel.Portion
+    count: u32
+}
+
+linear struct PanelKeeper {
+    session: PanelSession
+    sender: PanelSender
+    sampling: PanelSampling
+}
+
+fn PanelKeeper.close(move k: PanelKeeper) needs { os.Memory, std.os.Libc } requires k.session.pins.state == .Released {
+    let PanelKeeper { session, sender, .. } = move k
+    sender.close()
+    session.close()
+}
+
+priv fn PanelKeeper.reject(mut k: PanelKeeper) -> bool {
+    k.sender.abort()
+    k.session.stop(.Peer)
+    false
+}
+
+priv fn PanelKeeper.manifest(k: PanelKeeper) -> Option<wire.panel.Trial> {
+    let t = k.session.pins.trial
+    let p = t.panel
+    let n = k.session.pins.slots.len()
+    let m = k.sampling
+    if n < 2 || n > 3 || k.session.pins.images.len() != n { return .None }
+    let (route, source): (wire.panel.Route, u32) = match t.route {
+        .Straight(g) => (.Straight, g.raw)
+        .Copied(g) => (.Copied, g.raw)
+        .Pulled(g) => (.Pulled, g.raw)
+        .Own => return .None
+    }
+    .Some(wire.panel.Trial {
+        trial: p.trial, group: p.group, loan: p.loan, file: p.file, output: p.output.raw
+        display: t.card.minor, crtc: p.crtc, index: p.index, plane: p.plane, route, source
+        width: 1920, height: 1200, period_ns: m.period_ns, divisor: m.divisor, error_ns: m.error_ns
+        portion: m.portion, count: m.count, slots: n.to_u8()
+    })
+}
+
+priv fn panel_slot_message(t: wire.panel.Trial, s: PanelSlot, i: PanelImage) -> wire.panel.Slot {
+    wire.panel.Slot {
+        trial: t, storage: s.storage, fb: s.fb.raw, raw: s.raw, format: i.format, modifier: i.modifier
+        pitch_bytes: i.pitch_bytes, offset_bytes: i.offset_bytes, extent_bytes: i.extent_bytes, dev: i.dev, inode: i.inode
+    }
+}
+
+priv bundle PanelIO = { os.Memory, os.Slots, os.Waiting, os.SocketSys, std.os.Libc }
+
+/// Check the entire sealed set before Open. Revalidate each loan at handoff.
+fn PanelKeeper.offer(mut k: PanelKeeper, mut d: Displays, a: PanelAccess) -> bool needs { PanelIO } {
+    let .Some(t) = k.manifest() else { return k.reject() }
+    let first = k.session.pins.slots[0]
+    let .Some((image, _)) = k.session.borrow(mut d, a, first) else { return k.reject() }
+    let slots = [panel_slot_message(t, first, image); 3]
+    for j in 1..t.slots.to_u64() {
+        let slot = k.session.pins.slots[j]
+        let .Some((i, _)) = k.session.borrow(mut d, a, slot) else { return k.reject() }
+        slots[j] = panel_slot_message(t, slot, i)
+    }
+    if !k.sender.open(t, slots[0..t.slots.to_u64()]) { return k.reject() }
+    for j in 0..t.slots.to_u64() {
+        let slot = k.session.pins.slots[j]
+        let .Some((_, file)) = k.session.borrow(mut d, a, slot) else { return k.reject() }
+        if !k.sender.slot(slots[j], file) { return k.reject() }
+    }
+    true
+}
+
+/// Retained metadata remains available for settlement after revocation.
+/// This never borrows a descriptor or authorizes a new access.
+priv fn PanelKeeper.message(k: PanelKeeper, r: PanelRead) -> Option<wire.panel.Read> {
+    let .Some(t) = k.manifest() else { return .None }
+    let .Some(j) = k.session.pins.slots.find_index({ s => s == r.slot }) else { return .None }
+    let p = r.primary
+    if r.panel != k.session.pins.trial.panel || p.output != r.panel.output || p.crtc != t.crtc || p.plane != t.plane ||
+        p.fb != r.slot.fb || p.raw != r.slot.raw || p.lighting || p.answer != .Accepted { return .None }
+    .Some(wire.panel.Read {
+        slot: panel_slot_message(t, r.slot, k.session.pins.images[j]), submission: p.submission.raw, attempt: p.attempt
+        step: r.step, sequence: r.sequence, at_ns: r.at_ns, received_ns: r.received_ns
+        granted_ns: r.granted_ns, deadline_ns: r.deadline_ns
+    })
+}
+
+/// Single decision instant. Do not charge the queue before Ready or on a
+/// clock reversal. Once granted, even a failed send leaves the use charged.
+fn PanelKeeper.grant(mut k: PanelKeeper, mut d: Displays, a: PanelAccess, scan: ActiveScan) -> bool needs { PanelIO } {
+    if !(k.sender.phase is .Ready(_)) || a.now_ns < k.sender.clock.latest_ns { return k.reject() }
+    let .Some(r) = k.session.grant(mut d, a, .Some(scan)) else {
+        if k.session.pins.state != .Sealed { return k.reject() }
+        return false
+    }
+    let .Some(read) = k.message(r) else { return k.reject() }
+    if !k.sender.read(read, a.now_ns) { return k.reject() }
+    true
+}
+
+priv fn panel_result(status: wire.panel.Status, valid: bool, exact: bool) -> ReadEnd {
+    if !exact { return .Uncertain }
+    match status {
+        .Observed => if valid { .Complete } else { .InvalidSample }
+        .Failed => .InvalidSample
+        .Uncertain | .NoAccess => .Uncertain
+    }
+}
+
+/// Consume one reply even when this turn discovers loss. The sender may
+/// return a final End together with failure. Only return delayed Core clears.
+fn PanelKeeper.hear(mut k: PanelKeeper, mut d: Displays, a: PanelAccess) -> Option<core.ScreenEvent> needs { PanelIO } {
+    k.session.listen(mut d, a)
+    let _ = k.session.wake(mut d, a)
+    let reply = k.sender.hear(a.now_ns)
+    let valid = !k.sender.failed() && k.session.pins.state == .Sealed
+    if !valid { let _ = k.reject() }
+    let .End { read, status } = reply else { return .None }
+    if k.session.feed.queue.is_empty() { let _ = k.reject(); return .None }
+    let .Some(held) = k.session.feed.queue[0].window.reader else { let _ = k.reject(); return .None }
+    let result = panel_result(status, valid, k.message(held.read) == .Some(read))
+    if result != .Complete { let _ = k.reject() }
+    k.session.end_read(mut d, a, held.read, result)
+}
