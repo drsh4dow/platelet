@@ -12,7 +12,6 @@ Leaves the previous desktop and login defaults alone. Log out of Platelet first.
 Set DESTDIR for any operation to use a private destination instead of the system.
 For recovery from a frozen session, platelet login --end-session ends Platelet.'
 
-# Also checked in installation.blood. Never take paths or commands from a receipt.
 names='usr/bin/platelet
 usr/lib/platelet/shell
 usr/lib/platelet/auth
@@ -87,7 +86,6 @@ free() {
     done
 }
 
-# Persist every newly created directory entry as well as the files it will hold.
 ensure_folder() {
     at=$root
     rest=$1/
@@ -103,7 +101,6 @@ ensure_folder() {
     done
 }
 
-# The login and compositor hold shared locks. Also guard upgrades from versions before the lock.
 exclusive() {
     straight "$sums" || stop "Refusing a link in the installation path."
     ensure_folder usr/lib/platelet
@@ -135,8 +132,6 @@ put() {
     scratch=$(mktemp -d)
     trap 'if [ -n "$part" ]; then rm -f "$part"; fi; rm -rf "$scratch"' EXIT
     trap 'exit 1' HUP INT TERM
-    # Bound retries to the files actually present plus the incoming set. Keep both
-    # removable until every replacement is durable, even when interrupted twice.
     {
         for name in $names; do
             if there "$name"; then sum "$name" "$root"; fi

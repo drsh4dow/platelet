@@ -1,5 +1,4 @@
 #!/bin/sh
-# Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 work=$(mktemp -d) || exit 1
@@ -21,7 +20,6 @@ failed=0
 run() { DESTDIR=$root "$repo/install.sh" "$@" > "$work/said" 2>&1; got=$?; }
 new() { root=$work/$1; run; before=$(all); }
 all() { (cd "$root" && find . \( -type f -o -type l \) | LC_ALL=C sort); }
-# An inherited umask must not turn an installed program into a local edit.
 copy_set() { (umask 077; cp -R --preserve=mode "$1" "$2") || exit 1; }
 sums() { (cd "$root" && find . -type f -printf '%m %p\n' -exec sha256sum {} + | LC_ALL=C sort); }
 check() {
@@ -61,7 +59,6 @@ run remove
 check "removing twice is fine" says "not installed"
 check "removing twice ends with 0" ended 0
 
-# Reuse the exact artifacts in both directions. A failed build must not affect restoration.
 VERSION=before
 new saved
 for helper in shell auth portal; do
@@ -81,11 +78,8 @@ rm "$root/usr/share/wayland-sessions/other.desktop"
 check "every file is rolled back" [ "$(sums)" = "$original" ]
 run
 check "every file upgrades again" [ "$(sums)" = "$updated" ]
-# At each replace boundary an interrupted upgrade has the union receipt and a
-# prefix of the new files. Restore without needing a compiler or a working login.
 copy_set "$work/saved" "$work/interrupted"
 cat "$work/destination/usr/lib/platelet/sums" >> "$work/interrupted/usr/lib/platelet/sums" || exit 1
-# Include the boundary after publishing both receipts, before the first replacement.
 echo > "$work/names"
 cut -c67- "$work/destination/usr/lib/platelet/sums" >> "$work/names" || exit 1
 while IFS= read -r file; do
@@ -101,7 +95,6 @@ while IFS= read -r file; do
     check "complete saved set after $file" [ "$(sums)" = "$original" ]
     rm -rf "$work/repair"
 done < "$work/names"
-# Even a matching digest in the union receipt cannot authorize a mode change.
 root=$work/interrupted
 chmod 700 "$root/usr/bin/platelet" || exit 1
 changed=$(sums)
