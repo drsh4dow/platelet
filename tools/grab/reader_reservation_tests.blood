@@ -1,0 +1,182 @@
+namespace grab
+
+@derive(Eq) struct Slot { storage: u64, fb: u32, raw: u32, image: Allocation }
+struct Pin { slot: Slot, slab: Slab }
+
+@derive(Eq) struct Trial {
+    trial: u64, group: u64, loan: u64, file: u64
+    output: u32, display: u32, crtc: u32, index: u32, plane: u32, route: core.Route
+    period_ns: u64, divisor: u64, error_ns: u64, whole: bool, count: u32, slots: u8
+}
+
+@derive(Eq) struct Grant {
+    panel: Trial, slot: Slot, submission: u64, attempt: u64, step: u32
+    sequence: u32, at_ns: u64, received_ns: u64, granted_ns: u64, deadline_ns: u64
+}
+
+struct Permit {
+    expected: Grant, ordinal: u32, extended: u64, after_ns: u64, before_ns: u64, lead_ns: u64 = 0
+}
+
+fn select(pins: [Pin], wanted: Slot) -> Option<Slab> {
+    if pins.len() < 2 || pins.len() > 3 { return .None }
+    let selected: Option<Slab> = .None
+    for i in 0..pins.len() {
+        let p = pins[i]
+        let m = p.slab
+        if !intact(m) || p.slot.image != m.id || p.slot.storage == 0 || p.slot.raw == 0 { return .None }
+        for j in 0..i {
+            let q = pins[j]
+            let n = q.slab
+            if p.slot.storage == q.slot.storage || p.slot.fb == q.slot.fb || p.slot.raw == q.slot.raw ||
+                m.fd == n.fd || (m.id.device == n.id.device && m.id.inode == n.id.inode) ||
+                (m.base < n.base + n.id.extent && n.base < m.base + m.id.extent) { return .None }
+        }
+        if p.slot == wanted { selected = .Some(m) }
+    }
+    selected
+}
+
+fn admits(p: Permit, g: Grant) -> bool {
+    let t = g.panel
+    if p.expected != g || g.submission == 0 || g.attempt == 0 || t.trial == 0 || t.group == 0 ||
+        t.loan == 0 || t.file == 0 || t.crtc == 0 || t.plane == 0 || t.divisor == 0 { return false }
+    match t.route {
+        .Own => return false
+        .Straight(card) | .Copied(card) | .Pulled(card) => if card.raw == t.display { return false }
+    }
+    let period = std.num.min(t.period_ns / t.divisor, 1_000_000_000 / 165)
+    if !within(p, g.granted_ns) { return false }
+    p.ordinal < t.count && (if t.whole { t.count <= 2 } else { t.count >= 2 && t.count <= 16_384 }) &&
+        (p.extended & 0xFFFF_FFFF) == g.sequence.to_u64() &&
+        g.at_ns > 0 && g.received_ns > 0 && g.at_ns.saturating_sub(g.received_ns) <= p.lead_ns && p.lead_ns < period &&
+        g.received_ns <= g.granted_ns && g.deadline_ns - g.at_ns <= period
+}
+
+test "reservations cannot move to a different grant, trial, allocation or mode" {
+    for other in [
+        Grant { submission: 71, ..REQUEST }, Grant { attempt: 82, ..REQUEST }, Grant { sequence: 1, ..REQUEST }
+        Grant { step: 60, ..REQUEST }, Grant { at_ns: 100_001, ..REQUEST }, Grant { received_ns: 101_001, ..REQUEST }
+        Grant { granted_ns: 102_501, ..REQUEST }, Grant { deadline_ns: 6_099_999, ..REQUEST }
+        Grant { slot: Slot { raw: 38, ..TARGET }, ..REQUEST }, Grant { slot: Slot { fb: 4, ..TARGET }, ..REQUEST }
+        Grant { slot: Slot { storage: 20, ..TARGET }, ..REQUEST }
+    ] { assert !admits(WINDOW, other) }
+    for panel in [
+        Trial { trial: 9, ..RUN }, Trial { group: 10, ..RUN }, Trial { loan: 11, ..RUN }
+        Trial { file: 12, ..RUN }, Trial { output: 13, ..RUN }, Trial { display: 3, ..RUN }
+        Trial { crtc: 52, ..RUN }, Trial { index: 1, ..RUN }, Trial { plane: 54, ..RUN }
+        Trial { route: .Pulled(core.GpuId { raw: 1 }), ..RUN }, Trial { error_ns: 101, ..RUN }
+        Trial { period_ns: 999_999_999, ..RUN }, Trial { count: 4, ..RUN }
+    ] { assert !admits(WINDOW, Grant { panel, ..REQUEST }) }
+    for panel in [Trial { route: .Own, ..RUN }, Trial { route: .Copied(core.GpuId { raw: 2 }), ..RUN },
+        Trial { count: 16_385, ..RUN }, Trial { whole: true, count: 3, ..RUN },
+        Trial { divisor: 0, ..RUN }, Trial { divisor: 167, ..RUN }, Trial { count: 0, ..RUN }] {
+        let bad = Grant { panel, ..REQUEST }
+        let p = Permit { expected: bad, ..WINDOW }
+        assert !admits(p, p.expected)
+    }
+    assert !admits(Permit { ordinal: 16_384, ..WINDOW }, REQUEST)
+    assert !admits(Permit { extended: 1, ..WINDOW }, REQUEST)
+    let future = Grant { received_ns: 99_000, ..REQUEST }
+    let permit = Permit { expected: future, lead_ns: 1000, ..WINDOW }
+    assert admits(permit, permit.expected)
+    permit.lead_ns = 999
+    assert !admits(permit, permit.expected)
+    for bad in [Grant { granted_ns: 102_100, ..REQUEST }, Grant { granted_ns: REQUEST.deadline_ns, ..REQUEST },
+        Grant { granted_ns: 1, ..REQUEST }, Grant { deadline_ns: std.u64.MAX, ..REQUEST }] {
+        let p = Permit { expected: bad, ..WINDOW }
+        assert !admits(p, p.expected)
+    }
+}
+
+priv const THREE: Grant = Grant { panel: Trial { slots: 3, ..RUN }, received_ns: 99_000, ..REQUEST }
+
+test "a third pin needs its own identity, and a changed permit cannot start a read" {
+    provide { os.Memory, os.SocketSys } {
+        let a = os.Pinned.open(FULL)?
+        defer a.close()
+        let b = os.Pinned.open(FULL)?
+        defer b.close()
+        let c = os.Pinned.open(FULL)?
+        defer c.close()
+        let pins = pins_for(a.address(0), b.address(0))
+        let image = Allocation { inode: 33, ..IMAGE }
+        let third = Pin {
+            slab: Slab { base: c.address(0), fd: 6, id: image }
+            slot: Slot { storage: 20, fb: 4, raw: 38, image }
+        }
+        pins.push(third)
+        let scratch = Vec.filled<u8>(STRIP, 99)
+        let out = Vec.filled<u8>(SHORT, 99)
+        let permit = Permit { expected: THREE, lead_ns: 1000, ..WINDOW }
+        let log = std.sync.Mutex.new(script(THREE))
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        provide { SimReader(log) } {
+            let moved = Grant { slot: Slot { image, ..TARGET }, ..THREE }
+            for request in [Grant { slot: Slot { image, ..TARGET }, ..THREE }, Grant { attempt: 82, ..THREE }, Grant { step: 60, ..THREE }] {
+                let refused = observe(permit, request, pins, mut scratch, mut out)
+                assert refused.outcome == .Refused && refused.read == request && !refused.finished
+            }
+            let short = observe(permit, THREE, pins.view_of()[0..2], mut scratch, mut out)
+            assert short.outcome == .Refused && !short.finished
+            let other = Permit { expected: moved, lead_ns: 1000, ..WINDOW }
+            let wrong = observe(other, other.expected, pins, mut scratch, mut out)
+            assert wrong.outcome == .Refused && !wrong.finished
+            assert log.with({ mut l => l.order }) == 0
+            assert scratch == Vec.filled<u8>(STRIP, 99) && out == Vec.filled<u8>(SHORT, 99)
+            let accepted = observe(permit, THREE, pins, mut scratch, mut out)
+            assert accepted.outcome == .Sample && accepted.finished
+            assert accepted.read == THREE && accepted.permit.extended == WINDOW.extended
+            assert accepted.before is .Some(x) && x.sequence == WINDOW.extended
+            assert accepted.ready is .Some(x) && x.covered && x.active
+            assert accepted.after is .Some(x) && x.sequence_ns == 100_050
+        }
+    }
+}
+
+test "permit limits apply even to matching grants at the first and last sample" {
+    let first = Permit { ordinal: 0, ..WINDOW }
+    for count in [1u32, 2, 16_384, 16_385] {
+        let g = Grant { panel: Trial { count, ..RUN }, ..REQUEST }
+        let p = Permit { expected: g, ..first }
+        let allowed = count == 2 || count == 16_384
+        assert admits(p, p.expected) == allowed
+        p.ordinal = count - 1
+        assert admits(p, p.expected) == allowed
+        p.ordinal = count
+        assert !admits(p, p.expected)
+    }
+    let late = Grant { received_ns: REQUEST.granted_ns + 1, ..REQUEST }
+    let delayed = Permit { expected: late, ..first }
+    assert !admits(delayed, delayed.expected)
+    for (hz, cap) in [(60u64, 6_060_606u64), (165, 6_060_606), (200, 5_000_000)] {
+        let panel = Trial { divisor: hz, ..RUN }
+        let g = Grant { panel, deadline_ns: REQUEST.at_ns + cap, ..REQUEST }
+        let p = Permit { expected: g, lead_ns: cap - 1, ..first }
+        assert admits(p, p.expected)
+        p.lead_ns = cap
+        assert !admits(p, p.expected)
+        p.lead_ns = cap - 1
+        p.expected.deadline_ns += 1
+        assert !admits(p, p.expected)
+    }
+}
+
+test "matching zero generations or raw framebuffer numbers cannot identify a reservation" {
+    for panel in [Trial { trial: 0, ..RUN }, Trial { group: 0, ..RUN }, Trial { loan: 0, ..RUN },
+        Trial { file: 0, ..RUN }, Trial { crtc: 0, ..RUN }, Trial { plane: 0, ..RUN }] {
+        let g = Grant { panel, ..REQUEST }
+        let p = Permit { expected: g, ..WINDOW }
+        assert !admits(p, p.expected)
+    }
+    for g in [Grant { submission: 0, ..REQUEST }, Grant { attempt: 0, ..REQUEST }] {
+        let p = Permit { expected: g, ..WINDOW }
+        assert !admits(p, p.expected)
+    }
+    let pins = pins_for(4096, 4096 + FULL)
+    assert select(pins, TARGET) == .Some(pins[1].slab)
+    for slot in [Slot { storage: 0, ..TARGET }, Slot { raw: 0, ..TARGET }] {
+        let bad = [pins[0], Pin { slot, ..pins[1] }]
+        assert select(bad, bad[1].slot).is_none()
+    }
+}
