@@ -1,0 +1,190 @@
+namespace core
+
+@derive(Copy, Eq, Show) priv enum QueuedFault { None, EarlyWrite, Stale, LostRelease, Restore }
+
+priv struct QueuedApp {
+    start: Site
+    live: Site
+    together: bool
+    delayed: bool
+    fault: QueuedFault = .None
+}
+
+priv fn QueuedApp.submit(mut c: QueuedApp) {
+    if !c.live.draws() { return }
+    if !c.delayed { c.live.yard.finishes(0) }
+    if !c.together { c.live.goes_on() }
+    // Name A again without touching the storage or signalling point 3.
+    c.live.drawings = 3
+    c.live.yard.unfinished.push(3)
+    c.live.yard.owed.push(3)
+    let id = wire.wl_surface.Id { raw: c.live.surface }
+    let by = wire.wp_linux_drm_syncobj_surface_v1.Id { raw: 1003 }
+    let drawn = wire.wp_linux_drm_syncobj_timeline_v1.Id { raw: 1001 }
+    let free = wire.wp_linux_drm_syncobj_timeline_v1.Id { raw: 1002 }
+    let name = wire.wl_buffer.Id { raw: c.live.yard.canvases[0].raw }
+    c.live.says(id.request(.Attach { buffer: .Some(name), x: 0, y: 0 }))
+    c.live.says(id.request(.DamageBuffer { x: 0, y: 0, width: 400, height: 200 }))
+    c.live.says(by.request(.SetAcquirePoint { timeline: drawn, point_hi: 0, point_lo: 3 }))
+    c.live.says(by.request(.SetReleasePoint { timeline: free, point_hi: 0, point_lo: 3 }))
+    c.live.says(id.request(.Commit))
+    c.live.goes_on()
+}
+
+/// Complete only requested work. Never advance a producer point here.
+/// One transfer, import, paint and refresh per drawing, plus cleanup.
+/// Fail closed at 32 inputs even if a bad clock keeps requesting turns.
+priv fn Site.serve_drawing(mut s: Site) {
+    for _ in 0..32u64 {
+        if s.does(.First(0)) || s.does(.First(1)) { continue }
+        let .Some(at) = s.core.wake() else { return }
+        s.now = std.num.max(s.now, at)
+        s.goes_on()
+    }
+    s.yard.wrong("drawing did not settle")
+}
+
+priv fn Site.may_write_again(s: Site) -> bool {
+    s.yard.release.floor == .Some(1) && s.yard.canvases[0].free &&
+        !s.yard.is_read(s.yard.canvases[0].canvas) && s.yard.unfinished == [3u64]
+}
+
+impl verify.Sut<QueuedView, QueuedEvent> for QueuedApp {
+    fn reset(mut c: Self) {
+        let paused = c.live.yard.release.paused
+        c.live = c.start.branch()
+        if c.fault == .Restore { c.live.yard.release.paused = paused }
+        if !same_copy_site(c.live, c.start) || !c.live.core.same_reserves(c.start.core) {
+            c.live.yard.wrong("reset changed the site")
+        }
+    }
+    fn apply(mut c: Self, a: QueuedEvent) fails { verify.Refused } {
+        match a {
+            .Idle => {}
+            .Submit => c.submit()
+            .FinishB => if !c.live.does(.Drawn) { fail verify.Refused {} }
+            .Serve => {
+                c.live.serve_drawing()
+                if c.fault == .Stale { c.live.yard.displays[0].gen = 1 }
+                if c.fault == .LostRelease { c.live.yard.release.floor = .None }
+            }
+            .WriteA => {
+                if !c.live.may_write_again() {
+                    if c.fault == .EarlyWrite { return }
+                    fail verify.Refused {}
+                }
+                c.live.yard.canvases[0].free = false
+                c.live.yard.canvases[0].gen = 3
+                if !c.live.does(.Drawn) { fail verify.Refused {} }
+            }
+        }
+    }
+    fn observe(c: Self) -> QueuedView { c.live.queued_view() }
+}
+
+/// Read the virtual monitor and physical FREE timeline independently.
+/// A pending acquire must still have its own waiter. Yard also records
+/// transient reads of unfinished or returned storage during service.
+priv fn Site.queued_view(s: Site) -> QueuedView {
+    let y = s.yard
+    if y.fault.is_some() || !y.rests() || !s.street.waiting.is_empty() || !s.core.surfaces.charges_match() ||
+        y.displays.len() != 1 || y.release.pending.is_some() || y.canvases.is_empty() { return .Invalid }
+    let shown = y.displays[0].gen
+    let a = y.canvases[0]
+    let points = [w.gen for w in y.waits]
+    if points != y.unfinished { return .Invalid }
+    if s.drawings == 1 {
+        if shown == 1 && a.gen == 1 && !a.free && y.canvases.len() == 1 && y.unfinished.is_empty() &&
+            y.owed == [1u64] && y.release.floor.is_none() { return .First }
+        return .Invalid
+    }
+    if s.drawings != 3 || y.canvases.len() != 2 { return .Invalid }
+    let b = y.canvases[1]
+    if a.canvas == b.canvas || a.raw == b.raw || b.gen != 2 { return .Invalid }
+    if shown == 1 && y.release.floor.is_none() && y.owed == [1u64, 2, 3] && a.gen == 1 && !a.free && !b.free {
+        if y.unfinished == [2u64, 3] && !y.is_read(b.canvas) { return .Waiting }
+        if y.unfinished == [3u64] { return .Ready }
+    }
+    if shown == 2 && y.release.floor == .Some(1) && y.owed == [2u64, 3] && !b.free {
+        if a.gen == 1 && a.free && !y.is_read(a.canvas) && y.unfinished == [3u64] { return .Replacement }
+        if a.gen == 3 && !a.free && y.unfinished.is_empty() { return .Written }
+    }
+    if shown == 3 && y.release.floor == .Some(2) && y.owed == [3u64] && y.unfinished.is_empty() &&
+        a.gen == 3 && !a.free && b.free && !y.is_read(b.canvas) &&
+        y.strips.any({ r => r.canvas == a.canvas && r.gen == 3 }) { return .Last }
+    .Invalid
+}
+
+priv fn queued_app(together: bool, delayed: bool) -> QueuedApp needs { std.test.Asserts } {
+    let start = site([1], true)
+    assert start.does(.Draw) && start.does(.Drawn)
+    start.serve_drawing()
+    assert start.queued_view() == .First
+    QueuedApp { live: start.branch(), start, together, delayed }
+}
+
+test "a queued reuse permits the independent drawing to displace the first picture" {
+    for delayed in [false, true] {
+        let model = QueuedModel { delayed }
+        let sp = verify.spec<QueuedModel, QueuedView, QueuedEvent>(model)
+        let graph = sp.try_explore(.{ name: "queue" })
+        graph.verdict.assert_proved()
+        assert graph.space.states_len() == (if delayed { 6 } else { 5 })
+        let (accepted, refused) = (0u64, 0u64)
+        for i in 0..graph.space.states_len() {
+            let .Some(s) = graph.space.get_cloned(i) else { assert false; return }
+            let actions: Vec<QueuedEvent> = []
+            verify.Model.actions(model, s, mut actions)
+            for a in actions {
+                if verify.Model.step(model, s, a).is_some() { accepted += 1 } else { refused += 1 }
+            }
+        }
+        assert accepted == (if delayed { 11 } else { 9 }) && refused == (if delayed { 5 } else { 4 })
+        for together in [true, false] {
+            let app = queued_app(together, delayed)
+            sp.try_conform(graph.space, mut app, .{ name: "queue" }).assert_proved()
+        }
+    }
+}
+
+test "the queued drawing check notices an unsafe grant, a stale display and a missing signal" {
+    let sp = verify.spec<QueuedModel, QueuedView, QueuedEvent>(QueuedModel { delayed: true })
+    let space = sp.explore(.{ name: "queue" })
+    let app = queued_app(true, true)
+    for fault in [QueuedFault.EarlyWrite, .Stale, .LostRelease] {
+        app.fault = fault
+        let verdict = sp.try_conform(space, mut app, .{ name: "queue" })
+        verify.breaks("$fault", verdict, .{}).assert_caught()
+    }
+}
+
+test "reset restores receipt delivery even when both visits show the first drawing" {
+    let app = queued_app(true, false)
+    for paused in [false, true, false] {
+        app.live = app.start.branch()
+        app.live.yard.release.paused = paused
+        assert app.live.queued_view() == .First
+        assert same_copy_site(app.live, app.start) == !paused
+        if paused {
+            let other = app.live.branch()
+            let probe = QueuedApp { start: other.branch(), live: other, together: true, delayed: false }
+            probe.submit()
+            probe.live.serve_drawing()
+            assert probe.live.yard.fault.is_none() && probe.live.yard.release.pending == .Some(1)
+            assert probe.live.yard.displays[0].gen == 2
+        }
+        verify.Sut.reset(mut app)
+        assert same_copy_site(app.live, app.start) && app.live.core.same_reserves(app.start.core)
+        app.submit()
+        app.live.serve_drawing()
+        assert app.live.queued_view() == .Replacement
+    }
+    app.live = app.start.branch()
+    app.live.yard.release.paused = true
+    app.fault = .Restore
+    verify.Sut.reset(mut app)
+    assert app.live.yard.fault == .Some("reset changed the site")
+    let sp = verify.spec<QueuedModel, QueuedView, QueuedEvent>(QueuedModel { delayed: false })
+    let space = sp.explore(.{ name: "queue" })
+    verify.breaks("leaked receipt pause", sp.try_conform(space, mut app, .{ name: "queue" }), .{}).assert_caught()
+}

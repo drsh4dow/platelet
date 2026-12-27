@@ -1,0 +1,179 @@
+namespace core
+
+/// Memory that Platelet shows to apps.
+priv const PUBLISHED: u32 = 4
+
+/// The other ends of all connections, by the rules of `Clients`: every app that joined leaves once, and is
+/// not heard of after.
+struct Street {
+    delivery: Option<core.xdg_activation.Delivery> = .None
+    manager: Option<u32> = .None
+    room: u64 = std.u64.MAX
+    passed: Vec<(u32, events.Lent)> = []
+    waiting: std.VecDeque<Arrival> = std.VecDeque.new<Arrival>()
+    /// What apps were sent, in order.
+    heard: Vec<str> = []
+    last: Vec<u8> = []
+    /// The events themselves, each with its app.
+    letters: Vec<(u32, Vec<u8>)> = []
+    /// The connection of this app breaks as soon as it is sent something.
+    fragile: u32 = 0
+    /// Apps that don't read what they are sent.
+    slow: Vec<u32> = []
+    /// Those that are told to go or whose connection broke, and that have not left yet.
+    leaving: Vec<u32> = []
+    /// Descriptors that came and nobody took, and those that nobody closed yet, each with its app.
+    arrived: Vec<(u32, u32)> = []
+    open: Vec<(u32, events.Lent)> = []
+    /// What `publish` was given last.
+    published: Vec<u8> = []
+}
+
+struct Arrival { client: u32, what: What, bytes: std.bytes.Bytes, fd: Option<u32> = .None }
+
+@derive(Copy, Eq) enum What { Joins, Shell, Asks, Leaves, Manager, Stream }
+
+fn Street.adds(mut s: Street, client: u32, what: What) { s.waiting.push_back(Arrival { client, what, bytes: std.bytes.Bytes.new() }) }
+
+/// Nothing more is heard of the app than that it left.
+fn Street.loses(mut s: Street, client: u32) {
+    if s.leaving.contains(client) { return }
+    s.leaving.push(client)
+    for _ in 0..s.waiting.len() { if s.waiting.pop_front() is .Some(a) && a.client != client { s.waiting.push_back(a) } }
+    s.adds(client, .Leaves)
+}
+
+priv fn Street.takes(mut s: Street, client: u32) -> Option<u32> {
+    let i = s.arrived.find_index { f => f.0 == client }?
+    let (_, name) = s.arrived.try_remove(i)?
+    if events.simulated_name(name).is_none() { return .None }
+    s.open.push((client, events.Lent.made_up(name)))
+    .Some(name)
+}
+
+/// Whoever closes one twice may close what another app sent since.
+fn Street.closes(mut s: Street, fd: events.Lent) { if s.open.find_index({ f => f.1 == fd }) is .Some(i) { let _ = s.open.try_remove(i) } else { s.heard.push("closed twice") } }
+
+priv fn Street.sent(mut s: Street, client: ClientId, event: [u8]) {
+    let (object, opcode) = (event.load_u32_le(0), event.load_u32_le(4) & 0xffff)
+    let said = if object != 1 { "$object.$opcode" } else if opcode == 0 { "error ${event.load_u32_le(8)} ${event.load_u32_le(12)}" } else { "free ${event.load_u32_le(8)}" }
+    s.heard.push("${client.raw}: $said")
+    s.last = event.to_vec()
+    s.letters.push((client.raw, event.to_vec()))
+    if s.fragile == client.raw { s.loses(client.raw) }
+}
+
+layer StreetClients(street: view std.sync.Mutex<Street>): Clients {
+    fn next(mut message: Message) -> Option<ClientEvent> {
+        message.delivery = street.with { mut s => std.mem.replace(mut s.delivery, .None) }
+        let first = street.with { mut s => s.waiting.pop_front() }
+        let .Some(a) = first else { return .None }
+        let client = ClientId { raw: a.client }
+        match a.what {
+            .Joins => .Some(.Joined { client, link: .App })
+            .Shell => .Some(.Joined { client, link: .Shell })
+            .Manager => {
+                street.with { mut s => s.manager = .Some(a.client) }
+                .Some(.Joined { client, link: .Xwm })
+            }
+            .Stream => {
+                message.object = 0
+                message.opcode = 0
+                message.body.clear()
+                message.body.push_bytes(a.bytes.view_of())
+                message.descriptors = 0
+                .Some(.Request { client })
+            }
+            .Leaves => {
+                street.with { mut s => if s.manager == .Some(a.client) { s.manager = .None } }
+                street.with { mut s => s.arrived.retain { f => f.0 != a.client } }
+                .Some(.Left { client, reason: .Closed })
+            }
+            .Asks => {
+                message.descriptors = street.with { mut s =>
+                    if a.fd is .Some(fd) { s.arrived.push((a.client, fd)) }
+                    s.arrived.count({ f => f.0 == a.client })
+                }
+                message.object = a.bytes.view_of().load_u32_le(0)
+                message.opcode = (a.bytes.view_of().load_u32_le(4) & 0xffff).to_u16()
+                message.body.clear()
+                message.body.push_bytes(a.bytes.view_range(8, a.bytes.len()))
+                .Some(.Request { client })
+            }
+        }
+    }
+    fn take(client: ClientId) -> Option<events.Owned> {
+        let name = street.with { mut s => s.takes(client.raw) }
+        if name is .Some(n) { .Some(events.Owned.made_up(n)) } else { .None }
+    }
+    fn close(move fd: events.Owned) { street.with { mut s => s.closes(fd.lend()) }; fd.unmake() }
+    fn keep(move fd: events.Owned) -> events.Lent { let lent = fd.lend(); fd.unmake(); lent }
+    fn let_go(fd: events.Lent) { street.with { mut s => s.closes(fd) } }
+    fn send(client: ClientId, event: [u8], fds: [events.Lent]) {
+        let _ = fds
+        if street.with({ mut s => s.manager == .Some(client.raw) }) {
+            street.with { mut s => s.letters.push((client.raw, event.to_vec())) }
+            return
+        }
+        street.with { mut s => s.sent(client, event) }
+    }
+    fn publish(bytes: [u8]) -> Option<events.Lent> {
+        let copy = bytes.to_vec()
+        street.with { mut s => s.open.push((0, events.Lent.made_up(PUBLISHED))); s.published = copy.clone() }
+        .Some(events.Lent.made_up(PUBLISHED))
+    }
+    fn reserve(client: ClientId, bytes: u64) -> bool { street.with { mut s => !s.slow.contains(client.raw) && bytes <= s.room } }
+    fn handoff(client: ClientId, event: [u8], pipe: events.Lent) -> bool {
+        street.with { mut s =>
+            if s.manager == .Some(client.raw) || s.slow.contains(client.raw) || s.leaving.contains(client.raw) { return false }
+            s.passed.push((client.raw, pipe))
+            s.sent(client, event)
+            true
+        }
+    }
+    fn is_behind(client: ClientId) -> bool { street.with { mut s => s.slow.contains(client.raw) } }
+    fn flush() {}
+    fn drop(client: ClientId) { street.with { mut s => s.loses(client.raw) } }
+}
+
+fn asks<M: wire.wl.Message>(street: view std.sync.Mutex<Street>, client: u32, request: wire.wl.Addressed<M>) {
+    let bytes = std.bytes.Bytes.new()
+    let _ = try wire.wl.encode(request, mut bytes)
+    street.with { mut s => s.waiting.push_back(Arrival { client, what: .Asks, bytes: std.mem.replace(mut bytes, std.bytes.Bytes.new()) }) }
+}
+
+/// A request that brings a descriptor.
+fn asks_with<M: wire.wl.Message>(street: view std.sync.Mutex<Street>, client: u32, request: wire.wl.Addressed<M>, fd: u32) {
+    let bytes = std.bytes.Bytes.new()
+    let _ = try wire.wl.encode(request, mut bytes)
+    street.with { mut s => s.waiting.push_back(Arrival { client, what: .Asks, bytes: std.mem.replace(mut bytes, std.bytes.Bytes.new()), fd: .Some(fd) }) }
+}
+
+fn joined(street: view std.sync.Mutex<Street>, clients: [u32]) -> Core {
+    for c in clients { street.with { mut s => s.adds(c, .Joins) } }
+    Core.new(settings.Settings {}, .Still)
+}
+
+/// Handles all that waits, in as many turns as it takes.
+fn serve(mut c: Core, street: view std.sync.Mutex<Street>) needs { std.test.Asserts } {
+    while street.with({ mut s => !s.waiting.is_empty() }) {
+        provide { StreetClients(street), NoSharing() } { c.hear_apps() }
+        c.is_calm(street.with({ mut s => s.slow.clone() }))
+    }
+}
+
+fn heard(street: view std.sync.Mutex<Street>) -> Vec<str> { street.with { mut s => std.mem.replace(mut s.heard, []) } }
+
+const DISPLAY: wire.wl_display.Id = wire.wl_display.Id { raw: 1 }
+const REGISTRY: wire.wl_registry.Id = wire.wl_registry.Id { raw: 2 }
+
+fn sync(raw: u32) -> wire.wl.Addressed<wire.wl_display.Request> { DISPLAY.request(.Sync { callback: wire.wl_callback.New { raw } }) }
+
+fn list_into(raw: u32) -> wire.wl.Addressed<wire.wl_display.Request> { DISPLAY.request(.GetRegistry { registry: wire.wl_registry.New { raw } }) }
+
+test "a client cannot supply an unrepresentable simulated descriptor" {
+    let s = Street { arrived: [(1, 2_147_483_648), (1, 4_294_967_295), (1, 2_147_483_647)] }
+    assert s.takes(1).is_none() && s.takes(1).is_none() && s.open.is_empty()
+    assert s.takes(1) == .Some(2_147_483_647)
+    assert s.open == [(1u32, events.Lent.made_up(2_147_483_647))]
+}

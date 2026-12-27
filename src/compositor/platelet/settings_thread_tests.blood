@@ -1,0 +1,277 @@
+namespace platelet
+
+test "an unfinished write cancels the previous close, and a rename restarts the quiet period" {
+    let s = Saves {}
+    assert s.notice(.Closed, 1)
+    assert s.notice(.Writing, SAVE_NS)
+    assert !s.ready(10 * SAVE_NS) && s.due.is_none()
+    assert s.notice(.Closed, 11 * SAVE_NS)
+    assert s.notice(.Replaced, 11 * SAVE_NS + 1)
+    assert s.notice(.Closed, 11 * SAVE_NS + 2)
+    assert !s.notice(.Quiet, 12 * SAVE_NS)
+    assert !s.ready(12 * SAVE_NS + 1)
+    assert s.ready(12 * SAVE_NS + 2) && !s.ready(12 * SAVE_NS + 2)
+    assert s.revision == 5 && s.due.is_none()
+}
+
+test "only the complete latest settings arrive and the arguments stay literal" {
+    let inbox = Inbox {}
+    let title = std.text.join(["abcd" for _ in 0..700], "")
+    let text = "[keys]\nF5 = ['run', 'editor', '$title', '$title']\n[monitors.DP-1]\nturn = 'quarter'"
+    let bytes = packed_edit(settings.read(text))
+    assert bytes.len() > EDIT_PART
+    inbox.receive(.Begin(1))
+    inbox.receive(.Part { revision: 1, offset: 0, bytes: bytes[..EDIT_PART].to_vec() })
+    assert inbox.take().is_none()
+    inbox.receive(.Begin(2))
+    inbox.receive(.End { revision: 1, length: EDIT_PART })
+    assert inbox.take().is_none()
+    inbox.receive(.Part { revision: 2, offset: 0, bytes: bytes[..EDIT_PART].to_vec() })
+    inbox.receive(.Part { revision: 2, offset: EDIT_PART, bytes: bytes[EDIT_PART..].to_vec() })
+    inbox.receive(.End { revision: 2, length: bytes.len() })
+    assert inbox.take() is .Some(edit) && edit.revision == 2 && edit.reading.problems.is_empty() && edit.reading.settings == settings.read(text).settings
+    inbox.receive(.End { revision: 2, length: bytes.len() })
+    assert inbox.take().is_none()
+}
+
+test "a damaged message cannot publish defaults, and a failed parse carries its line and fix" {
+    let inbox = Inbox {}
+    inbox.receive(.Begin(1))
+    inbox.receive(.Part { revision: 1, offset: 2, bytes: [0] })
+    assert inbox.take() is .Some(bad) && !bad.reading.problems.is_empty()
+    let bytes = packed_edit(settings.read("layout = 'floating'\nfavor-games = 42"))
+    inbox.receive(.Begin(2))
+    inbox.receive(.Part { revision: 2, offset: 0, bytes: bytes.clone() })
+    inbox.receive(.End { revision: 2, length: bytes.len() })
+    assert inbox.take() is .Some(edit) && edit.reading.problems[0].line == .Some(2) && !edit.reading.problems[0].fix.is_empty()
+}
+
+test "the real reader line wakes the idle loop and never delivers a partial packet" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Slots, os.Pairs, os.Waiting, os.Polling.Live } {
+        let caller = os.Caller.open()?
+        defer caller.close()
+        let helper = os.Helper.of(caller)
+        let feed = SettingsFeed { caller: .Some(caller.clone()) }
+        let listing = os.Listing.new()
+        feed.list(mut listing)
+        assert !listing.has_news()?
+        helper.tell(EditWord.Begin(1))
+        assert listing.has_news()?
+        feed.hear()
+        assert feed.inbox.take().is_none()
+        let bytes = packed_edit(settings.read("favor-games = false"))
+        helper.tell(EditWord.Part { revision: 1, offset: 0, bytes: bytes.clone() })
+        helper.tell(EditWord.End { revision: 1, length: bytes.len() })
+        assert listing.has_news()?
+        feed.hear()
+        assert feed.inbox.take() is .Some(edit) && !edit.reading.settings.favor_games
+        listing.clear()
+        feed.list(mut listing)
+        assert !listing.has_news()?
+    }
+}
+
+/// The first read races another writer. Its valid prefix must never reach Core.
+/// A rename then replaces that writer and a lost parent needs a new watch.
+priv struct WritingFile {
+    news: os.Save = .Quiet
+    reads: u64 = 0
+    watches: u64 = 0
+}
+
+priv layer Editing(state: view std.sync.Mutex<WritingFile>): SavedFile, os.Sources {
+    fn list(mut into: os.Listing) { let _ = into }
+    fn hear() {}
+    fn change() -> os.Save { state.with { mut s => std.mem.replace(mut s.news, .Quiet) } }
+    fn rewatch() -> os.Save { state.with { mut s => s.watches += 1 }; .Quiet }
+    fn read(required: bool) -> Option<settings.Reading> {
+        let _ = required
+        state.with { mut s =>
+            s.reads += 1
+            if s.reads == 1 { s.news = .Writing }
+            .Some(settings.read(if s.reads == 1 { "layout = 'floating'" } else { "favor-games = false" }))
+        }
+    }
+}
+
+test "the reader discards a parse overtaken by an open writer, then follows the final rename" {
+    let state = std.sync.Mutex.new(WritingFile {})
+    errdefer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { std.sys.Clock.Test, std.os.Libc, os.Memory, os.Slots, os.Pairs, os.Waiting, Editing(state) } {
+        let caller = os.Caller.open()?
+        defer caller.close()
+        let helper = os.Helper.of(caller)
+        let feed = SettingsFeed { caller: .Some(caller.clone()) }
+        let saves = Saves { revision: 1, due: .Some(0) }
+        helper.tell(EditWord.Begin(1))
+        read_if_due(mut saves, mut helper)?
+        feed.hear()
+        assert feed.inbox.revision == 2 && feed.take().is_none() && saves.due.is_none()
+        state.with { mut s => s.news = .Lost }
+        read_if_due(mut saves, mut helper)?
+        state.with { mut s => s.news = .Closed }
+        read_if_due(mut saves, mut helper)?
+        std.sys.Clock.TestControl.advance(std.time.nanos(SAVE_NS - 1))
+        read_if_due(mut saves, mut helper)?
+        feed.hear()
+        assert feed.inbox.revision == 4 && feed.take().is_none()
+        std.sys.Clock.TestControl.advance(std.time.nanos(1))
+        read_if_due(mut saves, mut helper)?
+        feed.hear()
+        assert feed.take() is .Some(e) && e.revision == 4 && !e.reading.settings.favor_games && e.reading.settings.layout == .Tiling
+        assert saves.due.is_none()
+    }
+    let after = std.sync.Mutex.into_inner(move state)
+    assert after.reads == 2 && after.watches == 1
+}
+
+test "reordering tables and keys is a no-op but reordering a program's words is an edit" {
+    let a = settings.read("[keys]\nF5 = ['run', 'edit', 'one', 'two']\nF6 = 'nothing'\n[apps.z]\nopacity = 80\n[apps.a]\nblur = true")
+    let b = settings.read("[apps.a]\nblur = true\n[apps.z]\nopacity = 80\n[keys]\nF6 = 'nothing'\nF5 = ['run', 'edit', 'one', 'two']")
+    let c = settings.read("[apps.a]\nblur = true\n[apps.z]\nopacity = 80\n[keys]\nF6 = 'nothing'\nF5 = ['run', 'edit', 'two', 'one']")
+    assert a.problems.is_empty() && b.problems.is_empty() && c.problems.is_empty()
+    order_settings(mut a.settings)
+    order_settings(mut b.settings)
+    order_settings(mut c.settings)
+    assert a.settings == b.settings && a.settings != c.settings
+}
+
+test "the reader withholds the revision until the packet after a full batch is heard" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Slots, os.Pairs, os.Waiting, os.Polling.Live } {
+        let caller = os.Caller.open()?
+        defer caller.close()
+        let helper = os.Helper.of(caller)
+        let feed = SettingsFeed { caller: .Some(caller.clone()) }
+        for _ in 0..PARTS_PER_TURN { helper.tell(EditWord.Begin(1)) }
+        helper.tell(EditWord.Begin(2))
+        feed.hear()
+        assert feed.inbox.revision == 1 && feed.latest().is_none() && feed.take().is_none()
+        let listing = os.Listing.new()
+        feed.list(mut listing)
+        assert listing.has_news()?
+        feed.hear()
+        assert feed.latest() == .Some(2) && feed.take().is_none()
+        for _ in 0..PARTS_PER_TURN { helper.tell(EditWord.Begin(2)) }
+        feed.hear()
+        assert feed.latest().is_none()
+        listing.clear()
+        feed.list(mut listing)
+        assert listing.has_news()?
+        feed.hear()
+        assert feed.latest() == .Some(2)
+        listing.clear()
+        feed.list(mut listing)
+        assert !listing.has_news()?
+    }
+}
+
+test "moving the settings directory away and back cannot publish a valid prefix from an open writer" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Slots, os.Pairs, os.Waiting, os.FolderNews } {
+        let dir = std.r#test.TempDir.with_prefix("settings-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${dir.path()}/config"
+        std.sys.Fs.make_dir_all(folder)?
+        let file = "$folder/platelet.toml"
+        for separate in [true, false] {
+            std.sys.write_text(file, "")?
+            let caller = os.Caller.open()?
+            defer caller.close()
+            let helper = os.Helper.of(caller)
+            let feed = SettingsFeed { caller: .Some(caller.clone()) }
+            let saves = Saves {}
+            provide { std.sys.Clock.Test, SavedFile.Live(file) } {
+                write_across_move(file, folder, separate, mut saves, mut helper, mut feed)?
+                read_if_due(mut saves, mut helper)?
+                std.sys.Clock.TestControl.advance(std.time.nanos(SAVE_NS))
+                read_if_due(mut saves, mut helper)?
+                feed.hear()
+                assert feed.take() is .Some(e) && e.reading.problems.is_empty() && e.reading.settings.layout == .Floating && !e.reading.settings.favor_games
+                assert feed.take().is_none() && saves.due.is_none()
+            }
+        }
+    }
+}
+
+test "the live reader follows a replaced intermediate link and ignores the retired target" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Slots, os.Pairs, os.Waiting, os.FolderNews } {
+        let dir = std.r#test.TempDir.with_prefix("settings-links")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/config")?
+        std.sys.Fs.make_dir_all("$root/choices")?
+        let file = "$root/config/platelet.toml"
+        std.sys.Fs.symlink("../selected", file)?
+        std.sys.Fs.symlink("choices/old", "$root/selected")?
+        std.sys.write_text("$root/choices/old", "layout = 'floating'")?
+        std.sys.write_text("$root/choices/new", "favor-games = false")?
+        let caller = os.Caller.open()?
+        defer caller.close()
+        let helper = os.Helper.of(caller)
+        let feed = SettingsFeed { caller: .Some(caller.clone()) }
+        let saves = Saves {}
+        provide { std.sys.Clock.Test, SavedFile.Live(file) } {
+            assert SavedFile.read(true) is .Some(start) && start.problems.is_empty() && start.settings.layout == .Floating
+            std.sys.Fs.symlink("choices/new", "$root/replacement")?
+            std.sys.Fs.rename("$root/replacement", "$root/selected")?
+            read_if_due(mut saves, mut helper)?
+            std.sys.Clock.TestControl.advance(std.time.nanos(SAVE_NS))
+            read_if_due(mut saves, mut helper)?
+            feed.hear()
+            assert feed.take() is .Some(new) && new.reading.problems.is_empty() && !new.reading.settings.favor_games && new.reading.settings.layout == .Tiling
+            let after = saves
+            std.sys.write_text("$root/choices/old", "")?
+            read_if_due(mut saves, mut helper)?
+            assert saves == after
+            for text in ["layout = 3", "layout = 'floating'"] {
+                std.sys.write_text("$root/choices/new", text)?
+                read_if_due(mut saves, mut helper)?
+                std.sys.Clock.TestControl.advance(std.time.nanos(SAVE_NS))
+                read_if_due(mut saves, mut helper)?
+                feed.hear()
+                let .Some(e) = feed.take() else { assert false; return }
+                assert e.revision == saves.revision
+                if text == "layout = 3" { assert !e.reading.problems.is_empty() }
+                else { assert e.reading.problems.is_empty() && e.reading.settings.layout == .Floating }
+            }
+        }
+    }
+}
+
+/// Leave a writer open through both the rename and a virtual deadline.
+/// Returning closes it, so the reader can then accept the complete file.
+priv fn write_across_move(file: str, folder: str, separate: bool, mut saves: Saves, mut helper: os.Helper, mut feed: SettingsFeed)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, os.Sources, SavedFile, os.Waiting, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
+    let writer = std.sys.Fs.open(file, .Append)?
+    defer std.sys.Fs.close_quiet(move writer)
+    std.sys.Fs.write_all(writer, b"layout = 'floating'\n")?
+    if separate { read_if_due(mut saves, mut helper)? }
+    std.sys.Fs.rename(folder, "$folder.moved")?
+    std.sys.Fs.rename("$folder.moved", folder)?
+    read_if_due(mut saves, mut helper)?
+    std.sys.Clock.TestControl.advance(std.time.nanos(2 * SAVE_NS))
+    read_if_due(mut saves, mut helper)?
+    feed.hear()
+    assert feed.inbox.revision > 0 && feed.take().is_none() && saves.due.is_none()
+    std.sys.Fs.write_all(writer, b"favor-games = false\n")?
+}
+
+test "a write queued on the old descriptor during watch replacement cancels the read" {
+    provide { std.sys.Host, std.os.Libc, os.FolderNews } {
+        let dir = std.r#test.TempDir.with_prefix("settings-overlap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/platelet.toml"
+        std.sys.write_text(file, "")?
+        provide { SavedFile.Live(file) } {
+            let writer = std.sys.Fs.open(file, .Append)?
+            let write = try std.sys.Fs.write_all(writer, b"layout = 'floating'\n")
+            let tail = try SavedFile.rewatch()
+            std.sys.Fs.close(move writer)?
+            assert write.is_ok() && tail is .Ok(.Uncertain)
+            os.Sources.hear()
+            assert SavedFile.change() == .Closed
+            os.Sources.hear()
+            assert SavedFile.change() == .Quiet
+        }
+    }
+}

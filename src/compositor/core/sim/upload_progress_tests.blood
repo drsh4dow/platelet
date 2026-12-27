@@ -1,0 +1,257 @@
+namespace core
+
+priv const UPLOAD_APP: ClientId = ClientId { raw: 1 }
+priv const OTHER_CHIP: GpuId = GpuId { raw: 1 }
+
+/// Stop as soon as the painter gets a batch to inspect. Otherwise the
+/// only reasons for a turn are service input, a real submission or wake().
+priv fn upload_events(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    let until = room.with { r => r.now + 150_000_000 }
+    for _ in 0..32u64 {
+        let input = street.with { s => !s.waiting.is_empty() }
+        let wake = c.wake()
+        let ready = room.with { mut r =>
+            let flip = r.walls.any { w => w.flying.is_some() }
+            if input || !r.screens.is_empty() || !r.answers.is_empty() { true }
+            else if wake is .Some(at) && at <= until && (!flip || at < r.now + 16_000_000) {
+                r.now = std.num.max(at, r.now)
+                true
+            } else if flip {
+                r.now += 16_000_000
+                for output in [WALL, SIDE] {
+                    if r.show_picture(output) is .Some(submission) { r.screens.push(.Cleared { output, submission }) }
+                }
+                true
+            } else { false }
+        }
+        if !ready { return }
+        let now = room.with { r => r.now }
+        assert now <= until
+        provide { RoomScreens(room), RoomPainter(room), StreetClients(street), NoKeys(), NoSharing(), NoActions(), NoChecks() } { c.turn(now) }
+        if room.with({ r => !r.copies.is_empty() }) { return }
+    }
+    assert false
+}
+
+priv fn upload_parts(mut app: Guest, street: view std.sync.Mutex<Street>, count: u64) -> Vec<u32> {
+    let parts: Vec<u32> = [app.surface]
+    for i in 1..count {
+        let (child, role) = (app.new_surface(street), app.number())
+        asks(street, 1, wire.wl_subcompositor.Id { raw: 5 }.request(.GetSubsurface {
+            id: wire.wl_subsurface.New { raw: role }, surface: wire.wl_surface.Id { raw: child }, parent: wire.wl_surface.Id { raw: app.surface }
+        }))
+        asks(street, 1, wire.wl_subsurface.Id { raw: role }.request(.SetPosition { x: i.to_i32() * 210, y: 40 }))
+        parts.push(child)
+    }
+    parts
+}
+
+/// Every surface and every replacement occupies a disjoint slice of the pool.
+priv fn upload_tree(mut app: Guest, street: view std.sync.Mutex<Street>, parts: [u32], base: i32, quick: bool) -> (Vec<u32>, u32) {
+    let buffers: Vec<u32> = []
+    for i in 0..parts.len() {
+        let raw = app.number()
+        let (width, height) = if i == 0 { (SCREEN.w, SCREEN.h) } else { (200i32, 200i32) }
+        let offset = base + i.to_i32() * 4_000_000
+        asks(street, 1, wire.wl_shm_pool.Id { raw: 7 }.request(.CreateBuffer {
+            id: wire.wl_buffer.New { raw }, offset, width, height, stride: width * 4, format: .Xrgb8888
+        }))
+        let id = wire.wl_surface.Id { raw: parts[i] }
+        asks(street, 1, id.request(.Attach { buffer: .Some(wire.wl_buffer.Id { raw }), x: 0, y: 0 }))
+        asks(street, 1, id.request(.DamageBuffer { x: 0, y: 0, width: if quick { 2 } else { width }, height: if quick { 2 } else { height } }))
+        if i != 0 { app.commits(street, parts[i]) }
+        buffers.push(raw)
+    }
+    let callback = app.number()
+    asks(street, 1, wire.wl_surface.Id { raw: app.surface }.request(.Frame { callback: wire.wl_callback.New { raw: callback } }))
+    app.commits(street, app.surface)
+    (buffers, callback)
+}
+
+priv fn upload_replies(street: view std.sync.Mutex<Street>, raw: u32) -> u64 {
+    street.with { s => s.heard.count({ line => line == "1: $raw.0" }) }
+}
+
+@derive(Copy) priv struct OldUpload { texture: TextureId, load: LoadId, commit: Key, buffer: u32, bytes: u64 }
+
+priv fn take_uploads(c: Core, room: view std.sync.Mutex<Room>, parts: [u32], buffers: [u32]) -> Vec<OldUpload> needs { std.test.Asserts } {
+    let orders = room.with { mut r => std.mem.take(mut r.copies) }
+    assert orders.len() == parts.len() && c.textures.active_requests(UPLOAD_APP) == parts.len()
+    let old: Vec<OldUpload> = []
+    for order in orders {
+        let (texture, pixels, areas, gpu, load) = order
+        let i = pixels.offset.to_u64() / 4_000_000
+        assert i < parts.len() && pixels.offset % 4_000_000 == 0 && gpu == CHIP
+        assert areas.rects() == [pixels.all()] && load.raw != 0 && c.textures.pending_load(texture, gpu) == .Some(load)
+        let key = c.apps.key(UPLOAD_APP, wire.wl_surface.Id { raw: parts[i] }.object())
+        let .Some(surface) = c.surfaces.get(core.surfaces.SurfaceId { key }) else { assert false; return [] }
+        let (commit, buffer) = (surface.now.buffer, buffers[i])
+        assert c.buffers.shown_key(commit) == c.apps.key(UPLOAD_APP, wire.wl_buffer.Id { raw: buffer }.object())
+        assert c.buffers.copy_holds(commit) == 2
+        assert !old.any({ o => o.texture == texture || o.load == load || o.commit == commit })
+        // 128-pixel blocks: 8 by 7 for the root, 2 by 2 per child.
+        let bytes = if i == 0 { 56u64 * 65536 } else { 4u64 * 65536 }
+        old.push(OldUpload { texture, load, commit, buffer, bytes })
+    }
+    old
+}
+
+priv fn lose_uploads(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>, old: [OldUpload], busy: bool) needs { std.test.Asserts } {
+    let bytes = 0u64
+    for o in old { bytes += o.bytes }
+    assert c.textures.load(UPLOAD_APP).1 == bytes
+    room.with { mut r =>
+        for o in old {
+            if busy { r.answers.push(.Refused { gpu: CHIP, texture: o.texture, load: o.load, error: .Busy }) }
+            else { r.answers.push(.Invalidated { gpu: CHIP, texture: .Some(o.texture) }) }
+        }
+    }
+    upload_events(mut c, street, room)
+    assert c.textures.active_requests(UPLOAD_APP) == 0 && room.with({ r => r.copies.is_empty() })
+    if !busy {
+        // Neither early disposal nor a replacement worker's reset closes a read.
+        room.with { mut r =>
+            for o in old {
+                r.answers.push(.Invalidated { gpu: CHIP, texture: .Some(o.texture) })
+                r.answers.push(.Released { gpu: CHIP, texture: o.texture })
+                r.answers.push(.Freed { gpu: CHIP, texture: o.texture })
+            }
+            r.answers.push(.Emptied { gpu: CHIP })
+        }
+        upload_events(mut c, street, room)
+        assert c.textures.asked(UPLOAD_APP) == old.len() && c.textures.load(UPLOAD_APP).1 == bytes
+        for o in old {
+            assert c.textures.retained(o.texture, CHIP) && c.textures.pending_load(o.texture, CHIP) == .Some(o.load)
+            assert c.buffers.copy_holds(o.commit) == 2 && upload_replies(street, o.buffer) == 0
+        }
+    } else {
+        // No resident on A: there is no named notice and no Room.
+        assert c.textures.load(UPLOAD_APP) == (0u32, 0u64)
+    }
+    assert room.with({ r => r.copies.is_empty() })
+    room.with { mut r =>
+        r.screens.push(.Gone { output: WALL })
+        r.screens.push(.Connected { output: SIDE, connector: "DP-2", gpu: OTHER_CHIP, w: SCREEN.w, h: SCREEN.h, millihertz: 60000, layouts: [0], reads_on: false })
+    }
+}
+
+/// Service only B. Match each order to its source and require that its
+/// texture reaches the simulated scanout in a fresh submission.
+priv fn show_uploads(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>, count: u64, base: u32, callback: u32, retained: u64, quick: bool) -> Vec<TextureId> needs { std.test.Asserts } {
+    let before = room.with { r => r.walls[1].commits }
+    upload_events(mut c, street, room)
+    let orders = room.with { mut r => std.mem.take(mut r.copies) }
+    assert orders.len() == count && c.textures.active_requests(UPLOAD_APP) == count
+    assert c.textures.asked(UPLOAD_APP) == retained + count && upload_replies(street, callback) == 0
+    let ids: Vec<TextureId> = []
+    for i in 0..count {
+        let offset = base + i.to_u32() * 4_000_000
+        let .Some(j) = orders.find_index({ o => o.1.offset == offset }) else { assert false; return [] }
+        let (texture, pixels, areas, gpu, load) = orders[j]
+        assert gpu == OTHER_CHIP && load.raw != 0 && c.textures.pending_load(texture, gpu) == .Some(load)
+        assert !ids.contains(texture) && core.frame.is_quick(areas) == quick
+        if quick { assert areas.rects() == [Rect { x: 0, y: 0, w: 2, h: 2 }] }
+        else { assert areas.rects() == [pixels.all()] }
+        ids.push(texture)
+        room.with { mut r => r.answers.push(.Taken { gpu, texture, load }) }
+    }
+    upload_events(mut c, street, room)
+    assert room.with({ r => r.copies.is_empty() && r.walls[1].commits > before && r.walls[1].flying.is_none() })
+    let visible = sees_on(room, 1)
+    assert visible.len() == count && visible[0] == (SCREEN, ids[0].raw)
+    for id in ids { assert c.textures.is_on(id, OTHER_CHIP) && visible.any({ pair => pair.1 == id.raw }) }
+    assert upload_replies(street, callback) == 1 && c.textures.asked(UPLOAD_APP) == retained
+    ids
+}
+
+priv fn close_uploads(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>, old: [OldUpload], callback: u32) needs { std.test.Asserts } {
+    let version = c.pictures.version()
+    let visible = sees_on(room, 1)
+    let bytes = c.textures.load(UPLOAD_APP).1
+    for i in 0..old.len() {
+        let o = old[i]
+        let (gpu, texture, load) = (CHIP, o.texture, o.load)
+        let answer = if i == 1 { PaintEvent.Taken { gpu, texture, load } } else {
+            let error = if i == 0 { PaintError.BadMemory } else if i == 2 { PaintError.Busy } else { PaintError.DeviceLost }
+            PaintEvent.Refused { gpu, texture, load, error }
+        }
+        // Another request number for this exact retired pair cannot end it.
+        room.with { mut r => r.answers.push(.Taken { gpu, texture, load: LoadId { raw: load.raw + 1 } }) }
+        upload_events(mut c, street, room)
+        assert c.textures.pending_load(texture, gpu) == .Some(load) && c.buffers.copy_holds(o.commit) == 1
+        assert upload_replies(street, o.buffer) == 0 && c.pictures.version() == version
+        room.with { mut r => r.answers.push(answer) }
+        upload_events(mut c, street, room)
+        assert c.textures.load(UPLOAD_APP).1 == bytes && c.textures.blocked(texture, gpu)
+        assert !c.textures.is_on(texture, gpu) && c.textures.pending_load(texture, gpu).is_none()
+        assert c.buffers.copy_holds(o.commit) == 0 && upload_replies(street, o.buffer) == 1
+        assert c.apps.listens(UPLOAD_APP) && c.pictures.version() == version
+        room.with { mut r =>
+            r.answers.push(answer)
+            r.answers.push(.Released { gpu, texture })
+            r.answers.push(.Released { gpu, texture })
+            r.answers.push(.Refused { gpu, texture, load, error: .BadMemory })
+        }
+        upload_events(mut c, street, room)
+        bytes -= o.bytes
+        assert !c.textures.blocked(texture, gpu) && c.textures.load(UPLOAD_APP).1 == bytes
+        assert c.textures.asked(UPLOAD_APP) == old.len() - i - 1 && c.textures.active_requests(UPLOAD_APP) == 0
+        for j in 0..old.len() {
+            let pending = j > i
+            assert c.textures.retained(old[j].texture, gpu) == pending
+            assert c.buffers.copy_holds(old[j].commit) == (if pending { 1 } else { 0 })
+            assert upload_replies(street, old[j].buffer) == (if pending { 0 } else { 1 })
+        }
+        assert c.apps.listens(UPLOAD_APP) && c.pictures.version() == version && c.pictures.wake().is_none()
+        assert sees_on(room, 1) == visible && upload_replies(street, callback) == 1
+        assert room.with({ r => r.copies.is_empty() })
+    }
+}
+
+priv fn move_uploads(count: u64, busy: bool) needs { std.test.Asserts } {
+    let (street, room) = (std.sync.Mutex.new(Street {}), plugged())
+    defer { let _ = (std.sync.Mutex.into_inner(move street), std.sync.Mutex.into_inner(move room)) }
+    let c = starts(street, room)
+    let app = moves_in(mut c, street, 1)
+    app.asks_for_window(street)
+    upload_events(mut c, street, room)
+    let (size, _, serial) = app.is_told(street)
+    assert size == SCREEN.room()
+    asks(street, 1, wire.xdg_surface.Id { raw: app.shell }.request(.AckConfigure { serial }))
+    let parts = upload_parts(mut app, street, count)
+    let (buffers, first) = upload_tree(mut app, street, parts, 0, false)
+    room.with { mut r => r.slow = true }
+    upload_events(mut c, street, room)
+    let old = take_uploads(c, room, parts, buffers)
+    lose_uploads(mut c, street, room, old, busy)
+    assert upload_replies(street, first) == 0
+    let retained = if busy { 0u64 } else { count }
+    let initial = show_uploads(mut c, street, room, count, 0, first, retained, false)
+    for o in old { assert c.buffers.copy_holds(o.commit) == (if busy { 1 } else { 2 }) }
+    // Full replacement swaps the front and back. After Busy, exercise
+    // the in-place admission check on B's now resident textures.
+    let (_, next) = upload_tree(mut app, street, parts, 20_000_000, busy)
+    let current = show_uploads(mut c, street, room, count, 20_000_000, next, retained, busy)
+    assert (initial == current) == busy
+    for o in old {
+        assert c.buffers.copy_holds(o.commit) == (if busy { 0 } else { 1 })
+        assert upload_replies(street, o.buffer) == (if busy { 1 } else { 0 })
+    }
+    if !busy { close_uploads(mut c, street, room, old, next) }
+    assert upload_replies(street, first) == 1 && c.apps.listens(UPLOAD_APP)
+    street.with { mut s => s.loses(1) }
+    upload_events(mut c, street, room)
+    assert c.has_nothing_left() && street.with({ s => s.open.is_empty() && !s.heard.contains("closed twice") })
+}
+
+test "a window moves and repaints while its former GPU still reads shared memory" {
+    move_uploads(1, false)
+}
+
+test "four unanswered reads keep their buffers while another GPU shows two commits" {
+    move_uploads(4, false)
+}
+
+test "a busy GPU can disappear without Room and the window still updates in place elsewhere" {
+    for count in [1u64, 4] { move_uploads(count, true) }
+}

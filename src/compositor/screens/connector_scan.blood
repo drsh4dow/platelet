@@ -1,0 +1,131 @@
+namespace screens
+
+/// A bad answer says nothing about whether that connector was unplugged.
+/// Keep a previous head and its image ownership until a reliable answer.
+struct Scan {
+    monitors: Vec<Plugged> = []
+    unsure: Vec<u32> = []
+    /// Unique claims, including connectors without a usable mode.
+    names: Map<str, u32> = Map.new<str, u32>()
+    ambiguous: Set<str> = Set.new<str>()
+}
+
+priv fn Plugged.problem(m: Plugged) -> Option<str> {
+    if m.modes.is_empty() { return .Some("invalid mode count") }
+    let timings = m.modes[native(m.modes)]
+    if (try core.check_size(timings.hdisplay.to_i32(), timings.vdisplay.to_i32())) is .Err(e) { return .Some(e.reason()) }
+    if mode(timings).refresh_millihertz == 0 { return .Some("invalid monitor timing") }
+    .None
+}
+
+/// When two sockets claim a name, only the previous owner can confirm it.
+/// Without that confirmation neither claimant wins, in either order.
+priv fn Cards.claim(mut cs: Cards, mut scan: Scan, device: os.Device, m: Plugged) -> bool {
+    let owner = cs.heads.find_index { h => h.card == device && h.route.name == m.name }
+    let confirmed = owner is .Some(i) && cs.heads[i].route.connector == m.id
+    if scan.ambiguous.contains(m.name) { return confirmed }
+    let .Some(other) = scan.names.lookup(m.name) else { return true }
+    if owner is .Some(i) && cs.heads[i].route.connector == other { return false }
+    scan.unsure.push(other)
+    scan.monitors.retain { old => old.id != other }
+    let _ = scan.names.remove(m.name)
+    if confirmed {
+        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
+    } else {
+        let _ = scan.ambiguous.insert(m.name.clone())
+    }
+    confirmed
+}
+
+priv fn Cards.consider(mut cs: Cards, mut scan: Scan, device: os.Device, id: u32, move m: Plugged) {
+    if m.id != id || (try core.Connector.named(core.GpuId { raw: device.minor }, m.name)).is_err() {
+        cs.complain("unknown", "invalid connector")
+        scan.unsure.push(id)
+        return
+    }
+    // An overlong reply may be incomplete. Within the bound, bad
+    // timings prevent routing but the socket can still confirm its name.
+    if m.modes.len() > MAX_MODES.to_u64() {
+        cs.complain(m.name, "invalid mode count")
+        scan.unsure.push(id)
+        return
+    }
+    let problem = m.problem()
+    if problem is .Some(reason) { cs.complain(m.name, reason) }
+    if !cs.claim(mut scan, device, m) {
+        cs.complain(m.name, core.ConnectionError.Duplicate.reason())
+        scan.unsure.push(id)
+        return
+    }
+    scan.names.insert(m.name.clone(), id)
+    if problem.is_some() {
+        if cs.heads.any({ h => h.card == device && h.route.connector == id && h.route.name == m.name }) {
+            scan.unsure.push(id)
+        }
+    } else if scan.monitors.len() >= core.MONITOR_ROOM {
+        cs.complain(m.name, core.ConnectionError.Full.reason())
+        scan.unsure.push(id)
+    } else {
+        scan.monitors.push(move m)
+    }
+}
+
+/// An unreadable socket still owns its old name. A rejected claimant
+/// keeps its own previous name too. Each step consumes one uncertain
+/// socket and can add only a claim removed from this scan.
+priv fn Cards.keep_names(mut cs: Cards, device: os.Device, mut scan: Scan) {
+    let at: u64 = 0
+    while at < scan.unsure.len() {
+        let id = scan.unsure[at]
+        at += 1
+        let .Some(i) = cs.heads.find_index({ h => h.card == device && h.route.connector == id }) else { continue }
+        let .Some(other) = scan.names.remove(cs.heads[i].route.name) else { continue }
+        if other == id { continue }
+        cs.complain(cs.heads[i].route.name, core.ConnectionError.Duplicate.reason())
+        scan.unsure.push(other)
+        scan.monitors.retain { m => m.id != other }
+    }
+}
+
+/// Only a missing card aborts a read of one socket. A failed read needs
+/// separate confirmation of vacancy before we can retire an old head.
+priv fn Cards.inspect(mut cs: Cards, card: u64, id: u32, mut scan: Scan) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    let device = cs.cards.view_linear()[card].device
+    match move cs.calls.timed(std.sys.Clock.now(), try CardDriver.plugged(cs.cards.view_linear()[card].card, id)) {
+        .Ok(.Found(m)) => cs.consider(mut scan, device, id, move m)
+        .Ok(.Vacant) => {}
+        .Ok(.Unknown) => scan.unsure.push(id)
+        .Err(e) => {
+            if cs.pass_over(device, id, move e) is .Err(gone) { fail gone.clone() }
+            let vacant = cs.calls.timed(std.sys.Clock.now(), try CardDriver.vacant(cs.cards.view_linear()[card].card, id))
+            if vacant is .Err(error) && error.kind == .Gone { fail error.clone() }
+            if !(vacant is .Ok(true)) { scan.unsure.push(id) }
+        }
+    }
+}
+
+/// Read each socket independently. Give current heads priority if the
+/// driver lists more sockets than the desktop can light.
+fn Cards.scan(mut cs: Cards, card: u64) -> Option<Scan> needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    let device = cs.cards.view_linear()[card].device
+    let .Some(ids) = cs.sockets(card)? else { return .None }
+    let scan = Scan {}
+    let seen = Set.new<u32>()
+    let repeated = Set.new<u32>()
+    for id in ids {
+        if !seen.insert(id) && repeated.insert(id) {
+            let old = cs.heads.find_index { h => h.card == device && h.route.connector == id }
+            cs.complain(if old is .Some(i) { cs.heads[i].route.name.clone() } else { "unknown" }, core.ConnectionError.Duplicate.reason())
+            scan.unsure.push(id)
+        }
+    }
+    for first in [true, false] {
+        for id in ids {
+            if repeated.contains(id) { continue }
+            let priority = ids.len() > core.MONITOR_ROOM && cs.heads.any({ h => h.card == device && h.route.connector == id })
+            if priority == first { cs.inspect(card, id, mut scan)? }
+        }
+    }
+    cs.keep_names(device, mut scan)
+    .Some(move scan)
+}

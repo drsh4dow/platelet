@@ -1,0 +1,123 @@
+namespace seat
+
+/// Only the desktop connection takes a delay lock. The other users of Logind,
+/// including the session probe, keep their own subscriptions and descriptors.
+struct SleepWatch {
+    enabled: bool = false
+    waiting_owner: bool = false
+    granted: bool = false
+    limit_us: Option<u64> = .None
+    subscription_by: Option<u64> = .None
+    answer_by: Option<u64> = .None
+    news: Option<core.SleepNews> = .None
+    inhibit: std.bytes.Bytes = std.bytes.Bytes.new()
+    limit: std.bytes.Bytes = std.bytes.Bytes.new()
+    preparing: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Bounds our wait for replies. This is unrelated to logind's own timer.
+priv const SLEEP_REPLY_NS: u64 = 2_000_000_000
+
+priv fn sleep_property(name: str) -> std.bytes.Bytes {
+    let m = call(MANAGER_PATH, PROPERTIES, "Get")
+    m.push_text(MANAGER)
+    m.push_text(name)
+    m.encode()
+}
+
+/// Subscribe before taking a snapshot: joining a preparation already in progress
+/// cannot rely on receiving another signal before the machine stops.
+fn Control.watch_sleep(mut c: Control, now_ns: u64) {
+    if c.sleep.enabled { return }
+    let rule = "type='signal',sender='$LOGIND',path='$MANAGER_PATH',interface='$MANAGER',member='PrepareForSleep'"
+    c.logind.expect(.WatchSleep, c.logind.bus.ask_bus("AddMatch", [rule]))
+    let m = call(MANAGER_PATH, MANAGER, "Inhibit")
+    for a in ["sleep", "Platelet", "Replace private pictures before sleep", "delay"] { m.push_text(a) }
+    c.sleep = SleepWatch {
+        enabled: true
+        subscription_by: .Some(now_ns.saturating_add(SLEEP_REPLY_NS))
+        inhibit: m.encode()
+        limit: sleep_property("InhibitDelayMaxUSec")
+        preparing: sleep_property("PreparingForSleep")
+    }
+    c.renew_sleep(now_ns, true)
+}
+
+priv fn Request.sleep_reply(r: Request) -> bool { r is .Inhibit | .ReadDelay | .ReadPreparing }
+
+/// Old replies must not displace a new grant. Logind.next closes all unclaimed
+/// descriptors. Keep the previous one until a replacement actually arrives.
+priv fn Control.renew_sleep(mut c: Control, now_ns: u64, startup: bool) {
+    c.logind.talk.pending.retain { p => !p.request.sleep_reply() }
+    c.sleep.granted = false
+    c.sleep.limit_us = .None
+    c.sleep.waiting_owner = !startup && c.logind.talk.owner.is_empty()
+    c.sleep.answer_by = .None
+    if c.sleep.waiting_owner { return }
+    if c.logind.talk.pending.len() + 3 > MOST_PENDING {
+        c.sleep.news = .Some(.Unprotected)
+        return
+    }
+    let .Some((inhibit, limit, preparing)) = c.logind.bus.three_calls(c.sleep.inhibit, c.sleep.limit, c.sleep.preparing) else {
+        c.sleep.news = .Some(.Unprotected)
+        return
+    }
+    c.logind.expect(.Inhibit, inhibit)
+    c.logind.expect(.ReadDelay, limit)
+    c.logind.expect(.ReadPreparing, preparing)
+    c.sleep.answer_by = .Some(now_ns.saturating_add(SLEEP_REPLY_NS))
+}
+
+fn Control.sleep_due(mut c: Control, now_ns: u64) {
+    if !c.sleep.enabled { return }
+    if c.sleep.waiting_owner && !c.logind.talk.owner.is_empty() { c.renew_sleep(now_ns, false) }
+    // The bus subscription and the manager's replacement grant can be
+    // outstanding together. Expiring one must not cancel the other.
+    if c.sleep.subscription_by is .Some(at) && now_ns >= at {
+        c.logind.talk.pending.retain { p => p.request != .WatchSleep }
+        c.sleep.subscription_by = .None
+        c.sleep.news = .Some(.Unprotected)
+    }
+    if c.sleep.answer_by is .Some(at) && now_ns >= at {
+        c.logind.talk.pending.retain { p => !p.request.sleep_reply() }
+        c.sleep.answer_by = .None
+        c.sleep.news = .Some(.Unprotected)
+    }
+}
+
+/// Return news separately from input: even a key already in the queue must
+/// encounter the lock. Neither expiry nor return acknowledges coverage.
+fn Control.sleep_event(mut c: Control, e: LogindEvent, now_ns: u64) -> bool {
+    if !c.sleep.enabled { return false }
+    match e {
+        .WatchingSleep => c.sleep.subscription_by = .None
+        .Inhibited => c.sleep.granted = c.logind.sleep_lock.is_some()
+        .DelayLimit(us) => {
+            c.sleep.limit_us = .Some(us)
+            if us == 0 { c.sleep.news = .Some(.Unprotected) }
+        }
+        .Failed { request, .. } if request.sleep_reply() || request == .WatchSleep => {
+            if request == .WatchSleep { c.sleep.subscription_by = .None }
+            c.sleep.news = .Some(.Unprotected)
+        }
+        .Restarted => {
+            c.renew_sleep(now_ns, false)
+            c.sleep.news = .Some(.Unprotected)
+            return false
+        }
+        .SleepUnclear => c.sleep.news = .Some(.Unclear)
+        .Preparing(false) => {}
+        .Preparing(true) | .PrepareForSleep(true) => {
+            c.sleep.news = .Some(.Preparing { held: c.sleep.granted, limit_us: c.sleep.limit_us })
+        }
+        .PrepareForSleep(false) => {
+            c.renew_sleep(now_ns, false)
+            c.sleep.news = .Some(.Returned)
+        }
+        _ => return false
+    }
+    if !c.logind.talk.pending.any({ p => p.request.sleep_reply() }) {
+        c.sleep.answer_by = .None
+    }
+    true
+}

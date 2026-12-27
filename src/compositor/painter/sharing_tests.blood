@@ -1,0 +1,499 @@
+namespace painter
+
+/// The kernel's timelines as far as `Fences` asks about them. Every handle that it gave has to come back once.
+struct Clockwork {
+    lines: Vec<Cog> = []
+    rings: Vec<Ring> = []
+    given: u32 = 0
+    /// Fences that it gave out for buffers, by their descriptors, and whether what they are for is over.
+    fences: Vec<(i32, bool)> = []
+    /// Whether an app is done with the next buffer that is asked about.
+    drawn: bool = false
+    /// Single immediate import only. No other open between TAKE and succeeded.
+    inspect_fd: bool = false
+    taken_fd: i32 = -1
+    checked_closed: u32 = 0
+    /// What it has no memory for from now on.
+    refuses: u64 = 0
+    interrupted: u64 = 0
+    failed: u32 = 0
+    /// The point comes right between looking and waiting for it.
+    races: bool = false
+    asked: Vec<str> = []
+    /// The CPU time of whoever asks, and what signalling costs of that.
+    spent: u64 = 0
+    costs: u64 = 0
+}
+
+@derive(Copy) struct Cog { handle: u32, reached: u64 }
+@derive(Copy) struct Ring { handle: u32, point: u64, bell: i32 }
+
+/// A descriptor that this program has anyway, and no timeline.
+priv const NO_TIMELINE: i32 = 2
+priv const APPS: events.Lent = events.Lent.made_up(1)
+
+priv fn Clockwork.cog(k: Clockwork, handle: u32) -> Option<u64> { k.lines.find_index { l => l.handle == handle } }
+
+priv fn Clockwork.adds(mut k: Clockwork, reached: u64) -> u32 {
+    k.given += 1
+    k.lines.push(Cog { handle: k.given, reached })
+    k.given
+}
+
+/// The app's GPU gets to that point. The kernel rings for everyone who waits for it or an earlier one.
+priv fn Clockwork.reaches(mut k: Clockwork, handle: u32, point: u64) needs { std.os.Libc } {
+    if k.cog(handle) is .Some(i) { k.lines[i].reached = std.num.max(k.lines[i].reached, point) }
+    k.rings.retain { r =>
+        let over = r.handle == handle && r.point <= point
+        if over { let _ = try std.os.Libc.write(r.bell, [1u8, 0, 0, 0, 0, 0, 0, 0]) }
+        !over
+    }
+}
+
+priv fn pointed_at(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+/// The bell is real, and the clock is that of `k`.
+layer Kernel(k: view std.sync.Mutex<Clockwork>): Timelines needs { Bells, std.os.Libc, std.Unsafe } {
+    fn bell() -> i32 fails { std.os.Errno } { Bells.make(0, QUIET)? }
+    fn succeeded(device: i32, handle: u32) -> bool {
+        let _ = device
+        k.with { mut k =>
+            if k.inspect_fd && k.taken_fd >= 0 {
+                let status = try std.os.Libc.fcntl(k.taken_fd, 1, 0)
+                if status is .Err(e) && e.code == std.os.EBADF { k.checked_closed = handle }
+            }
+            k.cog(handle).is_some() && k.failed != handle
+        }
+    }
+    fn spent() -> u64 { k.with { mut k => k.spent } }
+    fn ask(fd: i32, request: u64, words: [u64]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let were: [u64; 3] = [0; 3]
+        for i in 0..words.len() { if i < 3 { were[i] = words[i] } }
+        let handle = (were[0] & 0xFFFF_FFFF).to_u32()
+        if request == WAIT && k.with({ mut k =>
+            if k.interrupted == 0 { return false }
+            k.interrupted -= 1
+            true
+        }) { fail std.os.Errno { code: std.os.EINTR } }
+        let out: Option<u64> = k.with { mut k =>
+            if request == k.refuses { return .None }
+            match request {
+                NEW => .Some(k.adds(0).to_u64())
+                DESTROY => { let i = k.cog(handle)?; let _ = k.lines.try_remove(i); k.asked.push("destroy"); .Some(0) }
+                TAKE if were[0] >> 32 == A_FENCE => {
+                    let i = k.cog(handle)?
+                    let f = k.fences.find_index({ f => f.0.to_u64() == were[1] })?
+                    if k.inspect_fd {
+                        let raw = k.fences[f].0
+                        if (try std.os.Libc.fcntl(raw, 1, 0)).is_err() { return .None }
+                        k.taken_fd = raw
+                    }
+                    if (k.fences.try_remove(f)?).1 { k.lines[i].reached = 1 }
+                    .Some(0)
+                }
+                TAKE => if were[1] == NO_TIMELINE.to_u64() { .None } else { .Some(k.adds(0).to_u64()) }
+                WAIT => {
+                    let i = k.cog((pointed_at(were[0]) & 0xFFFF_FFFF).to_u32())?
+                    let point = pointed_at(were[1])
+                    // A line that holds a fence has no points, only that.
+                    if k.lines[i].reached < std.num.max(point, 1) { .None } else { .Some(0) }
+                }
+                RING => {
+                    let i = k.cog(handle)?
+                    let point = were[1]
+                    k.rings.push(Ring { handle, point, bell: were[2].to_i32() })
+                    if k.races || k.lines[i].reached >= std.num.max(point, 1) { let at = std.num.max(point, 1); k.reaches(handle, at) }
+                    .Some(0)
+                }
+                SIGNAL => {
+                    let i = k.cog((pointed_at(were[0]) & 0xFFFF_FFFF).to_u32())?
+                    k.lines[i].reached = pointed_at(were[1])
+                    k.spent += k.costs
+                    k.asked.push("signal ${pointed_at(were[1])}")
+                    .Some(0)
+                }
+                FENCE_OF => {
+                    let raw = (try std.os.Libc.open("/dev/null", std.os.O_RDWR | std.os.O_CLOEXEC, 0)).ok()?
+                    let drawn = k.drawn
+                    k.fences.push((raw, drawn))
+                    .Some(raw.to_u64() << 32)
+                }
+                _ => .None
+            }
+        }
+        if request == WAIT && out.is_none() && k.with({ k => k.refuses != WAIT }) { fail std.os.Errno { code: 62 } }
+        let .Some(first) = out else { fail std.os.Errno { code: std.os.ENOMEM } }
+        first
+    }
+}
+
+/// All that `d` tells, once the thread did its part.
+priv fn Guard.says(mut d: Guard) -> Vec<str> needs { Timelines, os.Waiting, std.Unsafe, std.os.Libc } {
+    d.listen()
+    let all: Vec<str> = []
+    while d.next_report() is .Some(e) { all.push(match e { .Reached(w) => "reached ${w.raw}", .AcquireUnknown(w) => "unknown ${w.raw}", .Costly(t) => "costly ${t.raw}", .Capture => "capture", .SignalRoom(t) => "room ${t.raw}", .Released { timeline, point, confirmed } => "release ${timeline.raw} $point $confirmed", .CleanupUnknown => "cleanup unknown" }) }
+    all
+}
+
+priv fn id(raw: u64) -> core.WaitId { core.WaitId { raw } }
+
+/// What the thread is made of, without a thread.
+linear struct Other { room: os.Pinned, helper: os.Helper }
+
+/// The thread does all that it was told.
+fn Other.catches_up(mut o: Other) needs { Timelines, os.Waiting, std.os.Libc, std.Unsafe } {
+    while true {
+        let errand: Option<PendingJob> = o.helper.next()
+        let .Some(e) = errand else { return }
+        e.does(mut o.room, mut o.helper)
+    }
+}
+
+fn both() -> (Guard, Other) needs { Timelines, os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, std.Unsafe } fails { std.os.Errno } {
+    let d = Guard.open(["/dev/null"])?
+    errdefer d.dispose()
+    d.qualified = true
+    let o = Other { room: os.Pinned.open(4096)?, helper: os.Helper.of(d.helper) }
+    o.catches_up()
+    (move d, move o)
+}
+
+/// Every handle and descriptor is gone after.
+priv fn leave(move d: Guard, move o: Other, k: view std.sync.Mutex<Clockwork>, before: u64) needs { Timelines, os.Memory, os.Slots, os.Waiting, std.os.Libc, std.Unsafe, std.test.Asserts } {
+    o.catches_up()
+    d.listen()
+    o.catches_up()
+    d.listen()
+    assert d.extra_refs == 0
+    assert d.delivery.sent.is_empty() && d.delivery.queued.is_empty() && d.delivery.uncertain.is_empty()
+    assert d.timelines.is_empty() && d.delivery.shuts == 0 && d.delivery.signals == 0
+    assert k.with({ mut k => k.lines.len() }) == 0
+    let Other { room, .. } = move o
+    room.close()
+    d.dispose()
+    assert open_now() == before
+}
+
+/// What an app sent.
+fn sent() -> i32 needs { std.os.Libc } { std.os.Libc.open("/dev/null", std.os.O_RDWR | std.os.O_CLOEXEC, 0) ?? -1 }
+
+test "an app's point is told once when it is reached, whatever comes in between and in whichever order" {
+    for order in [[1u64, 2, 3], [3, 1, 2], [2, 3, 1]] {
+        let k = std.sync.Mutex.new(Clockwork {})
+        defer { let _ = std.sync.Mutex.into_inner(move k) }
+        provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+            let before = open_now()
+            let (d, o) = both()?
+            let line = d.take_in(sent()) ?? core.TimelineId { raw: 0 }
+            let handle = k.with { mut k => k.given }
+            for p in order { assert (try d.wait(id(p), line, p)) is .Ok(false) }
+            assert d.says().is_empty()
+            d.forget(id(2))
+            k.with { mut k => k.reaches(handle, 1) }
+            assert d.says() == ["reached 1"]
+            // Somebody rings for nothing.
+            k.with { mut k => k.rings.push(Ring { handle, point: 1, bell: d.bell.borrow().raw_fd() }); k.reaches(handle, 1) }
+            assert d.says().is_empty()
+            k.with { mut k => k.reaches(handle, 9) }
+            assert d.says() == ["reached 3"] && d.says().is_empty()
+            assert (try d.wait(id(4), line, 9)) is .Ok(true)
+            d.close(line)
+            assert (try d.wait(id(5), line, 99)).is_err()
+            leave(move d, move o, k, before)
+        } } }
+    }
+}
+
+test "a point that is reached just while Platelet begins to wait isn't missed" {
+    let k = std.sync.Mutex.new(Clockwork {})
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let (d, o) = both()?
+        let line = d.take_in(sent()) ?? core.TimelineId { raw: 0 }
+        k.with { mut k => k.races = true }
+        assert (try d.wait(id(1), line, 1)) is .Ok(false) && d.says() == ["reached 1"]
+        d.close(line)
+        leave(move d, move o, k, before)
+    } } }
+}
+
+test "what a buffer says itself is waited for, and nothing of that stays, also if nobody waits any more" {
+    let k = std.sync.Mutex.new(Clockwork {})
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let (d, o) = both()?
+        k.with { mut k => k.drawn = true }
+        assert (try d.wait_for(id(1), APPS)) is .Ok(true)
+        k.with { mut k => k.drawn = false }
+        assert (try d.wait_for(id(2), APPS)) is .Ok(false) && (try d.wait_for(id(3), APPS)) is .Ok(false)
+        d.forget(id(2))
+        let last = k.with { mut k => k.given }
+        k.with { mut k => k.reaches(last, 1) }
+        assert d.says() == ["reached 3"]
+        leave(move d, move o, k, before)
+    } } }
+}
+
+test "a kernel without memory never gives permission to read an unfinished drawing" {
+    for refuses in [FENCE_OF, NEW, TAKE, RING] {
+        let k = std.sync.Mutex.new(Clockwork {})
+        defer { let _ = std.sync.Mutex.into_inner(move k) }
+        provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+            let before = open_now()
+            let (d, o) = both()?
+            let line = d.take_in(sent())
+            k.with { mut k => k.refuses = refuses }
+            assert (try d.wait_for(id(1), APPS)).is_err()
+            if line is .Some(l) {
+                let waiting = try d.wait(id(2), l, 5)
+                if refuses == RING { assert waiting.is_err() } else { assert waiting is .Ok(false) }
+                d.forget(id(2))
+                d.close(l)
+            }
+            leave(move d, move o, k, before)
+        } } }
+    }
+}
+
+test "a descriptor that is no timeline is refused, and closed by the thread" {
+    let k = std.sync.Mutex.new(Clockwork {})
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let (d, o) = both()?
+        let line = d.take_in(sent()) ?? core.TimelineId { raw: 0 }
+        k.with { mut k => k.refuses = TAKE }
+        assert d.take_in(sent()) == .None
+        d.close(line)
+        leave(move d, move o, k, before)
+    } } }
+}
+
+test "points are signalled in order and by the thread, which tells who has too much on a timeline" {
+    let k = std.sync.Mutex.new(Clockwork {})
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let (d, o) = both()?
+        let line = d.take_in(sent()) ?? core.TimelineId { raw: 0 }
+        for p in 1..4u64 {
+            assert d.signal(line, p)
+            assert !d.signal(line, p + 1)
+            assert k.with { k => k.asked.len() } == p - 1
+            o.catches_up()
+            assert d.says() == ["release ${line.raw} $p true"]
+            assert !d.signal(line, p) && !d.signal(line, p - 1)
+        }
+        assert k.with { mut k => k.asked.clone() } == ["signal 1", "signal 2", "signal 3"]
+        k.with { mut k => k.costs = COSTLY_NS + 1 }
+        assert d.signal(line, 4)
+        d.close(line)
+        assert !d.signal(line, 5)
+        o.catches_up()
+        assert d.says() == ["costly ${line.raw}", "release ${line.raw} 4 true"]
+        o.catches_up()
+        assert k.with({ mut k => k.asked.clone() }) == ["signal 1", "signal 2", "signal 3", "signal 4", "destroy"]
+        leave(move d, move o, k, before)
+    } } }
+}
+
+test "a thread that is behind hears of everything later, in the same order" {
+    let k = std.sync.Mutex.new(Clockwork {})
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let (d, o) = both()?
+        let line = d.take_in(sent()) ?? core.TimelineId { raw: 0 }
+        let peer = d.take_in(sent()) ?? core.TimelineId { raw: 0 }
+        o.catches_up()
+        d.listen()
+        // Saturate only the real transport. The test consumes the fillers
+        // itself; none represents a descriptor or a device operation.
+        let filler = PendingJob { job: .Shut { id: core.TimelineId { raw: 0 }, fd: -1 }, due: 0 }
+        let count = 0u64
+        while count < 65536 && d.helper.order(filler) { count += 1 }
+        assert d.helper.is_behind()
+        assert d.signal(line, 5) && d.signal(peer, 9)
+        assert d.delivery.queued.len() == 2 && d.delivery.sent.is_empty()
+        if d.delivery.queued.front() is .Some(e) {
+            let job = e.job
+            d.receipt(Receipt { job, confirmed: true, costly: false }, 0)
+            assert !d.has_reports() && !d.signal(line, 6)
+        } else { assert false }
+        for _ in 0..count {
+            let next: Option<PendingJob> = o.helper.next()
+            assert next == .Some(filler)
+        }
+        d.listen()
+        o.catches_up()
+        assert d.says() == ["release ${line.raw} 5 true", "release ${peer.raw} 9 true"]
+        assert k.with { mut k => k.asked.clone() } == ["signal 5", "signal 9"]
+        d.close(line)
+        d.close(peer)
+        leave(move d, move o, k, before)
+    } } }
+}
+
+test "only a GPU buffer has a size, and nobody asks the file itself" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        for folder in ["/proc", "/proc/self", "/proc/self/fdinfo"] { std.sys.Fs.create_dir(folder)? }
+        for (text, size) in [("pos:\t0\nflags:\t02\nsize:\t4096\ncount:\t2\nexp_name:\ti915\n", Option<u64>.Some(4096)), ("pos:\t0\nflags:\t02\nsize:\t4096\n", .None), ("size:\tmany\nexp_name:\tx\n", .None)] {
+            std.sys.write_text("/proc/self/fdinfo/2", text)?
+            assert size_of(events.Lent.over(2)) == size
+        }
+        assert size_of(events.Lent.over(77)) == .None
+    }
+}
+
+test "a failed implicit snapshot stays unknown even when the next writer succeeds" {
+    for immediate in [true, false] {
+        let k = std.sync.Mutex.new(Clockwork {})
+        defer { let _ = std.sync.Mutex.into_inner(move k) }
+        provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+            let before = open_now()
+            let (d, o) = both()?
+            k.with { mut k => k.drawn = immediate; k.failed = 1 }
+            assert (try d.wait_for(id(4), APPS)) is .Ok(false)
+            if !immediate {
+                assert d.says().is_empty()
+                k.with { mut k => k.reaches(1, 1) }
+            }
+            assert d.says() == ["unknown 4"]
+            k.with { mut k => k.drawn = false; k.failed = 0 }
+            assert (try d.wait_for(id(5), APPS)) is .Ok(false)
+            k.with { mut k => k.reaches(2, 1) }
+            assert d.says() == ["reached 5"] && d.says().is_empty()
+            d.forget(id(4))
+            leave(move d, move o, k, before)
+        } } }
+    }
+}
+
+test "a consumed timeline bell requires either a successful recheck or one unknown" {
+    for interrupts in [0u64, 1, 2] {
+        let k = std.sync.Mutex.new(Clockwork {})
+        defer { let _ = std.sync.Mutex.into_inner(move k) }
+        provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+            let before = open_now()
+            let (d, o) = both()?
+            let line = d.take_in(sent()) ?? core.TimelineId { raw: 0 }
+            assert (try d.wait(id(7), line, 10)) is .Ok(false)
+            k.with { mut k =>
+                if interrupts == 0 { k.refuses = WAIT }
+                k.interrupted = interrupts
+                k.reaches(1, 10)
+            }
+            assert d.says() == [if interrupts == 1 { "reached 7" } else { "unknown 7" }]
+            k.with { mut k => k.refuses = 0 }
+            assert (try d.wait(id(8), line, 11)) is .Ok(false)
+            k.with { mut k => k.reaches(1, 11) }
+            assert d.says() == ["reached 8"] && d.says().is_empty()
+            d.forget(id(7))
+            d.close(line)
+            leave(move d, move o, k, before)
+        } } }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn immediate_snapshot(mut d: Guard) needs { Timelines, std.os.Libc, std.Unsafe } {
+    assert (try d.wait_for(id(9), APPS)) is .Ok(true)
+}
+
+test "an immediate implicit check has already returned the temporary descriptor" {
+    let k = std.sync.Mutex.new(Clockwork {
+        drawn: true, inspect_fd: true, lines: Vec.with_capacity<Cog>(1)
+        fences: Vec.with_capacity<(i32, bool)>(1), asked: Vec.with_capacity<str>(1)
+    })
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let d = Guard.open(["/dev/null"])?
+        immediate_snapshot(mut d)
+        assert k.with({ k => k.given == 1 && k.checked_closed == 1 && k.fences.is_empty() && k.lines.is_empty() })
+        assert !d.has_reports() && d.waits.is_empty()
+        d.dispose()
+        assert open_now() == before
+    } } }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn mixed_bell(mut d: Guard) needs { Timelines, os.Waiting, std.os.Libc, std.Unsafe } {
+    d.listen()
+    assert d.next_report() == .Some(.Reached(id(1)))
+    assert d.next_report() == .Some(.AcquireUnknown(id(3)))
+    assert d.next_report() == .Some(.Reached(id(4)))
+    assert d.next_report() == .Some(.Reached(id(6)))
+    assert !d.has_reports() && d.waits.len() == 3
+    assert d.waits[0].id == id(2) && !d.waits[0].unknown
+    assert d.waits[1].id == id(3) && d.waits[1].unknown
+    assert d.waits[2].id == id(5) && d.waits[2].unknown
+}
+
+test "one bell keeps implicit results and surviving waits in registration order" {
+    let k = std.sync.Mutex.new(Clockwork { asked: Vec.with_capacity<str>(6) })
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let d = Guard.open(["/dev/null"])?
+        for n in 1..=6u64 { assert (try d.wait_for(id(n), APPS)) is .Ok(false) }
+        k.with { mut k => k.failed = 5; k.reaches(5, 1) }
+        assert d.says() == ["unknown 5"]
+        k.with { mut k =>
+            k.failed = 3
+            for h in [6u32, 4, 3, 1] { k.reaches(h, 1) }
+        }
+        mixed_bell(mut d)
+        k.with { mut k => k.failed = 0; k.reaches(2, 1) }
+        assert d.says() == ["reached 2"] && d.says().is_empty()
+        d.forget(id(3))
+        d.forget(id(5))
+        assert d.waits.is_empty() && k.with({ k => k.lines.is_empty() && k.asked.len() == 6 })
+        d.dispose()
+        assert open_now() == before
+    } } }
+}
+
+test "failed implicit destroys keep both charges and report cleanup once before readiness" {
+    let k = std.sync.Mutex.new(Clockwork {})
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let d = Guard.open(["/dev/null"])?
+        for n in 1..=2u64 { assert (try d.wait_for(id(n), APPS)) is .Ok(false) }
+        k.with { mut k => k.refuses = DESTROY; k.reaches(2, 1); k.reaches(1, 1) }
+        assert d.says() == ["cleanup unknown", "reached 1", "reached 2"]
+        k.with { mut k => k.refuses = 0 }
+        d.forget(id(1))
+        d.forget(id(2))
+        assert d.says().is_empty() && d.lost_snapshots == 2 && d.waits.is_empty()
+        assert k.with({ k => k.lines.len() == 2 && k.asked.is_empty() })
+        d.dispose()
+        assert open_now() == before
+    } } }
+}
+
+test "implicit waits survive a stopped signal helper with explicit sync disabled" {
+    let k = std.sync.Mutex.new(Clockwork {})
+    defer { let _ = std.sync.Mutex.into_inner(move k) }
+    provide { std.Unsafe } { provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc, Bells } { provide { Kernel(k) } {
+        let before = open_now()
+        let d = Guard.open(["/dev/null"])?
+        assert !d.qualified && !d.can_open()
+        assert (try d.wait_for(id(1), APPS)) is .Ok(false)
+        let helper = os.Helper.of(d.helper)
+        helper.stop("lost")
+        assert d.says() == ["cleanup unknown"] && d.helper.has_given_up()
+        assert (try d.wait_for(id(2), APPS)) is .Ok(false)
+        k.with { mut k => k.reaches(2, 1) }
+        assert d.says() == ["reached 2"]
+        k.with { mut k => k.reaches(1, 1) }
+        assert d.says() == ["reached 1"] && d.says().is_empty()
+        assert !d.can_open() && d.waits.is_empty() && k.with({ k => k.lines.is_empty() })
+        d.dispose()
+        assert open_now() == before
+    } } }
+}

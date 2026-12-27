@@ -1,0 +1,182 @@
+namespace core.frame
+
+/// Only this transient sample can contain a borrowed descriptor. The state
+/// retained after submission refers to the upload by ticket alone.
+@derive(Copy, Eq) pub struct CursorSample {
+    pub mark: Mark
+    pub from: core.Rect
+    pub pixels: Option<core.Pixels> = .None
+    pub buffer: core.Key = core.Key.NONE
+}
+
+@derive(Copy, Eq, Show) pub struct Mark { pub to: core.Rect, pub image: CursorImage }
+@derive(Copy, Eq, Show) pub enum CursorImage { Theme(core.TextureId, core.Rect), App(core.pictures.PictureId, u64) }
+
+@derive(Copy, Eq, Show) struct Placement {
+    lit: bool = false
+    confirmed: Option<Sprite> = .None
+    pending: Option<Change> = .None
+    uncertain: bool = false
+    refused: Option<CursorImage> = .None
+    paint: Option<Mark> = .None
+    retry: Option<u64> = .None
+    attempts: u32 = 0
+    unavailable: Option<core.TextureId> = .None
+}
+
+@derive(Copy, Eq, Show) struct Sprite { upload: u64, mark: Mark, turn: settings.Turn }
+@derive(Copy, Eq, Show) struct Change { ticket: u64, next: Option<Sprite> }
+@derive(Copy, Eq) struct CursorRead { ticket: u64, output: core.OutputId, buffer: core.Key }
+
+/// Losing a worker does not finish a read. At capacity use the painter until
+/// a worker positively answers. Never evict unanswered reads on unplug.
+@derive(Eq) struct CursorReads {
+    last: u64 = 0
+    lost: bool = false
+    open: Vec<CursorRead> = Vec.with_capacity<CursorRead>(64)
+}
+
+@derive(Copy, Eq, Show) pub struct CursorCounts {
+    pub submitted: u64 = 0
+    pub refused: u64 = 0
+    pub painted: u64 = 0
+    pub direct_fallbacks: u64 = 0
+    pub last_motion_to_queue_ns: u64 = 0
+    pub last_motion_to_flip_ns: Option<u64> = .None
+}
+
+/// Only a settled, composited frame without a painted pointer can supply a hidden-cursor capture.
+pub fn Output.can_capture(o: Output) -> bool {
+    o.shows_windows && o.card == .Idle && !o.wants_frame() && !o.turns && o.images.current().is_some() && o.cursor.paint.is_none()
+}
+
+pub fn Monitors.cursors_clear(m: Monitors) -> bool {
+    !m.reads.lost && m.reads.open.is_empty() && !m.all.any({ o => o.cursor.pending.is_some() || o.cursor.confirmed.is_some() || o.cursor.uncertain })
+}
+
+fn Placement.answer(mut p: Placement, ticket: u64, result: core.CursorResult) -> Option<Mark> {
+    let change = p.pending?
+    if change.ticket != ticket { return .None }
+    p.pending = .None
+    p.uncertain = result == .Uncertain
+    p.confirmed = if result == .Applied { change.next } else { .None }
+    if result != .Applied && change.next is .Some(sprite) { p.refused = .Some(sprite.mark.image) }
+    if p.uncertain && change.next.is_none() { p.attempts = MAX_RETRIES }
+    .Some(p.confirmed?.mark)
+}
+
+pub fn Monitors.cursor_answer(mut m: Monitors, output: core.OutputId, ticket: u64, result: core.CursorResult, mut buffers: core.buffers.Buffers) -> Option<(core.pictures.PictureId, u64)> {
+    if m.reads.open.find_index({ r => r.output == output && r.ticket == ticket }) is .Some(i) {
+        if m.reads.open.try_remove(i) is .Some(r) { buffers.let_go(r.buffer) }
+    }
+    let i = m.all.find_index({ o => o.id == output })?
+    if !(m.all[i].cursor.pending is .Some(change) && change.ticket == ticket) { return .None }
+    if result != .Applied { m.all[i].cursor_counts.refused += 1 }
+    let mark = m.all[i].cursor.answer(ticket, result)?
+    if mark.image is .App(id, version) { .Some((id, version)) } else { .None }
+}
+
+priv const MAX_RETRIES: u32 = 3
+
+/// One order per monitor in flight. During a slow upload subsequent turns
+/// replace the desired sample, never the identity of the outstanding order.
+pub fn Monitors.place_cursor(mut m: Monitors, i: u64, sample: Option<CursorSample>, mut buffers: core.buffers.Buffers, mut textures: Textures, moved: u64, now: u64) needs { core.Screens, core.Painter } {
+    if m.holds_back() { return }
+    let o = m.all[i]
+    if !o.cursor.lit { return }
+    let before = o.cursor.paint
+    o.update_cursor(mut m.cursor_plan, mut m.reads, mut buffers, sample, moved, now)
+    if before != o.cursor.paint {
+        o.dirty = true
+        o.cursor_motion = if o.cursor.paint.is_some() { .Some(moved) } else { .None }
+    }
+    if o.cursor.paint is .Some(mark) && mark.image is .Theme(texture, _) && sample is .Some(s) && s.pixels is .Some(pixels) {
+        if o.cursor.unavailable != .Some(texture) && !textures.is_on(texture, o.artist()) {
+            let _ = try textures.upload(texture, o.artist(), pixels, core.Region.NONE, now)
+        }
+    }
+    m.all[i] = o
+}
+
+priv fn Output.update_cursor(mut o: Output, mut plan: core.Plan, mut reads: CursorReads, mut buffers: core.buffers.Buffers, sample: Option<CursorSample>, moved: u64, now: u64) needs { core.Screens } {
+    let p = o.cursor
+    let mark: Option<Mark> = if sample is .Some(s) { .Some(s.mark) } else { .None }
+    let can_show = sample is .Some(s) && s.pixels.is_some() && p.refused != .Some(s.mark.image) && s.from.w <= 256 && s.from.h <= 256 && (s.buffer == core.Key.NONE || reads.open.len() < 64)
+    let desired: Option<CursorSample> = if can_show && !p.uncertain { sample } else { .None }
+    o.cursor.paint = if desired.is_none() { mark } else { .None }
+    if p.pending.is_some() { return }
+    let ticket = reads.last.saturating_add(1)
+    let .Some((action, next)) = p.propose(desired, ticket, o.turn) else {
+        o.cursor.retry = .None
+        o.cursor.attempts = 0
+        return
+    }
+    if p.retry is .Some(at) {
+        if now < at && (desired.is_some() || p.uncertain) { return }
+    }
+    o.cursor.retry = .None
+    if p.attempts >= MAX_RETRIES || ticket == reads.last { o.cursor.paint = mark; return }
+    plan.hardware_layers.clear()
+    plan.cursor = .Some(core.CursorPlan { ticket, motion_ns: if next.is_some() { .Some(moved) } else { .None }, action })
+    let answer: Result<(), core.ScreenError> = if core.Screens.accepts(o.id, plan) { try core.Screens.commit(o.id, plan) } else { .Err(.Refused) }
+    plan.cursor = .None
+    if answer is .Err(error) {
+        if error == .Busy && p.attempts + 1 < MAX_RETRIES {
+            o.cursor.retry = .Some(now.saturating_add(10_000_000))
+            o.cursor.attempts += 1
+            return
+        }
+        o.cursor_counts.refused += 1
+        if next is .Some(sprite) {
+            o.cursor.refused = .Some(sprite.mark.image)
+            if p.confirmed.is_some() { o.cursor.retry = .Some(now) }
+        } else { o.cursor.uncertain = true; o.cursor.attempts = MAX_RETRIES }
+        o.cursor.paint = mark
+        return
+    }
+    reads.last = ticket
+    if action is .Show { .. } && sample is .Some(s) && s.buffer != core.Key.NONE {
+        buffers.hold(s.buffer)
+        reads.open.push(CursorRead { ticket, output: o.id, buffer: s.buffer })
+    }
+    o.cursor.pending = .Some(Change { ticket, next })
+    o.cursor.attempts = 0
+    o.cursor_counts.submitted += 1
+    if next.is_some() { o.cursor_counts.last_motion_to_queue_ns = now.saturating_sub(moved) }
+}
+
+fn Placement.propose(p: Placement, sample: Option<CursorSample>, ticket: u64, turn: settings.Turn) -> Option<(core.CursorAction, Option<Sprite>)> {
+    if p.pending.is_some() { return .None }
+    let .Some(s) = sample else {
+        if p.confirmed.is_some() || p.uncertain { return .Some((.Hide, .None)) }
+        return .None
+    }
+    let to = s.mark.to
+    if p.confirmed is .Some(was) && was.turn == turn && was.mark.image == s.mark.image && was.mark.to.w == to.w && was.mark.to.h == to.h {
+        if was.mark.to == to { return .None }
+        return .Some((.Move { upload: was.upload, to, turn }, .Some(Sprite { mark: s.mark, ..was })))
+    }
+    .Some((.Show { pixels: s.pixels?, from: s.from, to, turn }, .Some(Sprite { upload: ticket, mark: s.mark, turn })))
+}
+
+fn Mark.draw(a: Mark, pictures: core.pictures.Pictures, textures: Textures, o: Output, mut stack: Stack) {
+    match a.image {
+        .App(picture, version) => if pictures.changed(picture) == version && pictures.drawable(textures, picture, o.artist()) {
+            pictures.draw(textures, picture, o.artist(), a.to, mut stack)
+        }
+        .Theme(texture, r) => if textures.is_on(texture, o.artist()) {
+            let from = core.Crop { x: r.x * 256, y: r.y * 256, w: r.w * 256, h: r.h * 256 }
+            stack.add(.None, core.Item { to: a.to, seen: a.to, fill: .Texture { texture, from } })
+        }
+    }
+}
+
+fn Placement.hear(mut p: Placement, e: core.PaintEvent, artist: core.GpuId) -> bool {
+    if e is .Emptied { gpu } && gpu == artist { p.unavailable = .None }
+    if e is .Invalidated { gpu, texture } && gpu == artist && (texture.is_none() || texture == p.unavailable) { p.unavailable = .None }
+    if e is .Released { gpu, texture } && gpu == artist && p.unavailable == .Some(texture) { p.unavailable = .None }
+    let .Some(mark) = p.paint else { return false }
+    let .Theme(wanted, _) = mark.image else { return false }
+    if e is .Refused { gpu, texture, .. } && gpu == artist && wanted == texture { p.unavailable = .Some(texture) }
+    e is .Taken { gpu, texture, .. } && gpu == artist && wanted == texture
+}

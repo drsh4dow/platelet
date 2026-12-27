@@ -1,0 +1,221 @@
+namespace core.buffers
+
+/// One set per GPU buffer with unfinished drawings. Its texture is
+/// permanent, even after the last cache entry disappears. Destination
+/// numbers are full service identities, never bit positions.
+@derive(Eq, Show) struct Drawings {
+    sets: core.Pool<Readers>
+    ids: Index
+    root: core.Key = core.Key.NONE
+    last: core.FinishId = core.FinishId {}
+}
+
+@derive(Eq, Show) struct Readers {
+    texture: core.TextureId
+    buffer: core.Key
+    head: core.Key = core.Key.NONE
+    active: u64 = 0
+    /// Reads since the last Finish. A paint alone does not request
+    /// another Finish when the previous one ends.
+    waiting: u64 = 0
+    due: u64 = 0
+    gpus: [core.GpuId; 64] = [core.GpuId { raw: 0 }; 64]
+    batches: [core.FinishId; 64] = [core.FinishId {}; 64]
+}
+
+/// One hold for each set bit. A commit can have a drawing both before
+/// and after the same request. Link just the uses with such holds.
+@derive(Copy, Eq, Show) struct Drawn {
+    sent: u64 = 0
+    waiting: u64 = 0
+    next: core.Key = core.Key.NONE
+}
+
+fn Drawings.new() -> Drawings {
+    Drawings { sets: core.Pool.with_capacity<Readers>(1), ids: Index.new(1) }
+}
+
+/// Each set has at least one admitted use. Reserve for every such use
+/// before accepting any GPU buffer, even on a producer with no monitor.
+pub fn Buffers.reserve_drawings(mut b: Buffers) {
+    b.drawings.sets.reserve(CAPACITY)
+    b.drawings.ids.nodes.reserve(2 * CAPACITY)
+}
+
+fn Drawings.key(d: Drawings, texture: core.TextureId) -> Option<core.Key> {
+    d.ids.find(d.root, texture.raw)
+}
+
+priv fn Drawings.get(d: Drawings, texture: core.TextureId) -> Option<view Readers> from { d } {
+    d.sets.get(d.key(texture)?)
+}
+
+fn Readers.slot(r: Readers, gpu: core.GpuId) -> Option<u64> {
+    let bits = r.active
+    while bits != 0 {
+        let i = bits.trailing_zeros()
+        if r.gpus[i] == gpu { return .Some(i) }
+        bits = bits & (bits - 1)
+    }
+    .None
+}
+
+pub fn Buffers.drawing_pending(b: Buffers, gpu: core.GpuId, texture: core.TextureId) -> bool {
+    let .Some(r) = b.drawings.get(texture) else { return false }
+    let .Some(slot) = r.slot(gpu) else { return false }
+    r.batches[slot].raw != 0 || r.due & (1u64 << slot) != 0
+}
+
+/// An accepted import reserves its future departure until its cache
+/// goes away. A departed use reserves its place through its last reply.
+/// At the limit only a new destination for this one texture waits.
+pub fn Buffers.drawing_room(b: Buffers, texture: core.TextureId, gpu: core.GpuId, current: () -> core.pictures.Gpus) -> bool {
+    let .Some(r) = b.drawings.get(texture) else { return true }
+    let n = r.active.popcount()
+    if n < 60 || r.slot(gpu).is_some() { return true }
+    let residents = current()
+    if residents.has(gpu) { return true }
+    for entry in residents.all {
+        if entry is .Some(other) && r.slot(other).is_none() { n += 1 }
+    }
+    n < 64
+}
+
+/// Zero has no matching answer. Exhaustion keeps every later hold.
+fn Drawings.issue(mut d: Drawings) -> core.FinishId {
+    if d.last.raw == std.u64.MAX { return core.FinishId {} }
+    d.last.raw += 1
+    d.last
+}
+
+priv fn Drawings.ensure(mut d: Drawings, texture: core.TextureId, buffer: core.Key) -> core.Key {
+    if d.key(texture) is .Some(key) { return key }
+    let key = d.sets.add(Readers { texture, buffer })
+    d.root = d.ids.insert(d.root, texture.raw, key)
+    key
+}
+
+/// Record one exact use after scene admission. A texture can be
+/// visible through several uses with different release obligations.
+pub fn Buffers.sampled(mut b: Buffers, gpu: core.GpuId, texture: core.TextureId, commit: core.Key) {
+    assert b.shown(commit) is .Some(f) && f.texture == .Some(texture) && b.is_ready(commit)
+    b.remember(gpu, texture, commit)
+}
+
+/// Departures on an available cache also ask for the last drawing
+/// before the departure. Only one request per destination can fly.
+pub fn Buffers.end_drawing(mut b: Buffers, gpu: core.GpuId, texture: core.TextureId, commit: core.Key) -> core.FinishId {
+    b.remember(gpu, texture, commit)
+    b.cut(gpu, texture)
+}
+
+priv fn Buffers.remember(mut b: Buffers, gpu: core.GpuId, texture: core.TextureId, commit: core.Key) {
+    let buffer = b.shown_key(commit)
+    assert buffer != core.Key.NONE
+    let key = b.drawings.ensure(texture, buffer)
+    let .Some(r) = b.drawings.sets.get(key) else { assert false; return }
+    assert r.buffer == buffer
+    let seen = r.slot(gpu)
+    let slot = seen ?? (~r.active).trailing_zeros()
+    assert slot < 64
+    let (bit, head) = (1u64 << slot, r.head)
+    let already = r.waiting & bit != 0
+    let add = false
+    let held = b.uses.change(commit) { mut u =>
+        if u.drawn.waiting & bit != 0 { return }
+        add = u.drawn.sent == 0 && u.drawn.waiting == 0
+        if add { u.drawn.next = head }
+        u.drawn.waiting = u.drawn.waiting | bit
+        assert u.holds > 0
+        u.holds += 1
+    }
+    assert held
+    if add || !already {
+        let linked = b.drawings.sets.change(key) { mut r =>
+            if add { r.head = commit }
+            r.waiting = r.waiting | bit
+            if seen.is_none() {
+                r.active = r.active | bit
+                r.gpus[slot] = gpu
+                assert r.batches[slot].raw == 0
+            }
+        }
+        assert linked
+    }
+}
+
+pub fn Buffers.expects_finish(b: Buffers, gpu: core.GpuId, texture: core.TextureId, batch: core.FinishId) -> bool {
+    if batch.raw == 0 { return false }
+    let .Some(r) = b.drawings.get(texture) else { return false }
+    r.slot(gpu) is .Some(i) && r.batches[i] == batch
+}
+
+/// Walk this buffer's linked uses once, newest first. Settlement pops
+/// last releases in the reverse order. Promotion does not take a new hold.
+fn Buffers.pay_drawings(mut b: Buffers, first: core.Key, bit: u64, promote: bool) -> (core.Key, bool) {
+    let (head, previous, here) = (first, core.Key.NONE, first)
+    let (waiting, visited) = (false, 0u64)
+    while here != core.Key.NONE {
+        assert visited < CAPACITY
+        visited += 1
+        let (next, cleared, done) = (core.Key.NONE, false, false)
+        let found = b.uses.change(here) { mut u =>
+            next = u.drawn.next
+            cleared = u.drawn.sent & bit != 0
+            u.drawn.sent = u.drawn.sent & ~bit
+            if u.drawn.waiting & bit != 0 {
+                waiting = true
+                if promote {
+                    u.drawn.sent = u.drawn.sent | bit
+                    u.drawn.waiting = u.drawn.waiting & ~bit
+                }
+            }
+            done = u.drawn.sent == 0 && u.drawn.waiting == 0
+            if done { u.drawn.next = core.Key.NONE }
+        }
+        assert found
+        if !done { previous = here } else if previous == core.Key.NONE { head = next } else {
+            let linked = b.uses.change(previous) { mut u => u.drawn.next = next }
+            assert linked
+        }
+        if cleared { b.let_go(here) }
+        here = next
+    }
+    (head, waiting)
+}
+
+/// A late, duplicate or crossed answer cannot release even a single use.
+/// A promoted request always gets a fresh number, including after loss.
+pub fn Buffers.finished_drawing(mut b: Buffers, gpu: core.GpuId, texture: core.TextureId, batch: core.FinishId) -> core.FinishId {
+    let none = core.FinishId {}
+    if batch.raw == 0 { return none }
+    let .Some(key) = b.drawings.key(texture) else { return none }
+    let .Some(r) = b.drawings.sets.get(key) else { return none }
+    let .Some(slot) = r.slot(gpu) else { return none }
+    if r.batches[slot] != batch { return none }
+    let (first, bit) = (r.head, 1u64 << slot)
+    let due = r.due & bit != 0
+    let next = if due { b.drawings.issue() } else { none }
+    let (head, waiting) = b.pay_drawings(first, bit, next.raw != 0)
+    assert !due || waiting
+    if head == core.Key.NONE {
+        assert !waiting
+        b.drawings.root = b.drawings.ids.remove(b.drawings.root, texture.raw)
+        let _ = b.drawings.sets.remove(key)
+    } else {
+        let found = b.drawings.sets.change(key) { mut r =>
+            r.head = head
+            r.batches[slot] = next
+            if next.raw != 0 {
+                r.due = r.due & ~bit
+                r.waiting = r.waiting & ~bit
+            }
+            if !waiting {
+                r.active = r.active & ~bit
+                r.gpus[slot] = core.GpuId { raw: 0 }
+            }
+        }
+        assert found
+    }
+    next
+}

@@ -1,0 +1,314 @@
+namespace bus
+
+/// Pad the path in whole alignment units, leaving the two arguments at the end.
+priv fn device_template(size: u64) -> std.bytes.Bytes {
+    let m = wire.dbus.Message { kind: .Call, path: "/", member: "TakeDevice" }
+    m.push_u32(0)
+    m.push_u32(0)
+    let bare = m.encode().len()
+    assert size >= bare && (size - bare) % 8 == 0
+    m.path.push("d".repeat(size - bare))
+    let bytes = m.encode()
+    assert bytes.len() == size
+    bytes
+}
+
+/// Start after the greeting drains. Two large device calls exhaust the real
+/// allowance. Two pauses fit alongside them. Five successful calls suffice
+/// to cover both refusals and reuse. A short write leaves one byte: the charge depends
+/// only on emptiness. The ordering proof covers cuts inside every piece.
+@derive(Copy, Eq, Hash, Show) priv struct Pressure {
+    serial: u32 = 0
+    waiting: u64 = 0
+    charged: u64 = 0
+    can_pause: bool = true
+}
+
+@derive(Copy, Eq, Hash, Show) priv enum Demand { Device, Pause, LeaveOne, Drain }
+@derive(Copy, Eq) priv enum PressureBug { None, Borrow, Carry, Crowd }
+@derive(Copy) priv struct PressureModel { bug: PressureBug = .None }
+
+impl verify.Model<Pressure, Demand> for PressureModel {
+    fn init(_m: Self, mut out: Vec<Pressure>) { out.push(Pressure {}) }
+
+    fn actions(_m: Self, _s: Pressure, mut out: Vec<Demand>) {
+        out.push(.Device)
+        out.push(.Pause)
+        out.push(.LeaveOne)
+        out.push(.Drain)
+    }
+
+    fn step(m: Self, s: Pressure, a: Demand) -> Option<Pressure> {
+        let next = s
+        match a {
+            .Device => if s.serial < 5 && (s.charged < 32768 || m.bug == .Borrow) {
+                next.charged += 16384
+                next.waiting += 16384
+                next.serial += 1
+            }
+            .Pause => if s.serial < 5 && s.can_pause {
+                next.can_pause = s.waiting + 32768 <= 40960 + s.charged
+                next.waiting += 16384
+                next.serial += 1
+            }
+            .LeaveOne => if s.waiting > 1 {
+                next.waiting = 1
+                next.can_pause = true
+            }
+            .Drain => {
+                next.waiting = 0
+                next.can_pause = true
+                if m.bug != .Carry { next.charged = 0 }
+            }
+        }
+        if m.bug == .Crowd && a == .Device { next.can_pause = false }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Pressure, mut broken: Vec<verify.FailureId>) {
+        if s.charged > 32768 { broken.push(verify.FailureId.invariant("devices", .Custom("over budget"))) }
+        if s.waiting == 0 && s.charged != 0 { broken.push(verify.FailureId.invariant("devices", .Custom("still charged"))) }
+        if s.can_pause != (s.waiting <= 24576 + s.charged) { broken.push(verify.FailureId.invariant("devices", .Custom("pause room"))) }
+    }
+}
+
+impl verify.Named<Demand> for PressureModel {
+    fn action_name(_m: Self, a: Demand) -> str {
+        match a { .Device => "device", .Pause => "pause", .LeaveOne => "short write", .Drain => "drain" }
+    }
+}
+
+priv struct PressureCode { outbox: Outbox = Outbox.new(), call: std.bytes.Bytes, refill: bool = false }
+
+impl verify.Snapshot<OutSaved> for PressureCode {
+    fn save(c: Self) -> OutSaved { c.outbox.saved() }
+    fn restore(mut c: Self, move saved: OutSaved) { c.outbox = saved.into_outbox() }
+}
+
+impl verify.Sut<Pressure, Demand> for PressureCode {
+    fn reset(mut c: Self) {
+        c.outbox = Outbox.new()
+        c.outbox.let_in()
+        let n = c.outbox.waiting().len()
+        c.outbox.sent(n)
+    }
+
+    fn apply(mut c: Self, a: Demand) fails { verify.Refused } {
+        let before = c.outbox.serial
+        let n = c.outbox.waiting().len()
+        match a {
+            .Device => if before < 5 {
+                let accepted = c.outbox.device_again(c.call, [226, 7])
+                if accepted is .Some(serial) {
+                    if serial != before + 1 || serial != c.outbox.serial { fail verify.Refused {} }
+                } else if before != c.outbox.serial { fail verify.Refused {} }
+            }
+            .Pause => if before < 5 && c.outbox.fits(c.call.len()) {
+                if c.outbox.call_again(c.call, [226, 7]) != before + 1 { fail verify.Refused {} }
+            }
+            .LeaveOne => if n > 1 {
+                c.outbox.sent(n - 1)
+                if c.refill { c.outbox.devices = 0 }
+            }
+            .Drain => if n > 0 { c.outbox.sent(n) }
+        }
+    }
+
+    fn observe(c: Self) -> Pressure {
+        Pressure { serial: c.outbox.serial, waiting: c.outbox.waiting().len(), charged: c.outbox.devices, can_pause: c.outbox.fits(c.call.len()) }
+    }
+}
+
+test "device requests leave pause room through short writes and regain their allowance on drain" {
+    let sp = verify.spec<PressureModel, Pressure, Demand>(PressureModel {})
+    let found = sp.try_explore(.{ name: "devices" })
+    assert found.verdict is .Proved { .. }
+    let space = found.space
+    assert space.states_len() == 76
+    let code = PressureCode { call: device_template(16384) }
+    let kept = sp.try_refine(space, mut code, .{ name: "devices" }) { s: Pressure => s }
+    kept.assert_proved()
+    assert kept is .Proved { .. }
+    let wrong = PressureCode { call: device_template(16384), refill: true }
+    verify.breaks("short write", sp.try_refine(space, mut wrong, .{ name: "devices" }) { s: Pressure => s }, .{}).assert_caught()
+}
+
+test "the device proof catches borrowing, holding the charge after drain and losing pause room" {
+    for (bug, rule) in [(PressureBug.Borrow, "over budget"), (.Carry, "still charged"), (.Crowd, "pause room")] {
+        let found = verify.spec<PressureModel, Pressure, Demand>(PressureModel { bug }).try_explore(.{ name: "devices" })
+        verify.breaks(rule, found.verdict, op: .Some("devices"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+    }
+}
+
+test "device requests wait for admission without disturbing Hello or the three held calls" {
+    provide { Host } {
+        let (near, peer) = pair()?
+        defer peer.close()
+        let b = Bus.over(move near)?
+        defer b.close()
+        let call = device_template(256)
+        let held = numbered(9).encode()
+        let before = b.outbox.saved()
+        assert b.device_again(call, [226, 7]).is_none()
+        assert b.call_again(call, [226, 7], true).is_none()
+        assert b.outbox.saved() == before
+        assert b.three_calls(held, held, held) == .Some((2, 3, 4))
+        let _ = b.next_message()?
+        assert heard(mut peer)?.view_of() == std.bytes.of_str(GREETING).view_of()
+        let pending = b.outbox.saved()
+        assert b.device_again(call, [226, 7]).is_none() && b.outbox.saved() == pending
+        say_bytes(mut peer, std.bytes.of_str(WELCOME))?
+        let _ = b.next_message()?
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("BEGIN\r\n")
+        let hello = to_bus("Hello")
+        hello.serial = 1
+        expected.push_bytes(hello.encode())
+        for i in 2..=4u32 {
+            let m = numbered(9)
+            m.serial = i
+            expected.push_bytes(m.encode())
+        }
+        assert heard(mut peer)?.view_of() == expected.view_of()
+        assert b.device_again(call, [226, 7]) == .Some(5)
+        let _ = b.next_message()?
+        let m = wire.dbus.Message.decode(heard(mut peer)?, 0)?
+        assert m.serial == 5 && m.member == "TakeDevice"
+        let args = m.arguments("uu")?
+        assert args.u32()? == 226 && args.u32()? == 7
+    }
+}
+
+test "a short or oversized device template cannot overwrite a header or cost the next serial" {
+    provide { Host } {
+        let (b, peer) = connected(LARGEST_MESSAGE)?
+        defer b.close()
+        defer peer.close()
+        let call = device_template(256)
+        let before = b.outbox.saved()
+        for n in 0..call.len() {
+            assert b.device_again(call.view_of()[..n], [226, 7]).is_none()
+        }
+        assert b.device_again(call, []).is_none()
+        assert b.device_again(call, [226]).is_none()
+        assert b.device_again(call, [226, 7, 0]).is_none()
+        assert b.device_again(numbered(1).encode(), [226, 7]).is_none()
+        assert b.device_again(device_template(32776), [226, 7]).is_none()
+        let longer = device_template(256)
+        longer.push_byte(0)
+        assert b.device_again(longer, [226, 7]).is_none()
+        let wrong_order = device_template(256)
+        wrong_order.put_u32_le(0, 0x01000142)
+        assert b.device_again(wrong_order, [226, 7]).is_none()
+        let broken = device_template(256)
+        broken.put_u32_le(12, std.u32.MAX)
+        assert b.device_again(broken, [226, 7]).is_none()
+        assert b.outbox.saved() == before
+        b.outbox.serial = std.u32.MAX - 1
+        assert b.device_again(call, [226, 7]) == .Some(std.u32.MAX)
+        assert b.device_again(call, [226]).is_none()
+        assert b.device_again(call, [226, 8]) == .Some(1)
+        assert b.call_again(call, [226, 9], true) == .Some(2)
+        assert !b.outbox.has_room(std.u64.MAX) && !b.outbox.can_queue(std.u64.MAX) && !b.outbox.fits(std.u64.MAX)
+        let expected = std.bytes.Bytes.new()
+        for (serial, minor) in [(std.u32.MAX, 7u32), (1, 8), (2, 9)] {
+            call.put_u32_le(8, serial)
+            call.put_u32_le(248, 226)
+            call.put_u32_le(252, minor)
+            expected.push_bytes(call)
+        }
+        assert b.waiting() == expected.view_of()
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fill_devices(mut b: Bus, call: [u8], first: u32) {
+    for i in 0..128u32 { assert b.device_again(call, [226, i / 2]) == .Some(first + i) }
+    assert b.device_again(call, [226, 0]).is_none()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fill_pauses(mut b: Bus, call: [u8], first: u32) {
+    for i in 0..128u32 { assert b.call_again(call, [226, i], true) == .Some(first + i) }
+    assert b.call_again(call, [226, 0], true).is_none()
+}
+
+test "all mandatory pauses and device requests fit in either order behind a full switch queue" {
+    provide { Host } {
+        for devices_first in [true, false] {
+            let (b, peer) = connected(LARGEST_MESSAGE)?
+            defer b.close()
+            defer peer.close()
+            let switches = device_template(16384)
+            let device = device_template(256)
+            let pause = device_template(192)
+            assert b.call_again(switches, []) == .Some(2)
+            assert b.call_again(pause, []).is_none()
+            if devices_first {
+                fill_devices(mut b, device, 3)
+                assert b.outbox.fits(24576) && !b.outbox.fits(24577)
+                fill_pauses(mut b, pause, 131)
+            } else {
+                fill_pauses(mut b, pause, 3)
+                assert !b.outbox.fits(1)
+                fill_devices(mut b, device, 131)
+            }
+            assert b.waiting().len() == 73728 && b.outbox.serial == 258
+            assert b.outbox.fits(0) && !b.outbox.fits(1)
+            b.outbox.sent(1)
+            assert b.outbox.fits(1) && !b.outbox.fits(2)
+            b.outbox.sent(73726)
+            let saved = b.outbox.saved()
+            let last = saved.into_outbox().saved()
+            assert last == b.outbox.saved()
+            assert b.device_again(device, [226, 0]).is_none() && b.outbox.saved() == last
+            b.outbox.sent(1)
+            assert b.waiting().is_empty() && b.outbox.fits(40960) && !b.outbox.fits(40961)
+            assert b.device_again(device, [226, 0]) == .Some(259)
+        }
+    }
+}
+
+test "device allowance is charged by encoded length and never enlarges the ordinary queue" {
+    provide { Host } {
+        let (b, peer) = connected(LARGEST_MESSAGE)?
+        defer b.close()
+        defer peer.close()
+        let call = device_template(256)
+        assert b.device_again(device_template(32520), [226, 3]) == .Some(2)
+        let before = b.outbox.saved()
+        assert b.device_again(call, [226, 4]).is_none()
+        assert b.three_calls(call, call, call).is_none() && b.call_again(call, []).is_none()
+        assert b.outbox.saved() == before
+        assert b.device_again(device_template(248), [226, 5]) == .Some(3)
+        assert b.outbox.fits(40960) && !b.outbox.fits(40961)
+        b.outbox.sent(32768)
+        assert b.device_again(device_template(32768), [226, 6]) == .Some(4)
+        assert b.device_again(call, [226, 7]).is_none()
+        b.outbox.sent(32767)
+        assert b.device_again(call, [226, 8]).is_none()
+        assert b.three_calls(call, call, call) == .Some((5, 6, 7))
+        assert b.device_again(call, [226, 9]).is_none()
+        b.outbox.sent(769)
+        assert b.device_again(call, [226, 10]) == .Some(8)
+    }
+}
+
+test "a large ordinary call cannot pull device requests past the outbox limit" {
+    provide { Host } {
+        let (b, peer) = connected(LARGEST_MESSAGE)?
+        defer b.close()
+        defer peer.close()
+        assert b.call(picture(40960)) == 2
+        let n = b.waiting().len()
+        assert n > 40960
+        let call = device_template(256)
+        let before = b.outbox.saved()
+        assert !b.outbox.fits(0) && !b.outbox.has_room(0)
+        assert b.device_again(call, [226, 7]).is_none() && b.outbox.saved() == before
+        b.outbox.sent(n - 40960)
+        assert b.outbox.fits(0) && !b.outbox.fits(1)
+        assert b.device_again(call, [226, 7]) == .Some(3)
+        assert b.outbox.fits(0) && !b.outbox.fits(1)
+    }
+}

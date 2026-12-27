@@ -1,0 +1,373 @@
+namespace core
+
+/// Whole turns with the real Yard orders and one outcome log per edge.
+/// No app, screen or import completions after setup. Keep the import
+/// outstanding so a late or duplicate delivery remains observable.
+priv layer CopyLog(log: view std.sync.Mutex<Vec<Notice>>): Programs, Notices, Shares {
+    fn favor(client: Option<ClientId>) { let _ = client }
+    fn start(words: [str], app: str, folder: str) fails { StartError } { let _ = words; let _ = app; let _ = folder; fail .Unreachable }
+    fn tell(notice: Notice) { if notice is .StoppedCopy { .. } || notice is .StoppedLoad { .. } { log.with { mut seen => seen.push(notice.clone()) } } }
+}
+
+@derive(Copy, Eq, Show) enum CopyBug { None, Restore, Late, Replay, Free, Silent, SkipRetry, Forgive, FalseRefusal, FalseFinish, MissWake, Drift, Shift }
+struct CopyCode {
+    start: Site
+    live: Site
+    texture: TextureId
+    commit: Key
+    bug: CopyBug
+    valid: bool = true
+    fold: bool = true
+    log: Vec<Notice> = []
+    refused: bool = false
+    previous: Option<Chore> = .None
+    previously_retained: bool = false
+}
+
+fn CopyCode.inject(mut c: CopyCode, a: CopyInput, id: u64) {
+    let (gpu, texture) = (yard_gpu(0), c.texture)
+    // Zero on the first attempt, a genuine obsolete ID on every retry.
+    let old = CarryId { raw: id - 1 }
+    let request = CarryId { raw: id }
+    match a {
+        .Room => c.live.yard.answers.push(.Room { gpu })
+        .Finish | .FinishAtLimit | .FailedHandoff => c.live.yard.ends(0, 0, a != .FailedHandoff)
+        .Lose | .LoseAtLimit => c.live.yard.loses_answer(0, 0)
+        .Refuse => {
+            c.refused = c.live.yard.refuses(0)
+            if c.bug == .FalseRefusal { c.refused = !c.refused }
+        }
+        .PrematureClose => c.live.yard.answers.push(.CarryClosed { gpu, texture, request })
+        .Duplicate => {
+            if c.bug == .Forgive { c.live.yard.ends(0, 0); return }
+            c.live.yard.answers.push(.NotCarried { gpu, texture, request, error: .DeviceLost, end: .Disposed })
+        }
+        .OldClose => c.live.yard.answers.push(.CarryClosed { gpu, texture, request: old })
+        .OldFailure => {
+            let name = if c.bug == .Replay && id > 1 { request } else { old }
+            c.live.yard.answers.push(.NotCarried { gpu, texture, request: name, error: .DeviceLost, end: .Unknown })
+        }
+        .OldDelivery => {
+            let buffer = DmaBuf { fd: events.Lent.made_up(FIRST_STRIP + 1), format: 0, modifier: 0, w: 400, h: 200, stride: 1600, offset: 0 }
+            c.live.yard.answers.push(.Carried { gpu, texture, request: old, buffer, fresh: true })
+        }
+        .Idle | .Before | .Due | .Later => {}
+    }
+}
+
+fn CopyCode.turn(mut c: CopyCode, a: CopyInput) {
+    let log = std.sync.Mutex.new(Vec.with_capacity<Notice>(2))
+    let yard = std.sync.Mutex.new(std.mem.replace(mut c.live.yard, Yard {}))
+    let street = std.sync.Mutex.new(std.mem.replace(mut c.live.street, Street {}))
+    let now = c.live.now
+    provide { YardPainter(yard), YardScreens(yard), YardSharing(yard, street), StreetClients(street), NoKeys(), CopyLog(log), NoChecks() } {
+        c.live.core.turn(now)
+    }
+    c.live.yard = std.sync.Mutex.into_inner(move yard)
+    c.live.street = std.sync.Mutex.into_inner(move street)
+    c.log = std.sync.Mutex.into_inner(move log)
+    if c.bug == .Silent { c.log.clear() }
+    if c.bug == .Free && a == .Due { c.live.core.buffers.let_go(c.commit) }
+}
+
+fn CopyCode.perform(mut c: CopyCode, a: CopyInput) fails { verify.Refused } {
+    c.log.clear()
+    if a == .Finish && c.live.yard.engines[0].due().is_empty() {
+        if c.bug == .FalseFinish { return }
+        fail verify.Refused {}
+    }
+    let before = c.read()
+    c.previously_retained = c.live.core.textures.retained(c.texture, yard_gpu(1))
+    c.refused = false
+    c.previous = c.live.yard.engines[0].tasks.get_cloned(0)
+    let delta = match a {
+        .Before => before.left_ns - 1
+        .Due | .FinishAtLimit | .LoseAtLimit => before.left_ns
+        .Later => 60_000_000_000
+        _ => 0
+    }
+    c.live.now += delta
+    if c.bug == .Drift && a == .Later { c.live.now += 1 }
+    if c.bug == .Late && a == .FinishAtLimit || c.bug == .SkipRetry && a == .Due && before.phase == .Rest { c.live.now -= 1 }
+    c.inject(a, before.attempt)
+    c.turn(a)
+}
+
+fn copy_time(now: u64, s: CopyTrial, a: CopyInput) -> u64 {
+    if a == .Later { return now + 60_000_000_000 }
+    if a == .Before { return now + s.left_ns - 1 }
+    if a == .Due || a == .FinishAtLimit || a == .LoseAtLimit { return now + s.left_ns }
+    now
+}
+
+/// Keep the original desktop wait. The smallest positive step from
+/// setup is the last ns before a retry. Only the copy, its retry or
+/// the resulting import can still have a timer.
+priv fn CopyCode.rebase(mut c: CopyCode) {
+    let now = c.live.now
+    let base = std.num.min(now, c.start.now + 249_999_999)
+    assert c.live.core.control == (CommandSlot { turn: c.live.core.control.turn })
+    c.live.core.control.turn = c.start.core.control.turn
+    if base == now { return }
+    assert c.live.core.other_copy_clocks_idle()
+    let idle = core.xdg_activation.Activation.unavailable()
+    let reversed = idle.advance(now)
+    assert !reversed && idle == c.live.core.activation
+    c.live.core.activation = core.xdg_activation.Activation.unavailable()
+    let back = c.live.core.activation.advance(base)
+    assert !back
+    c.live.core.pictures.move_copy_clock(now, base)
+    // CopyTrial keeps the successful import pending. While armed,
+    // no action advances time by less than its entire lifetime.
+    if c.live.core.textures.load_deadline().is_some() {
+        assert c.live.core.textures.load_deadline() == .Some(now + 15_000_000_000)
+        c.live.core.textures.move_site_due(LoadId { raw: 1 }, base + 15_000_000_000)
+    }
+    c.live.now = base
+    if c.bug == .Shift && c.live.core.pictures.copy_deadline().is_some() { c.live.now += 1 }
+}
+
+fn Core.other_copy_clocks_idle(c: Core) -> bool {
+    !c.more && c.shell.deadline.is_none() && c.early.wake().is_none() &&
+        c.monitors.wake().is_none() && c.desk.wake().is_none() &&
+        c.focus_wake().is_none() && c.controls.keys.wake().is_none() &&
+        c.captures.deadline().is_none() && c.cursors.hide_at.is_none()
+}
+
+impl verify.Sut<CopyTrial, CopyInput> for CopyCode {
+    fn reset(mut c: Self) {
+        c.live = c.start.branch()
+        c.log.clear()
+        c.valid = true
+        c.previous = .None
+        c.previously_retained = false
+        c.refused = false
+    }
+    fn apply(mut c: Self, a: CopyInput) fails { verify.Refused } {
+        let before = c.read()
+        let now = c.live.now
+        let turn = c.live.core.control.turn
+        c.perform(a)?
+        // Preserve a bad raw edge for the refinement checker.
+        let checked = c.live.now == copy_time(now, before, a) && c.live.core.control.turn == turn + 1 &&
+            c.read() == before.after(a) && c.correct(before, a) && c.live.core.same_reserves(c.start.core)
+        c.valid = checked
+        if !c.valid || !c.fold { return }
+        c.rebase()
+    }
+    fn observe(c: Self) -> CopyTrial { c.read() }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn CopyCode.read(c: CopyCode) -> CopyTrial {
+    let gpu = yard_gpu(0)
+    let .Some((attempt, suspect, _, _)) = c.live.core.textures.copy_trial(c.texture, gpu) else { return CopyTrial { attempt: 0 } }
+    let .Some((_, stopped, unknown)) = c.live.core.pictures.copy_trial(c.texture) else { return CopyTrial { attempt: 0 } }
+    let work = c.live.core.pictures.pending_carry(gpu, c.texture, CarryId { raw: attempt })
+    if work is .Some((_, at)) {
+        let phase: CopyPhase = if unknown { .Unresolved } else if at == 0 { .Expired } else { .Waiting }
+        return CopyTrial { phase, attempt, left_ns: at.saturating_sub(c.live.now), suspect }
+    }
+    if c.live.core.pictures.wake() is .Some(at) {
+        return CopyTrial { phase: .Rest, attempt, left_ns: at.saturating_sub(c.live.now), suspect }
+    }
+    // A later import timeout marks the delivered rows suspect. The
+    // original copy succeeded; check this separate outcome in charges.
+    if !stopped && c.live.core.textures.retained(c.texture, yard_gpu(1)) {
+        return CopyTrial { phase: .Imported, attempt, left_ns: 0 }
+    }
+    CopyTrial { phase: if stopped { .Stopped } else { .Imported }, attempt, left_ns: 0, suspect }
+}
+
+/// The source, destination and bound row order must all survive silence.
+/// Check the actual import argument, including when the old reply was
+/// queued in the very turn that started another request.
+priv fn CopyCode.orders(c: CopyCode, s: CopyTrial) -> bool {
+    let y = c.live.yard
+    let (gpu, texture) = (yard_gpu(0), c.texture)
+    let sending = y.engines[0].tasks
+    let taking = y.engines[1].tasks
+    let rows = c.live.core.textures.pending_rows(gpu, texture)
+    if s.phase == .Imported {
+        if taking.len() != 1 || taking[0].texture != texture || taking[0].what != .TakesIn { return false }
+        let .Strip { strip } = taking[0].from else { return false }
+        if !y.strips.any({ r => r.strip == strip && r.texture == texture && r.kept && r.gen == 1 && !r.suspect }) { return false }
+    } else if !taking.is_empty() { return false }
+    if !s.active() { return sending.is_empty() && rows.is_none() }
+    if sending.len() != 1 || sending[0].what != .Carries || sending[0].texture != texture { return false }
+    let task = sending[0]
+    let source = Origin.Canvas { canvas: y.canvases[0].canvas }
+    if task.from != source || task.gen != 1 { return false }
+    let .Some(sent) = task.transfer else { return false }
+    if (sent is .Unresolved { .. }) != (s.phase == .Unresolved) { return false }
+    let (target, order) = match sent {
+        .Copy { to, rows: bound } | .Unresolved { to, rows: bound } => (to, bound)
+        _ => return false
+    }
+    if rows != .Some(order) || order.content != c.commit.life || order.request.raw != s.attempt { return false }
+    if !s.held() && order.action != (if s.suspect { RowAction.Renew } else { RowAction.Write }) { return false }
+    let .Strip { strip } = target else { return false }
+    y.strips.any { r => r.kept && r.strip == strip && r.engine == 0 && r.texture == texture && r.canvas == y.canvases[0].canvas }
+}
+
+priv fn CopyCode.import_matches(c: CopyCode, imported: bool, retained: bool) -> bool {
+    let n = if imported { 1u64 } else { 0u64 }
+    if !c.live.core.textures.site_loads(n) || c.live.core.pictures.site_imports() != n ||
+        c.live.core.textures.load_frontier().raw != n || c.live.yard.last_load.raw != n { return false }
+    if !imported { return !retained }
+    let gpu = yard_gpu(1)
+    let load = LoadId { raw: 1 }
+    let due = if retained { 0u64 } else { c.live.now + 15_000_000_000 }
+    if c.live.core.textures.site_due(c.texture, gpu, load) != .Some(due) ||
+        c.live.core.pictures.site_import(gpu, c.texture, load) != .Some((c.commit, retained)) ||
+        c.live.core.textures.is_on(c.texture, gpu) { return false }
+    c.live.yard.engines[1].tasks.len() == 1 && c.live.yard.engines[1].tasks[0].load == load
+}
+
+fn CopyCode.charges(c: CopyCode, s: CopyTrial) -> bool {
+    let (texture, gpu) = (c.texture, yard_gpu(0))
+    let request = CarryId { raw: s.attempt }
+    let count = if s.active() { 1u64 } else { 0u64 }
+    if c.live.yard.fault.is_some() || !c.live.yard.rests() || c.live.yard.canvases.len() != 1 || c.live.yard.canvases[0].free { return false }
+    if !c.live.core.surfaces.charges_match() || c.live.core.pictures.carry_count() != count || !c.live.core.textures.carry_count_matches(s.attempt, count) { return false }
+    let imported = s.phase == .Imported
+    let arrivals = if imported { 1u64 } else { 0u64 }
+    if c.live.core.pictures.version() != c.start.core.pictures.version() + arrivals { return false }
+    let asked = if s.active() || imported { 1u32 } else { 0u32 }
+    // One 400 x 200 set takes four by two blocks of 128 x 128 pixels.
+    if c.live.core.textures.load(ACTOR) != (asked, 524288u64) || c.live.core.buffers.copy_holds(c.commit) != 2 + asked { return false }
+    let retained = c.live.core.textures.retained(texture, yard_gpu(1))
+    if !c.import_matches(imported, retained) { return false }
+    if c.live.core.textures.copy_trial(texture, gpu) != .Some((s.attempt, s.suspect || retained, s.held(), imported && !retained)) { return false }
+    let failures = if imported { 0u64 } else if s.phase == .Waiting { s.attempt - 1 } else { s.attempt }
+    if c.live.core.pictures.copy_trial(texture) != .Some((failures.to_u8(), failures == 3, s.phase == .Unresolved)) { return false }
+    let at = if s.left_ns > 0 { c.live.now + s.left_ns } else { 0u64 }
+    if s.active() && c.live.core.pictures.pending_carry(gpu, texture, request) != .Some((c.commit, at)) { return false }
+    return c.wakes(s, at) && c.orders(s)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn CopyCode.wakes(c: CopyCode, s: CopyTrial, at: u64) -> bool {
+    let due: Option<u64> = if s.phase == .Waiting { .Some(at) } else { .None }
+    let rest: Option<u64> = if s.phase == .Rest { .Some(at) } else { .None }
+    if c.live.core.pictures.copy_deadline() != due || c.live.core.pictures.wake() != rest { return false }
+    let armed = s.phase == .Imported && !c.live.core.textures.retained(c.texture, yard_gpu(1))
+    let load: Option<u64> = if armed { .Some(c.live.now + 15_000_000_000) } else { .None }
+    if c.live.core.textures.load_deadline() != load { return false }
+    let wake = c.live.core.ordinary_wake()
+    if load is .Some(deadline) && !(wake is .Some(old) && old <= deadline) { wake = load }
+    if due is .Some(d) && !(wake is .Some(early) && early <= d) { wake = due }
+    let observed = if c.bug == .MissWake && s.left_ns == 1 { c.live.core.ordinary_wake() } else { c.live.core.wake() }
+    observed == wake
+}
+
+fn CopyCode.correct(c: CopyCode, before: CopyTrial, a: CopyInput) -> bool {
+    if !c.valid { return false }
+    let after = before.after(a)
+    if !c.charges(after) { return false }
+    if a == .Later && (before.held() || before.phase == .Stopped) && c.live.core.wake().is_some() { return false }
+    if c.refused != (a == .Refuse && (before.phase == .Waiting || before.phase == .Expired)) { return false }
+    if before.active() && after.active() && before.attempt == after.attempt {
+        let .Some(old) = c.previous else { return false }
+        let expected = old
+        if a == .Lose || a == .LoseAtLimit {
+            let .Some(.Copy { to, rows }) = old.transfer else { return false }
+            expected.transfer = .Some(.Unresolved { to, rows })
+        }
+        if c.live.yard.engines[0].tasks[0] != expected { return false }
+    }
+    if before.phase == .Waiting && a == .Finish {
+        let .Some(previous) = c.previous else { return false }
+        let .Some(.Copy { to, .. }) = previous.transfer else { return false }
+        if c.live.yard.engines[1].tasks[0].from != to { return false }
+    }
+    if after.phase == .Imported {
+        let expires = before.phase == .Imported && !c.previously_retained && a == .Later
+        if c.live.core.textures.retained(c.texture, yard_gpu(1)) != (c.previously_retained || expires) { return false }
+        if expires {
+            return c.log == [Notice.StoppedLoad { gpu: yard_gpu(1), texture: c.texture, load: LoadId { raw: 1 }, cause: .Deadline }]
+        }
+    }
+    if before.stop(a) is .Some(cause) {
+        return c.log == [Notice.StoppedCopy { gpu: yard_gpu(0), texture: c.texture, request: CarryId { raw: before.attempt }, cause }]
+    }
+    c.log.is_empty()
+}
+
+fn trial_code(bug: CopyBug) -> CopyCode needs { std.test.Asserts } {
+    let start = site([1], false)
+    assert start.does(.Draw) && start.does(.Drawn)
+    let texture = start.yard.engines[0].tasks[0].texture
+    let commit = start.core.surfaces.all()[0].now.buffer
+    CopyCode { live: start.branch(), start, texture, commit, bug }
+}
+
+test "each copy stops once and only positive evidence permits another attempt" {
+    let sp = verify.spec<CopyTrialModel, CopyTrial, CopyInput>(CopyTrialModel {})
+    let graph = sp.try_explore(.{ name: "copy" })
+    graph.verdict.assert_proved()
+    assert graph.space.states_len() == 27
+    let model = CopyTrialModel {}
+    let (accepted, refused) = (0u64, 0u64)
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else { assert false; return }
+        let actions: Vec<CopyInput> = []
+        verify.Model.actions(model, s, mut actions)
+        for a in actions {
+            if verify.Model.step(model, s, a).is_some() { accepted += 1 } else { refused += 1 }
+        }
+    }
+    assert accepted == 281 && refused == 11
+    for bug in [CopyBug.None, .Restore, .Late, .Replay, .Free, .Silent, .SkipRetry, .Forgive, .FalseRefusal, .FalseFinish, .MissWake, .Drift, .Shift] {
+        let code = trial_code(bug)
+        assert code.charges(CopyTrial {})
+        let proof = sp.try_refine_out(graph.space, mut code, .{ name: "copy" }, { s: CopyTrial => s },
+            { s: CopyTrial, a: CopyInput, c: CopyCode => c.correct(s, a) })
+        if bug == .None { proof.assert_proved() }
+        else if bug == .Restore { verify.breaks("lost counter", proof, kind: .Some(.ConformRestore)).assert_caught() }
+        else { verify.breaks("$bug", proof, .{}).assert_caught() }
+    }
+}
+
+test "restore distinguishes the worker's answer after the clock already stopped" {
+    let code = trial_code(.None)
+    assert (try verify.Sut.apply(mut code, CopyInput.Due)).is_ok()
+    let local = verify.Snapshot.save(code)
+    assert (try verify.Sut.apply(mut code, CopyInput.Lose)).is_ok()
+    let worker = verify.Snapshot.save(code)
+    assert local != worker
+    for worker_first in [false, true, false] {
+        if worker_first { verify.Snapshot.restore(mut code, CopySaved { site: worker.site.branch() }) }
+        else { verify.Snapshot.restore(mut code, CopySaved { site: local.site.branch() }) }
+        let before = code.read()
+        assert before.phase == (if worker_first { CopyPhase.Unresolved } else { CopyPhase.Expired })
+        assert (try verify.Sut.apply(mut code, CopyInput.Refuse)).is_ok()
+        assert code.correct(before, .Refuse)
+    }
+}
+
+/// Identical abstract retry, different absolute times and Yard history.
+/// Restore both after advancing the other through the exact boundary.
+test "a retry remembers its own birthday across equivalent visits" {
+    let c = trial_code(.None)
+    c.fold = false
+    assert (try verify.Sut.apply(mut c, CopyInput.FinishAtLimit)).is_ok()
+    let late = verify.Snapshot.save(c)
+    let state = c.read()
+    verify.Sut.reset(mut c)
+    assert (try verify.Sut.apply(mut c, CopyInput.Lose)).is_ok()
+    assert (try verify.Sut.apply(mut c, CopyInput.Finish)).is_ok()
+    let closed = verify.Snapshot.save(c)
+    assert state == c.read() && state.attempt == 2 && late != closed
+    assert late.site.now == closed.site.now + 14_000_000_000
+    for later in [true, false, true] {
+        if later { verify.Snapshot.restore(mut c, CopySaved { site: late.site.branch() }) }
+        else { verify.Snapshot.restore(mut c, CopySaved { site: closed.site.branch() }) }
+        let restored = verify.Snapshot.save(c)
+        if later { assert restored == late } else { assert restored == closed }
+        for a in [CopyInput.OldClose, .OldDelivery, .Before, .FinishAtLimit] {
+            let before = c.read()
+            assert (try verify.Sut.apply(mut c, a)).is_ok() && c.correct(before, a)
+        }
+    }
+}

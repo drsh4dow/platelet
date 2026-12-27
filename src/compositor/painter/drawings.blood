@@ -1,0 +1,152 @@
+namespace painter
+
+/// The image that `ticket` asks for, made if there is none yet. With `from`, an image of another GPU, it is one that
+/// this GPU copies that one's pictures into.
+fn Easel.image(mut es: Easel, ticket: Ticket, from: Option<core.DmaBuf>) -> core.DmaBuf needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
+    let _ = es.sweep()
+    let .Some(m) = es.monitor(ticket) else { fail .Unsupported }
+    if es.tell(m) || es.sealed { fail .DeviceLost }
+    if es.find(ticket) is .Some(i) { return es.images[i].frame.buffer }
+    if es.images.len_linear() >= MOST_IMAGES { fail .Unsupported }
+    es.opened()?
+    assert es.open.len_linear() == 1
+    let (plug, lane) = (es.monitors[m].plug, es.monitors[m].lane)
+    let start = std.sys.Clock.now()
+    let made = if from is .Some(picture) {
+        try GpuDriver.target(mut es.open[0], lane, picture, plug.layouts.values[0..plug.layouts.count])
+    } else if plug.route is .Pulled(gpu) {
+        // Only the other GPU reads this one, so it does not matter what the card takes.
+        try GpuDriver.frame(mut es.open[0], lane, plug.w, plug.h, [LINEAR], plug.times, .Straight(gpu))
+    } else {
+        try GpuDriver.frame(mut es.open[0], lane, plug.w, plug.h, plug.layouts.values[0..plug.layouts.count], plug.times, plug.route)
+    }
+    es.primary = .Some((start, std.sys.Clock.now()))
+    match move made {
+        .Ok(frame) => {
+            let buffer = frame.buffer
+            es.changed = true
+            es.images.push_linear(Image { output: ticket.output, epoch: ticket.epoch, slot: ticket.slot, frame })
+            buffer
+        }
+        .Err(e) => {
+            let reason = es.trouble_of(m, e)
+            if plug.route is .Copied(_) && from.is_none() && e is .MissingCall { name } && name == COPY_QUEUE_NAME {
+                fail .NoCopyQueue { gpu: es.gpu, request: ticket.request }
+            }
+            fail reason
+        }
+    }
+}
+
+/// Fills the image that `ticket` asks for: with a drawing, or without `areas` with the picture of the other GPU.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Easel.paint(mut es: Easel, ticket: Ticket, areas: Option<core.Region>) -> Painted needs { GpuDriver, std.sys.Clock } fails { core.PaintError } {
+    let .Some(m) = es.monitor(ticket) else { fail .Unsupported }
+    if es.tell(m) || es.sealed { fail .DeviceLost }
+    let .Some(i) = es.find(ticket) else { fail .DeviceLost }
+    match es.checked(i) {
+        .Ok(done) => if !done { fail .Busy }
+        .Err(e) => fail es.trouble_of(m, e)
+    }
+    let plug = es.monitors[m].plug
+    es.images[i].reads.clear()
+    if areas.is_some() {
+        for k in 0..es.monitors[m].scene.items.len() {
+            let .Texture { texture, .. } = es.monitors[m].scene.items[k].fill else { continue }
+            let .Some(at) = es.place(texture) else { fail .NoTexture }
+            if es.textures.view_linear()[at].incomplete { fail .NoTexture }
+            if es.carries.view_linear().any({ c => c.unknown && c.carrier.id == texture }) { fail .NoTexture }
+        }
+        for item in es.monitors[m].scene.items {
+            if item.fill is .Texture { texture, .. } { es.images[i].reads.push(texture) }
+        }
+    }
+    es.images[i].frame.witness = plug.witness
+    es.images[i].began_ns = std.sys.Clock.now()
+    let drawn = if areas is .Some(damage) {
+        try GpuDriver.draw(mut es.open[0], mut es.images[i].frame, es.monitors[m].scene, damage, plug.name.letters, es.textures.view_linear())
+    } else { try GpuDriver.pull(mut es.open[0], mut es.images[i].frame) }
+    es.primary = .Some((es.images[i].began_ns, std.sys.Clock.now()))
+    if drawn is .Err(e) { fail es.trouble_of(m, e) }
+    es.did_well()
+    // Another GPU reads it next, or it waits its turn to be shown. Neither knows of fences.
+    let staged = es.images[i].frame.courier.is_some()
+    let is_passed_on = plug.route is .Pulled(_)
+    if !is_passed_on && es.images[i].frame.ready() is .Some(fence) { return .Ready(.Some(fence), staged) }
+    match es.checked(i) {
+        .Ok(true) => .Ready(.None, staged)
+        .Ok(false) => {
+            es.monitors[m].waits = .Some(Wait { ticket, copying: areas.is_none(), from_ns: es.images[i].began_ns })
+            .Drawing
+        }
+        .Err(e) => fail es.trouble_of(m, e)
+    }
+}
+
+/// The answer for a monitor that waited for its drawing, once that is over or lost, how long the GPU took, and what
+/// was asked.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Easel.finish(mut es: Easel) -> Option<(core.PaintEvent, Took, Ticket)> needs { GpuDriver, std.sys.Clock } {
+    for m in 0..es.monitors.len() {
+        let .Some(wait) = es.monitors[m].waits else { continue }
+        let output = wait.ticket.output
+        let image: Option<u64> = if es.tell(m) || es.sealed { .None } else { es.find(wait.ticket) }
+        let until_ns: u64 = 0
+        let event: core.PaintEvent = if image is .Some(i) {
+            let checked = es.checked(i)
+            until_ns = std.sys.Clock.now()
+            match checked {
+                .Ok(false) => continue
+                .Ok(true) => .Drawn { output, slot: wait.ticket.slot, ready: .None }
+                .Err(e) => .Failed { output, error: es.trouble_of(m, e) }
+            }
+        } else { until_ns = std.sys.Clock.now(); .Failed { output, error: .DeviceLost } }
+        es.monitors[m].waits = .None
+        let done = event is .Drawn { .. }
+        let work: Work = if wait.copying { .CopyFinished { output, copied: done } } else { .Finished { output, drawn: done } }
+        let staged = done && image is .Some(i) && es.images[i].frame.courier.is_some()
+        return .Some((event, Took { gpu: es.gpu, work, staged, request: wait.ticket.request, from_ns: wait.from_ns, until_ns }, wait.ticket))
+    }
+    .None
+}
+
+/// The answer to the core and how long the driver took to make the image.
+fn Easel.make(mut es: Easel, ticket: Ticket, from: Option<core.DmaBuf>) -> (core.PaintEvent, Took) needs { GpuDriver, std.sys.Clock } {
+    es.primary = .None
+    let (output, slot) = (ticket.output, ticket.slot)
+    let event: core.PaintEvent = match try es.image(ticket, from) { .Ok(buffer) => .Made { output, slot, buffer }, .Err(error) => .Failed { output, error } }
+    (event, Took { request: ticket.request, ..es.answer(.Image { output, made: event is .Made { .. } }) })
+}
+
+/// The draw call and its answer. Pending drawings get their answer from `finish`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Easel.draw(mut es: Easel, ticket: Ticket, areas: Option<core.Region>) -> (Option<core.PaintEvent>, Took) needs { GpuDriver, std.sys.Clock } {
+    es.primary = .None
+    let (output, slot) = (ticket.output, ticket.slot)
+    let painted = try es.paint(ticket, areas)
+    let event: Option<core.PaintEvent> = match painted { .Ok(.Ready(ready, _)) => .Some(.Drawn { output, slot, ready }), .Ok(.Drawing) => .None, .Err(error) => .Some(.Failed { output, error }) }
+    let done: Option<bool> = if event is .Some(answer) { .Some(answer is .Drawn { .. }) } else { .None }
+    let work: Work = if areas.is_none() { .Copy { output, copied: done } } else { .Frame { output, drawn: done } }
+    let staged = painted is .Ok(.Ready(_, true))
+    (event, Took { staged, request: ticket.request, ..es.answer(work) })
+}
+
+/// Whether this monitor's images were lost since the last call. Every monitor hears of it once, whichever
+/// of them noticed.
+priv fn Easel.tell(mut es: Easel, monitor: u64) -> bool { std.mem.replace(mut es.monitors[monitor].lost, false) }
+
+/// `trouble` for a monitor that hears of it right now, and not again later.
+priv fn Easel.trouble_of(mut es: Easel, monitor: u64, e: DriverError) -> core.PaintError needs { GpuDriver, std.sys.Clock } {
+    let means = es.trouble(e)
+    if means != .DeviceLost { es.say(.CannotDraw { monitor: es.monitors[monitor].plug.name, error: e.clone() }) }
+    let _ = es.tell(monitor)
+    means
+}
+
+/// The GPU drew, so its losses may be long enough ago to forget.
+priv fn Easel.did_well(mut es: Easel) needs { std.sys.Clock } {
+    if es.losses == 0 { return }
+    let now = std.sys.Clock.now()
+    let .Some(since) = es.draws_since else { es.draws_since = .Some(now); return }
+    if now - since >= GOOD_AGAIN_NS { es.losses = 0 }
+}

@@ -1,0 +1,139 @@
+namespace screens
+
+/// One immutable copy per upload. Only the card thread reads the duplicate;
+/// completion of that read is independent of the primary plane's lifetime.
+@derive(Copy, bind.Pack) enum SentCursor {
+    Show { source: SentBuffer, from: core.Rect, to: core.Rect, turn: settings.Turn }
+    Move { upload: u64, to: core.Rect, turn: settings.Turn }
+    Hide
+}
+
+fn SentCursor.descriptor(s: SentCursor) -> Option<i32> { if s is .Show { source, .. } { .Some(source.fd) } else { .None } }
+
+fn SentCursor.received(s: SentCursor) -> core.CursorAction needs { std.os.Libc } {
+    match s {
+        .Hide => .Hide
+        .Move { upload, to, turn } => .Move { upload, to, turn }
+        .Show { source, from, to, turn } => {
+            let pixels = core.Pixels { fd: events.Lent.over(source.fd), format: source.format, stride: source.stride, offset: source.offset, w: source.w, h: source.h }
+            .Show { pixels, from, to, turn }
+        }
+    }
+}
+
+/// The upload ticket identifies a particular image, even if two apps use
+/// equal rectangles and the same descriptor number at different times.
+@derive(Copy, Eq, Show) struct Upload { ticket: u64, w: i32, h: i32, turn: settings.Turn }
+
+pub struct CursorScratch {
+    row: Vec<u8> = Vec.filled<u8>(1024, 0)
+    words: Vec<u32> = Vec.filled<u32>(65536, 0)
+}
+
+priv const SET_CURSOR: u64 = 0xc01c64a3
+priv const GET_CAP: u64 = 0xc010640c
+priv const CREATE_DUMB: u64 = 0xc02064b2
+priv const MAP_DUMB: u64 = 0xc01064b3
+priv const DESTROY_DUMB: u64 = 0xc00464b4
+
+/// Cursor dimensions reported by KMS are a pair. Refuse impossible or
+/// unbounded sizes rather than guessing a smaller supported size.
+priv fn Card.cursor_size(card: Card) -> (u32, u32) needs { Drm } {
+    let (width, height) = (ClientCap { capability: 8 }, ClientCap { capability: 9 })
+    let w = if (try Drm.client_cap(card.raw(), GET_CAP, mut width)).is_ok() { width.value } else { 64u64 }
+    let h = if (try Drm.client_cap(card.raw(), GET_CAP, mut height)).is_ok() { height.value } else { 64u64 }
+    if w > 256 || h > 256 { return (0, 0) }
+    (w.to_u32(), h.to_u32())
+}
+
+/// A combined set and move can fail after installing the image. Hide it
+/// explicitly before allowing software fallback to count the plane as clear.
+fn Card.cursor(card: Card, crtc: u32, screen: Mode, action: core.CursorAction, mut scratch: CursorScratch) -> core.CursorResult needs { Drm, os.Memory, os.Pixels, std.os.Libc } {
+    match action {
+        .Show { pixels, from, to, turn } => {
+            if card.install(crtc, screen, pixels, from, to, turn, mut scratch) ?? false { return .Applied }
+        }
+        .Move { to, turn, .. } => if cursor_origin(to, turn, screen) is .Some((x, y)) {
+            let request = SetCursor { flags: 2, crtc_id: crtc, x, y }
+            if (try Drm.cursor(card.raw(), SET_CURSOR, mut request)).is_ok() { return .Applied }
+        }
+        .Hide => {}
+    }
+    let hide = SetCursor { flags: 1, crtc_id: crtc }
+    if (try Drm.cursor(card.raw(), SET_CURSOR, mut hide)).is_err() { return .Uncertain }
+    if action == .Hide { .Applied } else { .Refused }
+}
+
+priv fn Card.install(card: Card, crtc: u32, screen: Mode, pixels: core.Pixels, from: core.Rect, to: core.Rect, turn: settings.Turn, mut scratch: CursorScratch) -> bool needs { Drm, os.Memory, os.Pixels, std.os.Libc } fails { std.os.Errno } {
+    let .Some((x, y)) = cursor_origin(to, turn, screen) else { return false }
+    if from.w != to.w || from.h != to.h { return false }
+    let (width, height) = card.cursor_size()
+    if !scratch.draw(pixels, from, turn, width, height)? { return false }
+    let image = CreateDumb { width, height }
+    let _ = Drm.create_dumb(card.raw(), CREATE_DUMB, mut image)?
+    // KMS holds the displayed object. Drop only our handle and never write
+    // these pixels again, even on a partial or uncertain driver answer.
+    let id = ObjectId { id: image.handle }
+    defer { let _ = try Drm.drop(card.raw(), DESTROY_DUMB, mut id) }
+    let count = width.to_u64() * height.to_u64()
+    if image.pitch != width * 4 || image.size < count * 4 { return false }
+    let map = MapDumb { handle: image.handle }
+    let _ = Drm.map_dumb(card.raw(), MAP_DUMB, mut map)?
+    if map.offset > std.i64.MAX.to_u64() { return false }
+    let memory = os.SharedMap.open(card.fd.borrow(), map.offset, count * 4)?
+    defer memory.close()
+    memory.write(0, scratch.words[..count])
+    let request = SetCursor { flags: 3, crtc_id: crtc, x, y, width, height, handle: image.handle }
+    let _ = Drm.cursor(card.raw(), SET_CURSOR, mut request)?
+    true
+}
+
+/// Read exactly the crop, including offset and padding. A truncated app file
+/// is a refusal, never a faulting access through a mapping.
+fn CursorScratch.draw(mut s: CursorScratch, p: core.Pixels, from: core.Rect, turn: settings.Turn, width: u32, height: u32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if from.is_empty() || from.cut(p.all()) != from || width > 256 || height > 256 { return false }
+    if p.stride.to_u64() < 4 * p.w.to_u64() || !core.buffers.FORMATS.any({ f => f.1 == p.format }) { return false }
+    let (w, h) = if turn.sideways() { (from.h, from.w) } else { (from.w, from.h) }
+    if w.to_u32() > width || h.to_u32() > height { return false }
+    let count = width.to_u64() * height.to_u64()
+    for i in 0..count { s.words[i] = 0 }
+    let bytes = from.w.to_u64() * 4
+    for y in 0..from.h {
+        let start = p.offset.to_u64() + (from.y + y).to_u64() * p.stride.to_u64() + from.x.to_u64() * 4
+        if std.os.Libc.pread(p.fd.raw(), mut s.row.items.slice_mut(0, bytes), start.to_i64())? != bytes.to_i64() { return false }
+        for x in 0..from.w {
+            let (u, v) = turned_pixel(x, y, from.w, from.h, turn)
+            let word = std.bytes.load_u32_le(s.row, x.to_u64() * 4)
+            s.words[v.to_u64() * width.to_u64() + u.to_u64()] = cursor_color(word, p.format)
+        }
+    }
+    true
+}
+
+fn cursor_color(word: u32, format: u32) -> u32 {
+    let f = core.buffers.FORMATS
+    let argb = if format == f[2].1 || format == f[3].1 { word & 0xff00_ff00 | (word & 255) << 16 | (word >> 16 & 255) } else { word }
+    if format == f[1].1 || format == f[3].1 { argb | 0xff00_0000 } else { argb }
+}
+
+fn turned_pixel(x: i32, y: i32, w: i32, h: i32, turn: settings.Turn) -> (i32, i32) {
+    match turn {
+        .Upright => (x, y)
+        .Quarter => (y, w - 1 - x)
+        .Half => (w - 1 - x, h - 1 - y)
+        .ThreeQuarters => (h - 1 - y, x)
+    }
+}
+
+fn cursor_origin(to: core.Rect, turn: settings.Turn, screen: Mode) -> Option<(i32, i32)> {
+    if to.w < 1 || to.h < 1 || to.w > 256 || to.h > 256 || screen.width > 65535 || screen.height > 65535 { return .None }
+    let (w, h) = (screen.width.to_i32(), screen.height.to_i32())
+    let (across, down) = if turn.sideways() { (h, w) } else { (w, h) }
+    if to.x <= -to.w || to.y <= -to.h || to.x >= across || to.y >= down { return .None }
+    match turn {
+        .Upright => .Some((to.x, to.y))
+        .Quarter => .Some((to.y, h - to.x - to.w))
+        .Half => .Some((w - to.x - to.w, h - to.y - to.h))
+        .ThreeQuarters => .Some((w - to.y - to.h, to.x))
+    }
+}

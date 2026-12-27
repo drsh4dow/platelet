@@ -1,0 +1,203 @@
+namespace core.frame
+
+/// One producer may own two sets while a former reader is missing. Each
+/// other producer keeps its own charge until it too reports disposal.
+@derive(Copy, Eq, Hash, Show) struct Producer {
+    gpu: Option<core.GpuId> = .None
+    content: u64 = 0
+    current: u64 = 0
+    spare: u64 = 0
+    asked: Option<core.RowCopy> = .None
+    /// The transfer has failed but its source may still be in use.
+    uncertain: bool = false
+    retry: bool = false
+    suspect: bool = false
+    /// A reservation alone never proves the copy was completed.
+    unfinished: bool = false
+    cache: Cache = .Active
+}
+
+pub fn Textures.producer(t: Textures, id: core.TextureId) -> Option<core.GpuId> {
+    let i = t.of(id)?
+    let gpu = t.all[i].selected?
+    if t.blocked(id, gpu) { return .None }
+    .Some(gpu)
+}
+
+/// Do not retry on this card until its old reader gives positive evidence.
+/// A new worker or a new card number says nothing about an old use.
+pub fn Textures.blocked(t: Textures, id: core.TextureId, gpu: core.GpuId) -> bool {
+    let .Some(i) = t.of(id) else { return false }
+    t.all[i].waits_for_loss(t.losses, gpu) || t.all[i].on.any({ c => c.gpu == .Some(gpu) && (c.cache != .Active || c.uncertain) }) ||
+        t.all[i].last_row != 0 && t.all[i].producers.any({ p => p.gpu == .Some(gpu) && p.cache != .Active })
+}
+
+pub fn Textures.is_carried(t: Textures, id: core.TextureId) -> bool {
+    t.of(id) is .Some(i) && t.all[i].last_row != 0 && t.all[i].producers.any({ p => p.gpu.is_some() })
+}
+
+priv fn Producer.plan(p: Producer, content: u64, held: Held) -> core.RowAction fails { TextureError } {
+    if p.cache != .Active { fail .Busy }
+    if content != 0 && content == p.content {
+        if !p.suspect && !p.unfinished { return .Share }
+        if p.spare != 0 && !p.retry {
+            // Both sets may still have readers. Once all have gone,
+            // recover the committed picture without another app commit.
+            if held.on.any({ c => c.may_sample(p) }) { fail .Busy }
+            return .Renew
+        }
+        return .Apart
+    }
+    if p.suspect || p.spare != 0 { .Renew } else { .Write }
+}
+
+/// Reserve the possible loss of every admission. One app can lose a
+/// full batch and still replace a picture on that GPU. A fifth loss
+/// stops copies there until a matching answer or closure frees room.
+priv const COPIES_PER_APP_ON_GPU: u64 = 5
+/// Across all connections, including departed owners, match the two
+/// 256-entry windows on a painter. Bound changing GPU numbers as well.
+priv const COPIES_PER_GPU: u64 = 512
+priv const SESSION_COPIES: u64 = 64 * COPIES_PER_GPU
+
+/// Count existing producer records directly. Expiry needs no insertion
+/// and neither a reconnect nor a replacement worker resets this limit.
+/// Prefer another capable producer before spending the last place.
+pub fn Textures.carry_room(t: Textures, id: core.TextureId, gpu: core.GpuId, use_last: bool = true) -> bool {
+    let .Some(i) = t.of(id) else { return false }
+    let client = t.all[i].client
+    let limit = if use_last { COPIES_PER_APP_ON_GPU } else { COPIES_PER_APP_ON_GPU - 1 }
+    let (app, card, total) = (0u64, 0u64, 0u64)
+    for held in t.all {
+        if held.last_row == 0 { continue }
+        for p in held.producers {
+            if p.asked.is_none() { continue }
+            total += 1
+            if total >= SESSION_COPIES { return false }
+            if p.gpu != .Some(gpu) { continue }
+            card += 1
+            if held.client == client { app += 1 }
+            if card >= COPIES_PER_GPU || app >= limit { return false }
+        }
+    }
+    true
+}
+
+/// Reserve storage before the request. A refusal can leave an allocation
+/// behind. Neither a new producer nor a lost reply cancels the reservation.
+pub fn Textures.reserve_carry(mut t: Textures, id: core.TextureId, gpu: core.GpuId, buffer: core.DmaBuf, content: u64) -> core.RowCopy fails { TextureError } {
+    if t.last_carry.raw == std.u64.MAX || t.withdrawing { fail .TooMany }
+    let .Some(i) = t.of(id) else { fail .NoSuchTexture }
+    if t.all[i].ends { fail .NoSuchTexture }
+    let (asked, bytes) = t.load(t.all[i].client, false, true)
+    if asked >= MOST_ASKED || t.blocked(id, gpu) || !t.carry_room(id, gpu) { fail .Busy }
+    if buffer.w != t.all[i].w || buffer.h != t.all[i].h { fail .WrongSize }
+    let .Some(needs) = copy_bytes(buffer.w, buffer.h) else { fail .TooMuchMemory }
+    if t.all[i].producers.any({ p => p.asked.is_some() }) { fail .Busy }
+    let at = t.all[i].producers.find_index { p => p.gpu == .Some(gpu) }
+    if at.is_none() { at = t.all[i].producers.find_index { p => p.gpu.is_none() } }
+    let .Some(at) = at else { fail .TooMany }
+    let p = t.all[i].producers[at]
+    let request = core.CarryId { raw: t.last_carry.raw + 1 }
+    let rows = core.RowCopy { request, content, action: p.plan(content, t.all[i])? }
+    // Share reads only the current set. A renewal also drops the spare.
+    if t.all[i].withheld(t.losses, p.current) || rows.action != .Share && t.all[i].withheld(t.losses, p.spare) { fail .Busy }
+    let separate = rows.action == .Apart && !p.retry
+    let retained = t.all[i].imports(p.current)
+    // Renew destroys both local sets before allocating. An idle import
+    // can still own the old set. Even a queued Write can outlive a reset.
+    if p.current == 0 || separate || retained && (rows.action == .Write || rows.action == .Renew) {
+        if bytes + needs > MOST_BYTES { fail .TooMuchMemory }
+    }
+    if separate { p.spare = p.current }
+    if p.current == 0 || separate || rows.action == .Renew { p.current = t.all[i].another() }
+    if rows.action == .Renew || rows.action == .Write {
+        p.unfinished = true
+        // A refused handoff can leave the worker on either generation.
+        // Neither may be sampled as the new one without a positive answer.
+        if t.all[i].selected == .Some(gpu) {
+            for c in mut t.all[i].on { if c.rows == .Current { c.rows = .Stale } }
+        }
+    }
+    p.gpu = .Some(gpu)
+    p.asked = .Some(rows)
+    t.all[i].producers[at] = p
+    t.last_carry = request
+    rows
+}
+
+pub fn Textures.request(t: Textures, id: core.TextureId, gpu: core.GpuId) -> Option<core.CarryId> {
+    let at = t.of(id)?
+    for p in t.all[at].producers {
+        if p.gpu == .Some(gpu) && p.asked is .Some(rows) { return .Some(rows.request) }
+    }
+    .None
+}
+
+/// A deadline does not diagnose a device failure. Only the fact that
+/// this use is unresolved is shared with an explicit worker failure.
+pub fn Textures.unanswered(mut t: Textures, id: core.TextureId, gpu: core.GpuId, request: core.CarryId) {
+    let .Some(at) = t.of(id) else { return }
+    let .Some(i) = t.all[at].producers.find_index({ p => p.gpu == .Some(gpu) }) else { return }
+    if request.raw != 0 && t.all[at].producers[i].asked is .Some(rows) && rows.request == request { t.all[at].retain_copy(i) }
+}
+
+priv fn Held.retain_copy(mut h: Held, i: u64) {
+    let .Some(rows) = h.producers[i].asked else { return }
+    // Neither the old imports nor a possible new allocation can
+    // supply pixels. Keep both charges until their owners let go.
+    h.suspect(h.producers[i].current)
+    if rows.action == .Write { h.separate_write(i) }
+    h.producers[i].uncertain = true
+    h.producers[i].unfinished = true
+    h.producers[i].retry = false
+}
+
+fn Held.carried(mut h: Held, gpu: core.GpuId, e: core.PaintEvent) {
+    let .Some((_, _, request)) = e.transfer() else { return }
+    let .Some(i) = h.producers.find_index({ p => p.gpu == .Some(gpu) }) else { return }
+    let .Some(rows) = h.producers[i].asked else { return }
+    if request.raw == 0 || request != rows.request { return }
+    if e is .CarryClosed { .. } {
+        if !h.producers[i].uncertain { return }
+        h.producers[i].asked = .None
+        h.producers[i].uncertain = false
+        return
+    }
+    if h.producers[i].uncertain { return }
+    if e is .NotCarried { end: .Unknown, .. } { h.retain_copy(i); return }
+    h.producers[i].asked = .None
+    let .Carried { fresh, .. } = e else {
+        // Apart may have moved the old set aside without completing the new
+        // one. Retry on the same reservation, including a failed handoff.
+        if rows.action == .Apart { h.producers[i].retry = true }
+        if e is .NotCarried { error: .NoTexture, .. } { h.suspect(h.producers[i].current) }
+        return
+    }
+    if fresh && rows.action == .Write { h.separate_write(i) }
+    let p = h.producers[i]
+    p.content = rows.content
+    p.unfinished = false
+    // Both Share and Write can reuse imported storage. A later success
+    // cannot repair loss of a peer that held it while this job ran.
+    if p.cache == .Active && (rows.action == .Apart || rows.action == .Renew) { p.suspect = false }
+    p.retry = false
+    if rows.action == .Renew { p.spare = 0 }
+    h.producers[i] = p
+    if fresh || h.selected != .Some(gpu) || p.suspect {
+        for c in mut h.on { if c.rows == .Current { c.rows = .Stale } }
+    }
+    if rows.action == .Write && !fresh && p.cache == .Active && !p.suspect {
+        for c in mut h.on {
+            if c.cache == .Active && c.asked == 0 && c.imported == p.current { c.rows = .Current }
+        }
+    }
+    h.selected = .Some(gpu)
+}
+
+fn Held.offered(h: Held) -> u64 {
+    if h.producers.any({ p => p.asked.is_some() }) { return 0 }
+    let .Some(gpu) = h.selected else { return 0 }
+    let .Some(i) = h.producers.find_index({ p => p.gpu == .Some(gpu) && p.cache == .Active && !p.suspect && !p.unfinished }) else { return 0 }
+    h.producers[i].current
+}

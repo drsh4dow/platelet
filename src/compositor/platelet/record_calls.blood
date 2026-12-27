@@ -1,0 +1,220 @@
+namespace platelet
+
+/// The same device number can have a draining worker and a new one.
+/// The output range stays with its worker through the last driver call.
+@derive(Copy, Eq) enum Thread { Main, Display { gpu: core.GpuId, source: u64 }, Drawing(core.GpuId) }
+
+fn Run.display(run: Run) -> Thread { .Display { gpu: run.gpu, source: run.output.source() } }
+
+@derive(Copy, Eq) struct Span { from_ns: u64 = 0, until_ns: u64 = 0, on: Thread = .Main }
+
+/// `recovers` if Platelet made it only because a card refused a frame. Then it explains no missed refresh.
+@derive(Copy, Eq) struct Call { what: Work = .Cards, span: Span = Span {}, recovers: bool = false }
+
+/// The last long calls on the display threads, in turn, and how many there were in all. Refreshes that older ones held
+/// up count as missed.
+@derive(Eq) struct Calls { last: [Call; 32] = NO_CALLS, count: u64 = 0 }
+priv const NO_CALLS: [Call; 32] = [Call {}; 32]
+
+/// The calls to one GPU's driver.
+@derive(Copy, Eq) struct Drawn {
+    gpu: core.GpuId
+    staged: u64 = 0
+    frames: u64 = 0, failed: u64 = 0, longest_ns: u64 = 0, longest_finish_ns: u64 = 0
+    copies: u64 = 0, copy_failures: u64 = 0, longest_copy_ns: u64 = 0, longest_copy_finish_ns: u64 = 0
+    images: u64 = 0, longest_image_ns: u64 = 0
+    carried: u64 = 0, longest_carry_ns: u64 = 0
+}
+
+/// What everything else has to wait for. A monitor is meant by its place in `runs`.
+@derive(Copy, Eq) enum Work { Cards, Monitors, News, Opening { compiling_ns: u64 }, Leftovers, Checking, Closing, Compiler, Making, Submitting, Memory, Texture, Lighting(u64), Frame(u64), Image(u64), Drawing(u64), Copying(u64) }
+
+priv const MOST_CALLS: u64 = 2048
+/// Shorter calls are not told. So a frame may take that long to its card without a word.
+priv const LONG_NS: u64 = 1_000_000
+
+/// Notes how long the main thread took to hand something over. That excuses no missed refresh.
+fn Record.on_call(mut r: Record, what: Work, from_ns: u64, until_ns: u64) { r.note(Call { what, span: Span { from_ns, until_ns } }) }
+
+priv fn Record.note(mut r: Record, call: Call) {
+    let took = call.span.took()
+    // A submitted picture is evidence of work even when both clock reads agree.
+    if took == 0 && call.span.on is .Drawing(_) && !(call.what is .Drawing(_) | .Copying(_)) { return }
+    keep_longest(mut r.longest, call)
+    if call.span.from_ns >= r.from_ns { keep_longest(mut r.steady, call) }
+    if took >= LONG_NS {
+        if r.slow.len() < MOST_CALLS { r.slow.push(call) } else { r.unlisted += 1 }
+    }
+    if !(call.span.on is .Display { .. }) { return }
+    r.calls.last[r.calls.count % 32] = call
+    r.calls.count += 1
+}
+
+priv fn keep_longest(mut all: Vec<Call>, call: Call) {
+    let known = all.find_index({ l => l.span.on == call.span.on })
+    let .Some(i) = known else { all.push(call); return }
+    // Warm-up can deliver the opening call after the calls made next.
+    let best = all[i].span
+    if call.span.took() > best.took() || call.span.took() == best.took() && call.span.from_ns < best.from_ns { all[i] = call }
+}
+
+/// From now on `longest_calls` is about what follows.
+fn Record.measures(mut r: Record, from_ns: u64) { r.from_ns = from_ns; r.steady.clear() }
+
+/// Whether a card's thread made `call` only because the card refused a frame. It then looks for monitors, and
+/// lights that one again. What a cable leads to meanwhile looks the same.
+fn Record.is_recovery(r: Record, call: Call) -> bool {
+    for i in 0..r.runs.len() {
+        let caused = call.what is .Monitors || call.what is .Lighting(lit) && lit == i
+        if caused && call.span.on == r.runs[i].display() && !r.runs[i].gone && r.runs[i].refused_ns is .Some(at) && call.span.from_ns >= at { return true }
+    }
+    false
+}
+
+fn Span.took(s: Span) -> u64 { s.until_ns.saturating_sub(s.from_ns) }
+
+/// The worker has taken this submission off its queue. Its driver call may
+/// take no measurable time. An older order cannot end the current wait.
+priv fn Record.served(mut r: Record, output: core.OutputId, submission: core.Submission, call: screens.Took) {
+    let .Some(i) = r.pending(output, submission) else { return }
+    if output.source() != call.source || r.runs[i].gpu.raw != call.card.minor || call.from_ns < r.runs[i].sent_ns { return }
+    if r.runs[i].served_ns.is_none() { r.runs[i].served_ns = .Some(call.from_ns) }
+}
+
+/// Notes a call on a card's display thread.
+fn Record.on_display(mut r: Record, call: screens.Took) {
+    let worker = Thread.Display { gpu: core.GpuId { raw: call.card.minor }, source: call.source }
+    let what: Work = match call.work {
+        .Primary(p) => {
+            if p.output.source() == call.source { r.trace.primary(call.card.minor, p) }
+            else { r.missing_calls = true }
+            return
+        }
+        .Missing => { r.missing_calls = true; return }
+        .Served { output, submission } => { r.served(output, submission, call); return }
+        .Cards => .Cards
+        .Monitors => .Monitors
+        .News => .News
+        .Image(output) => r.about(worker, output, { i => .Image(i) })
+        .Frame(output) => r.about(worker, output, { i => .Frame(i) })
+        .Lighting(output) => r.about(worker, output, { i => .Lighting(i) })
+    }
+    let told = Call { what, span: Span { from_ns: call.from_ns, until_ns: call.until_ns, on: worker } }
+    r.note(Call { recovers: r.is_recovery(told), ..told })
+}
+
+/// Notes a call to a GPU's driver. That excuses no missed refresh.
+fn Record.on_drawing(mut r: Record, call: painter.Took) {
+    let span = Span { from_ns: call.from_ns, until_ns: call.until_ns, on: .Drawing(call.gpu) }
+    let what: Work = match call.work {
+        .Opening { compiling_ns } => .Opening { compiling_ns }
+        .Checking => .Checking
+        .Compiler => .Compiler
+        .Closing => .Closing
+        .Making => .Making
+        .Submitting => .Submitting
+        .Missing => { r.missing_calls = true; return }
+        .Leftovers => .Leftovers
+        .Memory => .Memory
+        .Upload | .Import => .Texture
+        .Carried => {
+            let g = r.drawn.find_index({ d => d.gpu == call.gpu }) ?? {
+                if r.drawn.len() >= MAX_PAINTERS { r.missing_calls = true; return }
+                r.drawn.push(Drawn { gpu: call.gpu })
+                r.drawn.len() - 1
+            }
+            r.drawn[g].carried += 1
+            r.drawn[g].longest_carry_ns = std.num.max(r.drawn[g].longest_carry_ns, span.took())
+            return
+        }
+        .Image { output, made } => {
+            let .Some(i) = r.runs.find_index { run => run.output == output } else { r.note(Call { what: .Making, span }); return }
+            if !made && !r.inventory.is_empty() {
+                // The route keeps the report for history. Only this image can use it.
+                if r.runs[i].pending is .Image(_) && r.runs[i].route == .Copied(call.gpu) &&
+                    call.request > r.runs[i].receipt.request && call.until_ns >= call.from_ns &&
+                    r.runs[i].trail.current.end == .Running && r.runs[i].trail.current.missing_queue_request == 0 {
+                    r.runs[i].pending = .ImageFailed
+                    r.runs[i].trail.current.missing_queue_request = call.request
+                } else { r.runs[i].trail.invalid = true }
+            }
+            if made && r.drawn.find_index({ d => d.gpu == call.gpu }) is .Some(g) {
+                r.drawn[g].images += 1
+                r.drawn[g].longest_image_ns = std.num.max(r.drawn[g].longest_image_ns, span.took())
+                r.reached(output, IMAGE, call.until_ns)
+            }
+            .Image(i)
+        }
+        .Finished { output, .. } | .Frame { output, .. } | .Copy { output, .. } | .CopyFinished { output, .. } => {
+            let .Some(i) = r.runs.find_index { run => run.output == output } else { r.missing_calls = true; return }
+            r.on_result(i, call)
+            if r.trace.output == .Some(output) && r.runs[i].receipt.bad { r.trace.invalid = true }
+            if call.work is .Finished { .. } | .CopyFinished { .. } { return }
+            if call.work is .Copy { .. } { .Copying(i) } else { .Drawing(i) }
+        }
+    }
+    r.note(Call { what, span })
+}
+
+priv fn Record.on_result(mut r: Record, i: u64, call: painter.Took) {
+    let .Some(g) = r.drawn.find_index { d => d.gpu == call.gpu } else { r.missing_calls = true; return }
+    let took = call.until_ns.saturating_sub(call.from_ns)
+    let route = r.runs[i].route
+    match call.work {
+        .Frame { output, drawn } => {
+            r.drawn[g].longest_ns = std.num.max(r.drawn[g].longest_ns, took)
+            if !r.runs[i].gone && drawn != .Some(false) { r.reached(output, ASKED, call.until_ns) }
+        }
+        .Finished { .. } => { r.drawn[g].longest_finish_ns = std.num.max(r.drawn[g].longest_finish_ns, took) }
+        .Copy { .. } => { r.drawn[g].longest_copy_ns = std.num.max(r.drawn[g].longest_copy_ns, took) }
+        .CopyFinished { .. } => { r.drawn[g].longest_copy_finish_ns = std.num.max(r.drawn[g].longest_copy_finish_ns, took) }
+        _ => return
+    }
+    // An unplug can overtake the timing. Keep the cost, but never answer a later output.
+    if r.runs[i].gone { return }
+    if call.work is .Copy { .. } | .CopyFinished { .. } {
+        if !(route is .Pulled(_)) || call.gpu != r.runs[i].gpu { r.runs[i].receipt.bad = true }
+    }
+    match r.runs[i].receipt.take(call, route) {
+        .None => {}
+        .Some(.Copied(true)) => {
+            r.drawn[g].copies += 1
+            if !r.inventory.is_empty() { r.runs[i].trail.current.copies += 1 }
+            r.runs[i].copies += 1
+            if !r.runs[i].copiers.contains(call.gpu) {
+                if r.runs[i].copiers.len() < MAX_PAINTERS { r.runs[i].copiers.push(call.gpu) } else { r.runs[i].receipt.bad = true }
+            }
+        }
+        .Some(.Copied(false)) => { r.drawn[g].copy_failures += 1; r.runs[i].copy_failures += 1 }
+        .Some(.Drawn(true)) => {
+            if !r.inventory.is_empty() {
+                r.runs[i].trail.current.drawings += 1
+                if call.staged { r.runs[i].trail.current.staged += 1 }
+                if route == .Own && call.gpu != r.runs[i].gpu { r.runs[i].trail.invalid = true }
+            }
+            r.drawn[g].frames += 1
+            if call.staged { r.drawn[g].staged += 1; r.runs[i].staged += 1 }
+            r.runs[i].drew(call.gpu)
+            if r.trace.output == .Some(r.runs[i].output) { r.trace.draw = .Some(Draw { gpu: call.gpu, request: call.request }) }
+            if route != .Own && call.gpu == r.runs[i].gpu { r.runs[i].receipt.bad = true }
+        }
+        .Some(.Drawn(false)) => { r.drawn[g].failed += 1; r.runs[i].draw_failures += 1 }
+    }
+}
+
+priv fn Run.drew(mut run: Run, gpu: core.GpuId) {
+    if run.painters.find_index({ p => p.0 == gpu }) is .Some(i) { run.painters[i].1 += 1 }
+    else if run.painters.len() < MAX_PAINTERS { run.painters.push((gpu, 1)) }
+    else { run.receipt.bad = true }
+}
+
+fn Run.drawings(run: Run) -> u64 {
+    let count: u64 = 0
+    for (_, n) in run.painters { count += n }
+    count
+}
+
+/// What is not known to be about a monitor excuses nothing.
+priv fn Record.about(r: Record, worker: Thread, output: core.OutputId, what: fn(u64) -> Work) -> Work {
+    if r.runs.find_index({ run => run.output == output && run.display() == worker }) is .Some(i) { what(i) } else { .News }
+}

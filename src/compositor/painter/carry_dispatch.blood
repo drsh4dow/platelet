@@ -1,0 +1,134 @@
+namespace painter
+
+/// The parent owns isolated texture orders through both local queues and
+/// through every backpressured send. A failed transport can be ambiguous.
+@derive(Copy, Eq) enum TextureDispatch { Parent, Thread, Child(u32), Ambiguous }
+
+fn Asked.in_parent(a: Asked) -> bool {
+    a.reads() && !a.closing && a.dispatch == .Parent
+}
+
+fn Side.copy_index(s: Side, texture: core.TextureId, request: core.CarryId) -> Option<u64> {
+    s.asked.find_index { a => a.wish == .Carries && a.texture == texture && a.request == request }
+}
+
+priv fn Side.finish_index(s: Side, texture: core.TextureId, batch: core.FinishId) -> Option<u64> {
+    s.asked.find_index { a => a.wish == .Finishes && a.texture == texture && a.batch == batch && !a.after_drain }
+}
+
+/// Only a complete order identifies a read. A wire payload must have
+/// handed off its descriptor separately, a local one must own it.
+priv fn Side.load_index(s: Side, o: Order) -> Option<u64> {
+    let (texture, load, upload) = match o {
+        .Upload { texture, load, .. } => (texture, load, true)
+        .Import { texture, load, .. } => (texture, load, false)
+        _ => return .None
+    }
+    if load.raw == 0 { return .None }
+    s.asked.find_index { a => a.wish == .Has && a.texture == texture && a.load == load && a.upload == upload }
+}
+
+/// A load must match its admission before the descriptor enters the
+/// line. Backpressure leaves both the owner and the ledger unchanged.
+fn Side.can_post(s: Side, o: Order) -> bool {
+    if !(o is .Upload { .. } | .Import { .. }) { return true }
+    let .Some(at) = s.load_index(o) else { return false }
+    let .Some(fd) = o.right() else { return false }
+    fd >= 0 && s.asked[at].in_parent() && s.asked[at].source_fd < 0
+}
+
+fn Side.enqueued(mut s: Side, o: Order) {
+    if s.isolated { s.relayed += 1 }
+    if o is .Upload { .. } | .Import { .. } {
+        let .Some(at) = s.load_index(o) else { assert false; return }
+        s.asked[at].source_fd = o.right() ?? -1
+        if !s.isolated { s.asked[at].dispatch = .Thread }
+        return
+    }
+    if s.isolated { return }
+    if o is .Carry { texture, rows, .. } {
+        let .Some(at) = s.copy_index(texture, rows.request) else { assert false; return }
+        assert s.asked[at].in_parent()
+        s.asked[at].dispatch = .Thread
+    } else if o is .Finish { texture, batch } {
+        let .Some(at) = s.finish_index(texture, batch) else { assert false; return }
+        assert s.asked[at].dispatch == .Parent
+        s.asked[at].dispatch = .Thread
+    }
+}
+
+/// The thread's final word returns ownership of unread local orders.
+fn Side.recovered(mut s: Side, o: Order) {
+    if s.load_index(o) is .Some(at) {
+        let a = s.asked[at]
+        if a.dispatch == .Thread && a.source_fd >= 0 && o.right() == .Some(a.source_fd) {
+            s.asked[at].dispatch = .Parent
+        }
+    }
+    if o is .Carry { texture, rows, .. } && s.copy_index(texture, rows.request) is .Some(at) {
+        if s.asked[at].dispatch == .Thread && !s.asked[at].closing { s.asked[at].dispatch = .Parent }
+    }
+}
+
+/// On retirement never send a read still behind the full thread line.
+/// Remove only its own ledger entry, leaving earlier residents charged.
+fn Painting.cancel_unsent(mut p: Painting, i: u64) needs { std.os.Libc } {
+    let j = 0u64
+    while j < p.sides[i].unsent.len() {
+        if !(p.sides[i].unsent[j] is .Carry { .. } | .Upload { .. } | .Import { .. }) { j += 1; continue }
+        if p.sides[i].unsent.try_remove(j) is .Some(o) { o.discard() }
+    }
+    p.lost_reads(i, .Unsent)
+}
+
+fn Side.owns_port(s: Side, stamp: Stamp) -> bool {
+    s.isolated && !s.stopped && !stamp.reply && stamp.gpu == s.gpu && stamp.incarnation == s.incarnation
+}
+
+fn Side.read_order(mut s: Side, mut reader: os.Helper) -> Option<Order> needs { std.os.Libc } {
+    let o: Option<Order> = reader.next()
+    if o.is_some() {
+        if s.relayed == 0 { s.broken_relay = true } else { s.relayed -= 1 }
+    }
+    move o
+}
+
+/// An interrupted read can look like an empty line. Fail closed if the
+/// fixed local socket did not return every order before replacement.
+fn Side.discard_relay(mut s: Side, mut reader: os.Helper) needs { std.os.Libc } {
+    let count = s.relayed
+    for _ in 0..count {
+        let .Some(o) = s.read_order(mut reader) else { s.broken_relay = true; return }
+        o.discard()
+    }
+    if s.read_order(mut reader) is .Some(extra) { extra.discard() }
+    if reader.is_over() || s.relayed != 0 { s.broken_relay = true }
+}
+
+/// Mark only the exact order that crossed this port. A short
+/// send and other transport failures grant no authority in either direction.
+fn Side.forward(mut s: Side, mut port: Port, packet: Order, fd: Option<i32>) -> bool needs { os.SocketSys } fails { BrokenLink } {
+    if !s.owns_port(port.stamp) || s.broken_relay { fail .Malformed }
+    let at = match packet {
+        .Upload { .. } | .Import { .. } => {
+            let .Some(i) = s.load_index(packet) else { fail .Malformed }
+            if !s.asked[i].in_parent() || packet.right() != .Some(-1) || s.asked[i].source_fd < 0 || fd != .Some(s.asked[i].source_fd) { fail .Malformed }
+            i
+        }
+        .Carry { texture, rows, buffer } => {
+            let .Some(i) = s.copy_index(texture, rows.request) else { fail .Malformed }
+            if !s.asked[i].in_parent() || buffer.fd != -1 || fd.is_none() { fail .Malformed }
+            i
+        }
+        .Finish { texture, batch } => {
+            let .Some(i) = s.finish_index(texture, batch) else { fail .Malformed }
+            if batch.raw == 0 || s.asked[i].dispatch != .Parent || fd.is_some() { fail .Malformed }
+            i
+        }
+        _ => return port.send(packet, fd)?
+    }
+    let sent = try port.send(packet, fd)
+    if sent is .Ok(true) { s.asked[at].dispatch = .Child(port.stamp.incarnation) }
+    if sent is .Err(.Transport) { s.asked[at].dispatch = .Ambiguous }
+    sent?
+}

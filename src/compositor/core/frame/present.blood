@@ -1,71 +1,219 @@
-namespace core
+namespace core.frame
 
 /// Reused every frame, so presenting allocates nothing.
-pub struct Scratch { priv plan: Plan, priv scene: Scene }
+@derive(Eq) pub struct Scratch { priv plan: core.Plan, priv stack: Stack, priv sights: Vec<core.Sight>, displays: Displays = Displays {} }
 
 pub fn Scratch.new() -> Scratch {
     Scratch {
-        plan: Plan { hardware_layers: Vec.with_capacity<HardwareLayer>(8), vrr: false, tearing: false }
-        scene: Scene { turn: .Upright, step: 0, quads: Vec.with_capacity<Quad>(WINDOW_ROOM) }
+        plan: core.Plan { submission: core.Submission { raw: 0 }, hardware_layers: Vec.with_capacity<core.HardwareLayer>(8), vrr: false, tearing: false }
+        stack: Stack.new()
+        sights: Vec.with_capacity<core.Sight>(core.MOST_ITEMS)
     }
 }
 
-/// Shows the front window's own buffer, if the hardware allows it. `windows` run from back to front.
-pub fn Scratch.direct(mut s: Scratch, mut o: Output, windows: [Window]) -> bool needs { Screens } fails { ScreenError } {
-    if o.card != .Idle { return false }
-    let .Some(fb) = direct_candidate(o, windows) else { return false }
-    s.show(o, fb, .None)
-    if !Screens.accepts(o.id, s.plan) { return false }
-    s.submit(mut o)?
+/// Collect a bounded batch for callbacks. Painting still visits the entire stack for fair admission.
+fn Scratch.look_at(mut s: Scratch, lock: core.lock.Lock, desk: core.desk.Desk, panels: core.panels.Panels, output: core.OutputId, skip: u64, limit: u64 = core.MOST_ITEMS) requires limit > 0 && limit <= core.MOST_ITEMS {
+    s.sights.clear()
+    let left = skip
+    let _ = core.in_front(lock, desk, panels, output) { sight =>
+        if left > 0 { left -= 1; return false }
+        s.sights.push(sight)
+        s.sights.len() == limit
+    }
+}
+
+fn Scratch.sights(s: Scratch) -> [core.Sight] from { s } { s.sights.view_of() }
+
+priv fn Output.requires_paint(o: Output) -> bool {
+    o.overlay.is_some() || o.turn != .Upright || o.projection.scale != Scale.ONE
+}
+
+/// Only the current, ready app storage can be offered. The screen layer
+/// checks the actual format, layout, device and full assignment. This plan
+/// cannot carry a fence or be mistaken for a painted framebuffer.
+fn Scratch.candidate(s: Scratch, o: Output, desk: core.desk.Desk, pictures: core.pictures.Pictures, surfaces: core.surfaces.Surfaces, buffers: core.buffers.Buffers) -> Option<Read> needs { core.Screens } {
+    if o.card != .Idle || o.paint_next || o.requires_paint() || o.cursor.paint.is_some() || s.sights.is_empty() || o.submission.raw == std.u64.MAX { return .None }
+    let .Window(front) = s.sights[0].owner else { return .None }
+    if front.loose || !front.fullscreen || !(desk.window(front.id) is .Some(w) && w.fullscreen && w.output == front.output && w.picture == front.picture && w.opacity == 255 && !w.blur) { return .None }
+    if front.area != o.picture() || front.output != .Some(o.id) || front.opacity != 255 || front.blur { return .None }
+    let image = pictures.direct(front.picture, front.client, front.area, surfaces, buffers)?
+    let root = surfaces.get(pictures.root(front.picture))?
+    if root.now.viewport != (core.surfaces.Viewport {}) { return .None }
+    let plan = app_plan(o, buffers, image)?
+    if !s.displays.permits(o.id, plan.submission) || !core.Screens.accepts(o.id, plan) { return .None }
+    .Some(image)
+}
+
+priv fn app_plan(o: Output, buffers: core.buffers.Buffers, image: Read) -> Option<core.Plan> {
+    if o.submission.raw == std.u64.MAX || buffers.shown_key(image.commit) != image.buffer || !buffers.is_ready(image.commit) { return .None }
+    let buffer = buffers.shown(image.commit)?
+    let .Gpu(source) = buffer.source else { return .None }
+    if buffer.texture != .Some(image.texture) || buffer.content().whole() != o.picture() { return .None }
+    let app = core.AppImage { source, to: o.picture() }
+    .Some(core.Plan { app: .Some(app), submission: core.Submission { raw: o.submission.raw + 1 }, hardware_layers: [], vrr: false, tearing: false })
+}
+
+/// Only the first sight can qualify. An overlay rules out either direct path.
+fn Scratch.direct(mut s: Scratch, mut o: Output, locked: bool, pictures: core.pictures.Pictures, candidate: Option<Read>, mut buffers: core.buffers.Buffers) -> bool needs { core.Screens } fails { core.ScreenError } {
+    if locked || o.card != .Idle || o.requires_paint() { return false }
+    if o.cursor.paint.is_some() {
+        if candidate.is_some() || direct_candidate(o, s.sights.view_of(), pictures).is_some() { o.cursor_counts.direct_fallbacks += 1 }
+        return false
+    }
+    if candidate is .Some(image) {
+        let .Some(plan) = app_plan(o, buffers, image) else { return false }
+        buffers.hold(image.commit)
+        match try s.displays.submit(mut o, plan, candidate) {
+            .Ok(_) => return true
+            .Err(error) => {
+                buffers.let_go(image.commit)
+                if error != .Refused { fail error }
+                o.paint_next = true
+                return false
+            }
+        }
+    }
+    let .Some(fb) = direct_candidate(o, s.sights.view_of(), pictures) else { return false }
+    s.show(o, fb, .None, o.refresh.wanted)?
+    if !core.Screens.accepts(o.id, s.plan) {
+        if !s.plan.vrr && !s.plan.tearing { return false }
+        s.show(o, fb, .None, .Fixed)?
+        if !core.Screens.accepts(o.id, s.plan) { return false }
+        o.refresh.reject()
+    }
+    s.submit(mut o, fb, .None, true)?
     true
 }
 
-/// Asks the painter for what one monitor needs next: a picture of `windows` in the image of `slot`, or first
-/// that image.
-pub fn Scratch.ask(mut s: Scratch, o: Output, slot: u32, windows: [Window]) needs { Painter } {
-    if o.images.at(slot).is_none() { Painter.image(o.id, slot); return }
-    assert windows.len() <= WINDOW_ROOM
-    s.scene.turn = o.turn
-    s.scene.step = o.step
-    s.scene.quads.clear()
-    for w in windows {
-        if w.area.overlaps(o.area) {
-            s.scene.quads.push(Quad { texture: w.texture, to: w.area.within(o.area), blur: w.blur })
-        }
+/// A callback-only commit needs a real refresh but no drawing.
+fn Scratch.repeat(mut s: Scratch, mut o: Output, fb: core.FbId) needs { core.Screens } fails { core.ScreenError } {
+    // Repeating an unchanged picture never needs an asynchronous flip.
+    s.show(o, fb, .None, if o.refresh.wanted == .Adaptive { .Adaptive } else { .Fixed })?
+    s.submit(mut o, fb, .None, false)?
+}
+
+/// Ask for the exact open slot, on the GPU selected for this route.
+fn Scratch.ask(mut s: Scratch, mut changes: Changes, o: Output, lock: core.lock.Lock, desk: core.desk.Desk, panels: core.panels.Panels, pictures: core.pictures.Pictures, mut textures: Textures, mut buffers: core.buffers.Buffers) needs { core.Painter } {
+    let .Some(open) = o.asked else { return }
+    let slot = open.slot
+    assert open.asked.locked == lock.locked && open.asked.turn == o.turn
+    if o.images.at(slot).is_none() { core.Painter.image(o.id, slot); return }
+    let whole = o.upright()
+    if !lock.locked && panels.count() == 0 {
+        let _ = changes.compose(mut s.stack, o, visible_windows(desk, o.id, false), pictures, textures)
+    } else {
+        changes.compose_panels(mut s.stack, o, lock, desk, panels, pictures, textures)
     }
-    assert o.asked is .Some(a) && a.slot == slot && (!a.asked.locked || s.scene.quads.is_empty())
-    Painter.paint(o.id, slot, s.scene)
+    s.stack.sampled(mut buffers, o.artist())
+    textures.drawing(o.artist(), s.stack.scene)
+    core.Painter.paint(o.id, slot, s.stack.scene, changes.ask_stack(o.id, slot, whole, s.stack))
+}
+
+/// Match the window portion of core.in_front for retained damage and the window-only path.
+fn visible_windows(desk: core.desk.Desk, output: core.OutputId, locked: bool) -> [core.desk.Window] from { desk } {
+    if locked { return desk.on_screen(output)[0..0] }
+    desk.layers(output)
+}
+
+/// Panels can come before or after windows. Keep the projections before admission, just as
+/// for windows alone, so a reordered stack can reuse them without reusing its visibility.
+priv fn Changes.compose_panels(mut c: Changes, mut stack: Stack, o: Output, lock: core.lock.Lock, desk: core.desk.Desk, panels: core.panels.Panels, pictures: core.pictures.Pictures, textures: Textures) {
+    let whole = o.upright()
+    stack.begin(o.turn, whole, o.projection)
+    if !lock.locked && o.cursor.paint is .Some(mark) { mark.draw(pictures, textures, o, mut stack) }
+    if lock.locked { o.cover.draw(whole, mut stack) }
+    else if o.overlay is .Some(icon) && pictures.drawable(textures, icon.picture, o.artist()) {
+        pictures.draw(textures, icon.picture, o.artist(), icon.area.within(o.area), mut stack)
+    }
+    let at = c.of(o.id)
+    let (effects, index) = (false, 0u64)
+    let _ = core.in_front(lock, desk, panels, o.id) { entry =>
+        let sight = match entry.owner {
+            .Window(w) => { assert !lock.locked; sight_of(w, pictures) }
+            .Panel(_) => Sight { picture: entry.picture, opacity: entry.opacity, area: entry.area, version: pictures.changed(entry.picture), blur: false, opaque: false, fb: .None }
+        }
+        effects = effects || sight.blur
+        stack.solid_root = pictures.solid(entry.picture, entry.area)
+        let start = stack.next.items.len()
+        let reused = false
+        if at is .Some(h) {
+            let old = c.all[h].saved
+            if old.find(index, sight, o.artist(), pictures, textures) is .Some(link) {
+                for part in old.items[link.start..link.end] { stack.add(.Some(entry.client), part.item, part.member, part.shows) }
+                reused = true
+            }
+        }
+        if !reused {
+            match entry.owner {
+                .Window(w) => pictures.draw_window(textures, w, o.artist(), mut stack)
+                .Panel(_) => pictures.draw(textures, entry.picture, o.artist(), entry.area, mut stack, entry.opacity)
+            }
+        }
+        let end = stack.next.items.len()
+        if start < end && end < core.MOST_ITEMS && stack.next.items[start].item.fill is .Texture { .. } {
+            stack.next.links.push(Link { sight, start, end })
+        }
+        index += 1
+        false
+    }
+    if at is .Some(h) { std.mem.swap(mut c.all[h].saved, mut stack.next) }
+    stack.add(.None, core.Item { to: whole, seen: whole, fill: if lock.locked { .Color(core.lock.COVER) } else { .Pattern { step: o.step } } })
+    if !effects { stack.finish() }
 }
 
 /// Shows the image in `slot` once the GPU is done with it.
-pub fn Scratch.painted(mut s: Scratch, mut o: Output, slot: u32, ready: Option<events.Lent>) needs { Screens } fails { ScreenError } {
+pub fn Scratch.painted(mut s: Scratch, mut o: Output, slot: u32, ready: Option<events.Lent>) needs { core.Screens } fails { core.ScreenError } {
     let .Some(fb) = o.images.at(slot) else { fail .Gone }
-    s.show(o, fb, ready)
-    s.submit(mut o)?
+    s.show(o, fb, ready, o.refresh.drawing)?
+    s.submit(mut o, fb, ready, false)?
 }
 
-priv fn Scratch.submit(mut s: Scratch, mut o: Output) needs { Screens } fails { ScreenError } {
+/// Only a definite refusal permits a second attempt. Preserve the image
+/// and fence while giving that attempt its own identity.
+priv fn Scratch.submit(mut s: Scratch, mut o: Output, fb: core.FbId, ready: Option<events.Lent>, direct: bool) needs { core.Screens } fails { core.ScreenError } {
+    s.check_primary(o, fb, ready)
+    match try s.displays.submit(mut o, s.plan, .None) {
+        .Ok(_) => return
+        .Err(.Refused) if o.refresh.requested != .Fixed => o.refresh.reject()
+        .Err(error) => fail error
+    }
     if o.submission.raw == std.u64.MAX { fail .Gone }
-    o.submission.raw += 1
-    s.plan.submission = o.submission
-    Screens.commit(o.id, s.plan)?
+    s.plan.submission = core.Submission { raw: o.submission.raw + 1 }
+    s.plan.vrr = false
+    s.plan.tearing = false
+    if direct && !core.Screens.accepts(o.id, s.plan) { fail .Refused }
+    s.check_primary(o, fb, ready)
+    s.displays.submit(mut o, s.plan, .None)?
 }
 
-priv fn Scratch.show(mut s: Scratch, o: Output, fb: FbId, ready: Option<events.Lent>) {
+priv fn Scratch.check_primary(s: Scratch, o: Output, fb: core.FbId, ready: Option<events.Lent>) {
+    assert s.plan.submission.raw == o.submission.raw + 1 && s.plan.hardware_layers.len() == 1
+    assert s.plan.app.is_none() && s.plan.cursor.is_none()
+    let primary = s.plan.hardware_layers[0]
+    assert primary.fb == fb && primary.to == o.picture() && primary.ready == ready
+}
+
+priv fn Scratch.show(mut s: Scratch, o: Output, fb: core.FbId, ready: Option<events.Lent>, mode: RefreshMode) fails { core.ScreenError } {
+    if o.submission.raw == std.u64.MAX { fail .Gone }
+    s.plan.submission = core.Submission { raw: o.submission.raw + 1 }
+    s.plan.cursor = .None
+    let eligible = o.refresh.permits(o.turn, mode)
+    s.plan.vrr = eligible && mode == .Adaptive
+    s.plan.tearing = eligible && mode == .Tearing
     s.plan.hardware_layers.clear()
-    s.plan.hardware_layers.push(HardwareLayer { fb, to: o.picture(), ready })
+    s.plan.hardware_layers.push(core.HardwareLayer { fb, to: o.picture(), ready })
 }
 
 /// The front window's buffer, if that window alone covers the whole monitor. A turned monitor needs
 /// a turned picture, which no app draws yet.
-priv fn direct_candidate(o: Output, windows: [Window]) -> Option<FbId> {
-    if o.turn != settings.Turn.Upright { return .None }
-    let front: Option<Window> = .None
-    for w in windows {
-        if w.area.overlaps(o.area) { front = .Some(w) }
-    }
-    match front {
-        .Some(w) if w.opaque && w.area == o.area => w.fb
-        _ => .None
-    }
+priv fn direct_candidate(o: Output, sights: [core.Sight], pictures: core.pictures.Pictures) -> Option<core.FbId> {
+    if o.paint_next || o.requires_paint() || sights.is_empty() { return .None }
+    let .Window(front) = sights[0].owner else { return .None }
+    if !front.loose && front.opacity == 255 && front.fb.is_some() && front.toplevel == core.Key.NONE && pictures.preassigned(front.picture) && !front.blur && front.opaque && front.area == o.area.within(o.area) { front.fb } else { .None }
+}
+
+fn Output.path(o: Output, locked: bool, sights: [core.Sight], pictures: core.pictures.Pictures) -> Path {
+    if o.card == .Idle && !locked && o.cursor.paint.is_none() && direct_candidate(o, sights, pictures).is_some() { return .Direct }
+    if !o.dirty && o.shows_windows != locked && o.notify && o.images.current().is_some() { return .Repeat }
+    if o.images.next() is .Some(slot) && o.images.at(slot).is_some() { .Paint } else { .Prepare }
 }

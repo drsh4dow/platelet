@@ -1,0 +1,139 @@
+namespace painter
+
+/// Leave up to a full window of uploads unanswered. Consume each descriptor now,
+/// as a worker would before its outstanding jobs are cancelled.
+fn pending_uploads(mut p: Painting, mut h: os.Helper, count: u64) needs { std.os.Libc } {
+    for i in count.saturating_sub(256)..count {
+        let texture = core.TextureId { raw: i + 1 }
+        p.upload(NVIDIA, texture, lent(), core.Region.of(ALL), core.LoadId { raw: i + 1 })
+        let order: Option<Order> = h.next()
+        assert order is .Some(.Upload { load, texture: id, .. }) && load.raw == i + 1 && id == texture
+        if order is .Some(o) { o.discard() }
+    }
+    assert p.sides[0].asked.len() == std.num.min(256, count) && p.next().is_none()
+}
+
+priv fn withdraw_cache(mut p: Painting, mut h: os.Helper, count: u64) needs { std.os.Libc } {
+    p.retire(NVIDIA)
+    let last: Option<Order> = h.next()
+    assert last is .Some(.Retire)
+    for i in 0..count {
+        assert p.next() is .Some(.Invalidated { gpu, texture: .Some(id) }) && gpu == NVIDIA && id.raw == count - i
+    }
+    assert p.next().is_none()
+    ask_cleanup(mut p, count)
+    let extra: Option<Order> = h.next()
+    assert extra.is_none()
+}
+
+priv fn drain_cache(mut p: Painting, count: u64) needs { os.Memory, os.Slots, os.Waiting, os.Polling, std.os.Libc } fails { events.Sleepless } {
+    // The stop consumes one slot on the first turn.
+    let pending = std.num.min(256, count)
+    let total = pending + 2 * count
+    let done = 0u64
+    for turn in 0..((total + os.LINE_BATCH) / os.LINE_BATCH) {
+        assert wakes_loop(p)?
+        pump_cleanup(mut p)
+        let limit = std.num.min(total, (turn + 1) * os.LINE_BATCH - 1)
+        for at in done..limit {
+            if at < pending {
+                assert p.next() is .Some(.Refused { load, gpu, texture, error: .DeviceLost }) && load.raw == count - pending + at + 1 && gpu == NVIDIA && texture.raw == count - pending + at + 1
+            } else { check_cleanup(mut p, count, at - pending) }
+        }
+        assert p.next().is_none()
+        done = limit
+    }
+    assert done == total && p.sides.is_empty() && !wakes_loop(p)?
+}
+
+test "a confirmed drain answers every pending upload and all its cleanup across many turns" {
+    provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock.Test } { provide { os.Polling.Live } {
+        for count in [255u64, 256, 257, 4096] {
+            let p = Painting.new(Slow {})
+            defer close_pair(move p)
+            let h = cleanup_line(mut p, NVIDIA, count.saturating_sub(256))?
+            pending_uploads(mut p, mut h, count)
+            withdraw_cache(mut p, mut h, count)
+            assert !wakes_loop(p)?
+            h.stop("retired")
+            drain_cache(mut p, count)?
+        }
+    } }
+}
+
+test "a missing final answer keeps the old textures charged while another card finishes" {
+    provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock.Test } { provide { os.Polling.Live } {
+        let p = Painting.new(Slow {})
+        defer close_pair(move p)
+        let count = 4096u64
+        let old = cleanup_line(mut p, NVIDIA, count - 256)?
+        let other = cleanup_line(mut p, INTEL, 1)?
+        pending_uploads(mut p, mut old, count)
+        withdraw_cache(mut p, mut old, count)
+        old.stop("no result")
+        assert wakes_loop(p)?
+        pump_cleanup(mut p)
+        assert p.next().is_none() && !wakes_loop(p)?
+
+        let texture = core.TextureId { raw: 1 }
+        p.finish(INTEL, texture, core.FinishId { raw: 501 + count })
+        p.forget(INTEL, texture)
+        let finish: Option<Order> = other.next()
+        let forget: Option<Order> = other.next()
+        assert finish is .Some(.Finish { batch: sent_batch, texture: id }) && sent_batch.raw == 501 + count && id == texture
+        assert forget is .Some(.Forget { texture: id }) && id == texture
+        other.tell(Word.News { event: .Unused { batch: core.FinishId { raw: 501 + count }, gpu: INTEL, texture }, through: 0, transfer: 1 })
+        other.tell(Word.News { event: .Freed { gpu: INTEL, texture }, through: 0, transfer: 2 })
+        assert wakes_loop(p)?
+        pump_cleanup(mut p)
+        assert p.next() is .Some(.Unused { batch: sent_batch, gpu, texture: id }) && sent_batch.raw == 501 + count && gpu == INTEL && id == texture
+        assert p.next() is .Some(.Freed { gpu, texture: id }) && gpu == INTEL && id == texture
+        let extra: Option<Order> = other.next()
+        assert extra.is_none()
+        for _ in 0..2u64 {
+            assert p.next().is_none() && !wakes_loop(p)?
+            assert p.sides.len() == 2 && p.sides[0].helper.has_given_up()
+            assert p.sides[0].exposed.len() == count && p.sides[0].asked.len() == 256
+            assert p.sides[0].later.len() == 2 * count && !p.sides[1].owes_answer()
+            pump_cleanup(mut p)
+        }
+        assert p.next().is_none() && !wakes_loop(p)?
+    } }
+}
+
+/// A genuine cache loss has ended every reader. A subsequent stop must
+/// leave neither the sent prefix nor the deferred suffix waiting forever.
+test "a worker stopping after cache loss settles cleanup beyond its last full window" {
+    provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock.Test } { provide { os.Polling.Live } {
+        let p = Painting.new(Slow {})
+        defer close_pair(move p)
+        let count = 257u64
+        let h = cleanup_line(mut p, NVIDIA, count)?
+        ask_cleanup(mut p, count)
+        h.tell(Word.News { event: .Emptied { gpu: NVIDIA }, through: 0, transfer: 1 })
+        h.stop("lost")
+        p.listen()
+        assert p.trouble().is_some()
+        assert p.next() is .Some(.Emptied { gpu }) && gpu == NVIDIA
+        let done = 0u64
+        let repeated = false
+        for _ in 0..(4 * count + 3) {
+            let .Some(e) = p.next() else {
+                if !wakes_loop(p)? { break }
+                p.listen()
+                continue
+            }
+            if e is .Emptied { gpu } {
+                assert gpu == NVIDIA && !repeated && done == 0
+                repeated = true
+                continue
+            }
+            assert done < 2 * count
+            if done < count { assert e is .Unused { batch: sent_batch, gpu, texture } && sent_batch.raw == 501 + done && gpu == NVIDIA && texture.raw == done + 1 }
+            else { assert e is .Freed { gpu, texture } && gpu == NVIDIA && texture.raw == done - count + 1 }
+            done += 1
+        }
+        assert done == 2 * count && !p.sides[0].owes_answer()
+        assert p.next().is_none() && !wakes_loop(p)?
+    } }
+}

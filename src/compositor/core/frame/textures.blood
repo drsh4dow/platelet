@@ -1,0 +1,234 @@
+namespace core.frame
+
+/// The textures of all apps, and which GPUs have them. This keeps each app within its limits. A texture
+/// counts until every GPU has let go of it, which is once no drawing uses it.
+@derive(Eq, Hash, Show) pub struct Textures {
+    priv all: Vec<Held>
+    priv detached: core.TextureId = core.TextureId { raw: 0 }
+    priv last: u64 = 0
+    priv last_load: core.LoadId = core.LoadId {}
+    priv withdrawing: bool = false
+    priv last_carry: core.CarryId = core.CarryId {}
+    priv losses: core.Withdrawals = core.Withdrawals.new()
+    priv crossed_loss: bool = false
+}
+
+/// One texture of an app. It `ends` once nobody needs it any more.
+@derive(Copy, Eq, Hash, Show) struct Held {
+    theme: bool = false
+    id: core.TextureId
+    client: core.ClientId
+    w: u32
+    h: u32
+    on: [OnGpu; 4] = [OnGpu {}; 4]
+    producers: [Producer; 4] = [Producer {}; 4]
+    selected: Option<core.GpuId> = .None
+    last_row: u64 = 0
+    ends: bool = false
+    detached: Detached = Detached {}
+}
+
+/// When the producer starts a new set of rows, an older import still owns memory but no longer shows the picture.
+@derive(Copy, Eq, Hash, Show) enum Rows { None, Current, Stale }
+
+/// A texture on one GPU. `asked` counts what the GPU did not answer yet, `quick` if that is done before anyone
+/// could notice, and `bytes` is the memory it takes there. An app's own GPU buffer takes none.
+@derive(Copy, Eq, Hash, Show) struct OnGpu {
+    gpu: Option<core.GpuId> = .None
+    /// Residence is a storage charge. Only a timely success can make
+    /// this allocation drawable after its last update became uncertain.
+    there: bool = false
+    repair: bool = false
+    /// A refused edit can leave an in-place painter with a partial write.
+    /// Budget the whole next read even if a newer order replaces this one.
+    may_read_all: bool = false
+    cache: Cache = .Active
+    asked: u32 = 0
+    load: core.LoadId = core.LoadId {}
+    /// An outstanding source can outlive its single terminal outcome.
+    load_by_ns: u64 = 0
+    uncertain: bool = false
+    quick: bool = false
+    rows: Rows = .None
+    imported: u64 = 0
+    incoming: u64 = 0
+    sampling: Sampling = .Possible
+    freeing: bool = false
+    bytes: u64 = 0
+}
+
+/// Why a texture gets no new picture. The app is `Busy` while it has `MOST_ASKED` pictures on their way, or
+/// one for this texture: ask again after `Taken` or `Refused`. `WrongSize` is one that no GPU takes, or another than
+/// the texture has. `WrongKind` is app memory for a texture that is the app's own GPU buffer, or the other way
+/// around, or a second buffer.
+@derive(Copy, Eq, Show) pub enum TextureError { TooMany, TooMuchMemory, Busy, NoSuchTexture, WrongSize, WrongKind }
+
+/// How many textures an app can have.
+pub const MOST_TEXTURES: u64 = 1024
+/// How much memory they can take on all GPUs together: 63 windows that fill a screen of 2560x1600.
+pub const MOST_BYTES: u64 = 1_073_741_824
+/// The most that one texture can take: one of 4096x4096. A driver can need 20 ms to make room for this much, and draws
+/// for no monitor until then.
+pub const MOST_IN_ONE: u64 = 67_108_864
+/// How many pictures of one app can be on their way to GPUs, so that it does not hold up the others.
+pub const MOST_ASKED: u32 = 4
+
+/// GPUs store pictures in blocks. None of ours has longer sides, in pixels.
+priv const BLOCK: u64 = 128
+
+pub fn Textures.new() -> Textures { Textures { all: Vec.with_capacity<Held>(256) } }
+
+/// Another texture for an app. It is on no GPU yet.
+pub fn Textures.add(mut t: Textures, client: core.ClientId, w: u32, h: u32) -> core.TextureId fails { TextureError } {
+    let most = core.MOST_SIDE.to_u32()
+    if w == 0 || h == 0 || w > most || h > most { fail .WrongSize }
+    let count: u64 = 0
+    for held in t.all { if !held.theme && held.client == client { count += 1 } }
+    if count == MOST_TEXTURES { fail .TooMany }
+    t.last += 1
+    let id = core.TextureId { raw: t.last }
+    t.all.push(Held { id, client, w, h })
+    id
+}
+
+/// Theme storage has a separate owner. Every client number, including zero,
+/// can be handed to an app and recycled independently of this atlas.
+pub fn Textures.theme(mut t: Textures, w: u32, h: u32) -> core.TextureId fails { TextureError } {
+    if w == 0 || h == 0 || w > 1536 || h > 1536 { fail .WrongSize }
+    if t.all.count({ held => held.theme }) >= 16 { fail .TooMany }
+    t.last += 1
+    let id = core.TextureId { raw: t.last }
+    t.all.push(Held { id, client: core.ClientId { raw: 0 }, theme: true, w, h })
+    id
+}
+
+/// Whether `gpu` can draw the texture now. A scene that names it while much of it is copied would keep its monitor
+/// waiting, so show what was there before until this is true again.
+pub fn Textures.is_on(t: Textures, id: core.TextureId, gpu: core.GpuId) -> bool {
+    let .Some(i) = t.of(id) else { return false }
+    if t.all[i].waits_for_loss(t.losses, gpu) { return false }
+    t.all[i].on.any { c => c.gpu == .Some(gpu) && c.there && !c.repair && !c.uncertain && c.cache == .Active && c.rows != .Stale && (c.asked == 0 || c.quick) }
+}
+
+/// All outstanding uses, including copies whose outcome is unknown.
+pub fn Textures.asked(t: Textures, client: core.ClientId) -> u64 {
+    t.load(client).0.to_u64()
+}
+
+/// A terminal failure ends the wait for an answer, even when the
+/// producer still owes closure. Count only active requests for admission.
+pub fn Textures.active_requests(t: Textures, client: core.ClientId) -> u64 {
+    t.load(client, false, true).0.to_u64()
+}
+
+/// The GPUs that have the texture or are about to.
+pub fn Textures.gpus(t: Textures, id: core.TextureId) -> core.pictures.Gpus {
+    let all = core.pictures.NO_GPU
+    if t.of(id) is .Some(i) { for c in t.all[i].on { if c.gpu is .Some(gpu) && !c.freeing { all.add(gpu) } } }
+    all
+}
+
+/// The request window and the lifetime of the storage are independent.
+/// Always charge every row, including displaced and uncertain allocations.
+fn Textures.load(t: Textures, client: core.ClientId, theme: bool = false, active_only: bool = false) -> (u32, u64) {
+    let (asked, bytes) = (0u32, 0u64)
+    for held in t.all {
+        if held.theme != theme || !theme && held.client != client { continue }
+        for c in held.on {
+            if !active_only || !c.uncertain { asked += c.asked }
+            bytes += c.bytes
+        }
+        if held.last_row > 0 {
+            for p in held.producers { if p.asked.is_some() && !(active_only && p.uncertain) { asked += 1 } }
+            bytes += held.row_bytes()
+        }
+    }
+    (asked, bytes)
+}
+
+/// Scheduling estimate for an update of a resident texture. Allow 4 KiB
+/// of overhead per row. The painter can still split the work, and a
+/// picture needs positive completion before sampling changed pixels.
+pub fn is_quick(areas: core.Region) -> bool {
+    let cost: u64 = 0
+    for a in areas.rects() { cost += a.h.to_u64() * (a.w.to_u64() * 4 + 4096) }
+    cost <= 524_288
+}
+
+/// What the app is charged, and the most the painter may allocate or reuse for that copy.
+pub fn copy_bytes(w: u32, h: u32) -> Option<u64> {
+    if w == 0 || h == 0 || w > core.MOST_SIDE.to_u32() || h > core.MOST_SIDE.to_u32() { return .None }
+    let bytes = blocks(w) * blocks(h) * BLOCK * BLOCK * 4
+    if bytes <= MOST_IN_ONE { .Some(bytes) } else { .None }
+}
+
+/// How many blocks a side reaches into. A copy that is one pixel wide takes far more memory than its pixels.
+priv fn blocks(side: u32) -> u64 { (side.to_u64() + BLOCK - 1) / BLOCK }
+
+/// Settlement can end the last use of an unnamed buffer after scene cleanup.
+pub fn Textures.forget_spent(mut t: Textures, mut buffers: core.buffers.Buffers) needs { core.Painter } {
+    while buffers.next_spent() is .Some(id) { t.drop(id) }
+}
+
+/// Nobody needs the texture any more. No scene may name it from now on.
+pub fn Textures.drop(mut t: Textures, id: core.TextureId) needs { core.Painter } {
+    let .Some(i) = t.of(id) else { return }
+    t.end(i)
+    t.clear()
+}
+
+/// The app is gone.
+pub fn Textures.leave(mut t: Textures, client: core.ClientId) needs { core.Painter } {
+    for i in 0..t.all.len() { if !t.all[i].theme && t.all[i].client == client { t.end(i) } }
+    t.clear()
+}
+
+fn Textures.end(mut t: Textures, i: u64) needs { core.Painter } {
+    if t.all[i].ends { return }
+    t.unlink_copy(i)
+    t.all[i].ends = true
+    for c in 0..4u64 {
+        if t.all[i].on[c].gpu is .Some(gpu) {
+            t.all[i].on[c].freeing = true
+            core.Painter.forget(gpu, t.all[i].id)
+        }
+    }
+    // One `forget` does for both.
+    for p in t.all[i].producers {
+        if p.gpu is .Some(gpu) && !t.all[i].on.any({ c => c.gpu == .Some(gpu) }) { core.Painter.forget(gpu, t.all[i].id) }
+    }
+}
+
+/// Takes in what a GPU answered. Everything else is ignored.
+pub fn Textures.hear(mut t: Textures, e: core.PaintEvent) {
+    match e {
+        .Taken { gpu, texture, load } => t.answered(gpu, texture, load, true)
+        .Refused { gpu, texture, load, .. } => t.answered(gpu, texture, load, false)
+        .Carried { gpu, texture, .. } | .NotCarried { gpu, texture, .. } | .CarryClosed { gpu, texture, .. } => {
+            if t.of(texture) is .Some(i) { t.all[i].carried(gpu, e) }
+        }
+        .Unused { gpu, texture, batch } => t.ended_read(gpu, texture, batch)
+        .Freed { gpu, texture } => {
+            if t.of(texture) is .Some(i) { t.all[i].freed(gpu) }
+            t.clear()
+        }
+        .Sealed { gpu } => for held in mut t.all { held.unavailable(gpu, .Sealed) }
+        .Invalidated { gpu, texture } => for held in mut t.all {
+            if texture.is_none() || texture == .Some(held.id) { held.unavailable(gpu, .Retired) }
+        }
+        .Released { gpu, texture } => if t.of(texture) is .Some(i) { t.all[i].disposed(gpu, false) }
+        .Emptied { gpu } => for held in mut t.all { held.disposed(gpu, true) }
+        _ => {}
+    }
+}
+
+/// Forgets every texture that ended and is on no GPU any more.
+fn Textures.clear(mut t: Textures) { t.all.retain { held => !held.ends || held.on.any({ c => c.gpu.is_some() }) || held.producers.any({ p => p.gpu.is_some() }) } }
+
+/// Until a texture retires the one-based number is also its place.
+fn Textures.of(t: Textures, id: core.TextureId) -> Option<u64> {
+    if id.raw == 0 { return .None }
+    let guess = id.raw - 1
+    if guess < t.all.len() && t.all[guess].id == id { return .Some(guess) }
+    t.all.find_index { held => held.id == id }
+}

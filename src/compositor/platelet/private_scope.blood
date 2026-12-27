@@ -1,0 +1,202 @@
+namespace platelet
+
+/// Ordered, preselected by the outside supervisor. Index plus one is the
+/// request ID. Only the request itself may come from a peer.
+const PRIVATE_OPERATIONS: u64 = 32
+@derive(Copy, Eq, Show) enum PrivateKind { Layout, Workspace, Focus }
+
+@derive(Copy, Eq, Show) struct PrivateObservation {
+    turn: u64
+    revision: u64
+    focus: u64
+    keyboard: u64
+    pictures: u64
+    output_generation: u64
+    rotation: settings.Turn
+    home_id: u32
+    from: settings.WorkspaceNumber
+    to: settings.WorkspaceNumber
+    source: Option<wire.control.Target>
+    target: Option<wire.control.Target>
+    focus_after: Option<wire.control.Target>
+}
+
+struct PrivateOperation {
+    step: u64
+    kind: PrivateKind
+    action: settings.Action
+    expected: PrivateObservation
+    from_ns: u64
+    until_ns: u64
+}
+
+/// The supervisor owns this reservation and the corresponding full Core
+/// view. The logical grant stays fixed while step increases strictly.
+@derive(Copy, Eq, Show) struct PrivateSlot {
+    scope: CommandScope
+    channel: u64
+    request: u64
+    step: u64
+    until_ns: u64
+}
+
+struct PrivateDispatch {
+    slot: PrivateSlot
+    kind: PrivateKind
+    expected: PrivateObservation
+    approved: core.Command
+    incoming: core.Command
+}
+
+enum PrivateAdmission {
+    Dispatch(PrivateDispatch)
+    Original(wire.control.Reply)
+    Unknown
+    Busy
+    Conflict
+    Expired
+    Gap
+    Changed
+    Invalid
+    Denied
+}
+
+struct PrivateRun {
+    priv scope: CommandScope
+    priv channel: u64
+    priv plan: Vec<PrivateOperation>
+    priv history: CommandHistory
+    priv last: Option<PrivateSlot> = .None
+    priv phase: ActionPhase = .Empty
+    priv at_ns: u64
+}
+
+priv fn PrivateObservation.valid(v: PrivateObservation) -> bool {
+    if v.turn == 0 || v.output_generation == 0 || v.home_id == std.u32.MAX || v.keyboard == std.u64.MAX { return false }
+    for item in [v.source, v.target, v.focus_after] {
+        if item is .Some(w) && (w.id == 0 || w.generation == 0) { return false }
+    }
+    true
+}
+
+priv fn separate_windows(a: Option<wire.control.Target>, b: Option<wire.control.Target>) -> bool {
+    let .Some(x) = a else { return true }
+    let .Some(y) = b else { return true }
+    x.id != y.id && x.generation != y.generation
+}
+
+priv fn PrivateOperation.allowed(p: PrivateOperation) -> bool {
+    let v = p.expected
+    if !v.valid() { return false }
+    match p.action {
+        .Workspace(n) => p.kind == .Workspace && n == v.to && n != v.from &&
+            separate_windows(v.source, v.target) && v.focus_after == v.target
+        .MoveToWorkspace(n) => p.kind == .Workspace && n == v.to && n != v.from &&
+            v.source.is_some() && separate_windows(v.source, v.focus_after) &&
+            separate_windows(v.source, v.target) && separate_windows(v.target, v.focus_after)
+        .ToggleFloating | .FlipSplit => p.kind == .Layout && v.from == v.to &&
+            v.source.is_some() && v.target == v.source && v.focus_after == v.source
+        .Swap(_) | .Focus(_) => {
+            let .Some(a) = v.source else { return false }
+            let .Some(b) = v.target else { return false }
+            if v.from != v.to || a.id == b.id || a.generation == b.generation { return false }
+            if p.action is .Focus(_) { return p.kind == .Focus && v.focus_after == v.target }
+            p.kind == .Layout && v.focus_after == v.source
+        }
+        _ => false
+    }
+}
+
+/// One owner per fresh confined run, retained across transport churn.
+/// Only the issuer can establish consent, confinement and current authority.
+fn PrivateRun.bind(run: u64, scope: CommandScope, channel: u64, move plan: Vec<PrivateOperation>, now_ns: u64) -> Option<PrivateRun> {
+    if channel == 0 || plan.is_empty() || plan.len() > PRIVATE_OPERATIONS { return .None }
+    let last: u64 = 0
+    for p in plan {
+        if p.step <= last || !p.allowed() || p.from_ns >= p.until_ns { return .None }
+        if p.until_ns > scope.until_ns || p.until_ns <= now_ns { return .None }
+        last = p.step
+    }
+    let history = CommandHistory.new(run)
+    if !history.bind(scope, now_ns) { return .None }
+    .Some(PrivateRun { scope, channel, plan: move plan, history: move history, at_ns: now_ns })
+}
+
+fn PrivateRun.revoke(mut r: PrivateRun) {
+    r.history.revoke(r.scope)
+    r.phase = .Revoked
+}
+
+priv fn PrivateRun.current(mut r: PrivateRun, now_ns: u64) -> bool {
+    if now_ns < r.at_ns || now_ns >= r.scope.until_ns { r.revoke(); return false }
+    r.at_ns = now_ns
+    r.phase != .Revoked
+}
+
+priv fn PrivateOperation.decode(p: PrivateOperation, slot: PrivateSlot, q: wire.control.Request) -> Option<PrivateDispatch> {
+    let .Action { words, window } = q.ask else { return .None }
+    if words.is_empty() || words.len() > 2 { return .None }
+    for word in words { if word.is_empty() || word.len() > 64 { return .None } }
+    let .Ok(action) = try settings.Action.parse(words) else { return .None }
+    let source: Option<u32> = if p.expected.source is .Some(w) { .Some(w.id) } else { .None }
+    if window != source || action != p.action { return .None }
+    let approved = core.Command {
+        channel: slot.channel, origin: .Agent, id: slot.request, until_ns: p.until_ns
+        ask: .Action { action: p.action.clone(), window: source }
+    }
+    let incoming = core.Command {
+        channel: slot.channel, origin: .Agent, id: q.id, until_ns: q.until_ns
+        ask: .Action { action, window }
+    }
+    .Some(PrivateDispatch { slot, kind: p.kind, expected: p.expected, approved: move approved, incoming: move incoming })
+}
+
+/// Cold transport boundary. Even recovery needs a freshly checked channel
+/// and reply place. The original action can change the view, so duplicates
+/// consult history without trying to arm another observation.
+fn PrivateRun.admit(mut r: PrivateRun, slot: PrivateSlot, observed: Option<PrivateObservation>, move q: wire.control.Request, now_ns: u64) -> PrivateAdmission {
+    if !r.current(now_ns) || slot.scope != r.scope || slot.channel != r.channel { return .Denied }
+    if q.id == 0 || q.version != wire.control.VERSION || q.id > r.plan.len() { return .Invalid }
+    if slot.request != q.id || slot.until_ns != q.until_ns { return .Conflict }
+    let i = q.id - 1
+    if slot.step != r.plan[i].step || q.until_ns != r.plan[i].until_ns { return .Conflict }
+    if now_ns < r.plan[i].from_ns { return .Denied }
+    if now_ns >= q.until_ns { return .Expired }
+    if q.until_ns - now_ns > wire.control.TIME_NS { return .Invalid }
+    if r.last is .Some(old) {
+        if q.id < old.request { return .Expired }
+        if q.id == old.request {
+            match r.history.reserve(r.scope, move q, now_ns) {
+                .Original(reply) => return .Original(reply.clone())
+                .Unknown => return .Unknown
+                .Conflict => return .Conflict
+                _ => return .Denied
+            }
+        }
+        if r.phase == .Unknown { return .Unknown }
+        if r.phase == .Reserved { return .Busy }
+        if q.id - old.request != 1 { return .Gap }
+    } else if q.id != 1 { return .Gap }
+    if observed != .Some(r.plan[i].expected) { return .Changed }
+    let .Some(pair) = r.plan[i].decode(slot, q) else { return .Denied }
+    if r.history.reserve(r.scope, move q, now_ns) != .Forward { return .Denied }
+    r.last = .Some(slot)
+    r.phase = .Reserved
+    .Dispatch(move pair)
+}
+
+/// A deadline wake also takes this path. Unknown stops the remaining plan.
+fn PrivateRun.disconnect(mut r: PrivateRun, slot: PrivateSlot) {
+    if r.last != .Some(slot) || r.phase != .Reserved { return }
+    r.history.disconnect(r.scope, slot.request)
+    r.phase = .Unknown
+}
+
+/// Record before send. Check authority, lock, recipient and time again at
+/// the irreversible export, including for Original.
+fn PrivateRun.finish(mut r: PrivateRun, slot: PrivateSlot, move reply: wire.control.Reply, now_ns: u64) -> bool {
+    if !r.current(now_ns) || r.last != .Some(slot) || r.phase != .Reserved { return false }
+    let stored = r.history.finish(r.scope, slot.request, move reply, now_ns)
+    r.phase = if stored { .Answered } else { .Unknown }
+    stored
+}

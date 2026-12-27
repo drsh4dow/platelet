@@ -1,0 +1,98 @@
+namespace painter
+
+/// Only an acknowledged stop may need a deadline. Round up so a final
+/// fraction of a millisecond cannot turn into repeated zero-length sleeps.
+fn Easel.wait_ms(es: Easel) -> i32 needs { os.Waiting } {
+    if es.sealed || es.rounds == DRAIN_ROUNDS || es.open.len_linear() == 0 { return -1 }
+    es.open.view_linear()[0].wait_ms()
+}
+
+priv fn Gpu.wait_ms(gpu: Gpu) -> i32 needs { os.Waiting } {
+    if gpu.bell.is_empty() { return -1 }
+    let .Some(at) = gpu.recovery.deadline(gpu.bell[0].state()) else { return -1 }
+    let now = os.wait_clock()
+    if now >= at { return 0 }
+    ((std.num.min(at - now, RETRY_AFTER_NS) + 999_999) / 1_000_000).to_i32()
+}
+
+/// Wakes the loop on completion, compiler exit or room to retry a lookout order.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Easel.watch(es: Easel, what: str, mut into: os.Listing) needs { GpuDriver, std.os.Libc } {
+    if es.rounds == DRAIN_ROUNDS { return }
+    if es.listens() { GpuDriver.list(es.open.view_linear()[0], mut into) }
+    if es.sealed { return }
+    if es.compiling.len_linear() > 0 && es.starts.watches_exit(es.killed().is_some(), es.retry_open, es.opening) {
+        GpuDriver.await_compiler(es.compiling.view_linear()[0].compiler, mut into)
+    }
+    for i in 0..es.images.len_linear() {
+        // The same number can stand for another drawing's fence the next time.
+        if es.is_due(i) && es.images.view_linear()[i].frame.ready() is .Some(fence) { into.add(what, fence.raw(), es.images.view_linear()[i].began_ns) }
+    }
+    for i in 0..es.carries.len_linear() {
+        if es.carries.view_linear()[i].flies && es.carries.view_linear()[i].carrier.ending.ready() is .Some(fence) {
+            into.add(what, fence.raw(), es.carries.view_linear()[i].began_ns)
+        }
+    }
+}
+
+fn ColdStarts.watches_exit(s: ColdStarts, killed: bool, retry: bool, opening: Option<OpeningWait>) -> bool {
+    !s.unknown && (killed || retry || opening.is_none() || opening is .Some(wait) && wait.compiler)
+}
+
+fn Easel.needed(es: Easel, image: u64) -> bool { !es.images.view_linear()[image].gone && es.monitors.find_index({ m => m.plug.output == es.images.view_linear()[image].output }).is_some() }
+
+/// How long to leave a carry alone before asking about it, and then for which part of its time so far.
+priv const SHORTEST_NAP_NS: u64 = 100_000
+priv const NAP_PART: u64 = 16
+
+/// Deadlines for copies without exported fences, texture allocation and unused resources.
+/// Frame completion and compiler exit have their own wake sources.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn Easel.nap(es: Easel, now: u64) -> Option<u64> {
+    if es.sealed || es.rounds == DRAIN_ROUNDS { return .None }
+    let nap: Option<u64> = .None
+    for i in 0..es.carries.len_linear() {
+        let (flies, began_ns) = (es.carries.view_linear()[i].flies, es.carries.view_linear()[i].began_ns)
+        if !flies || es.carries.view_linear()[i].carrier.ending.unreadable { continue }
+        if es.rounds == 0 {
+            if es.carries.view_linear()[i].unknown { continue }
+            nap = earlier(nap, began_ns.saturating_add(CARRY_LIMIT_NS).saturating_sub(now))
+        }
+        if es.carries.view_linear()[i].carrier.ending.needs_timer() { nap = sooner(nap, now.saturating_sub(began_ns)) }
+    }
+    if es.rounds > 0 {
+        if es.withdrawal_limit() is .Some(at) { return earlier(nap, at.saturating_sub(now)) }
+        return nap
+    }
+    // A predecessor supplies its own wake. Check order only for a stamp
+    // that could shorten the nap, even with a full window of equal limits.
+    for j in 0..es.jobs.len() {
+        let .Some(limit) = es.jobs[j].open_by_ns else { continue }
+        let delay = limit.saturating_sub(now)
+        if nap is .Some(left) && left <= delay { continue }
+        if es.in_turn(j) { nap = .Some(delay) }
+    }
+    if es.starts.check_at_ns is .Some(at) { nap = earlier(nap, at.saturating_sub(now)) }
+    if es.compiler_limit() is .Some(at) { nap = earlier(nap, at.saturating_sub(now)) }
+    if es.stop_deadline() is .Some(at) { nap = earlier(nap, at.saturating_sub(now)) }
+    if es.idle_since is .Some(since) { let left = std.num.max((since + IDLE_NS).saturating_sub(now), SHORTEST_NAP_NS); nap = .Some(std.num.min(nap ?? left, left)) }
+    if es.open.len_linear() == 0 && es.opening is .Some(wait) && !es.jobs.is_empty() { return earlier(nap, wait.at_ns.saturating_sub(now)) }
+    if es.retry_deadline() is .Some(at) { nap = earlier(nap, at.saturating_sub(now)) }
+    if es.waits_for_room { nap = earlier(nap, es.makes_after.saturating_sub(now)) }
+    if es.open.len_linear() == 0 { return nap }
+    let .Some(rest) = es.open.view_linear()[0].rooms.rest(now) else { return nap }
+    earlier(nap, rest)
+}
+
+priv fn earlier(nap: Option<u64>, other: u64) -> Option<u64> { .Some(std.num.min(nap ?? other, other)) }
+
+priv fn sooner(nap: Option<u64>, age: u64) -> Option<u64> {
+    earlier(nap, std.num.max(SHORTEST_NAP_NS, age / NAP_PART))
+}
+
+/// Whether something is left to do once the GPU has finished with an image: let it go, or answer for it. Every such
+/// image either has a fence, which `watch` lists, or rings the bell.
+priv fn Easel.is_due(es: Easel, image: u64) -> bool {
+    if es.rounds > 0 { return es.rounds < DRAIN_ROUNDS }
+    !es.needed(image) || es.holds_up(image) || es.monitors.find_index({ m => m.waits is .Some(w) && es.find(w.ticket) == .Some(image) }).is_some()
+}

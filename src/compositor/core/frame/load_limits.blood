@@ -1,0 +1,162 @@
+namespace core.frame
+
+/// Includes local queuing, compiler recovery, upload and delivery.
+/// Expiry wins a tie with an answer in the same turn.
+const LOAD_LIMIT_NS: u64 = 15_000_000_000
+
+/// Time can end a wait, never a read. A deadline wins even on shutdown.
+@derive(Copy, Eq, Show) enum LoadCall { None, Wait, Stop(core.CopyStop) }
+
+fn load_due(now: u64) -> Option<u64> {
+    if now > std.u64.MAX - LOAD_LIMIT_NS { return .None }
+    .Some(now + LOAD_LIMIT_NS)
+}
+
+fn load_call(due_ns: u64, now: u64, leaving: bool) -> LoadCall {
+    if due_ns == 0 { return .None }
+    if now >= due_ns { return .Stop(.Deadline) }
+    if leaving { .Stop(.Shutdown) } else { .Wait }
+}
+
+/// Two full worker windows, including reads retained across reconnects.
+/// An app may lose a whole batch and still make one more attempt there.
+/// Bound arbitrary GPU numbers as well as the 64 live worker places.
+const LOADS_PER_GPU: u64 = 512
+const SESSION_LOADS: u64 = 64 * LOADS_PER_GPU
+const LOADS_PER_PLACE: u64 = 5
+
+fn Textures.load_room(t: Textures, at: u64, gpu: core.GpuId, share: u32 = MOST_ASKED) -> bool {
+    if t.all.len() < LOADS_PER_PLACE && share == MOST_ASKED { return true }
+    let active = 0u32
+    let place = t.all[at].client.raw.to_u64() % core.CLIENT_PLACES
+    let theme = t.all[at].theme
+    let (mine, card, total) = (0u64, 0u64, 0u64)
+    for h in t.all {
+        for c in h.on {
+            if c.asked == 0 { continue }
+            total += 1
+            if total >= SESSION_LOADS { return false }
+            if c.gpu != .Some(gpu) { continue }
+            card += 1
+            if card >= LOADS_PER_GPU { return false }
+            // An expired read still consumes storage and the
+            // per-place allowance. It has no active request credit.
+            if share < MOST_ASKED && !c.uncertain && h.theme == theme && h.client == t.all[at].client {
+                active += 1
+                if active >= share { return false }
+            }
+            if h.theme == theme && (theme || h.client.raw.to_u64() % core.CLIENT_PLACES == place) {
+                mine += 1
+                if mine >= LOADS_PER_PLACE { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn Textures.load_deadline(t: Textures) -> Option<u64> {
+    if t.last_load.raw == 0 || t.withdrawing { return .None }
+    let first: Option<u64> = .None
+    for h in t.all {
+        for c in h.on {
+            let due = c.load_by_ns
+            if due != 0 && !(first is .Some(at) && at <= due) { first = .Some(due) }
+        }
+    }
+    first
+}
+
+/// A lost cache has a separate owner until disposal. A timeout alone
+/// does not change ownership. Never offer uncertain pixels to a scene.
+/// For an active worker an exact late import settles which allocation
+/// it kept. None of its pixels qualify as the current picture.
+fn Held.close_late(mut h: Held, at: u64, taken: bool) {
+    if h.on[at].cache != .Active {
+        // A successful replacement proves exactly which rows the
+        // importer kept. A refusal leaves both possible sets pinned.
+        // Neither outcome authorizes another draw on this worker.
+        if taken && (h.on[at].incoming != 0 || h.on[at].imported != 0) {
+            let incoming = std.mem.replace(mut h.on[at].incoming, 0)
+            h.on[at].imported = incoming
+            h.on[at].there = true
+            h.on[at].sampling = .Possible
+        }
+        return
+    }
+    if !taken && !h.on[at].there && !h.on[at].freeing {
+        // A definite first refusal left no allocation on this worker.
+        h.on[at] = OnGpu {}
+        return
+    }
+    h.on[at].there = h.on[at].there || taken
+    h.on[at].repair = true
+    let incoming = std.mem.replace(mut h.on[at].incoming, 0)
+    if taken {
+        h.on[at].imported = incoming
+        h.on[at].sampling = .Possible
+    }
+}
+
+/// Recheck admission on handoff. Wait for an outstanding first
+/// import or a returning slot. Settled caches owe no future event.
+pub fn Textures.can_load(t: Textures, id: core.TextureId, gpu: core.GpuId, now: u64) -> bool fails { TextureError } {
+    let .Some(i) = t.of(id) else { fail .NoSuchTexture }
+    let h = t.all[i]
+    if h.ends || t.withdrawing { fail .NoSuchTexture }
+    if t.last_load.raw == std.u64.MAX || load_due(now).is_none() { fail .TooMany }
+    if t.blocked(id, gpu) { return false }
+    if h.on.any({ c => c.gpu == .Some(gpu) }) {
+        if h.on.any({ c => c.gpu == .Some(gpu) && c.asked != 0 }) { return false }
+    } else if !h.on.any({ c => c.gpu.is_none() }) {
+        if h.on.any({ c => c.asked != 0 && !c.there || c.cache != .Active || c.freeing }) { return false }
+        fail .TooMany
+    }
+    t.load_room(i, gpu)
+}
+
+/// A partly written allocation needs every pixel, even when the caller
+/// normally relies on creation to supply the initial contents.
+pub fn Textures.upload_areas(t: Textures, id: core.TextureId, gpu: core.GpuId, from: core.Pixels, changed: core.Region) -> core.Region {
+    if t.of(id) is .Some(i) && t.all[i].on.any({ c => c.gpu == .Some(gpu) && c.repair }) { return core.Region.of(from.all()) }
+    changed
+}
+
+/// Begin withdrawal once, independently of any GPU response. A missing
+/// acknowledgement preserves both the source and all possible readers.
+pub fn Textures.stop_loads(mut t: Textures, now: u64, leaving: bool, stop: (core.GpuId, core.TextureId, core.LoadId, core.CopyStop) -> ()) {
+    if t.withdrawing { return }
+    t.withdrawing = leaving
+    if t.last_load.raw == 0 { return }
+    for h in mut t.all {
+        for i in 0..4u64 {
+            let c = h.on[i]
+            let .Stop(cause) = load_call(c.load_by_ns, now, leaving) else { continue }
+            let .Some(gpu) = c.gpu else { assert false; continue }
+            h.retain_load(i)
+            stop(gpu, h.id, c.load, cause)
+        }
+    }
+}
+
+/// A named notice ends only a read still waiting at this point in the
+/// reply stream. The preview of the same loss cannot end any wait.
+pub fn Textures.lost_loads(mut t: Textures, gpu: core.GpuId, texture: Option<core.TextureId>, stop: (core.TextureId, core.LoadId) -> ()) {
+    for h in mut t.all {
+        if texture.is_some() && texture != .Some(h.id) { continue }
+        for i in 0..4u64 {
+            let c = h.on[i]
+            if c.gpu != .Some(gpu) || c.load_by_ns == 0 { continue }
+            h.retain_load(i)
+            stop(h.id, c.load)
+        }
+    }
+}
+
+priv fn Held.retain_load(mut h: Held, i: u64) {
+    let c = h.on[i]
+    assert c.load.raw != 0 && c.asked == 1 && !c.uncertain
+    h.on[i].load_by_ns = 0
+    h.on[i].uncertain = true
+    h.suspect(c.imported)
+    h.suspect(c.incoming)
+}

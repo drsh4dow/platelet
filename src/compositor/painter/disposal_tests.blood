@@ -1,0 +1,122 @@
+namespace painter
+
+@derive(Copy, Eq) priv enum LastUse { Drawing, Copy, Stuck, Replaced, Complete }
+
+/// A drawing reads an imported image while a separate copy is in flight.
+/// Start one slice of an upload in the last job slot of a full turn.
+priv fn load_before_withdrawal(mut p: Painting, mut w: Worker) -> i32 needs { Sides, os.Memory } {
+    p.connect(monitor(0), "DP-1", NVIDIA, 64, 64, [LINEAR])
+    p.image(monitor(0), 0)
+    p.import(NVIDIA, PICTURE_OF, lent_buffer(), core.LoadId { raw: 1 })
+    w.turn()
+    p.listen()
+    assert p.next() is .Some(.Made { .. })
+    assert p.next() is .Some(.Taken { load, texture, .. }) && load.raw == 1 && texture == PICTURE_OF
+    assert p.next().is_none()
+    let scene = core.Scene { turn: .Upright, items: [core.Item { to: ALL, seen: ALL, fill: .Texture { texture: PICTURE_OF, from: core.Crop.whole(64, 4) } }] }
+    p.paint(monitor(0), 0, scene, core.Region.of(ALL))
+    p.carry(NVIDIA, core.TextureId { raw: 8 }, lent_buffer(), core.RowCopy { request: core.CarryId { raw: 1 } })
+    w.turn()
+    p.listen()
+    assert p.next().is_none()
+
+    for i in 1..os.LINE_BATCH { p.finish(NVIDIA, core.TextureId { raw: 100 + i }, core.FinishId { raw: 500 + i }) }
+    let pixels = core.Pixels { stride: 4096, w: 1024, h: 1024, ..lent() }
+    p.upload(NVIDIA, core.TextureId { raw: 9 }, pixels, core.Region.of(pixels.all()), core.LoadId { raw: 2 })
+    w.turn()
+    p.listen()
+    for i in 1..os.LINE_BATCH { assert p.next() is .Some(.Unused { batch: sent_batch, texture, .. }) && sent_batch.raw == 500 + i && texture.raw == 100 + i }
+    assert p.next().is_none() && w.more && w.easel.jobs.len() == 1
+    assert w.easel.jobs[0].task is .Copy { load, row, fresh: true, .. } && load.raw == 2 && row == rows_at_once(pixels, 1024)
+    let .Some(fd) = w.easel.jobs[0].task.fd() else { assert false; return -1 }
+    assert is_open(fd.raw())
+    fd.raw()
+}
+
+priv fn check_disposal(mut p: Painting, last: LastUse) needs { std.os.Libc } {
+    if last == .Complete {
+        assert p.sides.is_empty()
+        assert p.next() is .Some(.NotCarried { texture, error: .DeviceLost, end: .Disposed, .. }) && texture.raw == 8
+        assert p.next() is .Some(.Refused { load, texture, error: .DeviceLost, .. }) && load.raw == 2 && texture.raw == 9
+        assert p.next() is .Some(.Unused { batch: sent_batch, texture, .. }) && sent_batch.raw == 500 + os.LINE_BATCH && texture == PICTURE_OF
+        assert p.next() is .Some(.Refused { load, texture, error: .DeviceLost, .. }) && load.raw == 3 && texture.raw == 10
+        assert p.next() is .Some(.Freed { texture, .. }) && texture == PICTURE_OF
+        for raw in [10u64, 9, 8] {
+            assert p.next() is .Some(.Released { gpu, texture }) && gpu == NVIDIA && texture.raw == raw
+        }
+    } else {
+        assert p.sides.len() == 1 && p.sides[0].helper.has_given_up() && !p.sides[0].drained
+        assert p.next() is .Some(.NotCarried { texture, request, error: .DeviceLost, end: .Unknown, .. }) && texture.raw == 8 && request.raw == 1
+        assert p.sides[0].unresolved(core.TextureId { raw: 8 })
+        assert p.sides[0].asked.len() == 5 && p.sides[0].settled == 0
+    }
+    assert p.next().is_none() && p.trouble().is_none()
+}
+
+test "only a fully drained drawing thread settles cancelled jobs on its last word" {
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        let bell = os.Line.open()?
+        defer bell.close()
+        let before = open_now()
+        for last in [LastUse.Complete, .Drawing, .Copy, .Stuck, .Replaced, .Complete] {
+            let bench = std.sync.Mutex.new(Bench { bell: bell.fd(), clings: last == .Stuck, ..Bench.new() })
+            defer { let _ = std.sync.Mutex.into_inner(move bench) }
+            provide { BenchDriver(bench) } {
+                let side = Side.over(NVIDIA, NVIDIA_AT)?
+                let w = Worker.new(os.Helper.of(side.helper))
+                let p = Painting.new(Slow {})
+                p.sides = [move side]
+                if last == .Replaced {
+                    w.turn()
+                    assert (try w.easel.opened()).is_ok()
+                    bench.with { mut b => b.clings = true }
+                    w.turn()
+                    std.sys.Clock.TestControl.advance(std.time.nanos(IDLE_NS))
+                    w.turn()
+                    p.listen()
+                    assert w.easel.stuck && p.trouble().is_some()
+                    bench.with { mut b => b.clings = false }
+                    p.regained(NVIDIA)
+                }
+                let fd = load_before_withdrawal(mut p, mut w)
+                p.finish(NVIDIA, PICTURE_OF, core.FinishId { raw: 500 + os.LINE_BATCH })
+                p.import(NVIDIA, core.TextureId { raw: 10 }, lent_buffer(), core.LoadId { raw: 3 })
+                p.retire(NVIDIA)
+                p.disconnect(monitor(0))
+                p.forget(NVIDIA, PICTURE_OF)
+                w.turn()
+                p.listen()
+                assert w.retired && !w.done() && !w.more && w.easel.jobs.is_empty() && !is_open(fd)
+                for raw in [10u64, 9, 8, 7] {
+                    assert p.next() is .Some(.Invalidated { gpu, texture: .Some(id) }) && gpu == NVIDIA && id.raw == raw
+                }
+                assert p.next().is_none() && p.sides[0].asked.len() == 5
+                assert bench.with { b => b.is_read(0) && b.carriers[0].copies && b.textures.len() == 2 && b.opened == b.closed + 1 }
+
+                if last != .Drawing { finish_drawings(bench, false) }
+                if last != .Copy { bench.with { mut b => b.carriers[0].copies = false } }
+                // The copy deadline wakes the real loop for the next check.
+                let worker = std.sync.Mutex.new(move w)
+                let stopped = provide { SimPolling, Working(worker) } { try serve(worker) }
+                let ended = std.sync.Mutex.into_inner(move worker)
+                let pending = last == .Drawing || last == .Copy
+                assert stopped.is_err() == pending && ended.done() == (last == .Complete)
+                if stopped is .Err(e) { assert e.reason == "withdrawal limit reached" }
+                if pending {
+                    assert std.sys.Clock.now() == ended.retire_by_ns && ended.easel.rounds < DRAIN_ROUNDS
+                    if last == .Copy { assert ended.retire_by_ns == ended.easel.carries[0].began_ns + CARRY_LIMIT_NS }
+                }
+                assert ended.easel.replaced == (last == .Replaced)
+                p.listen()
+                assert p.next().is_none() && p.sides.len() == 1 && !p.sides[0].helper.has_given_up()
+                ended.terminate(stopped)
+                p.listen()
+                check_disposal(mut p, last)
+                assert bench.with { b => b.wrong == 0 && b.broken.is_none() && b.opened == b.closed + b.abandoned && (b.abandoned == 1) == pending }
+                assert bench.with { b => b.frames[0].gone == (last != .Drawing) && b.carriers[0].gone == (last != .Copy) && b.textures.all({ t => t.gone == !pending }) }
+                end(move p, Vec.new_linear<Worker>())
+            }
+            assert open_now() == before
+        }
+    } }
+}

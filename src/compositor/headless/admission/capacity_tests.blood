@@ -1,0 +1,184 @@
+namespace headless.admission
+
+/// The final two generations exercise the same increment and comparison as
+/// earlier reservations, plus stale reuse and exhaustion. Each side counts
+/// accepted steps (reserve, drain, release) independently.
+priv const BASE: u64 = std.u64.MAX - 2
+@derive(Copy, Eq, Hash, Show) priv struct Counts { left: u64 = 0, right: u64 = 0 }
+@derive(Copy, Eq, Show) priv enum Event { Reserve, Drain(Run), Report(Run, u8), Idle }
+@derive(Copy) priv struct Model { stuck: bool = false }
+
+priv fn Counts.next(s: Counts) -> Option<Run> {
+    if s.left == 0 || s.left == 3 { return .Some(Run { slot: 0, generation: BASE + (s.left / 3 + 1) }) }
+    if s.right == 0 || s.right == 3 { return .Some(Run { slot: 1, generation: BASE + (s.right / 3 + 1) }) }
+    .None
+}
+
+impl verify.Model<Counts, Event> for Model {
+    fn init(_m: Self, mut out: Vec<Counts>) { out.push(Counts {}) }
+    fn actions(_m: Self, _s: Counts, mut out: Vec<Event>) {
+        out.push(.Idle)
+        out.push(.Reserve)
+        for i in 0..2u64 {
+            for generation in [BASE + 1, std.u64.MAX] {
+                let run = Run { slot: i, generation }
+                out.push(.Drain(run))
+                for facts in 0..32u8 { out.push(.Report(run, facts)) }
+            }
+        }
+    }
+    fn step(m: Self, s: Counts, e: Event) -> Option<Counts> {
+        let run = match e {
+            .Idle => return .Some(s)
+            .Reserve => { let .Some(r) = s.next() else { return .None }; r }
+            .Drain(r) | .Report(r, _) => r
+        }
+        let count = if run.slot == 0 { s.left } else { s.right }
+        let start = (run.generation - BASE - 1) * 3
+        if e is .Drain(_) && count != start + 1 { return .None }
+        if e is .Report(_, facts) {
+            if facts != 31 || count != start + 2 { return .None }
+            if m.stuck { return .Some(s) }
+        }
+        let n = s
+        if run.slot == 0 { n.left += 1 } else { n.right += 1 }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Counts, mut broken: Vec<verify.FailureId>) {
+        if s.left > 6 || s.right > 6 { broken.push(verify.FailureId.invariant("capacity", .Custom("reused generation"))) }
+    }
+}
+
+impl verify.Named<Event> for Model {
+    fn action_name(_m: Self, e: Event) -> str { "$e" }
+}
+
+@derive(Copy, Eq) priv enum Goal { Charged, Empty }
+@derive(Copy, Eq) priv enum Service { Left, Right }
+
+/// Each held run eventually ends and its supervisor eventually supplies a
+/// complete observation. Only the matching next step is enabled on each side.
+impl verify.Temporal<Counts, Event, Goal, Service> for Model {
+    fn holds(_m: Self, g: Goal, s: Counts) -> bool {
+        let empty = s.left % 3 == 0 && s.right % 3 == 0
+        if g == .Empty { empty } else { !empty }
+    }
+    fn law(_m: Self, e: Event) -> Option<Service> {
+        match e {
+            .Idle | .Reserve => .None
+            .Drain(r) | .Report(r, _) => .Some(if r.slot == 0 { Service.Left } else { .Right })
+        }
+    }
+    fn law_bit(_m: Self, w: Service) -> u8 { if w == .Left { 0 } else { 1 } }
+}
+
+priv fn report(run: Run, facts: u8) -> Teardown {
+    Teardown {
+        run
+        launch_settled: facts & 1 != 0
+        tree_empty: facts & 2 != 0
+        resources_closed: facts & 4 != 0
+        exports_finished: facts & 8 != 0
+        files_gone: facts & 16 != 0
+    }
+}
+
+@derive(Copy, Eq) priv enum Bug { None, WrongRun, Abort, Stale, LostFiles }
+priv struct Owner { table: Capacity = Capacity.new(2), issued: Option<Run> = .None, bug: Bug = .None }
+@derive(Copy, Eq) priv struct Saved { left: Slot, right: Slot, issued: Option<Run> }
+
+impl verify.Snapshot<Saved> for Owner {
+    fn save(o: Self) -> Saved { Saved { left: o.table.slots[0], right: o.table.slots[1], issued: o.issued } }
+    fn restore(mut o: Self, move saved: Saved) {
+        o.table.slots[0] = saved.left
+        o.table.slots[1] = saved.right
+        o.issued = saved.issued
+    }
+}
+
+priv fn steps(s: Slot) -> u64 {
+    let completed = (s.generation - BASE) * 3
+    match s.charge { .Free => completed, .Held => completed - 2, .Draining => completed - 1 }
+}
+
+impl verify.Sut<Counts, Event> for Owner {
+    fn reset(mut o: Self) {
+        o.issued = .None
+        for i in 0..2u64 { o.table.slots[i] = Slot { generation: BASE } }
+    }
+    fn apply(mut o: Self, e: Event) fails { verify.Refused } {
+        o.issued = .None
+        match e {
+            .Idle => {}
+            .Reserve => {
+                let .Some(r) = o.table.reserve() else { fail verify.Refused {} }
+                o.issued = .Some(if o.bug == .WrongRun { Run { slot: 1 - r.slot, ..r } } else { r })
+            }
+            .Drain(r) => {
+                if !o.table.drain(r) { fail verify.Refused {} }
+                if o.bug == .Abort { let _ = o.table.release(report(r, 31)) }
+            }
+            .Report(r, facts) => {
+                let t = report(r, facts)
+                if o.bug == .Stale { t.run.generation = o.table.slots[r.slot].generation }
+                if o.bug == .LostFiles { t.files_gone = true }
+                if !o.table.release(t) { fail verify.Refused {} }
+            }
+        }
+    }
+    fn observe(o: Self) -> Counts { Counts { left: steps(o.table.slots[0]), right: steps(o.table.slots[1]) } }
+}
+
+test "each reservation survives failure until the matching supervisor confirms all cleanup" {
+    let goals: Vec<verify.Property<Goal>> = [.LeadsTo { trigger: .Charged, response: .Empty }]
+    let fair: Vec<verify.Fairness<Service>> = [.Weak { law: .Left }, .Weak { law: .Right }]
+    for stuck in [false, true] {
+        let sp = verify.spec<Model, Counts, Event>(Model { stuck })
+        let space = sp.explore(.{ name: "capacity" })
+        let live = sp.try_liveness_of(space, goals, fair, .{ name: "capacity" })
+        if stuck {
+            verify.breaks("stuck cleanup", live, kind: .Some(.Liveness)).assert_caught()
+            continue
+        }
+        assert space.states_len() == 43
+        live.assert_proved()
+        for bug in [Bug.None, .WrongRun, .Abort, .Stale, .LostFiles] {
+            let owner = Owner { bug }
+            let proof = sp.try_refine_out(space, mut owner, .{ name: "capacity" }, { s: Counts => s }, { s: Counts, e: Event, o: Owner =>
+                o.issued == (if e == .Reserve { s.next() } else { .None })
+            })
+            if bug == .None { proof.assert_proved() } else { verify.breaks("capacity", proof, .{}).assert_caught() }
+        }
+    }
+}
+
+test "failed setup stays charged through abort and a missing export, then restores one place" {
+    let o = Owner {}
+    let a = Run { slot: 0, generation: 1 }
+    let b = Run { slot: 1, generation: 1 }
+    let c = Run { slot: 0, generation: 2 }
+    assert o.table.reserve() == .Some(a)
+    assert o.table.reserve() == .Some(b)
+    assert o.table.drain(a)
+    assert !o.table.release(report(a, 23))
+    assert !o.table.release(report(Run { slot: 2, generation: 1 }, 31))
+    assert o.table.reserve().is_none()
+    o.issued = .Some(b)
+    let saved = verify.Snapshot.save(o)
+    for finish in [false, true] {
+        assert o.table.release(report(a, 31))
+        assert o.table.reserve() == .Some(c)
+        assert o.table.drain(c)
+        assert !o.table.release(report(a, 31))
+        assert o.table.reserve().is_none()
+        o.issued = .Some(c)
+        if finish {
+            assert o.table.drain(b)
+            assert o.table.release(report(b, 31))
+            assert o.table.release(report(c, 31))
+            o.issued = .None
+        }
+        verify.Snapshot.restore(mut o, saved)
+        assert verify.Snapshot.save(o) == saved
+    }
+}

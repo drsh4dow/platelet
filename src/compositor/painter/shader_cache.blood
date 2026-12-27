@@ -62,51 +62,99 @@ fn unheard() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin: .Null, stdo
 /// the kernel does not tell of shows only once it is open.
 pub fn has_shaders(address: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Ok(vendor) = try vendor_of(address) else { return true }
-    let file = contents(cache_path(address))
-    if file.len() < SEAL + DRIVER_HEADER { return false }
-    (Origin { driver: file[SEAL..SEAL + DRIVER_HEADER].to_vec(), version: vendor.installed() }).unseal(file).is_some()
+    let version = vendor.installed()
+    for path in shader_paths(address) {
+        let file = contents(path)
+        if file.len() < SEAL + DRIVER_HEADER { continue }
+        let origin = Origin { driver: file[SEAL..SEAL + DRIVER_HEADER].to_vec(), version: version.clone() }
+        if origin.unseal(file).is_some() { return true }
+    }
+    false
 }
 
-/// Compiles the shaders of a GPU in another process and waits for that, but not for long. If it fails,
-/// `Gpu.open` deals with it.
-pub fn compile_ahead(address: str) needs { std.sys.Process } { run_for(compiler(address), AHEAD_LIMIT_NS) }
+/// Only a clean exit before the deadline attests to a successful reopen.
+/// A failed start still spends this address's single startup attempt.
+pub struct CompilerUnresolved {}
 
-/// Runs `cmd`, and ends it with all that it started if it is not done after `limit_ns`.
-fn run_for(cmd: std.sys.Command, limit_ns: u64) needs { std.sys.Process } {
-    let .Ok(child) = try std.sys.spawn_io(cmd, unheard()) else { return }
-    let done = (try child.wait_within(limit_ns)) is .Ok(.Some(_))
-    if !done {
+pub fn compile_ahead(address: str, remaining_ns: u64) -> bool needs { std.sys.Process } fails { CompilerUnresolved } {
+    if remaining_ns == 0 { return false }
+    let cmd = compiler(address)
+    cmd.args = ["--prepare-shaders", address.clone(), "${std.sys.Process.pid()}"]
+    let .Some(verified) = boot_result(cmd, std.num.min(remaining_ns, AHEAD_LIMIT_NS), ENDING_NS) else { fail CompilerUnresolved {} }
+    verified
+}
+
+/// Only a running leader permits one signal and one bounded final wait.
+priv fn boot_exit(first: Result<Option<std.sys.Exit>, std.sys.IoError>, ending_ns: u64,
+    stop: u64 -> Result<Option<std.sys.Exit>, std.sys.IoError>) -> CompilerState {
+    let status = compiler_status(first)
+    if status != .Running { return status }
+    compiler_status(stop(ending_ns))
+}
+
+/// Unknown ownership is distinct from a confirmed failure. A signal or
+/// a successful exit observed only during cancellation cannot qualify.
+fn boot_verdict(first: Result<Option<std.sys.Exit>, std.sys.IoError>, final_state: CompilerState) -> Option<bool> {
+    if final_state != .Exited { return .None }
+    .Some(first is .Ok(.Some(.Code { code: 0 })))
+}
+
+fn boot_result(cmd: std.sys.Command, limit_ns: u64, ending_ns: u64) -> Option<bool> needs { std.sys.Process } {
+    let .Ok(child) = try std.sys.spawn_io(cmd, unheard()) else { return .Some(false) }
+    let first = try child.wait_within(limit_ns)
+    let status = boot_exit(first, ending_ns) { ns =>
         kill(child)
-        done = (try child.wait_within(ENDING_NS)) is .Ok(.Some(_))
+        try child.wait_within(ns)
     }
-    if done { child.abort(); return }
-    // It hangs in a driver, and `abort` would wait for its end.
-    match move child.detach() {
-        .Ok(_) => {}
-        .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; left.abort() }
-    }
+    if status == .Exited { child.abort() } else { detach_child(move child) }
+    boot_verdict(first, status)
 }
 
-/// Asks the kernel to end it, and does not wait until it has. That fails only if it has ended.
-fn kill(child: std.sys.IoChild) needs { std.sys.Process } { std.sys.Process.kill(child.pid().to_u64(), KILL) ?? () }
+/// Only after observing a running child. A signal is not proof of exit.
+fn kill(child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = signal_running(child.pid(), .Running)
+}
+
+/// An error can leave a positive but stale number in IoChild.
+/// A true result only confirms that the signal was accepted.
+fn signal_running(pid: u32, status: CompilerState) -> bool needs { std.sys.Process } {
+    status == .Running && pid > 0 && (try std.sys.Process.kill(pid.to_u64(), KILL)).is_ok()
+}
 
 /// Compiles in this process and saves the result.
-fn compiled(calls: Calls, device: u64, layout: u64, origin: Origin, path: str, mut scratch: os.Pinned) -> u64 needs { Vk, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
+fn compile_cache(calls: Calls, device: u64, layout: u64, origin: Origin, address: str, mut scratch: os.Pinned) -> u64 needs { Vk, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env } fails { DriverError } {
     let cache: u64 = 0
     check("vkCreatePipelineCache", Vk.create_cache(calls.create_cache, device, CacheInfo { size: 0, data: 0 }, 0, mut cache))?
     defer Vk.destroy_child(calls.destroy_cache, device, cache, 0)
     let pipeline = create_pipeline(calls, device, layout, cache, 0, mut scratch)?
     errdefer Vk.destroy_child(calls.destroy_pipeline, device, pipeline, 0)
-    save(calls, device, cache, origin, path)?
+    save(calls, device, cache, origin, address)?
     pipeline
 }
 
-/// Uses the saved shaders, and never compiles. Removes them if the driver refuses them.
+/// A compatible file is worth opening the device for. Only load_shaders can confirm it works.
+fn saved_shaders(origin: Origin, address: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for path in shader_paths(address) {
+        if saved(origin, path).is_some() { return true }
+    }
+    false
+}
+
+/// A read-only primary cache can hold intact shaders the driver no longer accepts.
+fn load_shaders(calls: Calls, device: u64, layout: u64, origin: Origin, address: str, mut scratch: os.Pinned) -> u64 needs { Vk, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env } fails { DriverError } {
+    for path in shader_paths(address) {
+        let result = try loaded(calls, device, layout, origin, path, mut scratch)
+        if result is .Err(.NotCompiled) { continue }
+        return result?
+    }
+    fail .NotCompiled
+}
+
+/// A writer might already have replaced the file by the time the driver refuses these bytes.
 fn loaded(calls: Calls, device: u64, layout: u64, origin: Origin, path: str, mut scratch: os.Pinned) -> u64 needs { Vk, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
     let .Some(data) = saved(origin, path) else { fail .NotCompiled }
     let pipeline = try cached(calls, device, layout, data, mut scratch)
-    if pipeline is .Err(.Refused { code, .. }) && code != DEVICE_LOST {
-        let _ = std.sys.Fs.remove(path) ?? ()
+    if pipeline is .Err(.Refused { call, code }) && call == "vkCreateComputePipelines" && code == COMPILE_REQUIRED {
         fail .NotCompiled
     }
     pipeline?
@@ -123,14 +171,15 @@ priv fn cached(calls: Calls, device: u64, layout: u64, data: [u8], mut scratch: 
 }
 
 priv fn create_pipeline(calls: Calls, device: u64, layout: u64, cache: u64, flags: u32, mut scratch: os.Pinned) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+    scratch.clear()
     let shader: u64 = 0
-    check("vkCreateShaderModule", Vk.create_shader(calls.create_shader, device, ShaderInfo { size: PATTERN.len() * 4, code: scratch.put_all(PATTERN) }, 0, mut shader))?
+    check("vkCreateShaderModule", Vk.create_shader(calls.create_shader, device, ShaderInfo { size: SCENE.len() * 4, code: scratch.put_all(SCENE) }, 0, mut shader))?
     defer Vk.destroy_child(calls.destroy_shader, device, shader, 0)
     let stage = Stage { stage: COMPUTE_STAGE, shader, entry: c"main".as_ptr() }
     let pipeline: u64 = 0
     let code = Vk.create_pipeline(calls.create_pipeline, device, cache, 1, PipelineInfo { flags, stage, layout }, 0, mut pipeline)
-    if code == COMPILE_REQUIRED { fail .Refused { call: "vkCreateComputePipelines", code } }
-    check("vkCreateComputePipelines", code)?
+    if code != 0 { fail .Refused { call: "vkCreateComputePipelines", code } }
+    if pipeline == 0 { fail .CannotLoad { reason: "driver returned no compute pipeline" } }
     pipeline
 }
 
@@ -140,47 +189,107 @@ fn saved(origin: Origin, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 
 /// Nothing if it is no plain file, or too large.
 priv fn contents(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let .Ok(folder) = try std.path.parent(path) else { return [] }
+    let .Ok(dir) = try std.sys.Fs.lstat(folder) else { return [] }
+    if dir.kind != .Dir { return [] }
     if (try std.sys.Fs.read_regular_bounded_nofollow(path, LARGEST_FILE)) is .Ok(file) { file.view_of().to_vec() } else { [] }
 }
 
-/// Removes all but the newest files of this GPU.
-fn remove_old(address: str) needs { std.sys.Fs, std.sys.Env } {
-    let folder = std.path.parent(cache_path(address)) ?? ""
+priv fn shader_file(address: str, name: str) -> bool {
+    let prefix = "shaders-$address-"
+    if !name.starts_with(prefix) || name.len() != prefix.len() + 16 { return false }
+    for i in prefix.len()..name.len() {
+        let b = name.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+/// Prune only the folder we published in. Keep the new file even if timestamps tie.
+fn remove_old(address: str, published: str) needs { std.sys.Fs } {
+    let .Ok(folder) = try std.path.parent(published) else { return }
     let files: Vec<(i64, str)> = []
     for entry in std.sys.Fs.list(folder) ?? [] {
+        if !shader_file(address, entry.name) || published.ends_with("/${entry.name}") { continue }
         let path = "$folder/${entry.name}"
-        if entry.name.starts_with("shaders-$address-") && (try std.sys.Fs.lstat(path)) is .Ok(file) { files.push((file.modified.ns, path)) }
+        if (try std.sys.Fs.lstat(path)) is .Ok(file) && file.kind == .File {
+            files.push((file.modified.ns, path))
+        }
     }
     files.sort_by { a, b => b.0.cmp(a.0) }
-    for i in KEPT..std.num.max(files.len(), KEPT) { let _ = std.sys.Fs.remove(files[i].1) ?? () }
+    for i in KEPT - 1..std.num.max(files.len(), KEPT - 1) { let _ = std.sys.Fs.remove(files[i].1) ?? () }
 }
 
-priv fn save(calls: Calls, device: u64, cache: u64, origin: Origin, path: str) needs { Vk, os.Memory, std.Unsafe, std.sys.Fs } fails { DriverError } {
+priv fn save(calls: Calls, device: u64, cache: u64, origin: Origin, address: str) needs { Vk, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env } fails { DriverError } {
     let size: u64 = 0
-    check("vkGetPipelineCacheData", Vk.cache_data(calls.cache_data, device, cache, mut size, 0))?
-    if size == 0 { return }
-    let blob = map(size)?
+    let query = Vk.cache_data(calls.cache_data, device, cache, mut size, 0)
+    check_cache_data(query, size, LARGEST_FILE - SEAL)?
+    let capacity = size
+    let blob = map(capacity)?
     defer blob.close()
-    check("vkGetPipelineCacheData", Vk.cache_data(calls.cache_data, device, cache, mut size, blob.address(0)))?
-    let file = origin.seal(blob.read<u8>(0, size))
-    try {
-        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
-        std.sys.Fs.write_atomic(path, file)?
-    } catch { _ => fail .CannotSave { path: path.clone() } }
+    let read = Vk.cache_data(calls.cache_data, device, cache, mut size, blob.address(0))
+    check_cache_data(read, size, capacity)?
+    publish_shaders(address, origin, blob.read<u8>(0, size))?
 }
 
-/// Other shaders get another file, so that two builds do not throw away each other's. A new driver
-/// replaces what the old one saved.
+/// VK_INCOMPLETE is positive. Never publish a partial result, even if it has a header.
+fn check_cache_data(code: i32, size: u64, capacity: u64) fails { DriverError } {
+    if code != 0 { fail .Refused { call: "vkGetPipelineCacheData", code } }
+    if size < DRIVER_HEADER || size > capacity { fail .CannotLoad { reason: "invalid pipeline cache size: $size bytes" } }
+}
+
+fn publish_shaders(address: str, origin: Origin, data: [u8]) needs { std.sys.Fs, std.sys.Env } fails { DriverError } {
+    check_cache_data(0, data.len(), LARGEST_FILE - SEAL)?
+    if data[..DRIVER_HEADER] != origin.driver { fail .CannotLoad { reason: "incompatible pipeline cache header" } }
+    let file = origin.seal(data)
+    let last = "shader cache (no usable directory)"
+    for path in shader_paths(address) {
+        last = path.clone()
+        let .Ok(folder) = try std.path.parent(path) else { continue }
+        if (try std.sys.Fs.make_dir_all(folder)).is_err() { continue }
+        let .Ok(dir) = try std.sys.Fs.lstat(folder) else { continue }
+        if dir.kind != .Dir { continue }
+        if (try std.sys.Fs.write_atomic(path, file)).is_ok() {
+            remove_old(address, path)
+            return
+        }
+    }
+    fail .CannotSave { path: last.clone() }
+}
+
+/// XDG roots come from the session. Never invent a runtime root or fall back to the working directory.
+fn shader_paths(address: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let paths: Vec<str> = []
+    let primary = cache_path(address)
+    if !primary.is_empty() { paths.push(primary.clone()) }
+    let runtime = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+    if !runtime.starts_with("/") || runtime.contains("/../") || runtime.ends_with("/..") { return paths }
+    let root = std.path.normalize(runtime)
+    if root == "/" { return paths }
+    let .Ok(dir) = try std.sys.Fs.lstat(root) else { return paths }
+    if dir.kind != .Dir || dir.mode & 0o022 != 0 { return paths }
+    let path = "$root/platelet/${shader_name(address)}"
+    if path != primary { paths.push(path) }
+    paths
+}
+
 fn cache_path(address: str) -> str needs { std.sys.Env } {
+    let caches = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? ""
+    if caches.starts_with("/") { return "$caches/platelet/${shader_name(address)}" }
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
-    let caches = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
+    if !home.starts_with("/") { return "" }
+    "$home/.cache/platelet/${shader_name(address)}"
+}
+
+/// Builds using different shaders can take turns without overwriting each other's files.
+priv fn shader_name(address: str) -> str {
     let mark = std.text.Builder.new()
     for byte in shaders_mark()[..8] { mark.push_hex(byte.to_u64(), 2, .Lower) }
-    "$caches/platelet/shaders-$address-${mark.to_str()}"
+    "shaders-$address-${mark.to_str()}"
 }
 
 priv fn shaders_mark() -> [u8; 32] {
     let words = std.bytes.Bytes.new()
-    for word in PATTERN { words.push_u32_le(word) }
+    for word in SCENE { words.push_u32_le(word) }
     std.hash.blake3(words.view_of())
 }

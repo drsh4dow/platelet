@@ -1,0 +1,336 @@
+namespace core
+
+/// Two monitors that are looked at, of which one is there from the start, and a painter that answers when it is
+/// told to. It keeps what people see.
+struct Room {
+    allow_cursor: bool = false
+    updates: Vec<(OutputId, CursorPlan)> = []
+    screens: Vec<ScreenEvent> = []
+    answers: Vec<PaintEvent> = []
+    /// Copies that the GPU didn't make yet, and how many it was asked for.
+    copies: Vec<(TextureId, Pixels, Region, GpuId, LoadId)> = []
+    /// Tests can take the entire copy log to schedule the replies.
+    /// Preserve pending reads independently, including visits to all 64 GPUs.
+    reads: Vec<RoomRead> = Vec.with_capacity<RoomRead>(128)
+    copied: u64 = 0
+    /// It copies nothing until it is told to.
+    slow: bool = false
+    hold_paint: bool = false
+    dropped: Vec<TextureId> = []
+    walls: [Wall; 2] = [Wall {}, Wall {}]
+    pictures: u64 = 0
+    area: u64 = 0
+    draws: u64 = 0
+    measure_turns: bool = false
+    now: u64 = 0
+}
+
+struct WallPicture { submission: Submission, items: Vec<Item> }
+struct Wall { unsafe_texture: Option<TextureId> = .None, unsafe_draws: u64 = 0, waiting: Option<PaintEvent> = .None, damage: Region = Region.NONE, draws: u64 = 0, commits: u64 = 0, painted: Vec<Item> = [], spare: Vec<Item> = [], flying: Option<WallPicture> = .None, seen: Vec<Item> = [] }
+
+const SCREEN: Rect = Rect { x: 0, y: 0, w: 1000, h: 800 }
+const WALL: OutputId = OutputId { raw: 0 }
+/// To the right of the other, once it is plugged in.
+const SIDE: OutputId = OutputId { raw: 1 }
+const CHIP: GpuId = GpuId { raw: 0 }
+
+layer RoomScreens(room: view std.sync.Mutex<Room>): Screens {
+    fn next() -> Option<ScreenEvent> { room.with { mut r => r.screens.try_remove(0) } }
+    fn import(output: OutputId, buffer: DmaBuf) { room.with { mut r => r.screens.push(.Imported { output, fb: FbId { raw: buffer.w } }) } }
+    fn release(output: OutputId, fb: FbId) { let _ = (output, fb) }
+    fn accepts(output: OutputId, plan: Plan) -> bool { let _ = output; plan.cursor.is_some() && room.with({ mut r => r.allow_cursor }) }
+    fn commit(output: OutputId, plan: Plan) {
+        if plan.cursor is .Some(change) {
+            assert plan.hardware_layers.is_empty()
+            room.with { mut r => r.updates.push((output, change)) }
+            return
+        }
+        let i = output.raw.to_u64()
+        room.with { mut r =>
+            let items = std.mem.take(mut r.walls[i].spare)
+            items.clear()
+            for item in r.walls[i].painted { items.push(item) }
+            let picture = WallPicture { submission: plan.submission, items: move items }
+            r.walls[i].commits += 1
+            r.walls[i].flying = .Some(move picture)
+            if i == 0 { r.pictures += 1 }
+        }
+    }
+}
+
+layer RoomPainter(room: view std.sync.Mutex<Room>): Painter {
+    fn withdrawals(mut out: core.Withdrawals) { room.with { r => for e in r.answers { out.see(e) } } }
+    fn next() -> Option<PaintEvent> { room.with { mut r => r.next_answer() } }
+    fn connect(output: OutputId, connector: str, gpu: GpuId, w: u32, h: u32, layouts: [u64]) { let _ = (output, gpu, w, h); let _ = connector; let _ = layouts }
+    fn route(output: OutputId, route: Route) { let _ = (output, route) }
+    fn disconnect(output: OutputId) { let _ = output }
+    fn image(output: OutputId, slot: u32) { room.with { mut r => r.answers.push(.Made { output, slot, buffer: DmaBuf { fd: events.Lent.made_up(0), format: 0, modifier: 0, w: slot, h: 0, stride: 0, offset: 0 } }) } }
+    fn upload(gpu: GpuId, texture: TextureId, from: Pixels, areas: Region, load: LoadId) {
+        room.with { mut r =>
+            r.copied += 1
+            if r.slow {
+                r.reads.push(RoomRead { gpu, texture, load })
+                r.copies.push((texture, from, areas, gpu, load))
+            } else { r.answers.push(.Taken { gpu, texture, load }) }
+        }
+    }
+    fn import(gpu: GpuId, texture: TextureId, buffer: DmaBuf, load: LoadId) { let _ = (gpu, texture, buffer, load) }
+    fn carry(gpu: GpuId, texture: TextureId, buffer: DmaBuf, rows: RowCopy) { let _ = (gpu, texture, buffer, rows) }
+    fn finish(gpu: GpuId, texture: TextureId, batch: FinishId) { let _ = (gpu, texture, batch) }
+    fn forget(gpu: GpuId, texture: TextureId) { room.with { mut r => r.forget(gpu, texture) } }
+    fn paint(output: OutputId, slot: u32, scene: Scene, areas: Region) {
+        let i = output.raw.to_u64()
+        room.with { mut r =>
+            r.draws += 1
+            r.walls[i].draws += 1
+            // Observe every paint request, including one replaced before a refresh.
+            if r.walls[i].unsafe_texture is .Some(id) && scene.items.any({ item => item.fill is .Texture { texture, .. } && texture == id }) {
+                r.walls[i].unsafe_draws += 1
+            }
+            for a in areas.rects() { r.area += a.w.to_u64() * a.h.to_u64() }
+            r.walls[i].painted.clear()
+            for item in scene.items { r.walls[i].painted.push(item) }
+            r.walls[i].damage = areas
+            let answer = PaintEvent.Drawn { output, slot, ready: .None }
+            if r.hold_paint { r.walls[i].waiting = .Some(answer) } else { r.answers.push(answer) }
+        }
+    }
+}
+
+/// An app that has everything it needs for a window. It uses a new number for each object.
+struct Guest { client: u32, next: u32, surface: u32 = 0, shell: u32 = 0, window: u32 = 0, layers: u32 = 0 }
+
+fn Guest.number(mut g: Guest) -> u32 {
+    g.next += 1
+    g.next - 1
+}
+
+fn plugged() -> std.sync.Mutex<Room> { std.sync.Mutex.new(Room { screens: [.Connected { output: WALL, connector: "DP-1", gpu: CHIP, w: SCREEN.w, h: SCREEN.h, millihertz: 60000, layouts: [0], reads_on: false }] }) }
+
+/// These clients read every reply and receive no descriptors. Keep the wire bytes in
+/// order during the turn; let Street format its transcript afterwards.
+@derive(Copy) struct Reply { client: ClientId, bytes: [u8; 128] = [0; 128], len: u64 }
+
+layer Replies(out: view std.sync.Mutex<Vec<Reply>>): Clients needs { Clients } {
+    fn send(client: ClientId, event: [u8], fds: [events.Lent]) {
+        assert fds.is_empty()
+        let reply = Reply { client, len: event.len() }
+        assert event.len() <= reply.bytes.len()
+        for i in 0..event.len() { reply.bytes[i] = event[i] }
+        out.with { mut log => log.push(reply) }
+    }
+    ..
+}
+
+fn record_replies(move out: std.sync.Mutex<Vec<Reply>>) needs { Clients } {
+    let replies = std.sync.Mutex.into_inner(move out)
+    for reply in replies { Clients.send(reply.client, reply.bytes[0..reply.len], []) }
+}
+
+fn quick(mut c: Core, now: u64) needs { Screens, Painter, Clients, Seat, Sharing, Programs, Shares, Notices, Checks } {
+    let out = std.sync.Mutex.new(Vec.with_capacity<Reply>(8))
+    provide { Replies(out) } { small_change(mut c, now) }
+    record_replies(move out)
+}
+
+/// Budget each turn of a small change, from the input to the last drawing and display answer.
+@budget(max_steps: 100_000, max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn small_change(mut c: Core, now: u64) needs { Screens, Painter, Clients, Seat, Sharing, Programs, Shares, Notices, Checks } { c.turn(now) }
+
+/// Bind the turn at compile time. Only a measured change instruments
+/// Core.turn. Both modes use the same clocks, replies and stop condition.
+trait RoomTurn {
+    fn measured(t: Self) -> bool
+    fn run_turn(t: Self, mut c: Core, now: u64, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>)
+}
+
+priv struct OrdinaryTurn {}
+
+impl RoomTurn for OrdinaryTurn {
+    fn measured(_t: Self) -> bool { false }
+    fn run_turn(_t: Self, mut c: Core, now: u64, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) {
+        provide { RoomScreens(room), RoomPainter(room), StreetClients(street), NoKeys(), NoSharing(), NoActions(), NoChecks() } { c.turn(now) }
+    }
+}
+
+/// Turns until nothing is left to do, without a refresh.
+fn goes_on(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    drain_room(OrdinaryTurn {}, mut c, street, room)
+}
+
+priv fn drain_room<T: RoomTurn>(turn: T, mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    loop {
+        let (now, measured) = room.with { mut r => (r.now, r.measure_turns) }
+        assert measured == turn.measured()
+        turn.run_turn(mut c, now, street, room)
+        c.is_calm(street.with({ mut s => s.slow.clone() }))
+        if street.with({ mut s => s.waiting.is_empty() }) && room.with({ mut r => r.screens.is_empty() && r.answers.is_empty() }) { break }
+    }
+}
+
+/// Advance only to a scheduled drawing, leaving unrelated waits to the test.
+fn drawing_due(c: Core, room: view std.sync.Mutex<Room>) -> bool {
+    let .Some(at) = c.monitors.wake() else { return false }
+    if !c.monitors.all().any({ o => o.due() == .Some(at) && o.deadline.is_some() }) { return false }
+    room.with { mut r => r.now = std.num.max(r.now, at) }
+    true
+}
+
+/// Run the drawing deadlines before the next simulated refresh.
+fn deadlines(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    run_deadlines(OrdinaryTurn {}, mut c, street, room)
+}
+
+priv fn run_deadlines<T: RoomTurn>(turn: T, mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    while drawing_due(c, room) {
+        drain_room(turn, mut c, street, room)
+    }
+}
+
+/// Return the submission that displaced the previous picture, even if another is ready.
+fn Room.show_picture(mut r: Room, output: OutputId) -> Option<Submission> {
+    let i = output.raw.to_u64()
+    let .Some(picture) = std.mem.replace(mut r.walls[i].flying, .None) else { return .None }
+    let submission = picture.submission
+    r.walls[i].spare = std.mem.replace(mut r.walls[i].seen, std.mem.take(mut picture.items))
+    r.screens.push(.Flipped { output, submission, sequence: .None, at_ns: r.now })
+    .Some(submission)
+}
+
+/// The monitor shows what is on its way.
+fn refreshes(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    show_next(OrdinaryTurn {}, mut c, street, room)
+}
+
+priv fn show_next<T: RoomTurn>(turn: T, mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    let next = room.with { mut r => r.now + 16_000_000 }
+    run_deadlines(turn, mut c, street, room)
+    room.with { mut r =>
+        r.now = std.num.max(next, r.now)
+        for output in [WALL, SIDE] {
+            if r.show_picture(output) is .Some(submission) { r.screens.push(.Cleared { output, submission }) }
+        }
+    }
+    drain_room(turn, mut c, street, room)
+}
+
+/// Refreshes until the newest picture is there.
+fn settles(mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    settle_room(OrdinaryTurn {}, mut c, street, room)
+}
+
+fn settle_room<T: RoomTurn>(turn: T, mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    drain_room(turn, mut c, street, room)
+    loop {
+        run_deadlines(turn, mut c, street, room)
+        if !room.with({ mut r => r.walls.any { w => w.flying.is_some() } }) { break }
+        show_next(turn, mut c, street, room)
+    }
+}
+
+/// A desktop without windows is on the monitor.
+fn starts(street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) -> Core needs { std.test.Asserts } {
+    let c = Core.new(settings.Settings {}, .Still)
+    settles(mut c, street, room)
+    c
+}
+
+/// Whether no app left anything behind.
+fn Core.has_nothing_left(c: Core) -> bool {
+    c.surfaces.all().is_empty() && c.toplevels.at(0).is_none() && c.panels.count() == 0 && c.buffers.is_empty() && c.pictures.is_empty() && c.textures.is_empty() && c.desk.windows().is_empty()
+}
+
+/// The GPU makes all copies that it was asked for.
+fn Room.catches_up(mut r: Room) {
+    for c in r.copies { r.answers.push(.Taken { gpu: c.3, texture: c.0, load: c.4 }) }
+    r.copies.clear()
+}
+
+/// What people see of windows, from back to front: the place, and the texture. 0 is a plain color.
+fn sees(room: view std.sync.Mutex<Room>) -> Vec<(Rect, u64)> { sees_on(room, 0) }
+
+/// The same for one of the two monitors, from its own corner.
+fn sees_on(room: view std.sync.Mutex<Room>, wall: u64) -> Vec<(Rect, u64)> {
+    room.with { mut r => [(i.seen, if i.fill is .Texture { texture, .. } { texture.raw } else { 0 }) for i in r.walls[wall].seen if !(i.fill is .Pattern { .. })] }
+}
+
+fn moves_in(mut c: Core, street: view std.sync.Mutex<Street>, client: u32) -> Guest {
+    arrives_as(mut c, street, client, .App)
+}
+
+fn arrives_as(mut c: Core, street: view std.sync.Mutex<Street>, client: u32, link: Link) -> Guest {
+    c.apps.join(ClientId { raw: client }, link)
+    equipped(mut c, street, client)
+}
+
+fn equipped(mut c: Core, street: view std.sync.Mutex<Street>, client: u32) -> Guest {
+    for o in [REGISTRY.object(), wire.wl_compositor.Id { raw: 3 }.object(), wire.wl_shm.Id { raw: 4 }.object(), wire.wl_subcompositor.Id { raw: 5 }.object(), wire.xdg_wm_base.Id { raw: 6 }.object()] { let _ = try c.apps.make(ClientId { raw: client }, o, o.interface.version()) }
+    asks_with(street, client, wire.wl_shm.Id { raw: 4 }.request(.CreatePool { id: wire.wl_shm_pool.New { raw: 7 }, fd: wire.wl.Fd { index: 0 }, size: 100_000_000 }), 50)
+    Guest { client, next: 8 }
+}
+
+fn Guest.new_surface(mut g: Guest, street: view std.sync.Mutex<Street>) -> u32 {
+    let raw = g.number()
+    asks(street, g.client, wire.wl_compositor.Id { raw: 3 }.request(.CreateSurface { id: wire.wl_surface.New { raw } }))
+    raw
+}
+
+/// Asks for a window, and says so with a first commit.
+fn Guest.asks_for_window(mut g: Guest, street: view std.sync.Mutex<Street>, before: Option<wire.xdg_toplevel.Request> = .None) {
+    g.surface = g.new_surface(street)
+    g.shell = g.number()
+    g.window = g.number()
+    asks(street, g.client, wire.xdg_wm_base.Id { raw: 6 }.request(.GetXdgSurface { id: wire.xdg_surface.New { raw: g.shell }, surface: wire.wl_surface.Id { raw: g.surface } }))
+    asks(street, g.client, wire.xdg_surface.Id { raw: g.shell }.request(.GetToplevel { id: wire.xdg_toplevel.New { raw: g.window } }))
+    if before is .Some(request) { asks(street, g.client, wire.xdg_toplevel.Id { raw: g.window }.request(request)) }
+    asks(street, g.client, wire.wl_surface.Id { raw: g.surface }.request(.Commit))
+}
+
+/// What the app was told last about its window: its size, whether it has the keyboard, and the serial.
+fn Guest.is_told(g: Guest, street: view std.sync.Mutex<Street>) -> (core.desk.Size, bool, u32) {
+    let told = (core.desk.Size { w: -1, h: -1 }, false, 0u32)
+    let letters = street.with { mut s => s.letters.clone() }
+    for l in letters {
+        if l.0 != g.client { continue }
+        let (object, opcode) = (l.1.view_of().load_u32_le(0), l.1.view_of().load_u32_le(4) & 0xffff)
+        if object == g.window && opcode == 0 {
+            told.0 = core.desk.Size { w: l.1.view_of().load_u32_le(8).to_i32(), h: l.1.view_of().load_u32_le(12).to_i32() }
+            let bytes = l.1.view_of().load_u32_le(16)
+            told.1 = (bytes == 4 || bytes == 8 || bytes == 20) && l.1.view_of().load_u32_le(16 + bytes.to_u64()) == 4
+        }
+        if object == g.shell && opcode == 0 { told.2 = l.1.view_of().load_u32_le(8) }
+    }
+    told
+}
+
+/// Commits a new buffer of that size, with nothing else. The result is its number.
+fn Guest.draws(mut g: Guest, street: view std.sync.Mutex<Street>, surface: u32, w: i32, h: i32, alpha: bool = false) -> u32 {
+    let raw = g.number()
+    asks(street, g.client, wire.wl_shm_pool.Id { raw: 7 }.request(.CreateBuffer { id: wire.wl_buffer.New { raw }, offset: 0, width: w, height: h, stride: w * 4, format: if alpha { .Argb8888 } else { .Xrgb8888 } }))
+    let id = wire.wl_surface.Id { raw: surface }
+    asks(street, g.client, id.request(.Attach { buffer: .Some(wire.wl_buffer.Id { raw }), x: 0, y: 0 }))
+    asks(street, g.client, id.request(.DamageBuffer { x: 0, y: 0, width: 2_147_483_647, height: 2_147_483_647 }))
+    raw
+}
+
+fn Guest.commits(g: Guest, street: view std.sync.Mutex<Street>, surface: u32) { asks(street, g.client, wire.wl_surface.Id { raw: surface }.request(.Commit)) }
+
+/// Does what it was told last.
+fn Guest.obeys(mut g: Guest, street: view std.sync.Mutex<Street>) -> u32 {
+    let (size, _, serial) = g.is_told(street)
+    asks(street, g.client, wire.xdg_surface.Id { raw: g.shell }.request(.AckConfigure { serial }))
+    let buffer = g.draws(street, g.surface, size.w, size.h)
+    g.commits(street, g.surface)
+    buffer
+}
+
+/// Opens a window and draws it as large as it should be.
+fn Guest.opens(mut g: Guest, mut c: Core, street: view std.sync.Mutex<Street>, room: view std.sync.Mutex<Room>) needs { std.test.Asserts } {
+    g.asks_for_window(street)
+    goes_on(mut c, street, room)
+    let _ = g.obeys(street)
+    goes_on(mut c, street, room)
+}
+
+fn left() -> Rect { Rect { x: 0, y: 0, w: 500, h: 800 } }
+fn right() -> Rect { Rect { x: 500, y: 0, w: 500, h: 800 } }

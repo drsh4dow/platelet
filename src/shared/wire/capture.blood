@@ -1,0 +1,211 @@
+namespace wire.capture
+
+/// Incarnations, never reusable object numbers, PIDs or display names. A helper restart,
+/// a new D-Bus owner or a new PipeWire stream gets a fresh name.
+@derive(Copy, Eq, Show) pub struct Stream {
+    pub helper: u64
+    pub app: u64
+    pub session: u64
+    pub stream: u64
+}
+
+pub fn Stream.valid(s: Stream) -> bool { s.helper != 0 && s.app != 0 && s.session != 0 && s.stream != 0 }
+
+@derive(Copy, Eq, Show) pub enum Audience { Screenshot, Portal(Stream) }
+@derive(Copy, Eq, Show) pub enum Recipients { Screenshot { file: u64, clipboard: u64 }, Portal(Stream) }
+@derive(Copy, Eq, Show) pub enum Target { File(u64), Clipboard(u64), Portal(Stream) }
+
+pub fn Recipients.matches(r: Recipients, audience: Audience) -> bool {
+    match r {
+        .Screenshot { file, clipboard } => audience == .Screenshot && file != 0 && clipboard != 0
+        .Portal(s) => s.valid() && audience == .Portal(s)
+    }
+}
+
+priv fn Recipients.includes(r: Recipients, target: Target) -> bool {
+    match r {
+        .Screenshot { file, clipboard } => target == .File(file) || target == .Clipboard(clipboard)
+        .Portal(s) => target == .Portal(s)
+    }
+}
+
+/// Upright pixels. A region is local to one particular output. A window has no desktop crop.
+@derive(Copy, Eq, Show) pub struct Size { pub w: u32, pub h: u32 }
+@derive(Copy, Eq, Show) pub struct Region { pub x: u32, pub y: u32, pub size: Size }
+@derive(Copy, Eq, Show) pub enum Turn { Upright, Quarter, Half, ThreeQuarters }
+@derive(Copy, Eq, Show) pub enum Cursor { Hidden, Embedded }
+@derive(Copy, Eq, Show) pub enum Source {
+    Monitor { output: u32, generation: u64, size: Size, turn: Turn, scale_120: u32, crop: Option<Region> }
+    Window { window: u32, owner: u32, picture: u64, root: u64, size: Size }
+}
+
+priv const MAX_SIDE: u32 = 32768
+priv const MAX_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn Size.valid(s: Size) -> bool { s.w > 0 && s.h > 0 && s.w <= MAX_SIDE && s.h <= MAX_SIDE }
+
+pub fn Source.extent(s: Source) -> Option<Size> {
+    match s {
+        .Monitor { generation, size, scale_120, crop, .. } => {
+            if generation == 0 || !size.valid() || scale_120 == 0 { return .None }
+            let .Some(r) = crop else { return .Some(size) }
+            if !r.size.valid() || r.x >= size.w || r.y >= size.h || r.size.w > size.w - r.x || r.size.h > size.h - r.y { return .None }
+            .Some(r.size)
+        }
+        .Window { picture, root, size, .. } => if picture != 0 && root != 0 && size.valid() { .Some(size) } else { .None }
+    }
+}
+
+@derive(Copy, Eq, Show) pub struct Revision { pub picture: u64, pub layout: u64 = 0, pub backdrop: u32 = 0 }
+@derive(Copy, Eq, Show) pub struct Selection { pub source: Source, pub cursor: Cursor, pub revision: Revision }
+
+/// Only a trusted picker can issue this. Matching values on an app connection confer no authority.
+@derive(Copy, Eq, Show) pub struct Grant {
+    pub request: u64
+    pub recipients: Recipients
+    pub selection: Selection
+    pub until_ns: u64
+}
+
+/// Sampled by the storage owner under the same exclusion as stop, lock intent and the first write.
+/// Close on any loss of the picker, consent, session, helper or trusted indicator.
+@derive(Copy, Eq, Show) pub enum Access {
+    Closed
+    Open { grant: Grant, current: Selection, now_ns: u64, indicator: Option<Stream> }
+}
+
+/// No permission for a crop of a composite in place of a window, an incomplete set of
+/// hardware layers, a private blur sample, or a picture that includes the picker.
+@derive(Copy, Eq, Show) pub enum Contents { Unknown, AllLayersWithoutPicker, IsolatedWindow }
+
+/// `storage` increases for each transfer, including the two copies of one screenshot.
+/// Presentation is independent evidence. Sampling a picture does not prove it was displayed.
+@derive(Copy, Eq, Show) pub struct Sample {
+    pub grant: Grant
+    pub target: Target
+    pub storage: u64
+    pub actual: Selection
+    pub contents: Contents
+    pub sampled_ns: u64
+    pub presented_ns: Option<u64> = .None
+}
+
+/// Only completed private copies, tightly packed ARGB8888, with no stride padding or trailing data.
+@derive(Eq) pub struct Frame { pub sample: Sample, pub pixels: Vec<u8> }
+
+pub fn Frame.fits(f: Frame, grant: Grant, now_ns: u64) -> bool {
+    let s = f.sample
+    if s.grant != grant || grant.request == 0 || s.storage == 0 || !grant.recipients.includes(s.target) { return false }
+    if s.sampled_ns > now_ns || now_ns >= grant.until_ns || s.actual.source != grant.selection.source || s.actual.cursor != grant.selection.cursor { return false }
+    if s.presented_ns is .Some(at) && at > now_ns { return false }
+    if s.actual.cursor != .Hidden { return false }
+    match s.actual.source {
+        .Window { .. } => if s.contents != .IsolatedWindow { return false }
+        .Monitor { .. } => if s.contents != .AllLayersWithoutPicker { return false }
+    }
+    match grant.recipients {
+        .Screenshot { file, clipboard } => if file == 0 || clipboard == 0 || s.actual != grant.selection { return false }
+        .Portal(stream) => {
+            if !stream.valid() || s.actual.source is .Monitor { crop: .Some(_), .. } { return false }
+            if s.actual.revision.picture < grant.selection.revision.picture || s.actual.revision.layout < grant.selection.revision.layout { return false }
+        }
+    }
+    let .Some(size) = s.actual.source.extent() else { return false }
+    let bytes = size.w.to_u64() * size.h.to_u64() * 4
+    bytes <= MAX_BYTES && f.pixels.len() == bytes
+}
+
+/// The destination belongs to `target`, independently resolved by its owner. Nothing before
+/// the loop touches it. This synchronous CPU copy belongs on the receiving worker.
+pub fn Reader.write(mut r: Reader, f: Frame, access: Access, target: Target, mut into: [u8]) -> bool {
+    let .Open { grant, current, now_ns, indicator } = access else { return false }
+    if r.grant != .Some(grant) || r.pending != .Some(f.sample) || r.progress.last == .Some(f.sample) || current != f.sample.actual { return false }
+    if target != f.sample.target || !f.fits(grant, now_ns) || into.len() != f.pixels.len() { return false }
+    if target is .Portal(stream) && indicator != .Some(stream) { return false }
+    r.committed(f.sample)
+    for i in 0..into.len() { into[i] = f.pixels[i] }
+    true
+}
+
+/// Only the owner of both ends reports this after the last read and write. A timeout,
+/// revoke or disconnected helper is never evidence of retirement.
+@derive(Copy, Eq, Show) pub struct Receipt { pub request: u64, pub target: Target, pub storage: u64 }
+
+pub fn Sample.receipt(s: Sample) -> Receipt { Receipt { request: s.grant.request, target: s.target, storage: s.storage } }
+
+@derive(Copy, Eq, Show) pub struct Progress {
+    pub file: bool = false
+    pub clipboard: bool = false
+    pub frames: u64 = 0
+    pub dropped: u64 = 0
+    pub last: Option<Sample> = .None
+}
+
+/// One use at a time. Stop removes permission immediately and leaves the last use intact.
+/// A new grant must wait for the old storage to retire.
+@derive(Copy, Eq, Show) pub struct Reader {
+    priv grant: Option<Grant> = .None
+    priv pending: Option<Sample> = .None
+    priv progress: Progress = Progress {}
+    priv newest: u64 = 0
+}
+
+pub fn Reader.new() -> Reader { Reader {} }
+
+pub fn Reader.start(mut r: Reader, grant: Grant) -> bool {
+    if r.grant.is_some() || r.pending.is_some() || grant.request <= r.newest { return false }
+    r = Reader { grant: .Some(grant), newest: grant.request }
+    true
+}
+
+pub fn Reader.stop(mut r: Reader) { r.grant = .None }
+pub fn Reader.active(r: Reader) -> Option<Grant> { r.grant }
+pub fn Reader.pending(r: Reader) -> Option<Receipt> { .Some(r.pending?.receipt()) }
+pub fn Reader.progress(r: Reader) -> Progress { r.progress }
+
+pub fn Reader.retire(mut r: Reader, receipt: Receipt) -> bool ensures { retired => !retired || r.pending.is_none() } {
+    if r.pending() != .Some(receipt) { return false }
+    r.pending = .None
+    true
+}
+
+/// Reserve before dispatch. The caller must hold on to the storage even if the worker is lost.
+pub fn Reader.reserve(mut r: Reader, frame: Frame, now_ns: u64) -> bool ensures { reserved => !reserved || r.pending.is_some() } {
+    let reserved = r.try_reserve(frame, now_ns)
+    assert !reserved || r.pending == .Some(frame.sample)
+    reserved
+}
+
+priv fn Reader.try_reserve(mut r: Reader, frame: Frame, now_ns: u64) -> bool {
+    let .Some(grant) = r.grant else { return false }
+    if !frame.fits(grant, now_ns) { return false }
+    let s = frame.sample
+    if r.pending.is_some() { r.progress.dropped = r.progress.dropped.saturating_add(1); return false }
+    if r.progress.last is .Some(last) {
+        if s.storage <= last.storage || s.sampled_ns < last.sampled_ns { return false }
+        if s.target is .Portal(_) {
+            let a = s.actual.revision
+            let b = last.actual.revision
+            if a == b || a.picture < b.picture || a.layout < b.layout { return false }
+        }
+    }
+    match s.target {
+        .File(_) => if r.progress.file { return false }
+        .Clipboard(_) => if r.progress.clipboard { return false }
+        .Portal(_) => {}
+    }
+    r.pending = .Some(s)
+    true
+}
+
+/// Called at the first irreversible handoff, independently of later readiness.
+priv fn Reader.committed(mut r: Reader, s: Sample) {
+    if r.pending != .Some(s) || r.progress.last == .Some(s) { return }
+    match s.target {
+        .File(_) => r.progress.file = true
+        .Clipboard(_) => r.progress.clipboard = true
+        .Portal(_) => r.progress.frames = r.progress.frames.saturating_add(1)
+    }
+    r.progress.last = .Some(s)
+    if r.progress.file && r.progress.clipboard { r.stop() }
+}

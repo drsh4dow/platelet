@@ -1,0 +1,147 @@
+namespace platelet.simulate
+
+/// Only the built-in simulator is supported. It starts empty at START_NS
+/// with default settings, .Still and the setup fixed by the named generator.
+/// No expected effect, path, key or operation from the file enters play().
+@derive(Copy, Eq, Show) struct ReplayCase { seed: u64, ending: Ending }
+
+fn Ending.label(e: Ending) -> str {
+    match e { .Recover => "recover", .Before => "before", .After => "after", .Grab => "grab" }
+}
+
+fn replay_case(seed: u64, name: str) -> Option<ReplayCase> {
+    for ending in trials(seed) {
+        if ending.label() == name { return .Some(ReplayCase { seed, ending }) }
+    }
+    .None
+}
+
+fn ReplayCase.plan(c: ReplayCase) -> Plan { if c.ending == .Grab { grab_plan() } else { Plan.of(c.seed) } }
+
+@derive(Eq) struct Playback {
+    outcome: Outcome
+    marks: Vec<FrameMark>
+    witness: str
+    closing: str
+    lost: bool = false
+}
+
+fn ReplayCase.playback(c: ReplayCase, world: view std.sync.Mutex<World>, sockets: view std.sync.Mutex<clients.Connections>, move plan: Plan) -> Playback needs { clients.Sockets, core.Outside } {
+    let ending = if c.ending == .Grab { Ending.Recover } else { c.ending }
+    let outcome = play(world, sockets, move plan, ending, true)
+    let (marks, witness, closing, lost) = world.with { mut w =>
+        let closing = "${w.phase} ${w.at} ${w.due} ${w.loss}"
+        (std.mem.take(mut w.marks), std.mem.replace(mut w.witness, ""), move closing, w.history_lost)
+    }
+    Playback { outcome, marks, witness, closing, lost }
+}
+
+pub const TRACE_BYTES: u64 = 8_388_608
+priv const FORMAT: str = "platelet-sim-v1"
+
+fn fingerprint(bytes: [u8]) -> str {
+    let text = std.text.Builder.from_str("")
+    for b in std.hash.blake3(bytes) { text.push_hex(b.to_u64(), 2, .Lower) }
+    text.finish()
+}
+
+priv fn ReplayCase.header(c: ReplayCase, build: str) -> str { "$FORMAT $build ${c.seed} ${c.ending.label()}\n" }
+
+/// Refuse an unknown version, build, ending or noncanonical seed before running.
+fn decode_case(text: str, build: str) -> Option<ReplayCase> {
+    if text.len() > TRACE_BYTES { return .None }
+    let end = text.find("\n") ?? text.len()
+    if end > 128 || end == text.len() { return .None }
+    let words = text[..end].clone().split(" ")
+    if words.len() != 4 || words[0] != FORMAT || words[1] != build { return .None }
+    let seed = (try std.num.parse_u64(words[2])).ok()?
+    let c = replay_case(seed, words[3])?
+    if !text.starts_with(c.header(build)) { return .None }
+    .Some(c)
+}
+
+/// Keep exact order, including simultaneous observations and cancelled work.
+/// Only simulator time, ordinal, category and a fingerprint leave the process.
+/// The generator's key codes, scene contents and app messages stay internal.
+priv fn record_row(i: u64, line: str) -> str {
+    let end = line.find(": ") ?? line.len()
+    if end == line.len() { return "$i history ${fingerprint(line)}\n" }
+    let detail = line[end + 2..]
+    let category = if detail.starts_with("keyboard recipient") { "recipient" }
+        else if detail.starts_with("wake ") { "wake" }
+        else if detail.starts_with("card:") { "display" }
+        else if detail.starts_with("withdrawals ") { "withdrawals" }
+        else if detail.starts_with("painter:") { "gpu" }
+        else if detail.starts_with("event ") { "event" }
+        else if detail.starts_with("request ") { "request" }
+        else if detail.starts_with("send ") { "reply" }
+        else if detail.starts_with("delivered ") { "delivery" }
+        else { "history" }
+    "$i ${line[..end]} $category ${fingerprint(line)}\n"
+}
+
+fn Playback.encode(p: Playback, c: ReplayCase, build: str) -> Option<str> {
+    if p.lost || (p.outcome.broken is .Some(b) && b.rule == .Limit) { return .None }
+    let plan = c.plan()
+    let text = c.header(build)
+    text.push("empty $START_NS default still $MAX_TURNS ${plan.steps.len()} ${fingerprint("$plan")}\n")
+    for i in 0..plan.steps.len() {
+        let step = plan.steps[i]
+        text.push("step $i ${step.wait_ns} ${fingerprint("${step.event}")}\n")
+    }
+    let mark = 0u64
+    for i in 0..p.outcome.lines.len() {
+        if mark < p.marks.len() && p.marks[mark].row == i {
+            let m = p.marks[mark]
+            text.push("$i ${m.at_ns} ns turn ${m.turn} frame ${m.output} ${m.submission} ${m.fact.label()} ${fingerprint(p.outcome.lines[i])}\n")
+            mark += 1
+        } else { text.push(record_row(i, p.outcome.lines[i])) }
+        if text.len() > TRACE_BYTES { return .None }
+    }
+    if mark != p.marks.len() { return .None }
+    let seal = fingerprint("${p.closing} ${p.outcome.broken} ${p.witness}")
+    text.push("end ${p.outcome.lines.len()} ${p.outcome.turns} ${p.outcome.simulated_ns} $seal\n")
+    if text.len() > TRACE_BYTES { return .None }
+    .Some(move text)
+}
+
+@derive(Eq, std.Json) struct Difference {
+    status: str
+    matched_rows: u64
+    expected_digest: Option<str> = .None
+    actual: Option<str> = .None
+}
+
+/// Never print arbitrary input bytes as a diagnostic.
+priv fn expected_digest(row: str) -> Option<str> {
+    if row.len() > 192 { return .None }
+    let fields = row.split(" ")
+    if fields.is_empty() { return .None }
+    let last = fields[fields.len() - 1]
+    if last.len() != 64 { return .None }
+    for b in last.chars() {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some(last.clone())
+}
+
+/// Compare bytes, not normalized lines. A cut closing count, removed event,
+/// or extra newline can never become agreement by parsing a shorter file.
+fn difference(expected: str, actual: str) -> Option<Difference> {
+    let (at, rows) = (0u64, 0u64)
+    while at < actual.len() {
+        let end = actual.find_from("\n", at) ?? actual.len()
+        if end == actual.len() { return .Some(Difference { status: "missing local close", matched_rows: rows }) }
+        let other = expected.find_from("\n", at) ?? expected.len()
+        if other == expected.len() { return .Some(Difference { status: "incomplete prefix", matched_rows: rows }) }
+        if expected[at..other] != actual[at..end] {
+            let row = actual[at..end]
+            let status = if row.starts_with("end ") { "closing mismatch" } else { "diverged" }
+            return .Some(Difference { status, matched_rows: rows, expected_digest: if other - at <= 192 { expected_digest(expected[at..other].clone()) } else { .None }, actual: .Some(row.clone()) })
+        }
+        at = end + 1
+        rows += 1
+    }
+    if at < expected.len() { return .Some(Difference { status: "trailing data", matched_rows: rows }) }
+    .None
+}

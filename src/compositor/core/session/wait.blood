@@ -1,0 +1,137 @@
+namespace core
+
+/// Correlation only. The supervisor supplies the approved projection and
+/// absolute deadline independently of the request, after checking permission.
+@derive(Copy, Eq, Show) struct WaitRequest {
+    id: PrivateId
+    list: wire.control.List
+    interest: core.desk.Interest
+    until_ns: u64
+}
+
+@derive(Copy, Eq, Show) enum WaitRefusal { Busy, Denied, Expired, Hidden, Unsettled, TooLarge }
+@derive(Copy, Eq, Show) enum WaitAnswer { Pending, Changed(core.desk.Entry), Gap, Expired, Hidden, Revoked, Stale }
+
+@derive(Copy) struct SelectionWait {
+    request: WaitRequest
+    cursor: ChangeCursor
+    checked_ns: u64
+    checked_turn: u64
+    pending_export: bool = true
+}
+
+/// One per supervised Session. Keep this slot across turns, outside the peer.
+struct WaitSlot { priv active: Option<SelectionWait> = .None }
+
+fn WaitSlot.deadline(slot: WaitSlot) -> Option<u64> { .Some(slot.active?.request.until_ns) }
+fn WaitSlot.snapshot_turn(slot: WaitSlot) -> Option<u64> { .Some(slot.active?.cursor.turn) }
+fn WaitSlot.generation(slot: WaitSlot) -> Option<u64> { .Some(slot.active?.cursor.generation) }
+
+priv fn WaitRequest.valid(q: WaitRequest) -> bool {
+    if q.id.run == 0 || q.id.channel == 0 || q.id.grant == 0 || q.id.request == 0 { return false }
+    match q.interest {
+        .Workspace => q.list == .Workspaces || q.list == .All
+        .Focus => q.list == .Windows || q.list == .All
+        .Both => q.list == .All
+    }
+}
+
+fn Session.wait_closed(s: Session, now_ns: u64) -> bool {
+    s.lifetime is .Ending { .. } || s.core.leaving() ||
+        (s.lifetime.deadline() is .Some(at) && now_ns >= at)
+}
+
+/// Reserve the outbound reply first. Between turns, with exclusive ownership,
+/// either install the cursor and return its complete baseline, or release both.
+fn Session.reserve_wait(mut s: Session, mut slot: WaitSlot, approved: Option<WaitRequest>, q: WaitRequest, now_ns: u64) -> wire.control.Snapshot fails { WaitRefusal } {
+    if approved != .Some(q) || !q.valid() { fail .Denied }
+    if slot.active.is_some() || s.core.desk.wait_generation().is_some() { fail .Busy }
+    if now_ns >= q.until_ns || q.until_ns - now_ns > 30_000_000_000 { fail .Expired }
+    if s.wait_closed(now_ns) { fail .Denied }
+    if s.is_locked() || s.core.monitors.holds_back() { fail .Hidden }
+    if s.lending.defer_dispatch || s.lending.more { fail .Unsettled }
+    let .Some(cursor) = s.core.watch_changes(q.interest) else { fail .Unsettled }
+    let result: Result<Option<wire.control.Snapshot>, SnapshotTooLarge> = try s.core.snapshot(q.list)
+    match move result {
+        .Ok(.Some(data)) => {
+            if data.locked || data.paused { s.core.revoke_changes(); fail .Hidden }
+            slot.active = .Some(SelectionWait { request: q, cursor, checked_ns: now_ns, checked_turn: cursor.turn })
+            data
+        }
+        .Ok(.None) => { s.core.revoke_changes(); fail .Unsettled }
+        .Err(_) => { s.core.revoke_changes(); fail .TooLarge }
+    }
+}
+
+/// Call synchronously on cancellation, disconnect, failed export or any grant
+/// change, including withdrawal followed by regrant before the next turn.
+fn Session.cancel_wait(mut s: Session, mut slot: WaitSlot, generation: u64) -> bool {
+    let .Some(w) = slot.active else { return false }
+    if generation != w.cursor.generation { return false }
+    slot.active = .None
+    if s.core.desk.wait_generation() == .Some(generation) { s.core.revoke_changes() }
+    true
+}
+
+priv fn Session.wait_stop(s: Session, w: SelectionWait, approved: Option<WaitRequest>, now_ns: u64) -> Option<WaitAnswer> {
+    if approved != .Some(w.request) || now_ns < w.checked_ns || s.wait_closed(now_ns) { return .Some(.Revoked) }
+    if now_ns >= w.request.until_ns { return .Some(.Expired) }
+    if s.is_locked() || s.core.monitors.holds_back() { return .Some(.Hidden) }
+    if s.core.lock != w.cursor.lock || s.core.change_writer() != w.cursor.writer ||
+        s.core.agency.lost.is_some() != w.cursor.lost { return .Some(.Revoked) }
+    if s.lending.defer_dispatch || s.lending.more || s.core.desk.wait_generation() != .Some(w.cursor.generation) { return .Some(.Revoked) }
+    .None
+}
+
+/// After a turn or deadline, drain at most the journal's 16 entries before
+/// yielding. Pending sends nothing. Every terminal result needs a new baseline.
+fn Session.read_wait(mut s: Session, mut slot: WaitSlot, generation: u64, approved: Option<WaitRequest>, now_ns: u64) -> WaitAnswer {
+    let .Some(w) = slot.active else { return .Stale }
+    if w.cursor.generation != generation { return .Stale }
+    let answer: WaitAnswer = if s.wait_stop(w, approved, now_ns) is .Some(stop) { stop }
+    else if w.pending_export { .Gap }
+    else if s.core.more { .Pending }
+    else {
+        match s.core.next_change(mut w.cursor) {
+            .Quiet => .Pending
+            .Next(entry) => .Changed(entry)
+            .Locked => .Hidden
+            .Barrier => .Revoked
+            .Gap => .Gap
+        }
+    }
+    if answer == .Pending || answer is .Changed(_) {
+        w.checked_ns = now_ns
+        w.checked_turn = s.core.control.turn
+        w.pending_export = answer is .Changed(_)
+        slot.active = .Some(w)
+    } else {
+        let _ = s.cancel_wait(mut slot, generation)
+    }
+    answer
+}
+
+/// Reauthorize after encoding, immediately before transfer under the same
+/// exclusive turn. Never carry staged bytes across a turn or cursor advance.
+fn Session.wait_exportable(mut s: Session, mut slot: WaitSlot, generation: u64, revision: u64, approved: Option<WaitRequest>, now_ns: u64) -> bool {
+    let .Some(w) = slot.active else { return false }
+    if generation != w.cursor.generation { return false }
+    if !w.pending_export || s.wait_stop(w, approved, now_ns).is_some() || s.core.control.turn != w.checked_turn ||
+        w.cursor.revision != revision || !s.core.desk.can_export(generation, revision) || s.core.more {
+        let _ = s.cancel_wait(mut slot, generation)
+        return false
+    }
+    w.checked_ns = now_ns
+    w.pending_export = false
+    slot.active = .Some(w)
+    true
+}
+
+fn Session.wait_until(s: Session, slot: WaitSlot) -> Option<u64> { events.sooner(s.until, slot.deadline()) }
+
+/// Sleep only after draining to Pending. Session.advance recomputes the
+/// ordinary wake each turn, so cancellation before sleep adds no deadline.
+fn Session.next_waiting(mut s: Session, slot: WaitSlot) -> Option<Ending> needs { Outside } fails { SessionError, events.Sleepless } {
+    s.until = s.wait_until(slot)
+    s.next()?
+}

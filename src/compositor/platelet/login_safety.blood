@@ -1,0 +1,143 @@
+namespace platelet
+
+/// The system manager, separately from the user manager. In particular an existing
+/// desktop can have no graphical-session.target at all. Never trust a session ID
+/// from the environment to identify someone else's login.
+priv fn login_query(arguments: [str]) -> str needs { std.sys.Process } fails { Broken } {
+    let ask = std.sys.command("/usr/bin/loginctl")
+    ask.args = [a.clone() for a in arguments]
+    ask.timeout_ns = 2_000_000_000
+    try { std.sys.Process.run(ask)?.stdout.trim() } catch {
+        _ => fail Broken { reason: "Cannot check your other login sessions. Choose your previous desktop." }
+    }
+}
+
+priv fn digits(text: str) -> bool {
+    if text.is_empty() || text.len() > 20 { return false }
+    for c in text.chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+
+fn login_id(text: str) -> bool { digits(text) || text.starts_with("c") && digits(text[1..]) }
+
+fn only_desktop(id: str, folder: str) needs { std.sys.Process } fails { Broken } {
+    let refused = Broken { reason: "Platelet needs your active local login session, with no other desktop running." }
+    if !login_id(id) { fail refused }
+    let own = login_query(["show-session", "self", "--property=Id,User,Class,Active,Remote,Type"])?.lines()
+    if own.len() != 6 || !own.contains("Id=$id") || !own.contains("Class=user") || !own.contains("Active=yes") || !own.contains("Remote=no") ||
+        !(own.contains("Type=wayland") || own.contains("Type=tty")) { fail refused }
+    let uid = ""
+    for line in own { if line.starts_with("User=") { uid = line[5..].clone() } }
+    if folder != "/run/user/$uid" { fail refused }
+    check_other_sessions(uid, id, true)?
+}
+
+priv fn check_other_sessions(uid: str, id: str, starting: bool) needs { std.sys.Process } fails { Broken } {
+    let refused = Broken { reason: "Cannot rule out another desktop; leaving shared services alone." }
+    if !digits(uid) || uid == "0" { fail refused }
+    let list = login_query(["show-user", uid.clone(), "--property=Sessions", "--value"])?
+    if !starting && list.is_empty() { return }
+    let sessions = list.split(" ")
+    if starting && !sessions.contains(id) || sessions.len() > 16 { fail refused }
+    for other in sessions {
+        if other == id { continue }
+        if !login_id(other) { fail refused }
+        let kind = login_query(["show-session", other.clone(), "--property=Type", "--value"])?
+        if kind != "tty" && kind != "unspecified" { fail refused }
+    }
+}
+
+const PRIVATE_TARGET: str = "platelet-session.target"
+
+/// A lingering manager can retain the previous release or load a local override.
+/// Refuse before changing its activation environment. Never reload other people's units.
+fn current_units(reply: str) -> bool {
+    let parts = reply.trim().split("\n\n")
+    if parts.len() != 2 { return false }
+    for name in [UNIT, PRIVATE_TARGET] {
+        let found = false
+        for part in parts {
+            let lines = part.lines()
+            if !lines.contains("Id=$name") { continue }
+            if lines.len() != 6 || !lines.contains("FragmentPath=/usr/lib/systemd/user/$name") ||
+                !lines.contains("DropInPaths=") || !lines.contains("NeedDaemonReload=no") || !lines.contains("Job=") ||
+                !(lines.contains("ActiveState=inactive") || lines.contains("ActiveState=failed")) { return false }
+            found = true
+        }
+        if !found { return false }
+    }
+    true
+}
+
+fn check_units() needs { std.sys.Process } fails { Broken } {
+    let reply = systemctl(["show", "--all", "--property=Id,FragmentPath,DropInPaths,NeedDaemonReload,Job,ActiveState", UNIT.clone(), PRIVATE_TARGET.clone()])?
+    if !current_units(reply) {
+        fail Broken { reason: "Platelet units are busy, stale or overridden. Choose your previous desktop. After logout, check the installed units and run `systemctl --user daemon-reload` before retrying." }
+    }
+}
+
+/// A completed stop job can race a new start. Never chase a replacement.
+/// A failed unit with no job is also quiescent for check_units.
+priv fn service_down() -> bool needs { std.sys.Process } fails { Broken } {
+    let reply = systemctl(["show", "--all", "--property=Id,FragmentPath,ActiveState,Job", UNIT.clone()])?.lines()
+    if reply.len() != 4 || !reply.contains("Id=$UNIT") || !reply.contains("FragmentPath=/usr/lib/systemd/user/$UNIT") ||
+        !reply.any({ line => line.starts_with("Job=") }) {
+        fail Broken { reason: "Cannot identify the installed Platelet service or confirm its state." }
+    }
+    if reply.contains("ActiveState=inactive") || reply.contains("ActiveState=failed") {
+        if !reply.contains("Job=") { fail Broken { reason: "Platelet still has a pending job. Check its state before retrying." } }
+        return true
+    }
+    if reply.contains("ActiveState=active") || reply.contains("ActiveState=activating") || reply.contains("ActiveState=deactivating") { return false }
+    fail Broken { reason: "Unknown Platelet service state." }
+}
+
+/// Requires a responsive user manager. It owns the stop timeout, even when
+/// the compositor cannot process a signal. Do not stop a shared target here.
+fn end_session() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let problem: str = try {
+        if service_down()? {
+            std.sys.Stdio.eprintln("platelet: no Platelet session is running")
+            return 0
+        }
+        let _ = systemctl(["stop", UNIT.clone()])?
+        if !service_down()? { fail Broken { reason: "Platelet is still busy after the stop request. Check its state before retrying." } }
+        std.sys.Stdio.eprintln("platelet: the Platelet service is down. Choose your previous desktop at login.")
+        return 0
+    } catch { Broken { reason } => reason.clone() }
+    std.sys.Stdio.eprintln("platelet: $problem")
+    1
+}
+
+/// Only the installed service, while running its own stop hook, can request
+/// cleanup. Another desktop might have started since we last checked logind.
+fn cleanup() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let problem: str = try {
+        let invocation = std.sys.Env.var("INVOCATION_ID") ?? ""
+        let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        let id = std.sys.Env.var("XDG_SESSION_ID") ?? ""
+        if invocation.len() != 32 || !std.enc.is_lower_hex(invocation) || !folder.starts_with("/run/user/") || !login_id(id) {
+            fail Broken { reason: "Missing Platelet stop context; leaving shared services alone." }
+        }
+        let service = systemctl(["show", "--property=InvocationID,SubState,FragmentPath", UNIT.clone()])?.lines()
+        if service.len() != 3 || !service.contains("InvocationID=$invocation") || !service.contains("SubState=stop-post") ||
+            !service.contains("FragmentPath=/usr/lib/systemd/user/$UNIT") {
+            fail Broken { reason: "This is not the current Platelet stop hook; leaving shared services alone." }
+        }
+        check_other_sessions(folder[10..], id, false)?
+        let stop: Vec<str> = ["stop", "--no-block"]
+        for name in SESSION_TARGETS { stop.push(name.clone()) }
+        let stopped = try systemctl(stop)
+        forget_marks(PUBLISHED[..])?
+        if stopped is .Err(e) { fail e }
+        return 0
+    } catch { Broken { reason } => reason.clone() }
+    std.sys.Stdio.eprintln("platelet: $problem")
+    1
+}
+
+/// In the same order as the unit's start hooks. Clean up only our published names.
+const PUBLISHED: [str; 5] = [
+    "WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "_JAVA_AWT_WM_NONREPARENTING"
+]
+const SESSION_TARGETS: [str; 4] = ["platelet-session.target", "xdg-desktop-autostart.target", "graphical-session.target", "graphical-session-pre.target"]

@@ -1,0 +1,109 @@
+namespace painter
+
+/// Core serializes Finish for a texture and issues one final Forget.
+/// When this queue starts to fill, at most TRACKED textures are resident
+/// or arriving, and at most PENDING unrelated cleanups are on the line.
+/// No other identity can join it until it empties.
+/// This queue contains no descriptors and takes no wire slot until sent.
+const CLEANUP_ROOM: u64 = 2 * (TRACKED + PENDING)
+@derive(Copy) struct Cleanup { texture: core.TextureId, wish: Wish, batch: core.FinishId, ready: bool = false }
+
+fn Asked.cleanup(a: Asked) -> Cleanup requires !a.reads() {
+    Cleanup { texture: a.texture, wish: a.wish, batch: a.batch }
+}
+
+priv fn Cleanup.asked(c: Cleanup) -> Asked {
+    Asked { texture: c.texture, wish: c.wish, batch: c.batch }
+}
+
+fn Asked.order(a: Asked) -> Order requires !a.reads() {
+    if a.wish == .Finishes { .Finish { texture: a.texture, batch: a.batch } } else { .Forget { texture: a.texture } }
+}
+
+fn Side.defer_cleanup(mut s: Side, a: Asked) requires !a.reads() {
+    if s.stopped || s.helper.has_given_up() && !s.drained && !s.empty_at_stop { return }
+    if s.retired && s.parked.is_empty() && s.asked.len() < PENDING && s.later.is_empty() {
+        s.asked.push(Asked { after_drain: true, ..a })
+        return
+    }
+    assert s.later.len() < CLEANUP_ROOM
+    s.later.push_back(a.cleanup())
+}
+
+fn Side.can_resume(s: Side) -> bool {
+    !s.retired && !s.unavailable() && (s.ready_cleanup > 0 || !s.later.is_empty()) && s.dispatch_room() && s.room_for_order()
+}
+
+/// Parked cleanup was removed from the head of later or arrived before
+/// that queue formed. Only still blocked textures may be skipped.
+priv fn Side.next_cleanup(mut s: Side) -> Option<Cleanup> {
+    if s.ready_cleanup == 0 { return s.later.pop_front() }
+    let at = s.parked.find_index { c => c.ready }?
+    s.ready_cleanup -= 1
+    s.parked.try_remove(at)
+}
+
+fn Side.send_cleanup(mut s: Side, now_ns: u64) needs { std.os.Libc } {
+    if !s.can_resume() { return }
+    let slots = s.dispatch_slots()
+    for _ in 0..os.LINE_BATCH {
+        if slots == 0 || !s.room_for_order() { return }
+        let .Some(c) = s.next_cleanup() else { return }
+        let a = c.asked()
+        if s.unresolved(a.texture) { s.park(a); continue }
+        assert s.asked.len() < PENDING + CARRY_ROOM
+        s.asked.push(Asked { reply_by_ns: response_by(now_ns), ..a })
+        slots -= 1
+        s.tell(a.order())
+    }
+}
+
+fn Side.can_settle(s: Side) -> bool {
+    s.empty_at_stop && (!s.asked.is_empty() || s.ready_cleanup > 0 || !s.later.is_empty())
+}
+
+/// The worker had no possible readers at stop. Answer its cleanup alone,
+/// in wire order and at the same rate as ordinary replies.
+fn Painting.settle_cleanup(mut p: Painting, i: u64) requires p.sides[i].can_settle() {
+    let a: Asked = if p.sides[i].asked.try_remove(0) is .Some(first) {
+        first
+    } else {
+        let .Some(c) = p.sides[i].next_cleanup() else { return }
+        c.asked()
+    }
+    assert !a.reads()
+    p.answers.push_back(a.in_vain(p.sides[i].gpu, .Unsupported))
+}
+
+fn Side.settled_all(s: Side) -> bool {
+    s.settled == s.asked.len() && s.parked.is_empty() && s.refusals.is_empty() && s.later.is_empty() && s.exposed.is_empty() && s.losing.is_empty()
+}
+
+/// Only a positive drain answers cancelled reads. Forward pending cleanup
+/// beyond this worker, keeping the order even if the line filled up.
+fn Painting.resume_cleanup(mut p: Painting, i: u64) -> bool needs { std.os.Libc }
+requires p.sides[i].retired && p.sides[i].drained && p.sides[i].helper.has_given_up() {
+    let gpu = p.sides[i].gpu
+    let a: Asked = if p.sides[i].settled < p.sides[i].asked.len() {
+        p.sides[i].settled += 1
+        p.sides[i].asked[p.sides[i].settled - 1]
+    } else if p.sides[i].parked.try_remove(0) is .Some(c) {
+        c.asked()
+    } else if p.sides[i].later.pop_front() is .Some(c) {
+        c.asked()
+    } else {
+        let .Ok(texture) = try p.sides[i].exposed.pop() else { return false }
+        p.answers.push_back(.Released { gpu, texture })
+        return true
+    }
+    if a.closing {
+        p.answers.push_back(.CarryClosed { gpu, texture: a.texture, request: a.request })
+    } else if a.reads() {
+        p.answers.push_back(a.in_vain(gpu, .DeviceLost, .Disposed))
+        p.after_reply(i, a)
+    } else {
+        if a.wish == .Frees { p.sides[i].exposed.retain { t => t != a.texture } }
+        p.request(gpu, Asked { texture: a.texture, wish: a.wish, batch: a.batch }, a.order(), i + 1)
+    }
+    true
+}

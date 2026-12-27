@@ -1,0 +1,137 @@
+namespace platelet
+
+extern service LevelThread {
+    @c_symbol("platelet_level_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+@derive(Copy, bind.Pack) struct LevelOrder { action: wire.levels.Adjustment, until: u64 }
+
+/// At most one order is on the line. After a timeout, do not issue another until the old
+/// reply has actually drained. An old reply cannot answer a later key.
+struct LevelBridge {
+    caller: Option<os.Caller> = .None
+    sent: Option<LevelOrder> = .None
+    draining: bool = false
+    reply: Option<wire.levels.Reading> = .None
+}
+
+fn LevelBridge.open(session: str) -> LevelBridge needs { LevelThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
+    if session.is_empty() || session.len() > 255 { return LevelBridge {} }
+    let .Ok(caller) = try os.Caller.open() else { return LevelBridge {} }
+    if !caller.order(session) || (try caller.start(LevelThread.body())).is_err() {
+        caller.close()
+        return LevelBridge {}
+    }
+    LevelBridge { caller: .Some(move caller) }
+}
+
+fn LevelBridge.submit(mut b: LevelBridge, order: LevelOrder) -> bool needs { std.os.Libc } {
+    if b.draining || b.sent.is_some() || b.reply.is_some() { return false }
+    let .Some(caller) = std.mem.replace(mut b.caller, .None) else { return false }
+    let accepted = caller.order(order)
+    b.caller = .Some(move caller)
+    if accepted { b.sent = .Some(order) }
+    accepted
+}
+
+fn LevelBridge.finish(mut b: LevelBridge, reading: Option<wire.levels.Reading>) {
+    let .Some(o) = std.mem.replace(mut b.sent, .None) else { return }
+    let device = o.action.device()
+    b.reply = if reading is .Some(r) && r.device == device { .Some(r) } else { .Some(wire.levels.Reading { device }) }
+}
+
+fn LevelBridge.expire(mut b: LevelBridge, now: u64) {
+    if b.sent is .Some(o) && now >= o.until {
+        b.finish(.None)
+        b.draining = true
+    }
+}
+
+fn LevelBridge.receive(mut b: LevelBridge, value: u32) {
+    b.finish(wire.levels.Reading.decode(value))
+    b.draining = false
+}
+
+fn LevelBridge.hear(mut b: LevelBridge, now: u64) needs { os.Waiting, std.os.Libc } {
+    if b.idle() { return }
+    b.expire(now)
+    let .Some(caller) = std.mem.replace(mut b.caller, .None) else { return }
+    let _ = caller.caught_up()
+    for _ in 0..2 {
+        let word: Option<os.Heard<u32>> = caller.hear()
+        match move word {
+            .None => break
+            .Some(.Started { .. }) => {}
+            .Some(.Stopped { .. }) => { b.finish(.None); break }
+            .Some(.Word(r)) => b.receive(r)
+        }
+    }
+    b.caller = .Some(move caller)
+}
+
+priv fn LevelBridge.idle(b: LevelBridge) -> bool {
+    b.sent.is_none() && !b.draining && !(b.caller is .Some(c) && c.is_behind())
+}
+
+fn LevelBridge.list(b: LevelBridge, mut into: os.Listing) {
+    if b.idle() { return }
+    if b.caller is .Some(c) { c.list("volume and brightness", mut into) }
+    if b.sent is .Some(o) { into.wake_at("volume and brightness", o.until, 0) }
+}
+
+priv fn start_levels(session: str) -> std.sync.Mutex<LevelBridge> needs { LevelThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
+    std.sync.Mutex.new(LevelBridge.open(session))
+}
+
+priv fn stop_levels(move bridge: std.sync.Mutex<LevelBridge>) { let _ = std.sync.Mutex.into_inner(move bridge) }
+
+layer LiveLevels(session: str): core.LevelControls, os.Sources needs { os.Sources, os.Polling, os.Waiting, LevelThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
+    let bridge: std.sync.Mutex<LevelBridge> = start_levels(session)
+    defer stop_levels(move bridge)
+
+    fn submit(action: wire.levels.Adjustment, until: u64) -> bool {
+        bridge.with { mut b => b.submit(LevelOrder { action, until }) }
+    }
+    fn result() -> Option<wire.levels.Reading> { bridge.with { mut b => std.mem.replace(mut b.reply, .None) } }
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        bridge.with { mut b => b.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        let now = os.Polling.now()
+        bridge.with { mut b => b.hear(now) }
+    }
+}
+
+/// A device or its service may take too long. The desktop never waits for this thread.
+/// No open server connection, device, or timer remains between adjustments.
+@c_fn("platelet_level_thread")
+pub fn level_thread(given: u64) -> u64 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, os.Slots, os.Waiting, os.Threads, os.Polling.Live, sound.Host } {
+        let h = os.Helper.received(given)
+        let w = os.Watched.new()
+        let watch = os.Listing.new()
+        h.begin()
+        h.watch(mut w)
+        let setup: Option<str> = h.next()
+        let .Some(session) = move setup else { h.stop("missing login session"); return 0 }
+        let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        while true {
+            let order: Option<LevelOrder> = h.next()
+            if h.is_over() { break }
+            if order is .Some(o) {
+                let device = o.action.device()
+                let reply: Option<wire.levels.Reading> = if os.Polling.now() >= o.until { .None } else {
+                    match device {
+                        .Screen | .Keyboard => seat.adjust_brightness(session, o.action, o.until, mut watch)
+                        .Speaker | .Microphone => sound.adjust_volume(folder, o.action, o.until, mut watch)
+                    }
+                }
+                h.tell((reply ?? wire.levels.Reading { device }).encode())
+            } else if (try w.sleep(-1)).is_err() { break }
+        }
+        h.stop("cannot wait for volume or brightness keys")
+    }
+    0
+}

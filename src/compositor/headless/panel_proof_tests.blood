@@ -1,0 +1,308 @@
+namespace headless
+
+/// A virtual monitor with the real `Panel`, and the real `core.frame.Images` that draws into free pictures. The time
+/// is always `NOW`, and a tick makes everything else older instead. All of the state is compared.
+@derive(Copy, Eq, Hash, Show) priv struct Wall {
+    panel: Panel
+    releases: PanelReleases = PanelReleases {}
+    images: core.frame.Images
+    /// The picture that the GPU draws, by its place in `images`, and the one that a commit put on its way.
+    drawing: Option<u32> = .None
+    coming: Option<u32> = .None
+    /// The GPU is done with the picture on its way.
+    drawn_ns: Option<u64> = .None
+    away: bool = false
+    /// What people see, and what the card read until the last refresh.
+    seen: Option<u32> = .None
+    read: Option<u32> = .None
+    read_until: u64 = 0
+    /// When our terminal was last shown again.
+    back_ns: u64 = 0
+    /// A picture came on screen before that.
+    ghost: bool = false
+    /// A picture was reported while core still waited to hear that an older one is free.
+    skipped: bool = false
+    /// A picture was on screen before it was drawn.
+    early: bool = false
+}
+
+/// `Tick` is half a refresh. `Wake` is a turn of the event loop, which may come late.
+@derive(Copy, Eq, Show) priv enum WallAct { Draw, Commit, Refuse, Finish, Wake, Tick, Pause, Resume, Copy, Copied }
+
+@derive(Copy, Eq) priv enum WallBug { None, ShowsUndrawn, ShowsEarly, ClearsAtOnce, ForgetsCopy, NeverClears, Sleeps, Ghosts }
+
+/// While a copy is made, core may hear that a picture is free together with the next one.
+@derive(Copy) priv struct WallModel { reads_on: bool = true, late: u64 = 0, copies: bool = true, bug: WallBug = .None }
+
+priv const HALF: u64 = 10
+priv const NOW: u64 = 1000
+
+impl verify.Model<Wall, WallAct> for WallModel {
+    fn init(m: Self, mut out: Vec<Wall>) { out.push(Wall { panel: Panel { since_ns: NOW, period_ns: 2 * HALF, reads_on: m.reads_on, late_ns: m.late }, images: core.frame.Images { reads_on: m.reads_on } }) }
+
+    fn actions(_m: Self, _s: Wall, mut out: Vec<WallAct>) { for a in [WallAct.Draw, .Commit, .Refuse, .Finish, .Wake, .Tick, .Pause, .Resume, .Copy, .Copied] { out.push(a) } }
+
+    fn step(m: Self, s: Wall, a: WallAct) -> Option<Wall> {
+        let next = s
+        match a {
+            .Draw => {
+                if s.away || s.drawing.is_some() || s.coming.is_some() { return .None }
+                let .Some(slot) = s.images.next() else { return .None }
+                if s.images.at(slot).is_none() { next.images.fill(slot, core.FbId { raw: slot }) } else { next.drawing = .Some(slot) }
+            }
+            .Commit => {
+                let .Some(slot) = s.drawing else { return .None }
+                if s.away || s.panel.is_waiting() { return .None }
+                next.panel.send(core.FbId { raw: slot }, NOW)
+                next.images.sent(slot)
+                next.coming = .Some(slot)
+                next.drawing = .None
+                next.drawn_ns = .None
+            }
+            .Refuse => {
+                let .Some(slot) = s.drawing else { return .None }
+                if s.away || s.panel.is_waiting() { return .None }
+                next.panel.answer(.Fails(.Refused), NOW)
+                next.images.sent(slot)
+                next.coming = .Some(slot)
+                next.drawing = .None
+            }
+            .Finish => {
+                if s.coming.is_none() || s.drawn_ns.is_some() { return .None }
+                next.drawn_ns = .Some(NOW)
+            }
+            .Wake => {
+                if !s.away && next.releases.refresh(mut next.panel, NOW, if m.bug == .ShowsUndrawn || m.bug == .ShowsEarly && s.drawn_ns.is_some() { .Some(0) } else { s.drawn_ns }) is .Some(at) {
+                    next.read = s.seen
+                    next.read_until = if m.reads_on { at + 2 * HALF } else { at }
+                    next.seen = s.coming
+                    if s.drawn_ns is .Some(over) && over <= at {} else { next.early = true }
+                    if at <= s.back_ns { next.ghost = true }
+                    if m.bug == .ClearsAtOnce { next.panel.clears_ns = .Some(at) }
+                    if m.bug == .NeverClears { next.panel.clears_ns = .None }
+                }
+                if m.bug == .ForgetsCopy { next.panel.copied = .None }
+                // With at most three images, a slot names a distinct attempt until its reader is free.
+                let pending = core.Submission { raw: (s.coming ?? 0).to_u64() + 1 }
+                while next.releases.next(mut next.panel, NOW, pending) is .Some((told, submission)) {
+                    match told {
+                        .Cleared => next.images.cleared(submission)
+                        .Answer(.Shows { .. }) => {
+                            if next.images.waits() && !m.copies { next.skipped = true }
+                            next.images.flipped(submission)
+                            next.coming = .None
+                        }
+                        .Answer(_) => { next.images.failed(); next.coming = .None }
+                    }
+                }
+                next.panel.copied = s.panel.copied
+            }
+            .Tick => next.age()
+            .Pause => {
+                if s.away { return .None }
+                next.away = true
+            }
+            .Resume => {
+                if !s.away { return .None }
+                next.away = false
+                next.back_ns = NOW
+                if m.bug != .Ghosts { next.panel.regained(NOW) }
+            }
+            .Copy => {
+                if !m.copies || s.panel.copied.is_some() || s.panel.shown.is_none() || s.away { return .None }
+                next.panel.copied = s.panel.shown
+            }
+            .Copied => {
+                if s.panel.copied.is_none() { return .None }
+                next.panel.copied = .None
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: Wall, mut broken: Vec<verify.FailureId>) {
+        if s.drawing is .Some(d) {
+            if s.seen == .Some(d) || s.read == .Some(d) && s.read_until > NOW { broken.push(verify.FailureId.invariant("show", .Custom("on screen"))) }
+            if s.panel.copied == .Some(core.FbId { raw: d }) { broken.push(verify.FailureId.invariant("show", .Custom("copied"))) }
+        }
+        if s.skipped { broken.push(verify.FailureId.invariant("show", .Custom("not in order"))) }
+        if s.early { broken.push(verify.FailureId.invariant("show", .Custom("not drawn yet"))) }
+        if s.ghost { broken.push(verify.FailureId.invariant("show", .Custom("shown on another terminal"))) }
+        if s.coming.is_some() != s.panel.is_waiting() { broken.push(verify.FailureId.invariant("show", .Custom("not answered"))) }
+        // Nothing waits that the event loop would sleep through.
+        let due = if m.bug == .Sleeps { s.panel.clears_ns } else { s.panel.due(s.away) }
+        let after = s.panel
+        if (after.next(NOW).is_some() || !s.away && s.panel.is_due(NOW)) && !(due is .Some(at) && at <= NOW) { broken.push(verify.FailureId.invariant("show", .Custom("slept through"))) }
+        if !s.away && s.panel.is_waiting() && due.is_none() { broken.push(verify.FailureId.invariant("show", .Custom("slept through"))) }
+        if s.images.waits() && s.panel.clears_ns.is_none() && !s.panel.clears_first { broken.push(verify.FailureId.invariant("show", .Custom("never told"))) }
+    }
+}
+
+/// A time after a tick. What is older than `most` stays a whole refresh nearer, which changes nothing.
+priv fn older(at: u64, most: u64) -> u64 { if at - HALF < NOW - most { at + HALF } else { at - HALF } }
+
+priv fn Wall.age(mut s: Wall) {
+    s.panel.since_ns = older(s.panel.since_ns, HALF)
+    match s.panel.question {
+        .None => {}
+        .Sent { fb, at_ns } => { s.panel.question = .Sent { fb, at_ns: older(at_ns, 4 * HALF) } }
+        .Answered { answer, at_ns } => {
+            let same: Answer = if answer is .Shows { .. } { .Shows { since_ns: NOW } } else { answer }
+            s.panel.question = .Answered { answer: same, at_ns: older(at_ns, 4 * HALF) }
+        }
+    }
+    if s.panel.clears_ns is .Some(at) { s.panel.clears_ns = .Some(older(at, 6 * HALF)) }
+    if s.drawn_ns is .Some(at) { s.drawn_ns = .Some(older(at, 4 * HALF)) }
+    s.back_ns = std.num.max(s.back_ns, NOW - 4 * HALF) - HALF
+    s.read_until = std.num.max(s.read_until, NOW + HALF) - HALF
+}
+
+/// Whether some picture is off the screen and core was not told yet that it is free.
+priv fn core.frame.Images.waits(images: core.frame.Images) -> bool {
+    let after = images
+    for id in 1..=3u64 { after.cleared(core.Submission { raw: id }) }
+    after != images
+}
+
+impl verify.Named<WallAct> for WallModel {
+    fn action_name(_m: Self, a: WallAct) -> str { "$a" }
+}
+
+test "a virtual monitor shows only what is drawn, answers each picture once and in order, and nothing on it is drawn into" {
+    for (reads_on, late, copies) in [(true, 0u64, true), (false, 0, true), (true, 3 * HALF, true), (false, 3 * HALF, true), (true, 0, false), (false, 0, false), (true, 3 * HALF, false)] {
+        let space = verify.spec<WallModel, Wall, WallAct>(WallModel { reads_on, late, copies }).explore(.{ name: "monitor" })
+        assert space.states_len() > 300
+    }
+}
+
+test "the proof about virtual monitors catches a bug against each rule" {
+    for (bug, rule) in [(WallBug.ShowsUndrawn, "not drawn yet"), (.ShowsEarly, "not drawn yet"), (.ClearsAtOnce, "on screen"), (.ForgetsCopy, "copied"), (.NeverClears, "never told"), (.Sleeps, "slept through"), (.Ghosts, "shown on another terminal")] {
+        let found = verify.spec<WallModel, Wall, WallAct>(WallModel { bug }).try_explore(.{ name: "monitor" })
+        verify.breaks(rule, found.verdict, op: .Some("show"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+    }
+}
+
+test "a refusal and a busy commit leave both displacements of a copied picture identifiable" {
+    let card = Card { gpu: core.GpuId { raw: 1 }, vendor: .Nvidia, address: "0000:01:00.0" }
+    let m = Machine.new([Sort { name: "DP-1", w: 800, h: 600, millihertz: 100_000, card: .Some(card) }])
+    let period: u64 = 10_000_000
+    m.plug(0, 0)
+    let .Some(.Connected { output, .. }) = m.next_screen(0) else { assert false; return }
+    let buffer = core.DmaBuf { fd: events.Lent.made_up(0), format: 0x34325258, modifier: 0, w: 800, h: 600, stride: 3200, offset: 0 }
+    let images = core.frame.Images { reads_on: true }
+    let plans: Vec<core.Plan> = []
+    for raw in [17u64, 34, 51] {
+        m.import(output, buffer, -1, 0)?
+        let .Some(.Imported { fb, .. }) = m.next_screen(0) else { assert false; return }
+        images.fill(plans.len().to_u32(), fb)
+        let plane = core.HardwareLayer { fb, to: core.Rect { x: 0, y: 0, w: 800, h: 600 }, ready: .None }
+        plans.push(core.Plan { submission: core.Submission { raw }, hardware_layers: [plane], vrr: false, tearing: false })
+    }
+    let old = [core.Submission {}, core.Submission {}]
+    for round in 0..2u64 {
+        let start = round * 4 * period
+        let ids = if round == 0 { [17u64, 34, 51] } else { [102u64, 119, 136] }
+        for i in 0..3u64 {
+            let now = start + (i + 1) * period
+            let plan = core.Plan { submission: core.Submission { raw: ids[i] }, ..plans[i].clone() }
+            assert images.next() == .Some(i.to_u32())
+            assert images.at(i.to_u32()) == .Some(plan.hardware_layers[0].fb)
+            m.commit(output, plan, .None, now - period)?
+            images.sent(i.to_u32())
+            m.refresh(0, now, .Some(0))
+            if i == 1 { images.cleared(m.expect_clear(now, ids[0])) }
+            let .Some(.Flipped { submission, .. }) = m.next_screen(now) else { assert false; return }
+            assert submission == plan.submission
+            images.flipped(submission)
+            if i == 0 { m.copying(0) }
+        }
+        assert images.next().is_none()
+        if round == 0 {
+            let refused = core.Plan { submission: core.Submission { raw: 68 }, ..plans[2].clone() }
+            let busy = core.Plan { submission: core.Submission { raw: 85 }, ..plans[2].clone() }
+            m.refuse(0, 1, .Refused)
+            m.commit(output, refused, .None, 3 * period)?
+            assert (try m.commit(output, busy, .None, 3 * period)) is .Err(.Busy)
+            assert m.next_screen(3 * period) is .Some(.Failed { submission, error: .Refused, .. }) && submission == .Some(refused.submission)
+        }
+        let due = start + 4 * period
+        assert m.next_screen(due).is_none()
+        m.copied(0)
+        let current = [m.expect_clear(due, ids[1]), m.expect_clear(due, ids[2])]
+        assert m.next_screen(due).is_none()
+        if round == 0 {
+            old = current
+            for id in old { images.cleared(id) }
+        } else {
+            let model = ReuseModel { images, old, current, buffers: [plans[0].hardware_layers[0].fb, plans[1].hardware_layers[0].fb] }
+            let graph = verify.spec<ReuseModel, Reuse, core.Submission>(model).try_explore(.{ name: "reused images" })
+            graph.verdict.assert_proved()
+            // Four reports from every state, including stale and duplicate clears. None is refused.
+            assert graph.space.states_len() == 4 && graph.space.generated_edges() == 16
+            for i in 0..graph.space.states_len() {
+                let .Some(state) = graph.space.get_cloned(i) else { return std.test.fail_msg("missing reuse state") }
+                let reports: Vec<core.Submission> = []
+                verify.Model.actions(model, state, mut reports)
+                assert reports == [old[0], old[1], current[0], current[1]]
+            }
+            model.catches(.ReleasesNewOwner, "wrong owner", old[0])
+            model.catches(.ReleasesShown, "still shown", current[1])
+        }
+    }
+}
+
+priv fn Machine.expect_clear(mut m: Machine, now: u64, expected: u64) -> core.Submission {
+    let .Some(.Cleared { submission, .. }) = m.next_screen(now) else { assert false; return core.Submission {} }
+    assert submission.raw == expected
+    submission
+}
+
+/// Replay both generations of clear reports in every order, including duplicates.
+/// Each current report frees one slot. The third picture is still on screen.
+@derive(Copy, Eq, Hash, Show) priv struct Reuse { images: core.frame.Images, free: [bool; 2] = [false, false] }
+@derive(Copy, Eq) priv enum ReuseBug { None, ReleasesNewOwner, ReleasesShown }
+
+@derive(Copy) priv struct ReuseModel {
+    bug: ReuseBug = .None
+    images: core.frame.Images
+    old: [core.Submission; 2]
+    current: [core.Submission; 2]
+    buffers: [core.FbId; 2]
+}
+
+impl verify.Model<Reuse, core.Submission> for ReuseModel {
+    fn init(m: Self, mut out: Vec<Reuse>) { out.push(Reuse { images: m.images }) }
+
+    fn actions(m: Self, _s: Reuse, mut out: Vec<core.Submission>) {
+        for id in m.old { out.push(id) }
+        for id in m.current { out.push(id) }
+    }
+
+    fn step(m: Self, s: Reuse, id: core.Submission) -> Option<Reuse> {
+        let next = s
+        // Mistake the old report for the current one, or count a clear as another flip.
+        if m.bug == .ReleasesShown && id == m.current[1] { next.images.flipped(id) }
+        next.images.cleared(if m.bug == .ReleasesNewOwner && id == m.old[0] { m.current[0] } else { id })
+        for i in 0..2u64 { if id == m.current[i] { next.free[i] = true } }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: Reuse, mut broken: Vec<verify.FailureId>) {
+        for i in 0..2u64 {
+            let expected: Option<core.FbId> = if s.free[i] { .Some(m.buffers[i]) } else { .None }
+            if s.images.at(i.to_u32()) != expected { broken.push(verify.FailureId.invariant("reuse", .Custom("wrong owner"))) }
+        }
+        if s.images.at(2).is_some() { broken.push(verify.FailureId.invariant("reuse", .Custom("still shown"))) }
+    }
+}
+
+priv fn ReuseModel.catches(m: ReuseModel, bug: ReuseBug, rule: str, report: core.Submission) needs { std.test.Asserts } {
+    let found = verify.spec<ReuseModel, Reuse, core.Submission>(ReuseModel { bug, ..m }).try_explore(.{ name: "reused images" })
+    verify.breaks(rule, found.verdict, op: .Some("reuse"), kind: .Some(.Custom(rule.clone()))).assert_caught()
+    let .Violated { witness: .Trace { steps, .. }, .. } = found.verdict else { return std.test.fail_msg("missing clear trace") }
+    assert steps == [report]
+}
+
+impl verify.Named<core.Submission> for ReuseModel {
+    fn action_name(_m: Self, id: core.Submission) -> str { "clear ${id.raw}" }
+}

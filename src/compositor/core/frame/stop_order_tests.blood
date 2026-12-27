@@ -1,0 +1,189 @@
+namespace core.frame
+
+/// Physical slot -> issue rank. Zero represents an idle texture at
+/// any position. Another idle slot just repeats the inner continue.
+/// World supplies the new prefix. Keep its output in physical order.
+@derive(Copy, Eq, Hash, Show) priv struct StopVector {
+    n: u64 = 0
+    slots: [u64; 5] = [0u64; 5]
+    kept: u64 = 0
+}
+
+@derive(Copy, Eq, Show) priv enum VectorStep { Start(StopVector), Through(u64) }
+@derive(Copy) priv struct StopOrders {}
+
+impl verify.Model<StopVector, VectorStep> for StopOrders {
+    fn init(_m: Self, mut out: Vec<StopVector>) { out.push(StopVector {}) }
+
+    fn actions(_m: Self, s: StopVector, mut out: Vec<VectorStep>) {
+        if s.n != 0 {
+            for k in s.kept..=s.n { out.push(.Through(k)) }
+            return
+        }
+        for n in 2..=4u64 {
+            let count = 1u64
+            for i in 0..=n { count *= i + 1 }
+            for rank in 0..count {
+                let v = StopVector { n }
+                let pool: Vec<u64> = [0, 1, 2, 3, 4]
+                let r = rank
+                for i in 0..=n {
+                    let choices = n + 1 - i
+                    let .Some(slot) = pool.try_remove(r % choices) else { assert false; return }
+                    v.slots[i] = slot
+                    r = r / choices
+                }
+                out.push(.Start(v))
+            }
+        }
+    }
+
+    fn step(_m: Self, s: StopVector, a: VectorStep) -> Option<StopVector> {
+        match a {
+            .Start(v) => .Some(v)
+            .Through(k) => .Some(StopVector { kept: k, ..s })
+        }
+    }
+
+    fn check(_m: Self, s: StopVector, mut broken: Vec<verify.FailureId>) {
+        if s.n == 0 { return }
+        for rank in 0..=s.n {
+            let count = 0u64
+            for i in 0..=s.n { if s.slots[i] == rank { count += 1 } }
+            if count != 1 { broken.push(verify.FailureId.invariant("storage", .Custom("missing or repeated slot"))) }
+        }
+    }
+}
+
+impl verify.Named<VectorStep> for StopOrders {
+    fn action_name(_m: Self, a: VectorStep) -> str { "$a" }
+}
+
+@derive(Copy, Eq, Show) priv enum VectorFault { None, FirstOnly, IssueOrder, SkipEnding }
+
+priv layer SimVectorStops(log: view std.sync.Mutex<Vec<LoadStop>>): core.Notices {
+    fn tell(notice: core.Notice) {
+        let .StoppedLoad { gpu, texture, load, cause } = notice else { assert false; return }
+        log.with { mut seen => seen.push(LoadStop { gpu, texture, load, cause }) }
+    }
+}
+
+/// Rebuild the copy queue in issue order on each side of the tick.
+/// These copies have no displayed pieces; World checks visible damage.
+priv fn Textures.vector_copies(t: Textures) -> core.pictures.Pictures {
+    let p = core.pictures.Pictures.new()
+    for rank in 1..=t.last_load.raw {
+        for h in t.all {
+            let r = h.on[0]
+            if r.load.raw == rank { p.vector_copy(h.client, row_gpu(0), h.id, r.load, r.uncertain) }
+        }
+    }
+    p
+}
+
+priv struct VectorCode {
+    t: Textures = Textures { all: [] }
+    stops: Vec<LoadStop> = []
+    fault: VectorFault = .None
+}
+
+impl verify.Snapshot<Textures> for VectorCode {
+    fn save(c: Self) -> Textures { c.t.clone() }
+    fn restore(mut c: Self, move saved: Textures) {
+        c.t = saved
+        c.stops.clear()
+    }
+}
+
+impl verify.Sut<StopVector, VectorStep> for VectorCode {
+    fn reset(mut c: Self) {
+        c.t = Textures { all: [] }
+        c.stops.clear()
+    }
+
+    fn apply(mut c: Self, a: VectorStep) fails { verify.Refused } {
+        c.stops.clear()
+        if a is .Start(v) {
+            for _ in 0..=v.n { let _ = try c.t.add(ROW_APP, 10, 10) }
+            for rank in 1..=v.n {
+                let .Some(i) = v.slots.find_index({ r => r == rank }) else { fail verify.Refused {} }
+                let id = c.t.all[i].id
+                let result = try c.t.reserve_upload(id, row_gpu(0), GPU_PIXELS, core.Region.NONE, rank)
+                if result.is_err() { fail verify.Refused {} }
+                // A forgotten texture can still have a live read.
+                if rank == 1 {
+                    c.t.all[i].ends = true
+                    c.t.all[i].on[0].freeing = true
+                }
+            }
+            return
+        }
+        let .Through(k) = a else { fail verify.Refused {} }
+        let p = c.t.vector_copies()
+        let empty: Vec<LoadStop> = []
+        let log = std.sync.Mutex.new(move empty)
+        provide { SimVectorStops(log) } { p.expire_copies(mut c.t, WAIT_NS + k) }
+        let seen = std.sync.Mutex.into_inner(move log)
+        if p != c.t.vector_copies() { fail verify.Refused {} }
+        if c.fault == .IssueOrder { seen.sort_by_key { r => r.load.raw } }
+        for stop in seen {
+            if c.fault == .FirstOnly && !c.stops.is_empty() { continue }
+            if c.fault == .SkipEnding && stop.load.raw == 1 { continue }
+            c.stops.push(stop)
+        }
+    }
+
+    fn observe(c: Self) -> StopVector {
+        let v = StopVector { n: c.t.last_load.raw }
+        for i in 0..c.t.all.len() {
+            let r = c.t.all[i].on[0]
+            v.slots[i] = r.load.raw
+            if r.uncertain { v.kept += 1 }
+        }
+        v
+    }
+}
+
+/// Lift the prefix into the original physical vector. Compare every
+/// field, including idle and already retained slots, and emit only
+/// the newly crossed interval in physical order.
+priv fn VectorCode.matches(c: VectorCode, before: StopVector, a: VectorStep) -> bool {
+    let v = match a { .Start(s) => s, .Through(k) => StopVector { kept: k, ..before } }
+    let expected = Textures { all: [], last: v.n + 1, last_load: core.LoadId { raw: v.n } }
+    let notices: Vec<LoadStop> = []
+    let gpu = row_gpu(0)
+    for i in 0..=v.n {
+        let rank = v.slots[i]
+        let texture = core.TextureId { raw: i + 1 }
+        let h = Held { id: texture, client: ROW_APP, w: 10, h: 10, ends: rank == 1 }
+        if rank != 0 {
+            let load = core.LoadId { raw: rank }
+            let kept = rank <= v.kept
+            h.on[0] = OnGpu {
+                gpu: .Some(gpu), asked: 1, load, quick: true, bytes: 65536
+                load_by_ns: if kept { 0 } else { WAIT_NS + rank }
+                uncertain: kept, freeing: rank == 1
+            }
+            if kept && rank > before.kept {
+                notices.push(LoadStop { gpu, texture, load, cause: .Deadline })
+            }
+        }
+        expected.all.push(h)
+    }
+    let wake: Option<u64> = if v.kept == v.n { .None } else { .Some(WAIT_NS + v.kept + 1) }
+    c.stops == notices && c.t == expected && c.t.load_deadline() == wake &&
+        c.t.asked(ROW_APP) == v.n && c.t.active_requests(ROW_APP) == v.n - v.kept
+}
+
+test "every storage order stops exactly the new prefix including reads of forgotten textures" {
+    let sp = verify.spec<StopOrders, StopVector, VectorStep>(StopOrders {})
+    let space = sp.explore(.{ name: "storage", max_states: .Some(800) })
+    // Empty, then (n + 1)! permutations times (n + 1) retained prefixes.
+    assert space.states_len() == 715
+    for fault in [VectorFault.None, .FirstOnly, .IssueOrder, .SkipEnding] {
+        let code = VectorCode { fault }
+        let proof = sp.try_refine_out(space, mut code, .{ name: "storage" }, { s: StopVector => s },
+            { s: StopVector, a: VectorStep, c: VectorCode => c.matches(s, a) })
+        if fault == .None { proof.assert_proved() } else { verify.breaks("$fault", proof, .{}).assert_caught() }
+    }
+}

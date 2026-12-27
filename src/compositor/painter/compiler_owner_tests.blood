@@ -1,0 +1,171 @@
+namespace painter
+
+/// Use the real cache reader and simulated Vulkan calls without a lookout.
+priv layer CacheProbe: GpuDriver needs { GpuDriver, Driver, os.Memory, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    fn open(address: str, compiling: Compiling) -> Gpu fails { DriverError } {
+        assert compiling == .Never
+        Gpu.open(address, compiling)?
+    }
+    fn close(move gpu: Gpu) fails { DriverError } { gpu.close() }
+    ..
+}
+
+priv fn probe_cache(how: Compiling) needs { GpuDriver } fails { DriverError } {
+    let gpu = GpuDriver.open(NVIDIA_AT, how)?
+    GpuDriver.close(move gpu)?
+}
+
+test "isolated warm and cold opens only read shaders prepared by the helper" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { Parts, Vk, SimLoader(), os.Memory, std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me")])?), std.sys.Clock.Test } { provide { SimCompiler(true) } { provide { BenchDriver(bench) } { provide { CacheProbe } { provide { CacheOnly } {
+        ready(NVIDIA_AT)?
+        for saved in [false, true] {
+            if saved { std.sys.Fs.write(cache_path(NVIDIA_AT), std.sys.Fs.read("/$NVIDIA_AT")?)? }
+            for how in [Compiling.Never, .Elsewhere, .Here, .Local] {
+                let result = try probe_cache(how)
+                if saved { assert result.is_ok() } else { assert result is .Err(.CacheUnavailable) }
+            }
+            assert runs() == 0
+        }
+        let refused = GpuDriver.compile(NVIDIA_AT)
+        assert refused.child.len_linear() == 0 && refused.exit.is_none()
+        GpuDriver.stop(move refused, .Collected)
+        assert bench.with({ b => b.launches == 0 && b.broken.is_none() })
+    } } } } } }
+}
+
+test "a preflight without publication leaves two launches across the first warm and cold orders" {
+    let bench = std.sync.Mutex.new(Bench { compiled: false, ..Bench.new() })
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, BenchDriver(bench) } {
+        let artists = [Artist { gpu: NVIDIA, address: NVIDIA_AT, needed: true, preflight: true }]
+        let p = std.sync.Mutex.into_inner(with_workers(artists, Slow {}) { helper => let _ = helper; .Ok(()) })
+        let w = Vec.new_linear<Worker>()
+        w.push_linear(Worker.new(os.Helper.of(p.sides[0].helper)))
+        defer end(move p, move w)
+        let left = 1u64
+        w[0].orders(mut left)
+        assert w[0].easel.starts.attempts == 1 && !w[0].frame_stopped
+        w[0].turn()
+        assert w[0].easel.starts.attempts == 2
+        assert (try w[0].easel.opened()) is .Err(.Busy)
+        bench.with { mut b => b.compiling = false }
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        assert (try w[0].easel.opened()) is .Err(.Busy)
+        assert w[0].easel.starts.attempts == 3
+        bench.with { mut b => b.compiling = false }
+        std.sys.Clock.TestControl.advance(std.time.millis(20))
+        assert (try w[0].easel.opened()) is .Err(.OpeningStopped)
+        assert bench.with({ b => b.launches == 2 && b.broken.is_none() })
+    } }
+}
+
+test "a cache miss stops the active worker and its reserve without a compiler or retry wake" {
+    for warm in [true, false] {
+        let bench = std.sync.Mutex.new(Bench { compiled: false, ..Bench.new() })
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, BenchDriver(bench) } { provide { CacheOnly } {
+            let p = Painting.new(Slow {})
+            defer close_pair(move p)
+            let artist = Artist { gpu: NVIDIA, address: NVIDIA_AT, preflight: true, needed: warm }
+            p.sides.push(Side.for_process(artist)?)
+            if warm { p.warm(NVIDIA) }
+            let reader = os.Helper.of(p.sides[0].helper)
+            for incarnation in [1u32, 2] {
+                let (near, far) = ports()?
+                defer near.close()
+                defer far.close()
+                near.stamp.incarnation = incarnation
+                far.stamp.incarnation = incarnation
+                let relay = OrderRelay {}
+                defer relay.discard()
+                relay.send(mut near, mut reader, mut p.sides[0])?
+                assert p.sides[0].relayed == 0 && relay.pending.is_none()
+                let caller = os.Caller.open()?
+                defer caller.close()
+                let .Some(first) = far.order()? else { assert false; return }
+                assert first is .Begin { gpu, preflight: true, .. } && gpu == NVIDIA
+                assert caller.order(first)
+                if warm && incarnation == 1 {
+                    assert far.order()? is .Some(.Warm)
+                    assert caller.order(Order.Warm)
+                }
+                assert far.order()? is .None
+                let w = Worker.new(os.Helper.of(caller))
+                defer w.close()
+                w.turn()
+                assert w.easel.gpu == NVIDIA && w.easel.starts.attempts == 1
+                assert w.easel.opening_stopped() == (warm && incarnation == 1)
+                assert (try w.easel.opened()) is .Err(.OpeningStopped)
+                assert w.easel.compiling.len_linear() == 0 && w.easel.nap(std.sys.Clock.now()).is_none()
+                assert bench.with({ b => b.launches == 0 && !b.compiling && b.broken.is_none() })
+                std.sys.Clock.TestControl.advance(std.time.seconds(1))
+                if incarnation == 1 {
+                    p.worker_lost(0, "channel")
+                    p.replace_worker(0, NVIDIA_AT)
+                } else {
+                    bench.with { mut b => b.compiled = true }
+                    w.easel.regained()
+                    assert (try w.easel.opened()).is_ok()
+                    assert w.easel.starts.attempts == 0 && !w.easel.opening_stopped()
+                }
+            }
+        } } }
+    }
+}
+
+test "stamped assignments preserve both flags and cannot silently drop the charge" {
+    provide { os.Memory, os.Pairs, os.SocketSys, std.os.Libc } {
+        for incarnation in [1u32, 2] {
+            let (near, far) = ports()?
+            defer near.close()
+            defer far.close()
+            near.stamp.incarnation = incarnation
+            far.stamp.incarnation = incarnation
+            for paid in [true, false] {
+                let order = Order.Begin { gpu: NVIDIA, address: NVIDIA_AT, frame_stopped: !paid, preflight: paid }
+                let bytes: Vec<u8> = []
+                order.pack(mut bytes.items)
+                assert bytes.len() <= os.LONGEST
+                assert near.send(order, .None)?
+                let n = near.letter.len()
+                assert n <= PACKET_BYTES && n > bytes.len()
+                let .Some(.Begin { gpu, address, frame_stopped, preflight }) = far.order()? else { assert false; return }
+                assert address == NVIDIA_AT && gpu == NVIDIA && frame_stopped != paid && preflight == paid
+                let _ = near.socket.send(near.letter.view_of()[..n - 1], [])?
+                assert (try far.order()) is .Err(.Malformed)
+            }
+        }
+    }
+}
+
+test "a drawing child receives only the three cache roots" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/me"), ("XDG_CACHE_HOME", "/cache"), ("XDG_RUNTIME_DIR", "/run/me"), ("DISPLAY", ":0")])?) } {
+        assert drawing_environment() == ["HOME=/home/me", "XDG_CACHE_HOME=/cache", "XDG_RUNTIME_DIR=/run/me"]
+    }
+    provide { std.sys.Env.Empty } { assert drawing_environment().is_empty() }
+}
+
+test "a failed warm wait keeps the PCI address after the last shutdown word" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, BenchDriver(bench) } { provide { LostWarmDriver } {
+        let artists = [Artist { gpu: NVIDIA, address: NVIDIA_AT, needed: true, preflight: true }]
+        let p = std.sync.Mutex.into_inner(with_workers(artists, Slow {}) { helper => let _ = helper; .Ok(()) })
+        defer close_pair(move p)
+        let w = Worker.new(os.Helper.of(p.sides[0].helper))
+        w.turn()
+        assert w.easel.starts.unknown && w.easel.starts.attempts == 2
+        p.regained(NVIDIA)
+        p.retire(NVIDIA)
+        assert !p.admit(INTEL, NVIDIA_AT, false)
+        w.turn()
+        assert w.retired && w.easel.retirement_over() && w.easel.stuck && !w.done()
+        w.terminate(.Ok(()))
+        p.listen()
+        assert p.sides.len() == 1 && p.sides[0].helper.has_given_up()
+        assert !p.can_start(INTEL, NVIDIA_AT) && p.rescan() == 0
+        assert p.can_start(NVIDIA, INTEL_AT)
+    } } }
+}

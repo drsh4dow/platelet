@@ -1,0 +1,192 @@
+namespace platelet
+
+/// One outstanding request per connection, one decision per turn. No answer queue: the whole
+/// answer fits in one nonblocking send. A short send closes the stream without the final newline.
+priv const CALLERS: u64 = 8
+priv const SOURCE: str = "platelet queries"
+
+linear struct ControlSocket {
+    path: str
+    origin: core.CommandSource
+    listener: Option<std.os.Fd>
+    courier: os.Courier
+    peers: Vec<Reader>
+    last: u64 = 0
+    moved: u64 = 0
+}
+
+priv linear struct Reader {
+    socket: std.os.Fd
+    channel: u64
+    until_ns: u64
+    heard: std.bytes.Bytes
+    reserved: Option<u64> = .None
+}
+
+fn open_control(folder: str, display: str, queries: bool) -> ControlSocket needs { os.Memory, std.os.Libc, std.sys.Stdio } fails { Broken } {
+    let selected = if queries { std.path.join(folder, display) } else { "" }
+    let socket = ControlSocket.open(selected, .Rehearsal) catch {
+        std.os.Errno { code } => fail Broken { reason: "cannot open the command socket: ${std.os.Errno { code }.message()}" }
+    }
+    if queries { std.sys.Stdio.eprintln("platelet: read-only queries on WAYLAND_DISPLAY=$selected") }
+    socket
+}
+
+/// The listener and every connection are close-on-exec. The display lock is held for their
+/// whole lifetime. Never replace a filesystem entry on a failed bind.
+fn ControlSocket.open(display: str, origin: core.CommandSource) -> ControlSocket needs { os.Memory, std.os.Libc } fails { std.os.Errno } {
+    let courier = os.Courier.open()?
+    errdefer courier.close()
+    let path = if display.is_empty() { "" } else { "$display.platelet" }
+    let listener: Option<std.os.Fd> = if path.is_empty() { .None } else {
+        let fd = std.os.unix_listen_with_mode(path, 8, 0o600)?
+        errdefer std.os.close_quiet(move fd)
+        errdefer std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+        std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+        .Some(move fd)
+    }
+    ControlSocket { path, origin, listener, courier, peers: Vec.new_linear<Reader>() }
+}
+
+fn ControlSocket.close(move s: ControlSocket) needs { os.Memory, std.os.Libc } {
+    let ControlSocket { listener, peers, path, courier, .. } = move s
+    peers.drain_with { move p => p.close() }
+    if move listener is .Some(fd) {
+        std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+        std.os.close_quiet(move fd)
+    }
+    courier.close()
+}
+
+priv fn Reader.close(move r: Reader) needs { std.os.Libc } {
+    let Reader { socket, .. } = move r
+    std.os.close_quiet(move socket)
+}
+
+/// Check both ends. Never take a uid, pid, session kind or permission from the JSON.
+fn same_owner(socket: std.os.Fd) -> bool needs { std.os.Libc } {
+    let .Some(us) = std.os.current_euid() else { return false }
+    let .Ok(peer) = try std.os.unix_peer(socket) else { return false }
+    peer.uid() == us
+}
+
+priv fn ControlSocket.accept(mut s: ControlSocket, now: u64) needs { std.os.Libc } {
+    if s.peers.len_linear() >= CALLERS || s.last == std.u64.MAX { return }
+    let .Some(listener) = s.listener else { return }
+    let .Ok(socket) = move (try std.os.unix_accept(listener)) else { return }
+    s.moved += 1
+    if !same_owner(socket) || (try std.os.fcntl_nonblocking(socket.borrow().raw_fd(), true)).is_err() {
+        std.os.close_quiet(move socket)
+        return
+    }
+    s.last += 1
+    s.peers.push_linear(Reader {
+        socket: move socket, channel: s.last, until_ns: now.saturating_add(wire.control.TIME_NS)
+        heard: std.bytes.Bytes.with_capacity(wire.control.REQUEST_BYTES)
+    })
+}
+
+priv fn ControlSocket.list(s: ControlSocket, mut into: os.Listing) {
+    if s.listener is .Some(listener) && s.peers.len_linear() < CALLERS && s.last != std.u64.MAX {
+        into.add(SOURCE, listener.borrow().raw_fd(), s.moved)
+    }
+    for p in s.peers.view_linear() {
+        into.add(SOURCE, p.socket.borrow().raw_fd(), s.moved)
+        into.wake_at(SOURCE, p.until_ns, s.moved)
+    }
+}
+
+priv fn ControlSocket.remove(mut s: ControlSocket, i: u64) needs { std.os.Libc } {
+    if s.peers.try_remove(i) is .Some(p) { p.close(); s.moved += 1 }
+}
+
+/// Only the original channel may receive the result. Check its deadline and peer once more at
+/// handoff, even if encoding took the rest of its time.
+priv fn ControlSocket.answer(mut s: ControlSocket, channel: u64, reply: wire.control.Reply) needs { os.SocketSys, std.os.Libc, std.sys.Clock } {
+    for i in 0..s.peers.len_linear() {
+        if s.peers.view_linear()[i].channel != channel { continue }
+        if s.peers.view_linear()[i].reserved is .Some(id) && reply.id != id { return }
+        if s.peers.try_remove(i) is .Some(p) {
+            defer p.close()
+            s.moved += 1
+            let line = reply.line()
+            if same_owner(p.socket) && std.sys.Clock.now() < p.until_ns {
+                // An incomplete answer ends here. Without the newline the
+                // client cannot interpret a prefix as a successful receipt.
+                if (s.courier.send(p.socket.borrow(), line, []) ?? 0) != line.len() { return }
+            }
+        }
+        return
+    }
+}
+
+/// Keep a fragment until the newline, limit or deadline. Nothing read from the stream is a
+/// physical event, even when it describes an action which also has a keyboard binding.
+priv fn ControlSocket.take(mut s: ControlSocket) -> Option<core.Command> needs { os.SocketSys, std.os.Libc, std.sys.Clock } {
+    if s.listener.is_none() { return .None }
+    let now = std.sys.Clock.now()
+    s.accept(now)
+    let i: u64 = 0
+    let bytes: [u8; 4096] = [0; 4096]
+    while i < s.peers.len_linear() {
+        if now >= s.peers.view_linear()[i].until_ns { s.remove(i); continue }
+        if s.peers.view_linear()[i].reserved.is_some() { i += 1; continue }
+        let room = wire.control.REQUEST_BYTES - s.peers.view_linear()[i].heard.len()
+        match try s.peers.view_linear()[i].socket.read(mut bytes) {
+            .Err(e) => {
+                if e.code == std.os.EAGAIN { i += 1 } else { s.remove(i) }
+                continue
+            }
+            .Ok(0) => { s.remove(i); continue }
+            .Ok(n) => {
+                if n > room { s.remove(i); return .None }
+                s.peers.items[i].heard.push_bytes(bytes[..n])
+                s.moved += n
+            }
+        }
+        let channel = s.peers.view_linear()[i].channel
+        let line = s.peers.view_linear()[i].heard.view_of()
+        let end = line.find_index { b => b == '\n' }
+        if end.is_none() && line.len() < wire.control.REQUEST_BYTES { i += 1; continue }
+        let request = if end == .Some(line.len() - 1) { wire.control.Request.read(line[..line.len() - 1]) } else { Option<wire.control.Request>.None }
+        let .Some(q) = request else {
+            s.answer(channel, wire.control.Reply { id: 0, problem: "Invalid, oversized or unsupported request.", fix: "Use one v1 JSON line of at most 4096 bytes. See platelet describe." })
+            return .None
+        }
+        let ask: core.Question = match q.ask {
+            .Query { list } => .Query(list)
+            .Action { words, window } => {
+                if words.is_empty() || words.len() > 65 || words[0].len() > 64 {
+                    s.answer(channel, wire.control.Reply { id: q.id, problem: "Expected an action name and at most 64 arguments.", fix: "See platelet actions --json." })
+                    return .None
+                }
+                let .Ok(action) = try settings.Action.parse(words) else {
+                    s.answer(channel, wire.control.Reply { id: q.id, problem: "Invalid action or arguments.", fix: "See platelet actions --json." })
+                    return .None
+                }
+                .Action { action, window }
+            }
+        }
+        let until_ns = std.num.min(q.until_ns, s.peers.view_linear()[i].until_ns)
+        s.peers.items[i].until_ns = until_ns
+        s.peers.items[i].reserved = .Some(q.id)
+        return .Some(core.Command { channel, origin: s.origin, id: q.id, until_ns, ask })
+    }
+    .None
+}
+
+layer Listening(move start: ControlSocket): core.Commands, os.Sources needs { os.Sources, os.SocketSys, os.Memory, std.os.Libc, std.sys.Clock } {
+    let socket: std.sync.Mutex<ControlSocket> = std.sync.Mutex.new(move start)
+    defer close_control(move socket)
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        socket.with { mut s => s.list(mut into) }
+    }
+    fn hear() { os.Sources.hear() }
+    fn take() -> Option<core.Command> { socket.with { mut s => s.take() } }
+    fn answer(channel: u64, reply: wire.control.Reply) { socket.with { mut s => s.answer(channel, reply) } }
+}
+
+priv fn close_control(move socket: std.sync.Mutex<ControlSocket>) needs { os.Memory, std.os.Libc } {
+    std.sync.Mutex.into_inner(move socket).close()
+}

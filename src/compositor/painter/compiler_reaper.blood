@@ -1,0 +1,147 @@
+namespace painter
+
+fn no_compiler() -> Compiler { Compiler { child: Vec.new_linear<std.sys.IoChild>(), exit: .None } }
+
+/// One private channel per drawing worker. Reserve it lazily before the
+/// first launch. Keep the same reader across cache hits and card returns:
+/// a stuck wait cannot be bypassed by creating another thread.
+priv layer ObservedCompilers: GpuDriver needs { GpuDriver, os.Pairs, os.SocketSys, os.Threads, LookoutThread, os.Exits, std.os.Libc, std.sys.Process } {
+    let line: std.sync.Mutex<Vec<std.os.Fd>> = std.sync.Mutex.new(Vec.new_linear<std.os.Fd>())
+    defer close_observer(move line)
+
+    fn compile(address: str) -> Compiler {
+        let watch = line.with { mut l =>
+            reserve_observer(mut l) { raw => (try os.start_thread(LookoutThread.reaper(), raw.to_u64())).is_ok() }
+        }
+        observed_launch(move watch, { => (try std.sys.spawn_io(compiler(address), unheard())).ok() },
+            { pid => (try os.exit_of(pid)).ok() })
+    }
+    ..
+}
+
+priv fn close_observer(move line: std.sync.Mutex<Vec<std.os.Fd>>) needs { std.os.Libc } {
+    let ends = std.sync.Mutex.into_inner(move line)
+    ends.drain_with { move fd => std.os.close_quiet(move fd) }
+}
+
+priv fn reserve_observer(mut line: Vec<std.os.Fd>, start: i32 -> bool) -> Option<std.os.Fd>
+needs { os.Pairs, std.os.Libc } requires line.len_linear() <= 1 {
+    if line.len_linear() == 0 {
+        let .Ok((near, peer)) = try os.packet_pair() else { return .None }
+        let raw = std.os.into_raw(move peer)
+        if !start(raw) {
+            std.os.close_quiet(std.os.from_raw(raw))
+            std.os.close_quiet(move near)
+            return .None
+        }
+        line.push_linear(move near)
+    }
+    // Exactly one outstanding compiler. Any queued reply or EOF before
+    // spawn indicates a broken channel. Never launch against it.
+    let fd = events.Lent.of(line.view_linear()[0])
+    let byte: [u8; 1] = [0; 1]
+    if !((try std.os.Libc.read(fd.raw(), mut byte)) is .Err(e) && e.code == std.os.EAGAIN) { return .None }
+    (try os.keep(fd)).ok()
+}
+
+/// Only a confirmed pidfd or the preassigned reader can own the wait.
+/// Failed delivery yields permanent uncertainty. Never resend a PID.
+priv fn observed_launch(move watch: Option<std.os.Fd>, launch: () -> Option<std.sys.IoChild>, watch_pid: u32 -> Option<std.os.Fd>) -> Compiler
+needs { os.SocketSys, std.os.Libc, std.sys.Process } {
+    let .Some(near) = move watch else { return no_compiler() }
+    let .Some(started) = move launch() else { std.os.close_quiet(move near); return no_compiler() }
+    let pid = started.pid()
+    if pid == 0 || pid > 0x7fffffff {
+        detach_child(move started)
+        std.os.close_quiet(move near)
+        return lost_observer()
+    }
+    if move watch_pid(pid) is .Some(fd) {
+        std.os.close_quiet(move near)
+        let child = Vec.new_linear<std.sys.IoChild>()
+        child.push_linear(move started)
+        return Compiler { child, exit: .Some(move fd) }
+    }
+    let sent = assign_child(near.borrow().raw_fd(), pid)
+    detach_child(move started)
+    if !sent {
+        std.os.close_quiet(move near)
+        return lost_observer()
+    }
+    Compiler { child: Vec.new_linear<std.sys.IoChild>(), exit: .Some(move near), reaping: true }
+}
+
+priv fn lost_observer() -> Compiler { Compiler { child: Vec.new_linear<std.sys.IoChild>(), exit: .None, reaping: true } }
+
+priv fn assign_child(raw: i32, pid: u32) -> bool needs { os.SocketSys } {
+    if pid == 0 || pid > 0x7fffffff { return false }
+    let bytes: [u8; 4] = [0; 4]
+    for i in 0..4u64 { bytes[i] = (pid.to_u64() >> (i * 8) & 255).to_u8() }
+    (try os.send_directly(raw, bytes)) is .Ok(4)
+}
+
+priv fn terminal_wait(pid: i32, found: i32, status: os.Status) -> bool {
+    // WIFEXITED or WIFSIGNALED. Traced stops and continued reports are
+    // never a terminal observation, even with a matching PID.
+    let signal = status.raw & 0x7f
+    if found != pid || pid <= 0 || status.raw < 0 || status.raw > 0xffff { return false }
+    if signal == 0 { return (status.raw & 0xff) == 0 }
+    signal <= 64 && status.raw < 256
+}
+
+priv fn stop_and_reap(pid: i32) -> bool needs { os.Spawn, std.sys.Process } {
+    if pid <= 0 { return false }
+    observe_child(pid, { options =>
+        let status = os.Status {}
+        let result = try os.Spawn.wait(pid, mut status, options)
+        (result, status)
+    }, { => let _ = signal_running(pid.to_u32(), .Running) })
+}
+
+/// Even interruption ends observation. Only the first successful WNOHANG
+/// result of zero permits a signal and one blocking wait for this PID.
+priv fn observe_child(pid: i32, wait: i32 -> (Result<i32, std.os.Errno>, os.Status), stop: () -> ()) -> bool requires pid > 0 {
+    let (first, initial) = wait(1)
+    let .Ok(found) = first else { return false }
+    if found != 0 { return terminal_wait(pid, found, initial) }
+    stop()
+    let (last, status) = wait(0)
+    let .Ok(ended) = last else { return false }
+    terminal_wait(pid, ended, status)
+}
+
+/// Wait for one exact PID at a time. Closing the worker end wakes an idle
+/// reader. A failed wait or failed reply closes the channel permanently.
+@c_fn("platelet_compiler_reaper")
+pub fn compiler_reaper(given: u64) -> u64 {
+    if given > 0x7fffffff { return 0 }
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, os.Spawn, os.SocketSys, os.Waiting, std.os.Libc } { provide { os.Polling.Live } {
+        let raw = given.to_i32()
+        defer std.os.close_quiet(std.os.from_raw(raw))
+        let listing = os.Listing.new()
+        let moved: u64 = 0
+        while true {
+            listing.clear()
+            listing.add("compiler to reap", raw, moved)
+            if (try listing.rest(.None)).is_err() { break }
+            let bytes: [u8; 5] = [0; 5]
+            if !((try std.os.Libc.read(raw, mut bytes)) is .Ok(4)) { break }
+            let pid = std.bytes.load_u32_le(bytes, 0)
+            if pid > 0x7fffffff || !stop_and_reap(pid.to_i32()) { break }
+            if !((try os.send_directly(raw, [1])) is .Ok(1)) { break }
+            moved = moved.saturating_add(1)
+        }
+    } }
+    0
+}
+
+/// The next request is forbidden until this one has a terminal reply.
+/// EOF, a malformed record or a failed read preserves the charge.
+fn reaper_result(raw: i32) -> CompilerState needs { std.os.Libc } {
+    let bytes: [u8; 2] = [0; 2]
+    match try std.os.Libc.read(raw, mut bytes) {
+        .Ok(1) if bytes[0] == 1 => .Exited
+        .Err(e) if e.code == std.os.EAGAIN || e.code == std.os.EINTR => .Running
+        _ => .Unknown
+    }
+}

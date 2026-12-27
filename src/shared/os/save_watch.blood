@@ -1,0 +1,179 @@
+namespace os
+
+/// Editors close a staged file before installing it. Lost means the path
+/// changed; Uncertain also requires a subsequent close or installation.
+/// Neither event is itself evidence that a known writer has closed.
+@derive(Copy, Eq, Show) pub enum Save { Quiet, Writing, Closed, Replaced, Lost, Uncertain }
+
+/// Watches each component so that even creation of a missing parent is seen.
+/// The descriptor and name together identify the next component.
+pub linear struct SaveWatch {
+    priv folders: FolderWatch
+    priv terminal: str
+    priv path: Vec<WatchedName> = []
+}
+
+priv struct WatchedName { folder: i32, name: str, leaf: bool }
+
+priv const MODIFY: u32 = 0x2
+priv const CLOSE_WRITE: u32 = 0x8
+priv const MOVED_TO: u32 = 0x80
+priv const CREATED: u32 = 0x100
+priv const MOVED_OR_DELETED: u32 = 0x240
+priv const LOST_WATCH: u32 = 0xAC00
+priv const OVERFLOW: u32 = 0x4000
+priv const DIRECTORY_ONLY: u32 = 0x0100_0000
+priv const PATH_CHANGES: u32 = DIRECTORY_ONLY | ALSO | EXCLUDE_UNLINKED | MOVED_TO | CREATED | MOVED_OR_DELETED | 0xC00
+priv const MAX_COMPONENTS: u64 = 128
+priv const READS_PER_BATCH: u64 = 16
+
+priv const MAX_LINKS: u64 = 40
+priv const PATH_BYTES: u64 = 4095
+priv const ALSO: u32 = 0x2000_0000
+priv const EXCLUDE_UNLINKED: u32 = 0x0400_0000
+
+/// Expand one link at a time, after subscribing to its containing directory.
+/// Keep every link in the chain, even when the eventual target is missing.
+/// Repeated directories share a descriptor, so add to its existing mask.
+pub fn SaveWatch.open(file: str) -> SaveWatch needs { FolderNews, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    if !file.starts_with("/") || file.contains("\0") { fail std.os.Errno { code: std.os.EINVAL } }
+    let pending: Vec<str> = []
+    expand(mut pending, file, MAX_COMPONENTS)?
+    if pending.is_empty() { fail std.os.Errno { code: std.os.EINVAL } }
+    let folders = FolderWatch.open()?
+    errdefer folders.close()
+    let path: Vec<WatchedName> = []
+    let folder = "/"
+    let links: u64 = 0
+    for step in 0..MAX_COMPONENTS {
+        let name = pending.pop() ?? break
+        if name == ".." { folder = std.path.parent(folder) ?? "/"; continue }
+        let here = std.path.join(folder, name)
+        if here.len() > PATH_BYTES { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+        let end = pending.is_empty()
+        let number = try observe(folders.raw_fd(), folder, end)
+        if number is .Err(e) {
+            if !path.is_empty() && (e.code == std.os.ENOENT || e.code == std.os.ENOTDIR) { break }
+            if e.code == std.os.EACCES && !end { folder = move here; continue }
+            fail e
+        }
+        let link = is_link(here)
+        path.push(WatchedName { folder: number.unwrap_or(-1), name, leaf: end && !link })
+        if !link { folder = move here; continue }
+        // A disappearing link is already covered by the parent subscription.
+        links += 1
+        // Linux cannot resolve more links. Keep the prefix so repairs still wake us.
+        if links > MAX_LINKS { break }
+        let target = std.sys.Fs.read_link(here) catch {
+            std.sys.IoError { kind: .NotFound, .. } => break
+            std.sys.IoError { kind: .Invalid, .. } => {
+                if !is_link(here) { break }
+                fail std.os.Errno { code: std.os.EINVAL }
+            }
+            std.sys.IoError { .. } => fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if target.starts_with("/") { folder = "/" }
+        expand(mut pending, target, MAX_COMPONENTS - step - 1)?
+    }
+    SaveWatch { folders, path, terminal: folder }
+}
+
+priv fn expand(mut pending: Vec<str>, text: str, room: u64) fails { std.os.Errno } {
+    if text.len() > PATH_BYTES { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    let parts = text.split("/")
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i]
+        if part.is_empty() || part == "." { continue }
+        if pending.len() >= room { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+        pending.push(part.clone())
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.os.Libc } {
+    let .Ok(info) = try std.os.lstat(path) else { return false }
+    std.sys.stat_mode(info) & 0o170000 == 0o120000
+}
+
+priv fn observe(fd: i32, folder: str, leaf: bool) -> i32 needs { FolderNews } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(folder) ?? fail std.os.Errno { code: std.os.EINVAL }
+        FolderNews.add(fd, path, if leaf { PATH_CHANGES | MODIFY | CLOSE_WRITE } else { PATH_CHANGES })?
+    }
+}
+
+pub fn SaveWatch.close(move w: SaveWatch) needs { std.os.Libc } {
+    let SaveWatch { folders, .. } = move w
+    folders.close()
+}
+
+pub fn SaveWatch.list(w: SaveWatch, mut into: Listing) { w.folders.list("the settings folder", mut into) }
+
+/// Distinguish a changed route from a gap in the event history. A gap
+/// invalidates a pending read until a fresh close or atomic rename.
+pub fn SaveWatch.hear(mut w: SaveWatch) -> Save needs { std.os.Libc } {
+    let news: [u8; 4096] = [0; 4096]
+    let batch = SaveBatch {}
+    for _ in 0..READS_PER_BATCH {
+        let count = try std.os.Libc.read(w.folders.raw_fd(), mut news)
+        if count is .Err(e) {
+            if e.code == std.os.EAGAIN {
+                if batch.arrived && is_link(w.terminal) { return .Lost }
+                return batch.result()
+            }
+            if e.code == std.os.EINTR { continue }
+            return .Uncertain
+        }
+        let n = count.unwrap_or(0).to_u64()
+        if n == 0 { return .Uncertain }
+        w.folders.heard += n
+        if !batch.read_events(news[..n], w.path) { return .Uncertain }
+    }
+    .Uncertain
+}
+
+priv struct SaveBatch {
+    rebuild: bool = false
+    arrived: bool = false
+    last: Save = .Quiet
+}
+
+priv fn SaveBatch.result(b: SaveBatch) -> Save {
+    if !b.rebuild { return b.last }
+    if b.last == .Writing { .Uncertain } else { .Lost }
+}
+
+/// IN_Q_OVERFLOW has no watch descriptor. Directory moves and deletion
+/// require rebuilding, but keep reading for a writer in the same batch.
+priv fn SaveBatch.read_events(mut b: SaveBatch, news: [u8], path: [WatchedName]) -> bool {
+    let at: u64 = 0
+    while at < news.len() {
+        if news.len() - at < 16 { return false }
+        let folder = std.bytes.load_u32_le(news, at)
+        let mask = std.bytes.load_u32_le(news, at + 4)
+        let end = at + 16 + std.bytes.load_u32_le(news, at + 12).to_u64()
+        if mask & OVERFLOW != 0 || end > news.len() { return false }
+        if mask & LOST_WATCH != 0 { b.rebuild = true }
+        let padded = news[at + 16..end]
+        for p in path {
+            if folder != p.folder.to_u32() || padded.len() <= p.name.len() || padded[p.name.len()] != 0 || !std.bytes.starts_with(padded, p.name) { continue }
+            if !p.leaf {
+                if mask & (MOVED_TO | CREATED | MOVED_OR_DELETED) != 0 { b.rebuild = true }
+                continue
+            }
+            if mask & (MOVED_TO | CREATED) != 0 { b.arrived = true }
+            if mask & (CLOSE_WRITE | MOVED_TO) != 0 { b.last = .Closed }
+            else if mask & (CREATED | MODIFY) != 0 { b.last = .Writing }
+            else if mask & MOVED_OR_DELETED != 0 { b.last = .Replaced }
+        }
+        at = end
+    }
+    true
+}
+
+test "a queue overflow or short event invalidates a close in the same read" {
+    let b = SaveBatch { last: .Closed }
+    let overflow: [u8; 16] = [255,255,255,255, 0,64,0,0, 0,0,0,0, 0,0,0,0]
+    let path: Vec<WatchedName> = []
+    assert !b.read_events(overflow, path)
+    assert !b.read_events(overflow[..15], path)
+}

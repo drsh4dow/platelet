@@ -1,0 +1,321 @@
+namespace platelet.preview
+
+// A read may supply one byte, a partial header or body, or the rest of an event
+// followed by part or all of another. The date comes from the first byte.
+// Repeat writes and reads arbitrarily, including while partial.
+// Two different transforms distinguish old from current. Project one buffer
+// at a time: a release consults only its own slot. Run all four slots with
+// both an enter and a motion over an already focused surface.
+@derive(Copy, Eq, Hash, Show) priv enum Notice { Position, Release }
+@derive(Copy, Eq, Hash, Show) priv struct FirstByte {
+    event: Notice
+    bytes: u64 = 1
+    wide: bool
+    sent: bool
+}
+@derive(Copy, Eq, Hash, Show) priv struct Reception {
+    wide: bool = false
+    sent: bool = false
+    prefix: Option<FirstByte> = .None
+    rejected: bool = false
+}
+@derive(Copy, Eq, Show) priv enum ReadStep {
+    Resize, Commit, Start(Notice), More, Complete(Notice, Option<Notice>), PositionAndMove, PositionAndRelease
+}
+@derive(Copy) priv struct Reader { motion: bool }
+
+impl verify.Model<Reception, ReadStep> for Reader {
+    fn init(_m: Self, mut out: Vec<Reception>) { out.push(Reception {}) }
+    fn actions(_m: Self, s: Reception, mut out: Vec<ReadStep>) {
+        if s.rejected { return }
+        out.push(.Resize)
+        if !s.sent { out.push(.Commit) }
+        if s.prefix is .Some(p) && (p.bytes == 1 || (p.event == .Position && p.bytes == 7)) { out.push(.More) }
+        for event in [Notice.Position, .Release] {
+            if s.prefix is .Some(p) && p.event != event { continue }
+            if s.prefix.is_none() { out.push(.Start(event)) }
+            if event == .Position {
+                out.push(.PositionAndMove)
+                out.push(.PositionAndRelease)
+            }
+            out.push(.Complete(event, .None))
+            out.push(.Complete(event, .Some(.Position)))
+            out.push(.Complete(event, .Some(.Release)))
+        }
+    }
+    fn step(m: Self, s: Reception, a: ReadStep) -> Option<Reception> {
+        let n = s
+        match a {
+            .Resize => { n.wide = !s.wide }
+            .Commit => { n.sent = true }
+            .Start(event) => { n.prefix = .Some(FirstByte { event, wide: s.wide, sent: s.sent }) }
+            .More => {
+                if s.prefix is .Some(p) {
+                    n.prefix = .Some(FirstByte { bytes: if p.bytes == 1 { 7 } else if m.motion { 19 } else { 23 }, ..p })
+                }
+            }
+            .PositionAndMove => { n.prefix = .None }
+            .PositionAndRelease => {
+                n.prefix = .None
+                n.rejected = !s.sent
+                n.sent = false
+            }
+            .Complete(event, tail) => {
+                n.prefix = .None
+                if event == .Release {
+                    let eligible = if s.prefix is .Some(p) { p.sent } else { s.sent }
+                    if !eligible { n.rejected = true; return .Some(n) }
+                    n.sent = false
+                }
+                if tail is .Some(next) {
+                    n.prefix = .Some(FirstByte { event: next, wide: n.wide, sent: n.sent })
+                }
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Reception, mut broken: Vec<verify.FailureId>) {
+        if s.prefix is .Some(p) && (s.rejected || (p.sent && !s.sent)) {
+            broken.push(verify.FailureId.invariant("receive", .Custom("released before completion")))
+        }
+    }
+}
+
+impl verify.Named<ReadStep> for Reader {
+    fn action_name(_m: Self, a: ReadStep) -> str { std.text.show(a) }
+}
+
+priv const WIDE_PICTURE: Size = Size { w: 1365, h: 720 }
+
+@derive(Eq) priv struct ReadBack {
+    size: Size = Size {}
+    held: [Delivery; 4] = [.Absent; 4]
+    bytes: Vec<u8> = []
+    at: Size = Size {}
+    first: [Delivery; 4] = [.Absent; 4]
+    rejected: bool = false
+}
+@derive(Copy, Eq, Show) priv enum ReadBug { None, RedateSize, RedateRelease, KeepSize, KeepRelease, Stale, Detour }
+@derive(Copy, Eq) priv struct MotionPair {
+    first: Option<f32> = .None
+    second: Option<f32> = .None
+    extra: bool = false
+}
+priv struct Receiver {
+    slot: u64
+    motion: bool
+    saved: ReadBack = ReadBack {}
+    moves: MotionPair = MotionPair {}
+    bug: ReadBug = .None
+}
+
+priv fn packet(event: Notice, slot: u64, motion: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    match event {
+        .Position => {
+            if motion {
+                for word in [13u32, 0x140002, 1] { b.push_u32_le(word) }
+            } else {
+                for word in [13u32, 0x180000, 1, 9] { b.push_u32_le(word) }
+            }
+            b.push_u32_le(700 * 256)
+            b.push_u32_le(360 * 256)
+        }
+        .Release => { b.push_u32_le(16 + slot.to_u32()); b.push_u32_le(0x80000) }
+    }
+    b
+}
+
+// Recreate just the mapped reader on an empty socket pair. Keep the actual
+// compacted bytes and both snapshots. A fresh pointer starts at guest center
+// so each enter or focused motion independently reports which transform reached dispatch.
+// The peer writes one short batch per receive. A short transfer, setup error
+// or unexpected failure must fail refinement, never count as a denied release.
+priv fn Receiver.drive(mut c: Receiver, a: ReadStep) needs { os.Memory, os.SocketSys, os.Shm, std.os.Libc } fails { Failure, std.os.Errno } {
+    let (near, far) = std.os.unix_pair_nonblocking()?
+    defer std.os.close_quiet(move far)
+    let w = Window.over(move near)?
+    defer w.close()
+    w.out.keyboard = .Sent
+    w.out.first_frame = .Sent
+    w.glass = Glass { ready: true, layered: true, resizes: Resizes { active: c.saved.size } }
+    w.buffers.held = c.saved.held
+    w.incoming.push_bytes(c.saved.bytes)
+    w.started = .Mapped
+    w.started_at = c.saved.at
+    w.held_at_start = c.saved.first
+    let batch = std.bytes.Bytes.new()
+    match a {
+        .Resize => {
+            let size = if c.saved.size == WIDE_PICTURE { Size {} } else { WIDE_PICTURE }
+            w.glass.resizes.queue(w.out.bytes.len(), size)?
+            w.flush()?
+        }
+        .Commit => {
+            w.buffers.held[c.slot] = .Queued(w.out.bytes.len())
+            w.flush()?
+        }
+        .Start(event) => batch.push_byte(packet(event, c.slot, c.motion).view_of()[0])
+        .More => {
+            let event = if c.saved.bytes[0] == 13 { Notice.Position } else { Notice.Release }
+            let start = w.incoming.len()
+            let end: u64 = if start == 1 { 7 } else if c.motion { 19 } else { 23 }
+            batch.push_bytes(packet(event, c.slot, c.motion).view_of()[start..end])
+        }
+        .PositionAndMove | .PositionAndRelease => {
+            batch.push_bytes(packet(.Position, c.slot, c.motion).view_of()[w.incoming.len()..])
+            if a == .PositionAndMove {
+                for word in [13u32, 0x140002, 2, 900 * 256, 360 * 256] { batch.push_u32_le(word) }
+            } else { batch.push_bytes(packet(.Release, c.slot, c.motion).view_of()) }
+        }
+        .Complete(event, tail) => {
+            batch.push_bytes(packet(event, c.slot, c.motion).view_of()[w.incoming.len()..])
+            if tail is .Some(next) { batch.push_byte(packet(next, c.slot, c.motion).view_of()[0]) }
+        }
+    }
+    if !batch.is_empty() {
+        w.input.pointer.here = c.motion
+        if a is .Complete(.Position, _) && c.bug == .RedateSize { w.started_at = w.glass.resizes.active }
+        if a is .Complete(.Release, _) && c.bug == .RedateRelease { w.held_at_start = w.buffers.held }
+        // Hide the resize for the whole event, or force a correction between
+        // two positions the host supplied together.
+        if c.bug == .Stale && a is .Complete(.Position, .None) && !c.saved.bytes.is_empty() {
+            w.glass.resizes.active = c.saved.at
+        }
+        let cut = if c.bug == .Detour && a == .PositionAndMove { batch.len() - 20 } else { 0 }
+        if cut > 0 {
+            if std.os.Libc.write(far.borrow().raw_fd(), batch.view_of()[..cut])? != cut.to_i64() { fail .Lost }
+            w.receive(1)?
+        }
+        if std.os.Libc.write(far.borrow().raw_fd(), batch.view_of()[cut..])? != (batch.len() - cut).to_i64() { fail .Lost }
+        w.receive(1) catch {
+            Failure.Protocol => { c.saved.rejected = true }
+            _ => ?
+        }
+        if c.bug == .Stale { w.glass.resizes.active = c.saved.size }
+        if !c.saved.bytes.is_empty() && a is .Complete(_, .Some(_)) {
+            if c.bug == .KeepSize { w.started_at = c.saved.at }
+            if c.bug == .KeepRelease { w.held_at_start = c.saved.first }
+        }
+    }
+    while w.input.next() is .Some(event) {
+        let .Move { dx, dy, .. } = event else { fail .Protocol }
+        if dy != 0.0 { fail .Protocol }
+        if c.moves.first.is_none() { c.moves.first = .Some(dx) }
+        else if c.moves.second.is_none() { c.moves.second = .Some(dx) }
+        else { c.moves.extra = true }
+    }
+    c.saved.size = w.glass.resizes.active
+    c.saved.held = w.buffers.held
+    c.saved.at = w.started_at
+    c.saved.first = w.held_at_start
+    c.saved.bytes = w.incoming.view_of().to_vec()
+}
+
+priv fn Receiver.observe(c: Receiver) -> Reception {
+    let s = c.saved
+    let seen = Reception { wide: s.size == WIDE_PICTURE, sent: s.held[c.slot] == .Sent, rejected: s.rejected }
+    if !s.rejected && !s.bytes.is_empty() {
+        let event = if s.bytes[0] == 13 { Notice.Position } else { Notice.Release }
+        seen.prefix = .Some(FirstByte { event, bytes: s.bytes.len(), wide: s.at == WIDE_PICTURE, sent: s.first[c.slot] == .Sent })
+    }
+    seen
+}
+
+@derive(Copy) priv struct ReadEdge { action: ReadStep, target: u64, moves: MotionPair }
+priv struct Reads {
+    states: Vec<Reception> = []
+    edges: Vec<Vec<ReadEdge>> = []
+    here: u64 = 0
+    moves: MotionPair = MotionPair {}
+}
+
+// verify.Sut has no socket authority. Record every concrete edge under the
+// test's providers, using full ReadBack equality
+// for snapshot identity. Only the alphabet comes from the model.
+priv fn read_all(slot: u64, bug: ReadBug, motion: bool) -> Reads needs { os.Memory, os.SocketSys, os.Shm, std.os.Libc } fails { Failure, std.os.Errno } {
+    let saved: Vec<ReadBack> = [ReadBack {}]
+    let reads = Reads {}
+    while reads.edges.len() < saved.len() {
+        if saved.len() > 1024 { fail .Full }
+        let at = reads.edges.len()
+        let seen = Receiver { slot, motion, saved: saved[at].clone() }.observe()
+        reads.states.push(seen)
+        let actions: Vec<ReadStep> = []
+        verify.Model.actions(Reader { motion }, seen, mut actions)
+        let row: Vec<ReadEdge> = []
+        for a in actions {
+            let c = Receiver { slot, motion, saved: saved[at].clone(), bug }
+            c.drive(a)?
+            let target = saved.find_index({ s => s == c.saved }) ?? saved.len()
+            if target == saved.len() { saved.push(c.saved.clone()) }
+            row.push(ReadEdge { action: a, target, moves: c.moves })
+        }
+        reads.edges.push(move row)
+    }
+    move reads
+}
+
+impl verify.Snapshot<u64> for Reads {
+    fn save(c: Self) -> u64 { c.here }
+    fn restore(mut c: Self, move saved: u64) { c.here = saved }
+}
+
+impl verify.Sut<Reception, ReadStep> for Reads {
+    fn reset(mut c: Self) { c.here = 0 }
+    fn apply(mut c: Self, a: ReadStep) fails { verify.Refused } {
+        for edge in c.edges[c.here] {
+            if edge.action == a {
+                c.here = edge.target
+                c.moves = edge.moves
+                return
+            }
+        }
+        fail verify.Refused {}
+    }
+    fn observe(c: Self) -> Reception { c.states[c.here] }
+}
+
+priv fn movement(s: Reception, a: ReadStep, c: Reads) -> bool {
+    let expected = MotionPair {}
+    if a is .Complete(.Position, _) || a == .PositionAndMove || a == .PositionAndRelease {
+        // Center x=576. The two packets report surface x=700 and x=900.
+        // A wide picture subtracts 106 from either surface position.
+        let wide = if s.prefix is .Some(p) { p.wide } else { s.wide }
+        let first: f32 = if wide { 18.0 } else { 124.0 }
+        expected.first = .Some(first)
+        // A denied release terminates the read before it can settle.
+        if a == .PositionAndMove {
+            let total: f32 = if s.wide { 218.0 } else { 324.0 }
+            expected.second = .Some(total - first)
+        } else if wide != s.wide && (a != .PositionAndRelease || s.sent) {
+            expected.second = .Some(if wide { 106.0 } else { -106.0 })
+        }
+    }
+    c.moves == expected
+}
+
+priv fn prove_reads(motion: bool) needs { os.Memory, os.SocketSys, os.Shm, std.os.Libc, std.test.Asserts } fails { Failure, std.os.Errno } {
+    let sp = verify.spec<Reader, Reception, ReadStep>(Reader { motion })
+    let found = sp.try_explore(.{ name: "receive" })
+    found.verdict.assert_proved()
+    // Four current states, four denials, five prefix cuts × four size pairs × three sent pairs.
+    assert found.space.states_len() == 68
+    for slot in 0..4u64 {
+        let code = read_all(slot, .None, motion)?
+        sp.try_refine_out(found.space, mut code, .{ name: "receive" }, { s: Reception => s }, movement).assert_proved()
+    }
+    for bug in [ReadBug.RedateSize, .RedateRelease, .KeepSize, .KeepRelease, .Stale, .Detour] {
+        let wrong = read_all(0, bug, motion)?
+        let verdict = sp.try_refine_out(found.space, mut wrong, .{ name: "receive" }, { s: Reception => s }, movement)
+        let kind = if bug == .RedateSize || bug == .Stale || bug == .Detour { verify.FailureKind.ConformOutput } else { verify.FailureKind.ConformDrift }
+        verify.breaks(std.text.show(bug), verdict, kind: .Some(kind)).assert_caught()
+    }
+}
+
+test "the first byte fixes the pointer transform and release eligibility until the next event begins" {
+    provide { os.Memory, os.SocketSys, os.Shm, std.os.Libc } {
+        prove_reads(false)?
+        prove_reads(true)?
+    }
+}

@@ -1,0 +1,452 @@
+namespace core.buffers
+
+/// Start after the high use and one of two tied lower uses have ended.
+/// The alias and both thresholds are still charged. One last drop can
+/// make both thresholds eligible. The other line can start at any time.
+/// Keep the result chosen by the worker distinct from its delivery.
+@derive(Copy, Eq, Hash, Show) priv enum Dispatch { Reading, Short, Sent, Frozen, Paid }
+@derive(Copy, Eq, Hash, Show) priv enum OtherLine { Fresh, Sent, Paid }
+
+@derive(Copy, Eq, Hash, Show) priv struct ReceiptState {
+    phase: Dispatch = .Reading
+    head: u64 = 5
+    queued: Option<bool> = .None
+    other: OtherLine = .Fresh
+    cleanup: bool = false
+    invalid: bool = false
+}
+
+@derive(Copy, Eq, Show) priv enum ReceiptStep {
+    Drop(Gate), Wake(Gate), Spurious, Queue(bool), Deliver(Gate), StartOther, PayOther
+    Late(u64, bool), Foreign, WrongWake, Cleanup, Probe, Leave, Idle
+}
+
+priv fn ReceiptStep.gate(a: ReceiptStep) -> Gate {
+    match a { .Drop(g) | .Wake(g) | .Deliver(g) => g, _ => .Ready }
+}
+
+priv fn ReceiptStep.offer(a: ReceiptStep) -> Dispatch {
+    match a.gate() { .Ready => .Sent, .Busy => .Short, .Refuse => .Frozen }
+}
+
+priv fn ReceiptState.done(s: ReceiptState) -> bool { s.phase is .Frozen | .Paid }
+
+priv fn ReceiptState.after(s: ReceiptState, a: ReceiptStep) -> ReceiptState {
+    let next = s
+    match a {
+        .Drop(_) => { next.phase = a.offer() }
+        .Wake(_) if s.phase == .Short => { next.phase = a.offer() }
+        .Queue(ok) => { next.queued = .Some(ok) }
+        .Deliver(_) => {
+            next.queued = .None
+            if s.queued == .Some(false) { next.phase = .Frozen } else if s.head == 9 { next.phase = .Paid } else { next.head = 9; next.phase = a.offer() }
+        }
+        .StartOther => { next.other = .Sent }
+        .PayOther => { next.other = .Paid }
+        .Cleanup => { next.cleanup = true }
+        _ => {}
+    }
+    next
+}
+
+@derive(Copy) priv struct ReceiptModel { stuck: bool = false, miss_other: bool = false, healthy: bool = false }
+
+impl verify.Model<ReceiptState, ReceiptStep> for ReceiptModel {
+    fn init(_m: Self, mut out: Vec<ReceiptState>) { out.push(ReceiptState {}) }
+
+    fn actions(m: Self, s: ReceiptState, mut out: Vec<ReceiptStep>) {
+        for a in [ReceiptStep.Idle, .Foreign, .WrongWake, .Cleanup, .Leave] { out.push(a) }
+        for at in [5u64, 9] {
+            if s.phase != .Sent || at != s.head {
+                out.push(.Late(at, true))
+                out.push(.Late(at, false))
+            }
+        }
+        // A matching id and point in flight is indistinguishable from
+        // the real reply. Assume the service never recycles that identity.
+        if s.phase == .Sent || s.phase == .Frozen { out.push(.Probe) }
+        if s.phase == .Sent && s.queued.is_none() { out.push(.Queue(true)); if !m.healthy { out.push(.Queue(false)) } }
+        for g in [Gate.Ready, .Busy, .Refuse] {
+            if m.healthy && g == .Refuse { continue }
+            if s.phase == .Reading { out.push(.Drop(g)) }
+            if s.phase == .Short { out.push(.Wake(g)) }
+            if s.queued.is_some() { out.push(.Deliver(g)) }
+        }
+        if s.phase != .Short { out.push(.Spurious) }
+        if s.other == .Fresh { out.push(.StartOther) }
+        if s.other == .Sent { out.push(.PayOther) }
+    }
+
+    fn step(m: Self, s: ReceiptState, a: ReceiptStep) -> Option<ReceiptState> {
+        if m.miss_other && a == .PayOther { return .Some(s) }
+        if m.stuck && s.phase == .Short && a is .Wake(_) { return .Some(s) }
+        .Some(s.after(a))
+    }
+
+    fn check(_m: Self, s: ReceiptState, mut broken: Vec<verify.FailureId>) {
+        if s.invalid || s.queued.is_some() && s.phase != .Sent || s.phase == .Paid && s.head != 9 {
+            broken.push(verify.FailureId.invariant("confirmation", .Custom("unmatched reply")))
+        }
+    }
+}
+
+impl verify.Named<ReceiptStep> for ReceiptModel {
+    fn action_name(_m: Self, a: ReceiptStep) -> str { "$a" }
+}
+
+/// A missing report can stutter forever without authorizing a refund.
+/// Under fair final drop, available room and eventual results the order
+/// either drains or stays charged on a terminal failure. Check the other
+/// line separately, with no fairness whatsoever for the first line.
+@derive(Copy, Eq) priv enum ReceiptGoal { Outstanding, Terminal, Paid, OtherSent, OtherPaid }
+@derive(Copy, Eq) priv enum ReceiptLaw { Main, Other }
+
+impl verify.Temporal<ReceiptState, ReceiptStep, ReceiptGoal, ReceiptLaw> for ReceiptModel {
+    fn holds(_m: Self, goal: ReceiptGoal, s: ReceiptState) -> bool {
+        match goal {
+            .Outstanding => !s.done()
+            .Terminal => s.done()
+            .Paid => s.phase == .Paid
+            .OtherSent => s.other == .Sent
+            .OtherPaid => s.other == .Paid
+        }
+    }
+    fn law(_m: Self, a: ReceiptStep) -> Option<ReceiptLaw> {
+        match a {
+            .Drop(.Ready) | .Wake(.Ready) | .Queue(true) | .Deliver(.Ready) => .Some(.Main)
+            .PayOther => .Some(.Other)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, law: ReceiptLaw) -> u8 { if law == .Main { 0 } else { 1 } }
+}
+
+priv fn receipt_progress(model: ReceiptModel, other: bool) -> verify.Proof<ReceiptStep> needs { std.test.Asserts } {
+    let sp = verify.spec<ReceiptModel, ReceiptState, ReceiptStep>(model)
+    let trigger = if other { ReceiptGoal.OtherSent } else { ReceiptGoal.Outstanding }
+    let response = if other { ReceiptGoal.OtherPaid } else if model.healthy { ReceiptGoal.Paid } else { ReceiptGoal.Terminal }
+    let props: Vec<verify.Property<ReceiptGoal>> = [.LeadsTo { trigger, response }]
+    let law = if other { ReceiptLaw.Other } else { ReceiptLaw.Main }
+    let fair: Vec<verify.Fairness<ReceiptLaw>> = [.Weak { law }]
+    let space = sp.explore(.{ name: "confirm progress" })
+    if model.healthy { assert space.states_len() == 48 }
+    sp.try_liveness_of(space, props, fair, .{ name: "confirm progress" })
+}
+
+priv fn report_event(raw: u32, point: u64, confirmed: bool) -> core.SharingEvent {
+    .Released { timeline: core.TimelineId { raw }, point, confirmed }
+}
+
+priv fn ReceiptState.effects(s: ReceiptState, a: ReceiptStep) -> Vec<ReleaseCall> {
+    let out: Vec<ReleaseCall> = []
+    let offer = false
+    match a {
+        .Drop(_) => { offer = true }
+        .Wake(_) | .Spurious => { out.push(.News(.SignalRoom(core.TimelineId { raw: 1 }))); offer = s.phase == .Short }
+        .Deliver(_) => {
+            out.push(.News(report_event(1, s.head, s.queued == .Some(true))))
+            if s.head == 5 && s.queued == .Some(true) { out.push(.Close(1)); offer = true }
+        }
+        .StartOther => { out.push(.Implicit(5, events.Lent.made_up(23))); out.push(.Room(2, true)); out.push(.Signal(2, 9)) }
+        .PayOther => out.push(.News(report_event(2, 9, true)))
+        .Foreign => out.push(.News(report_event(3, 9, true)))
+        .WrongWake => out.push(.News(.SignalRoom(core.TimelineId { raw: 2 })))
+        .Late(at, ok) => out.push(.News(report_event(1, at, ok)))
+        .Cleanup => out.push(.News(.CleanupUnknown))
+        _ => {}
+    }
+    if offer {
+        out.push(.Room(1, a.gate() != .Busy))
+        if a.gate() != .Busy { out.push(.Signal(1, if a is .Deliver(_) { 9 } else { s.head })) }
+    }
+    out
+}
+
+@derive(Eq) priv struct ReceiptSave {
+    live: ReleaseSave
+    mail: ReleaseMail = ReleaseMail {}
+    queued: Option<core.SharingEvent> = .None
+}
+
+@derive(Copy, Eq, Show) priv enum ReceiptBug {
+    None, PayEarly, TrustNegative, StaleCredit, LoseWake, RetryFrozen, LoseQueue, Disarm, HideCleanup, BlockOther, SkipTie
+}
+
+priv struct ReceiptCode {
+    start: ReceiptSave
+    now: ReceiptSave
+    bug: ReceiptBug
+    calls: Vec<ReleaseCall> = []
+    exact: bool = true
+}
+
+impl verify.Snapshot<ReceiptSave> for ReceiptCode {
+    fn save(c: Self) -> ReceiptSave { c.now.clone() }
+    fn restore(mut c: Self, move saved: ReceiptSave) {
+        c.now = saved.clone()
+        c.calls.clear()
+        if c.bug == .LoseQueue { c.now.queued = .None }
+        if c.bug == .Disarm { c.now.mail.armed = false }
+        c.exact = c.now == saved
+    }
+}
+
+priv fn receipt_start() -> ReceiptSave {
+    let code = release_code(release_start(), .None)
+    for a in [ReleaseStep.Finish(0), .Finish(0), .Lose, .Finish(1), .Leave] {
+        assert (try verify.Sut.apply(mut code, a)).is_ok()
+    }
+    assert code.calls == [ReleaseCall.Forget(3), .Close(3)]
+    assert code.live.b.timelines.releases.holds.all().len() == 3
+    ReceiptSave { live: code.live.clone() }
+}
+
+priv fn ReceiptSave.main_order(r: ReceiptSave) -> Option<Order> {
+    let t = r.live.b.timelines
+    let key = t.all.get(r.live.primary)?.order
+    let o = t.releases.orders.get(key)?
+    .Some(o.to_owned())
+}
+
+/// Reconstruct the abstract phase from the live ledger and independently
+/// check the service's outstanding work, hold counts and references.
+priv fn ReceiptSave.observe_receipt(r: ReceiptSave, exact: bool) -> ReceiptState {
+    let b = r.live.b
+    let t = b.timelines
+    let s = ReceiptState { cleanup: t.cleanup_uncertain(), invalid: !exact || r.mail.invalid || r.mail.news.is_some() }
+    let .Some(o) = r.main_order() else { return ReceiptState { invalid: true } }
+    let .Some(line) = t.all.get(r.live.other) else { return ReceiptState { invalid: true } }
+    let .Some(other) = t.releases.orders.get(line.order) else { return ReceiptState { invalid: true } }
+    s.head = if o.pending == 3 { 5 } else { 9 }
+    s.phase = match o.delivery {
+        .Idle => if o.pending == 0 { .Paid } else { .Reading }
+        .Blocked => .Short
+        .InFlight => .Sent
+        .Failed => .Frozen
+    }
+    let ceiling = if s.phase is .Reading | .Short { if s.head == 5 { 1u64 } else { 5u64 } } else { s.head }
+    if o.sent != .Some(ceiling) || o.id.raw != 1 || other.id.raw != 2 { s.invalid = true }
+    if r.mail.armed != (s.phase == .Short) || r.mail.pending[0] != (if s.phase == .Sent { s.head } else { 0 }) { s.invalid = true }
+    if r.queued is .Some(e) {
+        if e is .Released { timeline, point, confirmed } && timeline.raw == 1 && point == s.head && s.phase == .Sent {
+            s.queued = .Some(confirmed)
+        } else { s.invalid = true }
+    }
+    if r.live.keys[3] != core.Key.NONE { s.other = if other.pending > 0 { .Sent } else { .Paid } }
+    let outstanding = if s.other == .Sent { 1u64 } else { 0u64 }
+    let expected: Delivery = if s.other == .Sent { .InFlight } else { .Idle }
+    let sent: Option<u64> = if s.other == .Fresh { .None } else { .Some(9) }
+    if other.delivery != expected || other.sent != sent || other.pending != outstanding { s.invalid = true }
+    if r.mail.pending[1] != outstanding * 9 || line.needed.to_u64() != outstanding { s.invalid = true }
+    let tied = if s.head == 5 { 1u64 } else { 0u64 }
+    let high = if s.phase == .Paid { 0u64 } else { 1u64 }
+    let count = high + tied * 2 + outstanding
+    let charges = t.releases.charges.used
+    if o.pending != high + tied * 2 || o.imports != 1 + tied || other.imports != 1 { s.invalid = true }
+    if t.releases.holds.all().len() != count || t.releases.thresholds.all().len() != count - tied { s.invalid = true }
+    if charges.len() != 3 || charges[1] != count - tied || charges[2] != tied || t.releases.charges.borrowed != 0 { s.invalid = true }
+    if t.imports.used.len() != 3 || t.imports.used[1] != 2 || t.imports.used[2] != tied || t.all.all().len() != 2 + tied { s.invalid = true }
+    let reading = if s.phase == .Reading { 1u64 } else { 0u64 }
+    if b.uses.all().len() != reading || b.shown(r.live.keys[2]).is_some() != (reading == 1) { s.invalid = true }
+    if b.admission.places.len() != 3 || b.admission.places[1].units != reading || b.admission.places[2].units != 0 || !t.waits.is_empty() { s.invalid = true }
+    if t.last != (if s.other == .Fresh { 4 } else { 5 }) { s.invalid = true }
+    s
+}
+
+priv fn ReceiptCode.probe(mut c: ReceiptCode) needs { core.Sharing } {
+    let .Some(order) = c.now.main_order() else { c.exact = false; return }
+    let key = c.now.live.spare
+    let line = c.now.live.primary
+    let other = Point { timeline: c.now.live.other, at: 10 }
+    let at = if order.delivery == .Failed { 11u64 } else { order.sent ?? 0 }
+    let p = Point { timeline: line, at }
+    let code = wire.wl_display.Error.Implementation.to_raw()
+    let release = try c.now.live.b.begin(key, .Some(other), .Some(p))
+    if !(release is .Err(e) && e.code == code && e.object == core.apps.DISPLAY) { c.exact = false }
+    if order.delivery == .Failed {
+        let acquire = try c.now.live.b.begin(key, .Some(p), .Some(other))
+        if !(acquire is .Err(e) && e.code == code && e.object == core.apps.DISPLAY) { c.exact = false }
+    }
+}
+
+priv fn ReceiptCode.event(mut c: ReceiptCode, a: ReceiptStep) -> Option<core.SharingEvent> {
+    match a {
+        .Queue(ok) => { c.now.queued = .Some(report_event(1, c.now.mail.pending[0], ok)); .None }
+        .Deliver(_) => std.mem.replace(mut c.now.queued, .None)
+        .PayOther => .Some(report_event(2, 9, true))
+        .Late(at, ok) => .Some(report_event(1, at, ok))
+        .Foreign => .Some(report_event(3, 9, true))
+        .Wake(_) | .Spurious => .Some(.SignalRoom(core.TimelineId { raw: 1 }))
+        .WrongWake => .Some(.SignalRoom(core.TimelineId { raw: 2 }))
+        .Cleanup => .Some(.CleanupUnknown)
+        _ => .None
+    }
+}
+
+priv fn ReceiptCode.run_step(mut c: ReceiptCode, a: ReceiptStep) needs { core.Sharing, core.Clients } {
+    let apps = core.apps.Apps.new()
+    match a {
+        .Drop(_) => {
+            c.now.live.b.let_go(c.now.live.keys[2])
+            c.now.live.b.settle(mut apps)
+        }
+        .StartOther => {
+            let free = Point { timeline: c.now.live.other, at: 9 }
+            let key = c.now.live.b.begin(c.now.live.spare, .None, .Some(free)) ?? core.Key.NONE
+            c.now.live.keys[3] = key
+            c.now.live.b.let_go(key)
+            c.now.live.b.settle(mut apps)
+        }
+        .Probe => c.probe()
+        .Leave => c.now.live.b.leave(core.ClientId { raw: 1 })
+        _ => {}
+    }
+    if core.Sharing.next() is .Some(event) {
+        let delivered = event
+        if c.bug == .TrustNegative && event is .Released { timeline, point, confirmed: false } {
+            delivered = report_event(timeline.raw, point, true)
+        }
+        if c.bug == .StaleCredit && a is .Late(_, _) { delivered = report_event(1, c.now.mail.pending[0], true) }
+        let skip = c.bug == .LoseWake && a is .Wake(_) || c.bug == .HideCleanup && a == .Cleanup
+        if !skip && c.now.live.b.hear(delivered).is_some() { c.exact = false }
+    }
+    if c.bug == .PayEarly && a == .Drop(.Ready) {
+        let _ = c.now.live.b.hear(report_event(1, 5, true))
+    }
+    if c.bug == .RetryFrozen && a == .Idle && c.now.main_order() is .Some(o) && o.delivery == .Failed {
+        let _ = core.Sharing.signal(o.id, o.sent ?? 0)
+    }
+}
+
+impl verify.Sut<ReceiptState, ReceiptStep> for ReceiptCode {
+    fn reset(mut c: Self) {
+        c.now = c.start.clone()
+        c.calls.clear()
+        c.exact = c.now == c.start
+    }
+
+    fn apply(mut c: Self, a: ReceiptStep) fails { verify.Refused } {
+        let before = c.now.clone()
+        let mail = c.now.mail
+        mail.news = c.event(a)
+        let calls = std.sync.Mutex.new(ReleaseService { mail, gate: a.gate(), immediate: false })
+        provide { SimRelease(calls), core.NoApps() } { c.run_step(a) }
+        let service = std.sync.Mutex.into_inner(move calls)
+        c.now.mail = service.mail
+        c.calls = std.mem.take(mut service.calls)
+        if c.bug == .BlockOther && a == .StartOther && c.now.mail.armed { c.calls.clear() }
+        if c.bug == .SkipTie && c.calls.contains(.Close(1)) { c.calls.clear() }
+        if a is .Probe | .Late(_, _) | .Foreign | .WrongWake | .Spurious | .Leave | .Idle {
+            c.exact = c.exact && before == c.now
+        }
+    }
+
+    fn observe(c: Self) -> ReceiptState { c.now.observe_receipt(c.exact) }
+}
+
+priv fn receipt_code(start: ReceiptSave, bug: ReceiptBug) -> ReceiptCode {
+    ReceiptCode { start: start.clone(), now: start.clone(), bug }
+}
+
+test "a release stays charged until its exact confirmation and other lines progress through failure" {
+    let sp = verify.spec<ReceiptModel, ReceiptState, ReceiptStep>(ReceiptModel {})
+    let graph = sp.try_explore(.{ name: "confirm" })
+    graph.verdict.assert_proved()
+    // Reading and paid, plus five possibilities for each threshold:
+    // blocked, waiting, positive queued, negative queued and frozen.
+    // Three independent phases, with or without cleanup uncertainty.
+    assert graph.space.states_len() == 72
+    let start = receipt_start()
+    for bug in [
+        ReceiptBug.None, .PayEarly, .TrustNegative, .StaleCredit, .LoseWake, .RetryFrozen,
+        .LoseQueue, .Disarm, .HideCleanup, .BlockOther, .SkipTie
+    ] {
+        let code = receipt_code(start, bug)
+        let proof = sp.try_refine_out(graph.space, mut code, .{ name: "confirm" }, { s: ReceiptState => s },
+            { s: ReceiptState, a: ReceiptStep, c: ReceiptCode => c.exact && c.calls == s.effects(a) })
+        if bug == .None { proof.assert_proved() } else { verify.breaks("$bug", proof, .{}).assert_caught() }
+    }
+    receipt_progress(ReceiptModel {}, false).assert_proved()
+    receipt_progress(ReceiptModel { healthy: true }, false).assert_proved()
+    receipt_progress(ReceiptModel {}, true).assert_proved()
+    verify.breaks("ignored room", receipt_progress(ReceiptModel { stuck: true }, false), kind: .Some(.Liveness)).assert_caught()
+    verify.breaks("lost independent report", receipt_progress(ReceiptModel { miss_other: true }, true), kind: .Some(.Liveness)).assert_caught()
+}
+
+test "restored room arms and opposite queued results survive independent delivery and repeated visits" {
+    let code = receipt_code(receipt_start(), .None)
+    assert (try verify.Sut.apply(mut code, ReceiptStep.Drop(.Busy))).is_ok()
+    let short = verify.Snapshot.save(code)
+    assert short.mail.armed && short.mail.pending[0] == 0
+    assert (try verify.Sut.apply(mut code, ReceiptStep.Wake(.Ready))).is_ok()
+    let sent = verify.Snapshot.save(code)
+    assert !sent.mail.armed && sent.mail.pending[0] == 5
+    assert (try verify.Sut.apply(mut code, ReceiptStep.Queue(true))).is_ok()
+    let yes = verify.Snapshot.save(code)
+    verify.Snapshot.restore(mut code, sent.clone())
+    assert (try verify.Sut.apply(mut code, ReceiptStep.Queue(false))).is_ok()
+    let no = verify.Snapshot.save(code)
+    assert yes != no && yes.live.b == no.live.b
+    let failed = no.clone()
+    for _ in 0..2u64 {
+        for saved in [yes.clone(), no.clone()] {
+            verify.Snapshot.restore(mut code, saved.clone())
+            assert code.exact && code.now == saved
+            assert (try verify.Sut.apply(mut code, ReceiptStep.StartOther)).is_ok()
+            assert (try verify.Sut.apply(mut code, ReceiptStep.PayOther)).is_ok()
+            assert code.now.queued == saved.queued && code.now.mail.pending[0] == 5
+            assert (try verify.Sut.apply(mut code, ReceiptStep.Deliver(.Ready))).is_ok()
+            let state = code.now.observe_receipt(code.exact)
+            assert !state.invalid && state.other == .Paid
+            if saved == yes { assert state.phase == .Sent && state.head == 9 } else { assert state.phase == .Frozen && state.head == 5; failed = verify.Snapshot.save(code) }
+        }
+        for saved in [short.clone(), sent.clone(), failed.clone()] {
+            verify.Snapshot.restore(mut code, saved.clone())
+            assert code.exact && code.now == saved
+            assert (try verify.Sut.apply(mut code, ReceiptStep.Late(9, true))).is_ok()
+            assert code.exact && code.now == saved
+        }
+    }
+}
+
+/// Room did not reserve a ceiling. Admit a fresh lower point through
+/// Buffers.begin before the wake, then recompute the first dispatch.
+test "a blocked release admits a fresh lower use and retries only on the matching wake" {
+    let code = receipt_code(receipt_start(), .None)
+    assert (try verify.Sut.apply(mut code, ReceiptStep.Drop(.Busy))).is_ok()
+    let blocked = verify.Snapshot.save(code)
+    for _ in 0..2u64 {
+        verify.Snapshot.restore(mut code, blocked.clone())
+        assert code.exact && code.now.mail.armed
+        let apps = core.apps.Apps.new()
+        let calls = std.sync.Mutex.new(ReleaseService { mail: code.now.mail, immediate: false })
+        provide { SimRelease(calls), core.NoApps() } {
+            let p = Point { timeline: code.now.live.primary, at: 4 }
+            let key = code.now.live.b.begin(code.now.live.spare, .None, .Some(p)) ?? core.Key.NONE
+            assert key != core.Key.NONE
+            code.now.live.b.let_go(key)
+            code.now.live.b.settle(mut apps)
+            let before = code.now.live.b.clone()
+            calls.with { mut v => v.mail.news = .Some(.SignalRoom(core.TimelineId { raw: 2 })) }
+            code.now.live.b.timelines.confirm_ready()
+            assert before == code.now.live.b && calls.with({ v => v.mail.armed })
+            calls.with { mut v => v.mail.news = .Some(.SignalRoom(core.TimelineId { raw: 1 })) }
+            code.now.live.b.timelines.confirm_ready()
+            for at in [4u64, 5, 9] {
+                assert calls.with({ v => !v.mail.armed && v.mail.pending[0] == at })
+                calls.with { mut v => v.mail.news = .Some(report_event(1, at, true)) }
+                code.now.live.b.timelines.confirm_ready()
+            }
+            assert code.now.live.b.timelines.releases.holds.all().is_empty()
+        }
+        let result = std.sync.Mutex.into_inner(move calls)
+        let expected: Vec<ReleaseCall> = [
+            .Implicit(5, events.Lent.made_up(23)), .News(.SignalRoom(core.TimelineId { raw: 2 })),
+            .News(.SignalRoom(core.TimelineId { raw: 1 })), .Room(1, true), .Signal(1, 4),
+            .News(report_event(1, 4, true)), .Room(1, true), .Signal(1, 5),
+            .News(report_event(1, 5, true)), .Close(1), .Room(1, true), .Signal(1, 9),
+            .News(report_event(1, 9, true))
+        ]
+        assert result.calls == expected && result.mail == ReleaseMail {}
+    }
+}

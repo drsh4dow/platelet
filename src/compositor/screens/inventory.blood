@@ -1,0 +1,164 @@
+namespace screens
+
+/// A single scan can be outstanding. More losses coalesce. For each number a
+/// later device event supersedes both a queued check and an unread answer.
+@derive(Copy, Eq) struct Checks {
+    draining: bool = false
+    pending: u64 = 0
+    reading: Option<u64> = .None
+}
+
+fn Checks.note(mut c: Checks, wanted: u64, changed: u64) {
+    let keep = std.u64.MAX ^ (wanted | changed)
+    if c.reading is .Some(mask) { c.reading = .Some(mask & keep) }
+    c.pending = (c.pending & keep) | wanted
+}
+
+/// An overflow is reported ahead of older packets still on the socket.
+/// Keep the recheck runnable across batch boundaries until the tail ends.
+fn Checks.overflow(mut c: Checks) {
+    c.draining = true
+    c.note(std.u64.MAX, 0)
+}
+
+fn Checks.empty(mut c: Checks) { c.draining = false }
+
+fn Checks.filter(c: Checks, move news: DeviceNews) -> DeviceNews {
+    if c.draining { .Unrelated } else { move news }
+}
+
+fn Checks.start(mut c: Checks) -> Option<u64> {
+    if c.draining || c.reading.is_some() || c.pending == 0 { return .None }
+    c.reading = .Some(std.mem.replace(mut c.pending, 0))
+    c.reading
+}
+
+fn Checks.finish(mut c: Checks) -> Option<u64> {
+    if c.draining { return .None }
+    std.mem.replace(mut c.reading, .None)
+}
+
+fn Checks.unsent(mut c: Checks, mask: u64) {
+    c.reading = .None
+    c.pending = mask
+}
+
+@derive(Eq, bind.Pack) pub struct Found { pub card: core.GpuId, pub address: str }
+@derive(bind.Pack) struct Inventory { found: Vec<Found> = [], incomplete: bool = false }
+pub enum Findings { Quiet, Checked { found: Vec<Found>, incomplete: bool }, Failed(str) }
+
+/// Sysfs reads can block. Keep one independent helper for the desktop, even
+/// with no display threads left. It starts only after the first lost packet.
+struct Scanner { checks: Checks = Checks {}, helper: Option<os.Caller> = .None }
+
+fn Scanner.list(s: Scanner, mut into: os.Listing) {
+    if s.checks.draining { into.run_now() }
+    if s.helper is .Some(h) { h.list("the list of graphics cards", mut into) }
+}
+
+fn Scanner.turn(mut s: Scanner, wanted: u64, changed: u64) -> Findings needs { CardThread, os.Memory, os.Slots, os.Pairs, os.Threads, os.Waiting, std.os.Libc } {
+    s.checks.note(wanted, changed)
+    if s.checks.draining { return .Quiet }
+    if s.helper.is_none() {
+        if s.checks.pending == 0 { return .Quiet }
+        let h = start_scanner() catch { e => { s.checks = Checks {}; return .Failed(e.message()) } }
+        s.helper = .Some(move h)
+    }
+    let .Some(h) = std.mem.replace(mut s.helper, .None) else { return .Quiet }
+    let result = exchange(mut s.checks, mut h)
+    if h.has_given_up() { h.close(); s.checks = Checks {} } else { s.helper = .Some(move h) }
+    result
+}
+
+priv fn start_scanner() -> os.Caller needs { CardThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } fails { std.os.Errno } {
+    let h = os.Caller.open()?
+    errdefer h.close()
+    h.start(CardThread.inventory())?
+    h
+}
+
+fn exchange(mut checks: Checks, mut h: os.Caller) -> Findings needs { os.Waiting, std.os.Libc } {
+    let heard: Option<os.Heard<Inventory>> = h.hear()
+    let result = Findings.Quiet
+    match move heard {
+        .Some(.Stopped { reason }) => return .Failed(move reason)
+        .Some(.Word(answer)) => {
+            let valid = checks.finish() ?? 0
+            answer.found.retain { f => f.card.raw < 64 && valid & (1u64 << f.card.raw.to_u64()) != 0 }
+            result = .Checked { found: move answer.found, incomplete: answer.incomplete }
+        }
+        .Some(.Started { .. }) | .None => {}
+    }
+    if (!h.is_behind() || h.caught_up()) && checks.start() is .Some(mask) && !h.order(Inquiry.Scan(mask)) {
+        checks.unsent(mask)
+    }
+    result
+}
+
+fn inventory(mask: u64) -> Inventory needs { std.sys.Fs } {
+    let answer = Inventory {}
+    for i in 0..64u64 {
+        if mask & (1u64 << i) == 0 { continue }
+        let found = primary(i.to_u32()) catch {
+            std.sys.IoError { .. } => { answer.incomplete = true; continue }
+            std.Malformed { .. } => { answer.incomplete = true; continue }
+        }
+        if found is .Some(address) { answer.found.push(Found { card: core.GpuId { raw: i.to_u32() }, address: address.clone() }) }
+    }
+    answer
+}
+
+/// These kernel attributes are each at most a page. Do not walk the PCI
+/// tree, query connector state, open a device or infer a loan from presence.
+priv fn primary(minor: u32) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "/sys/class/drm/card$minor"
+    if !std.sys.Fs.exists("$path/dev")? { return .None }
+    if os.Device.parse(std.sys.Fs.read_text("$path/dev")?)? != os.Device.graphics(minor) { fail std.Malformed { at: 0 } }
+    let address: Option<str> = .None
+    let prefix = "PCI_SLOT_NAME="
+    for field in std.sys.Fs.read_text("$path/device/uevent")?.lines() {
+        if !field.starts_with(prefix) { continue }
+        let at = field[prefix.len()..]
+        if address.is_some() || !pci_address(at) { fail std.Malformed { at: 0 } }
+        address = .Some(at.clone())
+    }
+    address
+}
+
+priv layer Checking(h: view std.sync.Mutex<os.Helper>): os.Sources needs { CardFiles, std.sys.Fs, std.os.Libc, os.Waiting } {
+    fn list(mut into: os.Listing) { h.with { mut line => line.list("requests to check graphics cards", mut into) } }
+    fn hear() {
+        h.with { mut line =>
+            let order: Option<Inquiry> = line.next()
+            match order {
+                .Some(.Scan(mask)) => line.tell(inventory(mask))
+                .Some(.File { card, fd }) => line.tell(Identity { card, address: identify(card, fd) })
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Separate Blood entry point so a stalled check cannot hold up either a
+/// monitor or the main loop. The two lines live until stop or process exit.
+@c_fn("platelet_inventory_thread")
+pub fn inventory_thread(given: u64) -> u64 {
+    provide { Drm, std.sys.SystemFs, std.sys.Clock.Live, os.Slots, os.Waiting, std.os.Libc } {
+        let h = std.sync.Mutex.new(os.Helper.received(given))
+        let problem = provide { os.Polling.Live, CardFiles.Live, Checking(h) } { try check_cards(h) }
+        let line = std.sync.Mutex.into_inner(move h)
+        if problem is .Err(e) { line.stop(e.reason) }
+    }
+    0
+}
+
+priv fn check_cards(h: view std.sync.Mutex<os.Helper>) needs { os.Sources, os.Polling } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    while !h.with({ mut line => line.is_over() }) { listing.turn(.None)? }
+}
+
+fn scanner() -> std.sync.Mutex<Scanner> { std.sync.Mutex.new(Scanner {}) }
+
+/// As with the display helpers, never close lines under a live reader. The
+/// desktop owns this single pair until the thread stops or the process exits.
+fn leave_scanner(move s: std.sync.Mutex<Scanner>) { let _ = std.sync.Mutex.into_inner(move s) }

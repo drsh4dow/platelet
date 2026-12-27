@@ -1,0 +1,245 @@
+namespace platelet
+
+priv const FIRST_RETRY: u64 = 50_000_000
+priv const MAX_RETRY: u64 = 5_000_000_000
+priv const HEALTHY: u64 = 30_000_000_000
+
+@derive(Copy, Eq, Hash, Show) struct Restart {
+    since: Option<u64> = .None
+    after: u64 = 0
+    delay: u64 = 0
+}
+
+fn Restart.started(mut s: Restart, now: u64) { s.since = .Some(now) }
+
+/// An exec failure always waits. A running shell gets one immediate replacement per healthy period.
+fn Restart.failed(mut s: Restart, now: u64) {
+    if s.since is .Some(at) && now.saturating_sub(at) >= HEALTHY { s.delay = 0 }
+    let immediate = s.since.is_some() && s.delay == 0
+    s.since = .None
+    if immediate {
+        s.after = now
+        s.delay = FIRST_RETRY
+    } else {
+        let delay = std.num.max(FIRST_RETRY, s.delay)
+        s.after = now.saturating_add(delay)
+        s.delay = std.num.min(MAX_RETRY, delay * 2)
+    }
+}
+
+fn Restart.due(s: Restart, now: u64) -> bool { s.since.is_none() && now >= s.after }
+
+/// Only this supervisor waits for its child. Until waitpid returns that exact child its
+/// number cannot be reused. Failure to acquire a pidfd never grants shell authority.
+@derive(Copy) struct ShellChild {
+    pid: i32
+    watch: i32
+    stopping: bool = false
+    retry: u64 = 0
+    delay: u64 = FIRST_RETRY
+}
+
+priv fn ShellChild.later(mut child: ShellChild, now: u64) {
+    child.retry = now.saturating_add(child.delay)
+    child.delay = std.num.min(MAX_RETRY, child.delay * 2)
+}
+
+struct Supervisor {
+    helper: Option<os.Caller> = .None
+    program: ShellProgram
+    restart: Restart = Restart {}
+    waiting: bool = false
+    lost: bool = false
+    child: Option<ShellChild> = .None
+}
+
+fn supervisor(move program: ShellProgram) -> Option<Supervisor> {
+    if program.file.is_empty() || program.file.len() + program.folder.len() + program.display.len() > 3500 { return .None }
+    .Some(Supervisor { program: move program })
+}
+
+@derive(Copy, Eq) enum ChildState { Alive, Ended, Interrupted, Unknown }
+
+/// Only the supervisor reaps this child. Never signal a number whose ownership is uncertain.
+service ShellProcesses {
+    fn launcher() -> Option<os.Caller>
+    fn watch(pid: i32) -> i32
+    fn observe(pid: i32) -> ChildState
+    fn stop(pid: i32) -> bool
+    fn release(watch: i32)
+}
+
+layer ShellProcesses.Live: ShellProcesses needs { os.Memory, os.Slots, os.Pairs, os.Threads, ShellThread, os.Spawn, std.os.Libc, std.sys.Process } {
+    fn launcher() -> Option<os.Caller> {
+        let .Ok(h) = try os.Caller.open() else { return .None }
+        if (try h.start(ShellThread.body())).is_err() { h.close(); return .None }
+        .Some(move h)
+    }
+    fn watch(pid: i32) -> i32 { os.Spawn.watch(pid, 0) ?? -1 }
+    fn observe(pid: i32) -> ChildState {
+        let status = os.Status {}
+        match try os.Spawn.wait(pid, mut status, 1) {
+            .Ok(found) => if found == pid { .Ended } else if found == 0 { .Alive } else { .Unknown }
+            .Err(e) => if e.code == std.os.EINTR { .Interrupted } else { .Unknown }
+        }
+    }
+    fn stop(pid: i32) -> bool { (try std.sys.Process.kill(pid.to_u64(), 9)).is_ok() }
+    fn release(watch: i32) { std.os.close_quiet(std.os.from_raw(watch)) }
+}
+
+/// The supervisor owns reaping, including a launch in flight at shutdown.
+/// Keep the session's one-second limit for both transfer and confirmation.
+fn end_shell(move current: Option<Supervisor>) needs { ShellProcesses, os.Polling, std.os.Libc } fails { Broken } {
+    let .Some(s) = move current else { return }
+    let deadline = os.Polling.now().saturating_add(1_000_000_000)
+    let child = if s.waiting { final_launch(mut s, deadline)? } else { s.child }
+    let .Some(c) = child else {
+        if s.lost { fail Broken { reason: "lost ownership of the shell" } }
+        return
+    }
+    defer { if c.watch >= 0 { ShellProcesses.release(c.watch) } }
+    match ShellProcesses.observe(c.pid) {
+        .Ended => return
+        .Alive => if !c.stopping && !ShellProcesses.stop(c.pid) { fail Broken { reason: "cannot stop the shell" } }
+        .Unknown | .Interrupted => fail Broken { reason: "cannot confirm ownership of the shell" }
+    }
+    if c.watch >= 0 {
+        let listing = os.Listing.new()
+        listing.add("shell", c.watch, 0)
+        let _ = try listing.rest(.Some(deadline))
+    }
+    if ShellProcesses.observe(c.pid) != .Ended { fail Broken { reason: "cannot confirm that the shell stopped" } }
+}
+
+priv fn final_launch(mut s: Supervisor, deadline: u64) -> Option<ShellChild> needs { ShellProcesses, os.Polling, std.os.Libc } fails { Broken } {
+    let .Some(h) = std.mem.replace(mut s.helper, .None) else { fail Broken { reason: "lost the shell launcher" } }
+    // At most Started and one launch, each after one wait. Never adopt a socket on exit.
+    for _ in 0..4 {
+        if h.hear<ShellLaunch>() is .Some(word) {
+            match word {
+                .Started { .. } => {}
+                .Stopped { reason } => if reason == SHELL_STOPPED { return .None } else { break }
+                .Word(launch) => {
+                    if launch.pid <= 0 { return .None }
+                    std.os.close_quiet(std.os.from_raw(launch.socket))
+                    return .Some(ShellChild { pid: launch.pid, watch: ShellProcesses.watch(launch.pid) })
+                }
+            }
+        } else {
+            if os.Polling.now() >= deadline { break }
+            let listing = os.Listing.new()
+            h.list("shell", mut listing)
+            if (try listing.rest(.Some(deadline))).is_err() { break }
+        }
+    }
+    fail Broken { reason: "cannot confirm the final shell launch" }
+}
+
+priv fn Supervisor.accept(mut s: Supervisor, mut cs: clients.Connections, launch: ShellLaunch, now: u64) needs { clients.Sockets, ShellProcesses, std.os.Libc } {
+    s.waiting = false
+    if launch.pid <= 0 { s.restart.failed(now); return }
+    let watch = ShellProcesses.watch(launch.pid)
+    s.child = .Some(ShellChild { pid: launch.pid, watch })
+    let socket = std.os.from_raw(launch.socket)
+    if watch < 0 { std.os.close_quiet(move socket); return }
+    if cs.adopt(move socket, .Shell) { s.restart.started(now) }
+}
+
+/// Losing the link (including a missed snapshot deadline) requests termination. Neither
+/// that request nor a helper stopping constitutes evidence that the process has died.
+priv fn Supervisor.follow(mut s: Supervisor, mut cs: clients.Connections, now: u64) needs { clients.Sockets, ShellProcesses } {
+    let .Some(child) = s.child else { return }
+    if now < child.retry { return }
+    let state = ShellProcesses.observe(child.pid)
+    match state {
+        .Interrupted => { child.later(now); s.child = .Some(child); return }
+        .Ended | .Unknown => {
+            if child.watch >= 0 { ShellProcesses.release(child.watch) }
+            if s.restart.since.is_some() { cs.revoke_shell() }
+            s.child = .None
+            if state == .Ended { s.restart.failed(now) } else { s.lost = true }
+            return
+        }
+        .Alive => {}
+    }
+    if !child.stopping && (s.restart.since.is_none() || !cs.has_shell()) {
+        child.stopping = ShellProcesses.stop(child.pid)
+    }
+    // Only a failed watch or kill needs a timer. A healthy child has no idle deadline.
+    if child.watch < 0 || !child.stopping && !cs.has_shell() {
+        child.later(now)
+    } else { child.retry = 0; child.delay = FIRST_RETRY }
+    s.child = .Some(child)
+}
+
+fn Supervisor.listen(mut s: Supervisor, mut cs: clients.Connections, now: u64) needs { clients.Sockets, os.Memory, os.Slots, os.Waiting, ShellProcesses, std.os.Libc } {
+    if std.mem.replace(mut s.helper, .None) is .Some(h) {
+        let _ = h.caught_up()
+        let retired = false
+        while h.hear<ShellLaunch>() is .Some(word) {
+            match word {
+                .Started { .. } => {}
+                .Word(launch) => s.accept(mut cs, launch, now)
+                .Stopped { reason } => {
+                    // A broken line during exec leaves ownership uncertain. Only the
+                    // helper's ordered final message certifies no unreported child.
+                    if reason != SHELL_STOPPED { break }
+                    retired = true
+                    h.close()
+                    if s.waiting { s.waiting = false; s.restart.failed(now) }
+                    break
+                }
+            }
+        }
+        if !retired { s.helper = .Some(move h) }
+    }
+    s.follow(mut cs, now)
+    if s.child.is_none() && s.restart.due(now) && s.wake(cs.has_shell()).is_some() {
+        if s.helper.is_none() { s.helper = ShellProcesses.launcher() }
+        let .Some(h) = std.mem.replace(mut s.helper, .None) else { s.restart.failed(now); return }
+        s.waiting = h.order(s.program)
+        s.helper = .Some(move h)
+    }
+}
+
+/// Left must have reached Core before another private link can join. While waiting for
+/// it the ordinary clients source owns the next wake, even after waitpid succeeded.
+fn Supervisor.wake(s: Supervisor, present: bool) -> Option<u64> {
+    if s.child is .Some(child) {
+        if child.retry != 0 { return .Some(child.retry) }
+        if !child.stopping && !present { return .Some(0) }
+        return .None
+    }
+    if s.lost || present || s.waiting { return .None }
+    if s.helper is .Some(h) && (h.has_given_up() || h.is_behind()) { return .None }
+    .Some(s.restart.after)
+}
+
+fn Supervisor.list(s: Supervisor, has_shell: bool, mut into: os.Listing) {
+    if s.helper is .Some(h) { h.list("shell", mut into) }
+    if s.child is .Some(child) && child.watch >= 0 && child.retry == 0 { into.add("shell", child.watch, 0) }
+    if s.wake(has_shell) is .Some(at) { into.wake_at("shell", at, 0) }
+}
+
+layer Supervised(connections: view std.sync.Mutex<clients.Connections>, state: view std.sync.Mutex<Option<Supervisor>>): os.Sources needs { os.Sources, clients.Sockets, os.Memory, os.Slots, os.Waiting, ShellProcesses, std.os.Libc, std.sys.Clock } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        let present = connections.with { mut cs => cs.has_shell() }
+        state.with { mut current =>
+            if std.mem.replace(mut current, .None) is .Some(s) {
+                s.list(present, mut into)
+                current = .Some(move s)
+            }
+        }
+    }
+    fn hear() {
+        os.Sources.hear()
+        let held = state.with { mut current => std.mem.replace(mut current, .None) }
+        if move held is .Some(s) {
+            let now = std.sys.Clock.now()
+            connections.with { mut cs => s.listen(mut cs, now) }
+            let back: Option<Supervisor> = .Some(move s)
+            state.with { mut current => std.mem.swap(mut current, mut back) }
+        }
+    }
+}

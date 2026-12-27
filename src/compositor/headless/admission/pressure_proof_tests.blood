@@ -1,0 +1,281 @@
+namespace headless.admission
+
+/// An exporter and a failed launch compete for three units. The exporter
+/// uses its last generation, so only the launch can be replaced. Reuse
+/// costs two units and repeats inspection number one. One inconclusive
+/// observation distinguishes retry from replay; mask and exhaustion tests
+/// cover other incomplete observations and the last watcher.
+@derive(Copy, Eq, Hash, Show) priv enum Sender {
+    Copying, Running, Closing, Waiting, Watching, Retry, Rechecking, Free
+}
+@derive(Copy, Eq, Hash, Show) priv enum Starter { Starting, Cancelled, Waiting, Watching, Free }
+@derive(Copy, Eq, Hash, Show) priv struct Pressure {
+    x: Sender = .Copying
+    y: Starter = .Starting
+    reused: bool = false
+    stopped: bool = false
+    invalid: bool = false
+}
+@derive(Copy, Eq, Show) priv enum Signal {
+    CallerExit, CancelStart, Failed, Returned, InspectSender, InspectStart,
+    Unknown, ConfirmSender, ConfirmStart, OldStart, Duplicate, Replace, Shutdown, Idle
+}
+@derive(Copy) priv struct Schedule { lost: bool }
+
+priv fn cancel_sender(s: Sender) -> Sender {
+    match s { .Copying => .Closing, .Running => .Waiting, _ => s }
+}
+
+impl verify.Model<Pressure, Signal> for Schedule {
+    fn init(_m: Self, mut out: Vec<Pressure>) { out.push(Pressure {}) }
+    fn actions(_m: Self, s: Pressure, mut out: Vec<Signal>) {
+        if s.x != .Running { out.push(.Duplicate) }
+        for a in [Signal.CallerExit, .CancelStart, .Failed, .Returned, .InspectSender, .InspectStart,
+            .Unknown, .ConfirmSender, .ConfirmStart, .OldStart, .Replace, .Shutdown, .Idle] { out.push(a) }
+    }
+    fn step(m: Self, s: Pressure, a: Signal) -> Option<Pressure> {
+        let n = s
+        match a {
+            .Idle | .Duplicate => {}
+            .Shutdown => {
+                n.stopped = true
+                n.x = cancel_sender(s.x)
+                if s.y == .Starting { n.y = .Cancelled }
+            }
+            .CallerExit => {
+                n.x = cancel_sender(s.x)
+                if n.x == s.x { return .None }
+            }
+            .CancelStart => {
+                if s.y != .Starting { return .None }
+                n.y = .Cancelled
+            }
+            .Failed => {
+                if s.y != .Starting && s.y != .Cancelled { return .None }
+                n.y = .Waiting
+            }
+            .Returned => {
+                if s.x != .Closing && s.x != .Copying { return .None }
+                n.x = if s.x == .Closing { Sender.Waiting } else { .Running }
+            }
+            .InspectSender => {
+                if s.x != .Waiting && s.x != .Retry { return .None }
+                n.x = if s.x == .Retry { Sender.Rechecking } else { .Watching }
+            }
+            .InspectStart => {
+                if s.y != .Waiting { return .None }
+                n.y = .Watching
+            }
+            .Unknown => {
+                if s.x != .Watching { return .None }
+                n.x = .Retry
+            }
+            .ConfirmSender => {
+                if s.x != .Watching && s.x != .Rechecking { return .None }
+                if !m.lost || s.x != .Rechecking { n.x = .Free }
+            }
+            .ConfirmStart | .OldStart => {
+                if a == .OldStart && s.reused { return .Some(s) }
+                if s.y != .Watching { return .None }
+                n.y = .Free
+            }
+            .Replace => {
+                if s.stopped || s.reused || s.y != .Free { return .None }
+                n.reused = true
+                n.y = .Starting
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Pressure, mut broken: Vec<verify.FailureId>) {
+        if s.stopped && (s.y == .Starting || s.x == .Copying || s.x == .Running) {
+            broken.push(verify.FailureId.invariant("pressure", .Custom("live after shutdown")))
+        }
+    }
+}
+
+impl verify.Named<Signal> for Schedule {
+    fn action_name(_m: Self, a: Signal) -> str { "$a" }
+}
+
+@derive(Copy, Eq) priv enum Debt { Charged, Clear }
+@derive(Copy, Eq) priv enum Recovery { Work }
+
+/// Assume caller exit is reported, setup and export return, and a fresh
+/// conclusive observation eventually arrives after at most one failed wait.
+/// Every enabled Work edge advances; repeated shutdown is never progress.
+impl verify.Temporal<Pressure, Signal, Debt, Recovery> for Schedule {
+    fn holds(_m: Self, g: Debt, s: Pressure) -> bool {
+        let clear = s.x == .Free && s.y == .Free
+        if g == .Clear { clear } else { !clear }
+    }
+    fn law(_m: Self, a: Signal) -> Option<Recovery> {
+        match a { .Idle | .Shutdown | .Replace | .OldStart | .Duplicate => .None, _ => .Some(.Work) }
+    }
+    fn law_bit(_m: Self, _r: Recovery) -> u8 { 0 }
+}
+
+@derive(Copy, Eq) priv enum Loss { None, Caller, Transfer, Overlap, Descendant, Generation, Restart }
+priv struct Monitor { owner: Outside, loss: Loss }
+
+impl verify.Snapshot<Image> for Monitor {
+    fn save(o: Self) -> Image { verify.Snapshot.save(o.owner) }
+    fn restore(mut o: Self, move saved: Image) { verify.Snapshot.restore(mut o.owner, saved) }
+}
+
+priv fn launch(reused: bool) -> Reservation {
+    Reservation { run: Run { slot: 1, generation: if reused { std.u64.MAX } else { std.u64.MAX - 1 } } }
+}
+
+priv fn sender_state(a: Admission) -> Sender {
+    let w = a.supervisor.work[0]
+    match a.phase(key(0)) {
+        .None => .Free
+        .Some(.Running) => if w.exporting { .Copying } else { .Running }
+        .Some(.Starting) => .Running
+        .Some(.Draining) => {
+            if w.exporting { return .Closing }
+            if w.inspecting && w.inspections == 1 { return .Watching }
+            if w.inspecting { return .Rechecking }
+            if w.inspections == 0 { .Waiting } else { .Retry }
+        }
+    }
+}
+
+priv fn starter_state(a: Admission, r: Reservation) -> Starter {
+    let w = a.supervisor.work[1]
+    match a.phase(r) {
+        .None => .Free
+        .Some(.Starting) | .Some(.Running) => .Starting
+        .Some(.Draining) => if w.starting { .Cancelled } else if w.inspecting { .Watching } else { .Waiting }
+    }
+}
+
+priv fn accounted(a: Admission, s: Pressure) -> bool {
+    let total: u64 = 0
+    let count: u64 = 0
+    if s.x != .Free {
+        if a.profile(key(0)) != .Some(units(1)) || a.phase(key(0)) == .Some(.Starting) { return false }
+        total += 1
+        count += 1
+    }
+    let r = launch(s.reused)
+    if s.y != .Free {
+        let cost: u64 = if s.reused { 2 } else { 1 }
+        if a.profile(r) != .Some(units(cost)) || a.phase(r) == .Some(.Running) { return false }
+        total += cost
+        count += 1
+    }
+    if s.reused && a.profile(launch(false)).is_some() { return false }
+    a.charged() == count && a.reserved() == units(total) && a.remaining() == units(3 - total)
+}
+
+priv fn deliver(mut a: Admission, event: Signal, loss: Loss) -> bool {
+    let x = key(0)
+    let y = launch(a.supervisor.table.slots[1].generation == std.u64.MAX)
+    let w = a.supervisor.work[0]
+    let number: u64 = if w.inspections == 0 { 1 } else { 2 }
+    match event {
+        .Idle => true
+        .Duplicate => {
+            if loss == .Overlap { a.supervisor.work[0].exporting = false }
+            a.begin_export(x).is_none()
+        }
+        .Shutdown => {
+            let stopped = a.supervisor.stopping
+            a.shutdown()
+            if stopped && loss == .Restart { a.supervisor.stopping = false }
+            true
+        }
+        .CallerExit => {
+            let changed = a.cancel(x)
+            if changed && loss == .Caller { a.supervisor.table.slots[0].charge = .Free }
+            if changed && loss == .Transfer { a.supervisor.work[0].exporting = false }
+            changed
+        }
+        .CancelStart => a.cancel(y)
+        .Failed => a.settled(y, .Failed) == .Some(.Draining)
+        .Returned => a.finish_export(Export { owner: x, number: 1 })
+        .InspectSender => a.inspect(x) == .Some(Inspection { owner: x, number })
+        .InspectStart => a.inspect(y) == .Some(Inspection { owner: y, number: 1 })
+        .Unknown => {
+            let facts = Cleanup { tree_empty: loss == .Descendant, ..confirmed() }
+            let freed = a.release(Inspection { owner: x, number: 1 }, facts)
+            w.inspecting && w.inspections == 1 && !freed
+        }
+        .ConfirmSender => a.release(Inspection { owner: x, number: w.inspections }, confirmed())
+        .ConfirmStart => a.release(Inspection { owner: y, number: 1 }, confirmed())
+        .OldStart => {
+            let owner = if loss == .Generation { y } else { launch(false) }
+            let released = a.release(Inspection { owner, number: 1 }, confirmed())
+            if y == launch(false) { released } else { !released }
+        }
+        .Replace => a.reserve(units(2)) == .Some(launch(true))
+    }
+}
+
+impl verify.Sut<Pressure, Signal> for Monitor {
+    fn reset(mut o: Self) {
+        verify.Sut.reset(mut o.owner)
+        o.owner.a.supervisor.table.slots[1].generation = std.u64.MAX - 2
+        assert o.owner.a.reserve(units(1)) == .Some(key(0))
+        assert o.owner.a.settled(key(0), .Completed) == .Some(.Running)
+        assert o.owner.a.begin_export(key(0)) == .Some(Export { owner: key(0), number: 1 })
+        assert o.owner.a.reserve(units(1)) == .Some(launch(false))
+    }
+    fn apply(mut o: Self, a: Signal) fails { verify.Refused } {
+        if !deliver(mut o.owner.a, a, o.loss) { fail verify.Refused {} }
+    }
+    fn observe(o: Self) -> Pressure {
+        let reused = o.owner.a.supervisor.table.slots[1].generation == std.u64.MAX
+        let s = Pressure {
+            x: sender_state(o.owner.a), y: starter_state(o.owner.a, launch(reused))
+            reused, stopped: o.owner.a.supervisor.stopping
+        }
+        s.invalid = !accounted(o.owner.a, s)
+        s
+    }
+}
+
+test "caller death during export and failed launches keep independent charges across shutdown and reuse" {
+    let goals: Vec<verify.Property<Debt>> = [.LeadsTo { trigger: .Charged, response: .Clear }]
+    let fair: Vec<verify.Fairness<Recovery>> = [.Weak { law: .Work }]
+    for lost in [false, true] {
+        let sp = verify.spec<Schedule, Pressure, Signal>(Schedule { lost })
+        let space = sp.explore(.{ name: "pressure" })
+        let live = sp.try_liveness_of(space, goals, fair, .{ name: "pressure" })
+        if lost {
+            verify.breaks("lost retry", live, kind: .Some(.Liveness)).assert_caught()
+            continue
+        }
+        live.assert_proved()
+        // Two launch generations; shutdown excludes both running sender
+        // states and the uncancelled starter: 2 * (8 * 5 + 6 * 4).
+        assert space.states_len() == 128
+        for loss in [Loss.None, .Caller, .Transfer, .Overlap, .Descendant, .Generation, .Restart] {
+            let .Some(a) = Admission.new(units(4), units(1), 2) else { assert false; return }
+            let o = Monitor { owner: Outside { a: move a, mistake: .None }, loss }
+            let proof = sp.try_refine(space, mut o, .{ name: "pressure" }) { s: Pressure => s }
+            if loss == .None { proof.assert_proved() } else { verify.breaks("pressure", proof, .{}).assert_caught() }
+        }
+    }
+}
+
+test "restoring simultaneous pressure replaces the retry, shutdown and reused profile" {
+    let .Some(a) = Admission.new(units(4), units(1), 2) else { assert false; return }
+    let o = Monitor { owner: Outside { a: move a, mistake: .None }, loss: .None }
+    verify.Sut.reset(mut o)
+    let saved = verify.Snapshot.save(o)
+    for replace in [false, true] {
+        if replace {
+            for action in [Signal.Failed, .InspectStart, .ConfirmStart, .Replace] {
+                assert (try verify.Sut.apply(mut o, action)).is_ok()
+            }
+        }
+        for action in [Signal.Shutdown, .Returned, .InspectSender, .Unknown, .InspectSender] {
+            assert (try verify.Sut.apply(mut o, action)).is_ok()
+        }
+        verify.Snapshot.restore(mut o, saved)
+        assert verify.Snapshot.save(o) == saved
+    }
+}

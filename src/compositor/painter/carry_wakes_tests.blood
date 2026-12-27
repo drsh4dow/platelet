@@ -1,0 +1,159 @@
+namespace painter
+
+/// The drawing check still sees a busy frame. Only the next copy check
+/// discovers the loss, after the worker has already looked for answers.
+priv layer SimCopyLoss: GpuDriver needs { GpuDriver } {
+    fn carried(_gpu: Gpu, mut c: Carrier) -> bool fails { DriverError } {
+        let _ = c.image
+        fail .Refused { call: "vkGetFenceStatus", code: DEVICE_LOST }
+    }
+    ..
+}
+
+test "a failed copy check answers the waiting monitor before the worker sleeps" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        defer end(move p, move w)
+        p.image(monitor(0), 0)
+        w[0].turn()
+        p.listen()
+        assert p.next() is .Some(.Made { .. }) && p.next().is_none()
+        p.paint(monitor(0), 0, STILL, core.Region.of(ALL))
+        p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(301))
+        w[0].turn()
+        p.listen()
+        assert p.next().is_none() && w[0].easel.monitors[0].waits.is_some()
+        provide { SimCopyLoss } { w[0].turn() }
+        p.listen()
+        assert w[0].easel.sealed && w[0].easel.monitors[0].waits.is_none()
+        let failed = 0u64
+        let unknown = 0u64
+        while p.next() is .Some(e) {
+            if e is .Failed { output, error: .DeviceLost } && output == monitor(0) { failed += 1 }
+            if e is .NotCarried { request, end: .Unknown, .. } && request.raw == 301 { unknown += 1 }
+        }
+        assert failed == 1 && unknown == 1
+        assert bench.with { b => b.frames[0].drawing && b.carriers[0].copies && b.closed == 0 }
+    } }
+}
+
+test "a sealed paint can fail ahead of cleanup that still owes a reader" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = an_easel()
+        defer es.close()
+        plug(mut es, 0)
+        queue_rows(mut es, PICTURE_OF, 302, 1)
+        assert es.step() is .Some(d) && d.event.is_none()
+        es.ask(.Finish { texture: PICTURE_OF, batch: core.FinishId { raw: 71 } })
+        es.ask(.Forget { texture: PICTURE_OF })
+        es.monitors[0].scene.items.push(core.Item { to: ALL, seen: ALL, fill: .Texture { texture: PICTURE_OF, from: core.Crop.whole(64, 4) } })
+        es.want(at(0, 0), .Upright, core.Region.of(ALL))
+        assert es.step().is_none() && es.jobs.len() == 3
+        es.seal()
+        assert next_rows(mut es) is .Some(.NotCarried { request, end: .Unknown, .. }) && request.raw == 302
+        assert es.step() is .Some(done) && done.ticket == .Some(at(0, 0)) && done.event is .Some(.Failed { error: .DeviceLost, .. })
+        assert es.step().is_none() && es.jobs.len() == 2 && es.carries[0].flies
+        assert bench.with { b => b.carriers[0].copies && !b.carriers[0].gone && b.frames.is_empty() }
+    } }
+}
+
+test "withdrawal distinguishes a queued source from a sealed submission without a wake" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let before = open_now()
+        let (p, w) = two_sides()?
+        p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(303))
+        w[0].turn()
+        p.listen()
+        assert p.next().is_none() && w[0].easel.carries[0].flies
+        let began = w[0].easel.carries[0].began_ns
+        std.sys.Clock.TestControl.advance(std.time.nanos(CARRY_LIMIT_NS - 1))
+        w[0].easel.seal()
+        let other = core.TextureId { raw: 8 }
+        p.carry(NVIDIA, other, lent_buffer(), carry_plan(304))
+        p.retire(NVIDIA)
+        w[0].turn()
+        p.listen()
+        assert w[0].retired && !w[0].done() && w[0].easel.jobs.is_empty()
+        assert p.next() is .Some(.Invalidated { .. }) && p.next() is .Some(.Invalidated { .. })
+        assert p.next() is .Some(.NotCarried { texture, request, end: .NeverSubmitted, .. }) && texture == other && request.raw == 304
+        assert p.next().is_none()
+        let .Some(old) = w.try_remove(0) else { end(move p, move w); assert false; return }
+        let worker = std.sync.Mutex.new(move old)
+        let stopped = provide { SimPolling, Working(worker) } { try serve(worker) }
+        let ended = std.sync.Mutex.into_inner(move worker)
+        assert stopped is .Err(e) && e.reason == "withdrawal limit reached"
+        assert std.sys.Clock.now() == began + CARRY_LIMIT_NS && !ended.done()
+        ended.terminate(stopped)
+        p.listen()
+        assert p.next() is .Some(.NotCarried { texture, request, end: .Unknown, .. }) && texture == PICTURE_OF && request.raw == 303
+        assert p.sides[0].unresolved(PICTURE_OF) && !p.sides[0].drained && p.sides[0].helper.has_given_up()
+        p.listen()
+        assert p.next().is_none()
+        assert bench.with { b => b.abandoned == 1 && b.closed == 0 && b.carriers.len() == 1 && b.carriers[0].copies && !b.carriers[0].gone }
+        end(move p, move w)
+        assert open_now() == before
+    } }
+}
+
+test "a sealed worker retries End on room and keeps the device after acknowledgement" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, Waits, AppMemory, os.Pixels, os.Exits, os.Memory, os.Pairs, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } { provide { GpuDriver.Live, os.Polling.Live } {
+        let page = map(4096)?
+        defer page.close()
+        let (b, h, k, counters, _) = guard(mut page, RUNS_OUT_OF_TIME)?
+        defer k.close()
+        let caller = os.Caller.open()?
+        defer caller.close()
+        let w = Worker.new(os.Helper.of(caller))
+        defer w.close()
+        attach(mut w, move b, counters)?
+        defer detach(mut w)
+        for value in 1..8193u64 {
+            w.easel.open[0].bell[0].expect(Mark { value })
+            if w.easel.open[0].bell[0].lookout.is_behind() { break }
+        }
+        w.easel.seal()
+        let listing = os.Listing.new()
+        assert w.easel.open[0].bell[0].lookout.is_behind() && worker_sleeps(w, mut listing)
+        assert k.turn(mut h).is_none() && worker_ready(w, mut listing)
+        w.turn()
+        assert !w.easel.open[0].bell[0].lookout.is_behind() && worker_sleeps(w, mut listing)
+        assert k.turn(mut h) == .Some(false)
+        h.tell(Sighting.Ended { lost: false })
+        assert worker_ready(w, mut listing)
+        w.turn()
+        w.easel.open[0].bell[0].leave()
+        let extra: Option<Watch> = h.next()
+        assert extra.is_none() && w.easel.open[0].bell[0].ended && worker_sleeps(w, mut listing)
+        assert w.easel.sealed && !w.easel.drained() && w.easel.wait_ms() < 0
+    } } }
+}
+
+test "a failed wait reports the exact carry still in the worker queue" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let before = open_now()
+        let side = Side.over(NVIDIA, NVIDIA_AT)?
+        let w = Worker.new(os.Helper.of(side.helper))
+        let p = Painting.new(Slow {})
+        p.sides = [move side]
+        p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(305))
+        let left = os.ORDER_BATCH
+        w.orders(mut left)
+        assert w.easel.jobs.len() == 1 && w.easel.carries.len_linear() == 0
+        w.terminate(.Err(events.Sleepless { reason: "test wait" }))
+        p.listen()
+        assert p.next() is .Some(.NotCarried { texture, request, end: .NeverSubmitted, .. }) && texture == PICTURE_OF && request.raw == 305
+        while p.next() is .Some(e) { assert e is .Invalidated { .. } | .Emptied { .. } }
+        assert p.sides[0].helper.has_given_up() && !p.sides[0].drained
+        assert bench.with { b => b.opened == 0 && b.carriers.is_empty() }
+        end(move p, Vec.new_linear<Worker>())
+        assert open_now() == before
+    } }
+}

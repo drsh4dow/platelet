@@ -1,0 +1,693 @@
+namespace core
+
+/// Two GPUs with their monitors, and the kernel's fences, by the rules of `Painter`, `Screens` and `Sharing`. A GPU does
+/// what it is asked only when a test wants. Apps' buffers are in a layout that only the first one reads.
+///
+/// Whatever an app draws gets a number. So it is known which drawing lies in which buffer, who reads it, and which
+/// of them people see.
+struct Yard {
+    /// Refuse the next route as well after the copied route fails.
+    refuse_pull: bool = false
+    /// Most simulated GPUs only bind a handle on import. Also exercise
+    /// a layer that can start reading immediately.
+    reads_on_import: bool = false
+    /// App submissions are answered explicitly, independently of painted flips.
+    offer: bool = false
+    decline: bool = false
+    busy: bool = false
+    direct: Vec<(Submission, u64)> = []
+    reports: Vec<ScreenEvent> = []
+    paint_requests: u64 = 0
+    declined: u64 = 0
+    engines: [Engine; 2] = [Engine {}, Engine {}]
+    displays: Vec<Display> = []
+    answers: Vec<PaintEvent> = []
+    canvases: Vec<Canvas> = []
+    /// Rows that a GPU copied a buffer into. They last for as long as anyone can read them.
+    strips: Vec<Strip> = []
+    count: u64 = 0
+    /// Only for tests that issue requests directly instead of running Core.
+    fixture_request: u64 = 0
+    /// Drawings that the app isn't done with, and who waits for them.
+    unfinished: Vec<u64> = []
+    waits: Vec<Awaiting> = []
+    reached: Vec<WaitId> = []
+    uncertain_acquire: Option<WaitId> = .None
+    lines: Vec<TimelineId> = []
+    release: YardRelease = YardRelease {}
+    display_reads: Vec<YardDisplayRead> = []
+    /// Drawing generations the app cannot reuse until FREE advances.
+    owed: Vec<u64> = []
+    /// Someone else who reads a buffer, such as for a screenshot.
+    peeks: Vec<u32> = []
+    /// The app is gone. Physical reads and the timeline still count.
+    alone: bool = false
+    /// The second GPU never said what it reads, so it finds out.
+    untold: bool = false
+    /// The kernel takes long for this one.
+    costly: Option<TimelineId> = .None
+    qualified: bool = true
+    import_room: bool = true
+    no_fence: bool = false
+    /// A bug: a GPU never says that it is done with a texture.
+    silent: bool = false
+    last_load: LoadId = LoadId {}
+    last_finish: FinishId = FinishId {}
+    fault: Option<str> = .None
+}
+
+@derive(Show) struct Engine { skins: Vec<Skin> = [], tasks: Vec<Chore> = [] }
+
+/// A texture, and what it shows.
+@derive(Copy, Eq, Show) struct Skin { texture: TextureId, from: Origin, missing: bool = false }
+@derive(Copy, Eq, Show) enum Origin { Nowhere, Canvas { canvas: u32 }, Strip { strip: u64 } }
+
+@derive(Copy, Eq, Show) struct Chore { what: ChoreKind, texture: TextureId, load: LoadId = LoadId {}, batch: FinishId = FinishId {}, from: Origin = .Nowhere, transfer: Option<YardTransfer> = .None, gen: u64 = 0, output: OutputId = OutputId { raw: 0 } }
+@derive(Copy, Eq, Show) enum ChoreKind { Draws, Carries, TakesIn, Finishes, Forgets }
+
+/// Whether it reads what is behind a texture and leaves the texture alone.
+fn ChoreKind.only_reads(k: ChoreKind) -> bool { k == .Draws || k == .Carries }
+
+/// A request still takes a turn and can lose its descriptor even when it exports
+/// completed rows. Only a copy has a canvas in Chore.from.
+@derive(Copy, Eq, Show) enum YardTransfer {
+    Copy { to: Origin, rows: RowCopy }
+    Export(Origin, CarryId)
+    Reject(PaintError, CarryId)
+    /// The worker lost evidence of completion. The test still knows who reads and writes.
+    Unresolved { to: Origin, rows: RowCopy }
+}
+
+priv fn YardTransfer.request(transfer: YardTransfer) -> CarryId {
+    match transfer {
+        .Copy { rows, .. } | .Unresolved { rows, .. } => rows.request
+        .Export(_, request) | .Reject(_, request) => request
+    }
+}
+
+@derive(Copy, Eq, Show) struct Strip {
+    strip: u64
+    texture: TextureId
+    engine: u64
+    w: u32
+    h: u32
+    canvas: u32 = 0
+    /// Which drawing actually landed, separately from the identity Core supplied.
+    gen: u64 = 0
+    content: u64 = 0
+    fresh: bool = true
+    kept: bool = true
+    spare: bool = false
+    suspect: bool = false
+    apart: bool = false
+}
+
+/// A buffer of an app, known by its descriptor. It is `free` when the app may draw into it.
+@derive(Copy, Eq, Show) struct Canvas { raw: u32, canvas: u32, gen: u64 = 0, free: bool = true }
+
+@derive(Copy, Eq, Show) struct Awaiting { id: WaitId, gen: u64 }
+
+/// A monitor. `gen` is the newest drawing that it shows, and `next` the image on its way.
+@derive(Copy, Show) struct Display {
+    output: OutputId
+    home: u64
+    refuse_image: bool = false
+    engine: u64
+    slots: [Option<u64>; 4] = [.None; 4]
+    next: Option<(u32, Submission)> = .None
+    imported: Option<u32> = .None
+    flipped: Option<Submission> = .None
+    cleared: Option<Submission> = .None
+    gen: u64 = 0
+}
+
+/// Only the first GPU reads this.
+const TILED: u64 = 77
+const FIRST_STRIP: u32 = 900_000_000
+const FINISHED: TimelineId = TimelineId { raw: 1 }
+const FREE: TimelineId = TimelineId { raw: 2 }
+/// Descriptors of a file and of a GPU buffer.
+const NO_BUFFER: u32 = 3
+const BUFFER: u32 = 100_000_000
+
+fn yard_gpu(engine: u64) -> GpuId { GpuId { raw: engine.to_u32() + 1 } }
+priv fn engine_of(gpu: GpuId) -> u64 { gpu.raw.to_u64() - 1 }
+
+fn Yard.wrong(mut y: Yard, why: str) { if y.fault.is_none() { y.fault = .Some(why.clone()) } }
+
+priv fn Yard.canvas(y: Yard, fd: u32) -> Option<u64> { y.canvases.find_index { c => c.canvas == fd } }
+
+/// Which drawing is there now. 0 if nobody can know.
+priv fn Yard.gen(y: Yard, from: Origin) -> u64 {
+    match from {
+        .Nowhere => 0
+        .Canvas { canvas: fd } => if y.canvas(fd) is .Some(i) { y.canvases[i].gen } else { 0 }
+        .Strip { strip: id } => if y.strips.find_index({ s => s.strip == id }) is .Some(i) { y.strips[i].gen } else { 0 }
+    }
+}
+
+/// Someone starts reading there.
+priv fn Yard.begins(mut y: Yard, from: Origin) {
+    match from {
+        .Nowhere => {}
+        .Canvas { canvas: fd } => {
+            let .Some(i) = y.canvas(fd) else { y.wrong("reads a buffer that is gone"); return }
+            if y.canvases[i].free { y.wrong("reads a buffer that the app has back") }
+            if y.unfinished.contains(y.canvases[i].gen) { y.wrong("reads a buffer that isn't drawn yet") }
+        }
+        .Strip { strip: id } => {
+            if y.chores().any({ t => t.writes(from) }) { y.wrong("reads rows that are being copied") }
+            let .Some(i) = y.strips.find_index({ s => s.strip == id }) else { y.wrong("reads rows that are gone"); return }
+            let s = y.strips[i]
+            if s.suspect { y.wrong("reads rows from a lost device") }
+            if s.spare { y.wrong("starts a new drawing from retired rows") }
+            if s.gen == 0 || y.gen(.Canvas { canvas: s.canvas }) != s.gen { y.wrong("shows stale rows") }
+        }
+    }
+}
+
+/// Everything that any GPU is asked for.
+fn Yard.chores(y: Yard) -> Vec<Chore> {
+    let all = y.engines[0].tasks.clone()
+    for t in y.engines[1].tasks { all.push(t) }
+    all
+}
+
+priv fn Chore.writes(t: Chore, origin: Origin) -> bool {
+    if t.transfer is .Some(.Copy { to, .. }) { return to == origin }
+    if t.transfer is .Some(.Unresolved { to, .. }) { return to == origin }
+    false
+}
+
+/// Invalidating a reader leaves its submitted work in the engine. Even
+/// writing identical pixels would race that work. Check both ends.
+priv fn Yard.check_write(mut y: Yard, to: Origin) {
+    if y.chores().any({ t => t.what == .Draws && t.from == to }) { y.wrong("copies over rows that someone reads") }
+}
+
+priv fn Yard.prepare_rows(mut y: Yard, engine: u64, texture: TextureId, buffer: DmaBuf, rows: RowCopy) -> YardTransfer {
+    if rows.content == 0 && rows.action != .Write { return .Reject(.BadMemory, rows.request) }
+    let primary = y.strips.find_index { s => s.engine == engine && s.texture == texture && s.kept && !s.spare }
+    let spare = y.strips.find_index { s => s.engine == engine && s.texture == texture && s.kept && s.spare }
+    if primary is .Some(i) {
+        let s = y.strips[i]
+        let to: Origin = .Strip { strip: s.strip }
+        if y.engines[engine].tasks.any({ t => t.writes(to) }) { return .Reject(.Busy, rows.request) }
+        if s.canvas != y.named(buffer.fd) { y.wrong("a texture changes its source buffer") }
+        if rows.content != 0 && rows.content == s.content && rows.action != .Renew &&
+            (rows.action != .Apart || s.fresh && s.apart) {
+            if s.suspect { y.wrong("exports rows from a lost device") }
+            if y.gen(.Canvas { canvas: s.canvas }) != s.gen { y.wrong("exports stale rows") }
+            return .Export(to, rows.request)
+        }
+    }
+    if rows.action == .Share { return .Reject(.NoTexture, rows.request) }
+    if rows.action == .Apart {
+        if primary.is_some() && spare.is_some() { return .Reject(.Busy, rows.request) }
+        if primary is .Some(i) { y.strips[i].spare = true }
+    } else {
+        for i in [primary, spare] {
+            let .Some(at) = i else { continue }
+            y.check_write(.Strip { strip: y.strips[at].strip })
+            if rows.action == .Renew || y.strips[at].spare {
+                y.strips[at].kept = false
+                y.strips[at].spare = true
+            }
+        }
+        if rows.action == .Write && primary is .Some(i) {
+            let s = y.strips[i]
+            if s.suspect { y.wrong("writes into rows from a lost device") }
+            return .Copy { to: .Strip { strip: s.strip }, rows }
+        }
+    }
+    y.count += 1
+    let canvas = y.named(buffer.fd)
+    y.strips.push(Strip { strip: y.count, texture, engine, w: buffer.w, h: buffer.h, canvas })
+    .Copy { to: .Strip { strip: y.count }, rows }
+}
+
+fn Yard.carries(mut y: Yard, engine: u64, texture: TextureId, buffer: DmaBuf, rows: RowCopy) {
+    if rows.request.raw == 0 { y.wrong("missing row request number"); return }
+    for e in y.engines {
+        for t in e.tasks {
+            if t.transfer is .Some(pending) && pending.request() == rows.request {
+                y.wrong("reuses a pending row request")
+                return
+            }
+            if t.texture == texture && t.transfer is .Some(.Unresolved { .. }) {
+                y.wrong("starts another copy before the last one ends")
+                return
+            }
+        }
+    }
+    let transfer = y.prepare_rows(engine, texture, buffer, rows)
+    let from: Origin = .Nowhere
+    if transfer is .Copy { .. } {
+        from = .Canvas { canvas: y.named(buffer.fd) }
+        y.begins(from)
+    }
+    let gen = y.gen(from)
+    y.engines[engine].tasks.push(Chore { what: .Carries, texture, from, gen, transfer: .Some(transfer) })
+}
+
+/// A refused submission never touched the previous drawing. A failed outgoing
+/// descriptor, on the other hand, leaves completed rows and their freshness.
+priv fn Yard.delivers(mut y: Yard, engine: u64, t: Chore, handoff: bool) {
+    let (gpu, texture) = (yard_gpu(engine), t.texture)
+    let .Some(transfer) = t.transfer else { y.wrong("missing row request"); return }
+    let request = transfer.request()
+    let to = match transfer {
+        .Reject(error, _) => { y.answers.push(.NotCarried { gpu, texture, error, request, end: .NeverSubmitted }); return }
+        .Unresolved { to, .. } => {
+            if y.gen(t.from) != t.gen { y.wrong("a buffer changes before the lost copy drains") }
+            y.check_write(to)
+            let .Strip { strip } = to else { y.wrong("missing unresolved destination"); return }
+            let .Some(i) = y.strips.find_index({ s => s.strip == strip && s.engine == engine && s.texture == texture && s.kept }) else {
+                y.wrong("drops storage before the lost copy drains")
+                return
+            }
+            y.strips[i].suspect = true
+            y.strips[i].kept = false
+            y.answers.push(.CarryClosed { gpu, texture, request })
+            return
+        }
+        .Copy { to, .. } | .Export(to, _) => to
+    }
+    let .Strip { strip } = to else { y.wrong("missing row destination"); return }
+    let .Some(i) = y.strips.find_index({ s => s.kept && s.engine == engine && s.texture == texture && s.strip == strip }) else {
+        y.wrong("loses the rows before answering")
+        return
+    }
+    if transfer is .Copy { rows, .. } {
+        if y.gen(t.from) != t.gen { y.wrong("a buffer changes while someone reads it") }
+        y.check_write(to)
+        y.strips[i].gen = t.gen
+        y.strips[i].content = rows.content
+        y.strips[i].apart = rows.action == .Apart
+    }
+    let s = y.strips[i]
+    if transfer is .Export(_, _) && y.gen(.Canvas { canvas: s.canvas }) != s.gen { y.wrong("exports stale rows") }
+    if !handoff { y.answers.push(.NotCarried { gpu, texture, error: .OutOfMemory, request, end: .Finished }); return }
+    let .Some(name) = events.simulated_name(FIRST_STRIP, s.strip) else { y.wrong("strip has no simulated descriptor"); return }
+    y.strips[i].fresh = false
+    y.strips[i].apart = false
+    y.answers.push(.Carried { gpu, texture, request, buffer: DmaBuf { fd: events.Lent.made_up(name), format: 0, modifier: 0, w: s.w, h: s.h, stride: s.w * 4, offset: 0 }, fresh: s.fresh })
+}
+
+/// Whether anyone reads the app's buffer.
+fn Yard.is_read(y: Yard, fd: u32) -> bool { y.peeks.contains(fd) || y.display_reads.any({ r => r.canvas == fd }) || y.chores().any({ t => t.from == .Canvas { canvas: fd } && t.what.only_reads() }) }
+
+/// The app hears that it can draw there again.
+fn Yard.gives_back(mut y: Yard, i: u64) {
+    if y.canvases[i].free { y.wrong("a buffer is free twice") }
+    if y.is_read(y.canvases[i].canvas) { y.wrong("a buffer is free while someone reads it") }
+    y.canvases[i].free = true
+}
+
+/// The app is done with a drawing.
+fn Yard.finishes(mut y: Yard, i: u64) {
+    let .Some(gen) = y.unfinished.try_remove(i) else { return }
+    while y.waits.find_index({ w => w.gen == gen }) is .Some(w) { if y.waits.try_remove(w) is .Some(gone) { y.reached.push(gone.id) } }
+}
+
+/// Whether nothing that was asked before is in the way.
+priv fn Engine.may(e: Engine, i: u64) -> bool { !e.tasks[0..i].any({ t => t.texture == e.tasks[i].texture && !(t.what.only_reads() && e.tasks[i].what.only_reads()) }) }
+
+/// The tasks that take time and that a GPU could end now.
+fn Engine.due(e: Engine) -> Vec<u64> { [i for i in 0..e.tasks.len() if e.may(i)] }
+
+fn Yard.ends(mut y: Yard, engine: u64, i: u64, handoff: bool = true) {
+    let .Some(t) = y.engines[engine].tasks.try_remove(i) else { return }
+    let (gpu, texture) = (yard_gpu(engine), t.texture)
+    match t.what {
+        .Draws => if y.gen(t.from) != t.gen { y.wrong("a buffer changes while someone reads it") }
+        .Carries => y.delivers(engine, t, handoff)
+        .TakesIn if engine == 1 && t.from is .Canvas { .. } => y.answers.push(.Refused { gpu, texture, load: t.load, error: .Unsupported })
+        .TakesIn => {
+            y.engines[engine].skins.retain { s => s.texture != texture }
+            y.engines[engine].skins.push(Skin { texture, from: t.from })
+            y.answers.push(.Taken { gpu, texture, load: t.load })
+        }
+        .Finishes | .Forgets => {}
+    }
+    y.answers_quickly()
+}
+
+/// A GPU has no memory left for the first thing that needs some. False if nothing does.
+fn Yard.refuses(mut y: Yard, engine: u64) -> bool {
+    let e = y.engines[engine].clone()
+    for i in e.due() {
+        let texture = e.tasks[i].texture
+        let gpu = yard_gpu(engine)
+        let answer: PaintEvent = match e.tasks[i].what {
+            .TakesIn => .Refused { gpu, texture, load: e.tasks[i].load, error: .OutOfMemory }
+            .Carries => {
+                let .Some(transfer) = e.tasks[i].transfer else { continue }
+                if transfer is .Reject(_, _) || transfer is .Unresolved { .. } { continue }
+                .NotCarried { gpu, texture, error: .OutOfMemory, request: transfer.request(), end: .NeverSubmitted }
+            }
+            _ => continue
+        }
+        if e.tasks[i].transfer is .Some(.Copy { to, .. }) {
+            for s in mut y.strips {
+                let target: Origin = .Strip { strip: s.strip }
+                if to == target && s.fresh && s.gen == 0 { s.kept = false }
+            }
+        }
+        let _ = y.engines[engine].tasks.try_remove(i)
+        y.answers.push(answer)
+        y.answers_quickly()
+        return true
+    }
+    false
+}
+
+/// Some answers cost a GPU nothing once everything before is done.
+priv fn Yard.answers_quickly(mut y: Yard) {
+    for engine in 0..2u64 {
+        let gpu = yard_gpu(engine)
+        loop {
+            let e = y.engines[engine].clone()
+            let quick = [i for i in e.due() if e.tasks[i].what == .Finishes || e.tasks[i].what == .Forgets]
+            if quick.is_empty() { break }
+            let .Some(t) = y.engines[engine].tasks.try_remove(quick[0]) else { return }
+            let texture = t.texture
+            if t.what == .Finishes { if !y.silent { y.answers.push(.Unused { gpu, texture, batch: t.batch }) }; continue }
+            y.engines[engine].skins.retain { s => s.texture != texture }
+            for s in mut y.strips { if s.texture == texture && s.engine == engine { s.kept = false } }
+            y.answers.push(.Freed { gpu, texture })
+        }
+    }
+    let used: Vec<Origin> = []
+    for e in y.engines {
+        for s in e.skins { used.push(s.from) }
+        for t in e.tasks { used.push(t.from) }
+    }
+    y.strips.retain { s => s.kept || used.contains(.Strip { strip: s.strip }) }
+}
+
+/// Only the reader disappears. Its draw can still be sampling exported memory.
+/// Keep the skin and the task until the test supplies positive completion.
+fn Yard.misses_reader(mut y: Yard, engine: u64, texture: TextureId) {
+    let .Some(i) = y.engines[engine].skins.find_index({ s => s.texture == texture }) else { y.wrong("no reader to lose"); return }
+    let from = y.engines[engine].skins[i].from
+    y.engines[engine].skins[i].missing = true
+    // The cause is unknown. New reads cannot assume the pixels survived.
+    for s in mut y.strips {
+        let rows: Origin = .Strip { strip: s.strip }
+        if rows == from { s.suspect = true }
+    }
+    y.answers.push(.Invalidated { gpu: yard_gpu(engine), texture: .Some(texture) })
+}
+
+fn Yard.drains_reader(mut y: Yard, engine: u64, texture: TextureId) {
+    if !y.engines[engine].skins.any({ s => s.texture == texture && s.missing }) ||
+        y.engines[engine].tasks.any({ t => t.texture == texture }) { y.wrong("releases an unsettled reader"); return }
+    y.engines[engine].skins.retain { s => s.texture != texture }
+    y.answers.push(.Released { gpu: yard_gpu(engine), texture })
+    y.answers_quickly()
+}
+
+/// Only the observation failed. Leave both ends of the copy in the task
+/// until the test supplies an actual drain with ends or loses.
+fn Yard.loses_answer(mut y: Yard, engine: u64, i: u64) {
+    let t = y.engines[engine].tasks[i]
+    let .Some(.Copy { to, rows }) = t.transfer else { y.wrong("no copy to lose"); return }
+    y.engines[engine].tasks[i].transfer = .Some(.Unresolved { to, rows })
+    y.answers.push(.NotCarried { gpu: yard_gpu(engine), texture: t.texture, request: rows.request, error: .DeviceLost, end: .Unknown })
+}
+
+/// In this model the test destroys the whole engine and all its readers.
+/// DeviceLost alone cannot establish this on a live GPU.
+fn Yard.loses(mut y: Yard, engine: u64) {
+    let gpu = yard_gpu(engine)
+    // A real device loss can spoil shared memory on the other GPU too.
+    let imported = [s.from for s in y.engines[engine].skins]
+    for s in mut y.strips {
+        if s.engine == engine || imported.contains(.Strip { strip: s.strip }) { s.suspect = true }
+    }
+    for t in std.mem.replace(mut y.engines[engine].tasks, []) {
+        let texture = t.texture
+        match t.what {
+            .Draws => {}
+            .Carries => {
+                let .Some(transfer) = t.transfer else { y.wrong("missing lost row request"); continue }
+                let request = transfer.request()
+                if transfer is .Unresolved { .. } { y.answers.push(.CarryClosed { gpu, texture, request }) }
+                else { y.answers.push(.NotCarried { gpu, texture, error: .DeviceLost, request, end: .Disposed }) }
+            }
+            .TakesIn => y.answers.push(.Refused { gpu, texture, load: t.load, error: .DeviceLost })
+            .Finishes => y.answers.push(.Unused { gpu, texture, batch: t.batch })
+            .Forgets => y.answers.push(.Freed { gpu, texture })
+        }
+    }
+    y.engines[engine].skins.clear()
+    for s in mut y.strips { if s.engine == engine { s.kept = false } }
+    for w in mut y.displays { if w.engine == engine { w.slots = [.None; 4] } }
+    y.answers.push(.Emptied { gpu })
+    y.answers_quickly()
+}
+
+/// Shows every picture that is drawn. False if there is none.
+fn Yard.refreshes(mut y: Yard) -> bool {
+    let shows = false
+    for i in 0..y.displays.len() {
+        let w = y.displays[i]
+        let .Some((slot, submission)) = w.next else { continue }
+        if y.engines[w.engine].tasks.any({ t => t.what == .Draws && t.output == w.output }) { continue }
+        y.displays[i].next = .None
+        y.displays[i].gen = w.slots[slot.to_u64()] ?? w.gen
+        y.displays[i].flipped = .Some(submission)
+        shows = true
+    }
+    shows
+}
+
+fn Yard.rests(y: Yard) -> bool { y.answers.is_empty() && y.reports.is_empty() &&
+    y.uncertain_acquire.is_none() && y.costly.is_none() && y.reached.is_empty() && !y.release.ready() &&
+    !y.displays.any { w => w.flipped.is_some() || w.cleared.is_some() || w.imported.is_some() } }
+
+/// A picture of a monitor.
+priv fn Yard.paints(mut y: Yard, output: OutputId, slot: u32, scene: Scene) {
+    if y.offer { y.paint_requests += 1 }
+    let .Some(w) = y.displays.find_index({ w => w.output == output }) else { return }
+    let engine = y.displays[w].engine
+    if y.displays[w].slots[slot.to_u64()].is_none() { y.answers.push(.Failed { output, error: .DeviceLost }); return }
+    let gen: u64 = 0
+    for item in scene.items {
+        let .Texture { texture, .. } = item.fill else { continue }
+        let e = y.engines[engine].clone()
+        let .Some(s) = e.skins.find_index({ s => s.texture == texture }) else { y.wrong("shows a texture that isn't there"); continue }
+        if e.tasks.any({ t => t.texture == texture && !t.what.only_reads() }) { y.wrong("shows a texture that is about to change") }
+        if e.skins[s].missing { y.wrong("asks a lost reader to draw") }
+        let from = e.skins[s].from
+        if from is .Strip { strip } {
+            if !y.strips.any({ r => r.strip == strip && r.texture == texture }) { y.wrong("draws another texture's rows") }
+        }
+        y.begins(from)
+        let shows = y.gen(from)
+        if shows > gen { gen = shows }
+        y.engines[engine].tasks.push(Chore { what: .Draws, texture, from, gen: shows, output })
+    }
+    if gen != 0 && gen < y.displays[w].gen { y.wrong("goes back to an older picture") }
+    y.displays[w].slots[slot.to_u64()] = .Some(gen)
+    y.answers.push(.Drawn { output, slot, ready: .Some(events.Lent.made_up(1)) })
+}
+
+layer YardPainter(yard: view std.sync.Mutex<Yard>): Painter {
+    fn imports_without_reading() -> bool { yard.with { y => !y.reads_on_import } }
+    fn withdrawals(mut out: core.Withdrawals) { yard.with { y => for e in y.answers { out.see(e) } } }
+    fn next() -> Option<PaintEvent> { yard.with { mut y => y.answers.try_remove(0) } }
+    fn connect(output: OutputId, connector: str, gpu: GpuId, w: u32, h: u32, layouts: [u64]) { let _ = (w, h); let _ = connector; let _ = layouts; yard.with { mut y => y.displays.push(Display { output, home: engine_of(gpu), engine: engine_of(gpu) }) } }
+    fn route(output: OutputId, route: Route) {
+        yard.with { mut y =>
+            for w in mut y.displays {
+                if w.output != output { continue }
+                w.refuse_image = y.refuse_pull && route is .Pulled(_)
+                w.engine = match route { .Own => w.home, .Straight(gpu) | .Copied(gpu) | .Pulled(gpu) => engine_of(gpu) }
+                w.slots = [.None; 4]
+            }
+        }
+    }
+    fn disconnect(output: OutputId) { yard.with { mut y => y.displays.retain { w => w.output != output } } }
+    fn image(output: OutputId, slot: u32) {
+        yard.with { mut y =>
+            if y.displays.any({ w => w.output == output && w.refuse_image }) { y.answers.push(.Failed { output, error: .Unsupported }); return }
+            for w in mut y.displays { if w.output == output { w.slots[slot.to_u64()] = .Some(0) } }
+            y.answers.push(.Made { output, slot, buffer: DmaBuf { fd: events.Lent.made_up(1), format: 0, modifier: 0, w: slot, h: 0, stride: 0, offset: 0 } })
+        }
+    }
+    fn upload(gpu: GpuId, texture: TextureId, from: Pixels, areas: Region, load: LoadId) { let _ = (gpu, texture, from, areas, load); yard.with { mut y => y.wrong("copies shared memory that isn't there") } }
+    fn import(gpu: GpuId, texture: TextureId, buffer: DmaBuf, load: LoadId) {
+        yard.with { mut y =>
+            if load.raw <= y.last_load.raw { y.wrong("reused or out-of-order import"); return }
+            y.last_load = load
+            let fd = y.named(buffer.fd)
+            let from: Origin = if fd >= FIRST_STRIP { .Strip { strip: (fd - FIRST_STRIP).to_u64() } } else { .Canvas { canvas: fd } }
+            if y.reads_on_import { y.begins(from) }
+            if y.engines[engine_of(gpu)].skins.any({ s => s.texture == texture && s.missing }) { y.wrong("replaces a lost reader before it drains") }
+            if engine_of(gpu) == 1 && from is .Canvas { .. } && !y.untold { y.wrong("asks a GPU for a buffer that it can't read") }
+            y.engines[engine_of(gpu)].tasks.push(Chore { what: .TakesIn, texture, load, from })
+        }
+    }
+    fn carry(gpu: GpuId, texture: TextureId, buffer: DmaBuf, rows: RowCopy) {
+        yard.with { mut y => y.carries(engine_of(gpu), texture, buffer, rows) }
+    }
+    fn finish(gpu: GpuId, texture: TextureId, batch: FinishId) {
+        yard.with { mut y =>
+            if y.last_finish.raw == std.u64.MAX || batch.raw != y.last_finish.raw + 1 { y.wrong("wrong drawing batch"); return }
+            y.last_finish = batch
+            y.engines[engine_of(gpu)].tasks.push(Chore { what: .Finishes, texture, batch })
+            y.answers_quickly()
+        }
+    }
+    fn forget(gpu: GpuId, texture: TextureId) { yard.with { mut y => y.engines[engine_of(gpu)].tasks.push(Chore { what: .Forgets, texture }); y.answers_quickly() } }
+    fn paint(output: OutputId, slot: u32, scene: Scene, areas: Region) { let _ = areas; yard.with { mut y => y.paints(output, slot, scene) } }
+}
+
+/// The number that a descriptor was made up from.
+priv fn Yard.named(y: Yard, fd: events.Lent) -> u32 {
+    for c in y.canvases { if events.Lent.made_up(c.canvas) == fd { return c.canvas } }
+    for s in y.strips {
+        if events.simulated_name(FIRST_STRIP, s.strip) is .Some(name) && events.Lent.made_up(name) == fd { return name }
+    }
+    0
+}
+
+priv fn Yard.accepts(y: Yard, output: OutputId, plan: Plan) -> bool {
+    let .Some(app) = plan.app else { return false }
+    if !y.offer || !plan.hardware_layers.is_empty() || plan.vrr || plan.tearing { return false }
+    if !y.displays.any({ w => w.output == output && w.engine == 0 }) { return false }
+    let source = app.source
+    source.modifier == TILED && source.format == 0x34325241 && source.w == 400 && source.h == 200 &&
+        source.offset == 0 && source.stride == 2048 && app.to == (Rect { x: 0, y: 0, w: 400, h: 200 }) &&
+        y.canvas(y.named(source.fd)).is_some()
+}
+
+layer YardScreens(yard: view std.sync.Mutex<Yard>): Screens {
+    fn next() -> Option<ScreenEvent> {
+        yard.with { mut y =>
+            if y.reports.try_remove(0) is .Some(report) {
+                y.observe_display(report)
+                return .Some(report)
+            }
+            for w in mut y.displays {
+                if w.imported.take() is .Some(raw) { return .Some(.Imported { output: w.output, fb: FbId { raw } }) }
+                if w.flipped.take() is .Some(submission) {
+                    w.cleared = .Some(submission)
+                    if !y.display_reads.is_empty() { painted_over(mut y.display_reads, w.output, submission) }
+                    return .Some(.Flipped { output: w.output, submission, sequence: .None, at_ns: 0 })
+                }
+                if w.cleared.take() is .Some(submission) {
+                    if !y.display_reads.is_empty() { display_done(mut y.display_reads, w.output, submission) }
+                    return .Some(.Cleared { output: w.output, submission })
+                }
+            }
+            .None
+        }
+    }
+    fn import(output: OutputId, buffer: DmaBuf) { yard.with { mut y => for w in mut y.displays { if w.output == output { w.imported = .Some(buffer.w) } } } }
+    fn release(output: OutputId, fb: FbId) { let _ = (output, fb) }
+    fn accepts(output: OutputId, plan: Plan) -> bool { yard.with { mut y => y.accepts(output, plan) } }
+    fn commit(output: OutputId, plan: Plan) fails { ScreenError } {
+        if plan.app is .Some(app) {
+            if yard.with({ mut y => y.busy }) { fail .Busy }
+            let accepted = yard.with { mut y =>
+                if !y.accepts(output, plan) { return false }
+                if y.decline { y.declined += 1; return false }
+                let from: Origin = .Canvas { canvas: y.named(app.source.fd) }
+                y.begins(from)
+                let gen = y.gen(from)
+                y.direct.push((plan.submission, gen))
+                let canvas = y.named(app.source.fd)
+                y.display_reads.push(YardDisplayRead { output, submission: plan.submission, canvas, gen })
+                return true
+            }
+            if !accepted { fail .Refused }
+            return
+        }
+        let next = (plan.hardware_layers[0].fb.raw, plan.submission)
+        yard.with { mut y => for w in mut y.displays { if w.output == output { w.next = .Some(next) } } }
+    }
+}
+
+/// FINISHED uses drawing numbers. Names for FREE share one physical timeline.
+layer YardSharing(yard: view std.sync.Mutex<Yard>, street: view std.sync.Mutex<Street>): Sharing {
+    fn supports_explicit_sync() -> bool { yard.with { y => y.qualified } }
+    fn can_open() -> bool { yard.with { y => y.import_room } }
+    fn choose(question: core.captures.Question) -> Option<ClientId> { let _ = question; .None }
+    fn capture() -> Option<core.captures.Event> { .None }
+    fn deliver(move transfer: core.captures.Transfer) -> core.captures.Submission { transfer.decline() }
+    fn next() -> Option<SharingEvent> {
+        yard.with { mut y =>
+            if y.uncertain_acquire.take() is .Some(wait) { return .Some(.AcquireUnknown(wait)) }
+            if y.costly.take() is .Some(line) { return .Some(.Costly(line)) }
+            if y.reached.try_remove(0) is .Some(id) { return .Some(.Reached(id)) }
+            y.release.next()
+        }
+    }
+    fn size(fd: events.Lent) -> Option<u64> { if fd == events.Lent.made_up(NO_BUFFER) { .None } else { .Some(100_000_000) } }
+    fn open(move fd: events.Owned) -> Option<TimelineId> {
+        let made_up = fd.lend()
+        fd.unmake()
+        street.with { mut s => s.closes(made_up) }
+        if made_up == events.Lent.made_up(NO_BUFFER) { return .None }
+        yard.with { mut y =>
+            if !y.import_room || !y.qualified { y.wrong("opens a timeline without permission or room") }
+            let id = if made_up == events.Lent.made_up(FINISHED.raw) { FINISHED } else { FREE }
+            y.lines.push(id)
+            .Some(id)
+        }
+    }
+    fn close(timeline: TimelineId) {
+        yard.with { mut y =>
+            let .Some(i) = y.lines.find_index({ l => l == timeline }) else { y.wrong("closes a timeline twice"); return }
+            let _ = y.lines.try_remove(i)
+            if y.lines.contains(timeline) { return }
+            if timeline == FINISHED && !y.waits.is_empty() { y.wrong("closes a timeline that someone waits for") }
+            if timeline == FREE && y.release.pending.is_some() { y.wrong("closes before the release report") }
+        }
+    }
+    fn wait(wait: WaitId, timeline: TimelineId, point: u64) -> bool fails { NoFence } {
+        if yard.with({ mut y => y.no_fence }) { fail NoFence {} }
+        yard.with { mut y =>
+            if timeline != FINISHED || !y.lines.contains(timeline) { y.wrong("waits for the wrong timeline") }
+            if !y.unfinished.contains(point) { return true }
+            y.waits.push(Awaiting { id: wait, gen: point })
+            false
+        }
+    }
+    fn wait_for(wait: WaitId, fd: events.Lent) -> bool fails { NoFence } {
+        if yard.with({ mut y => y.no_fence }) { fail NoFence {} }
+        yard.with { mut y =>
+            let gen = y.gen(.Canvas { canvas: y.named(fd) })
+            if !y.unfinished.contains(gen) { return true }
+            y.waits.push(Awaiting { id: wait, gen })
+            false
+        }
+    }
+    fn forget(wait: WaitId) { yard.with { mut y => y.waits.retain { w => w.id != wait }; y.reached.retain { r => r != wait } } }
+    fn signal(timeline: TimelineId, point: u64) -> bool {
+        yard.with { mut y => y.advance_release(timeline, point) }
+    }
+}
+
+/// Someone sends the only window to that monitor. False if it is there, or one of them isn't.
+fn core.desk.Desk.sends(mut d: core.desk.Desk, output: OutputId) -> bool {
+    let .Some(to) = d.shown(output) else { return false }
+    if d.is_empty() || d.windows()[0].output == .Some(output) { return false }
+    let id = d.windows()[0].id
+    d.send(id, to, true)
+}
+
+test "strips keep distinct names above the canvas range without narrowing first" {
+    assert events.simulated_name(FIRST_STRIP, 1) == .Some(900_000_001)
+    assert events.simulated_name(FIRST_STRIP, 1_247_483_647) == .Some(2_147_483_647)
+    assert events.simulated_name(FIRST_STRIP, 1_247_483_648).is_none()
+    assert events.simulated_name(FIRST_STRIP, 4_294_967_297).is_none()
+    let y = Yard {}
+    y.strips.push(Strip { strip: 1_247_483_647, texture: TextureId { raw: 1 }, engine: 0, w: 1, h: 1 })
+    assert y.named(events.Lent.made_up(2_147_483_647)) == 2_147_483_647
+    y.strips[0].strip = 4_294_967_297
+    assert y.named(events.Lent.made_up(900_000_001)) == 0
+}

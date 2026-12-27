@@ -1,0 +1,131 @@
+namespace painter
+
+/// Match Core's simultaneous imports and waits. An open reserves its
+/// own signal slot, reused for final destruction only after confirmation.
+/// Shut has independent credit even when import itself fails.
+const IMPORT_ROOM: u64 = 8192
+const WAIT_ROOM: u64 = 256 * core.CLIENT_PLACES
+const NEWS_ROOM: u64 = 2 * WAIT_ROOM + 2 * IMPORT_ROOM + 1
+const JOB_ROOM: u64 = 2 * IMPORT_ROOM
+const DELIVERY_NS: u64 = 15_000_000_000
+
+@derive(Copy) struct Timeline {
+    id: core.TimelineId
+    handle: u32
+    export_fd: i32
+    refs: u64 = 1
+    retiring: bool = false
+    last: Option<u64> = .None
+    busy: bool = false
+    failed: bool = false
+    closing: bool = false
+}
+
+@derive(Copy, Eq, bind.Pack) enum Errand {
+    Signal { device: i32, timeline: core.TimelineId, handle: u32, point: u64 }
+    Close { device: i32, id: core.TimelineId, handle: u32 }
+    Retire { id: core.TimelineId, fd: i32 }
+    Shut { id: core.TimelineId, fd: i32 }
+}
+
+@derive(Copy, bind.Pack) struct Receipt { job: Errand, confirmed: bool, costly: bool }
+@derive(Copy, Eq, bind.Pack) struct PendingJob { job: Errand, due: u64 }
+
+struct SignalJobs {
+    queued: std.VecDeque<PendingJob> = std.VecDeque.with_capacity<PendingJob>(JOB_ROOM)
+    sent: Vec<PendingJob> = Vec.with_capacity<PendingJob>(JOB_ROOM)
+    /// A lost acknowledgement never authorizes retry on a reused descriptor.
+    uncertain: Vec<Errand> = Vec.with_capacity<Errand>(JOB_ROOM)
+    shuts: u64 = 0
+    signals: u64 = 0
+    reports: u64 = 0
+    trouble: bool = false
+}
+
+fn Guard.can_open(d: Guard) -> bool {
+    d.qualified && !d.helper.has_given_up() && d.last < std.u32.MAX &&
+        d.timelines.len() + d.extra_refs < IMPORT_ROOM && d.delivery.shuts < IMPORT_ROOM
+}
+
+fn Guard.signal(mut d: Guard, timeline: core.TimelineId, point: u64) -> bool needs { os.Waiting, std.os.Libc } {
+    let .Some(i) = d.timelines.find_index({ t => t.id == timeline }) else { return false }
+    let t = d.timelines[i]
+    if !d.qualified || t.busy || t.failed || t.closing || t.last is .Some(at) && point <= at { return false }
+    if d.helper.has_given_up() || 2 * d.delivery.signals + d.delivery.reports + 2 > 2 * IMPORT_ROOM {
+        d.timelines[i].failed = true
+        return false
+    }
+    d.timelines[i].last = .Some(point)
+    d.timelines[i].busy = true
+    d.delivery.signals += 1
+    let device = d.device_number()
+    d.send_job(.Signal { device, timeline, handle: t.handle, point })
+    true
+}
+
+fn Guard.close(mut d: Guard, id: core.TimelineId) needs { os.Waiting, std.os.Libc } {
+    let .Some(i) = d.timelines.find_index({ t => t.id == id }) else { return }
+    let t = d.timelines[i]
+    if t.closing { return }
+    assert t.refs > 0
+    d.timelines[i].refs -= 1
+    if t.refs > 1 {
+        d.extra_refs -= 1
+        return
+    }
+    d.timelines[i].closing = true
+    if !t.busy && !t.failed { d.destroy(t) }
+}
+
+priv fn Guard.destroy(mut d: Guard, t: Timeline) needs { os.Waiting, std.os.Libc } {
+    let device = d.device_number()
+    d.send_job(.Close { device, id: t.id, handle: t.handle })
+}
+
+/// One terminal receipt for the exact outstanding job. An uncertain
+/// signal pins its import even if Core has already called close.
+fn Guard.finish_job(mut d: Guard, answer: Receipt) needs { os.Waiting, std.os.Libc } {
+    let confirmed = answer.confirmed
+    if !confirmed {
+        assert d.delivery.uncertain.len() < JOB_ROOM
+        d.delivery.uncertain.push(answer.job)
+    }
+    match answer.job {
+        .Signal { timeline, point, handle, .. } => {
+            let .Some(i) = d.timelines.find_index({ t => t.id == timeline }) else { assert false; return }
+            let t = d.timelines[i]
+            assert t.handle == handle && t.busy && t.last == .Some(point)
+            d.timelines[i].failed = !confirmed
+            d.delivery.signals -= 1
+            if answer.costly { d.report_signal(.Costly(timeline)) }
+            d.report_signal(.Released { timeline, point, confirmed })
+        }
+        .Close { id, handle, .. } => {
+            if !confirmed { d.cleanup_failed(); return }
+            let .Some(i) = d.timelines.find_index({ t => t.id == id }) else { assert false; return }
+            let t = d.timelines[i]
+            assert t.closing && !t.busy && t.handle == handle
+            assert !t.retiring && t.refs == 0
+            d.timelines[i].retiring = true
+            d.send_job(.Retire { id, fd: t.export_fd })
+        }
+        .Retire { id, fd } => {
+            if !confirmed { d.cleanup_failed(); return }
+            let .Some(i) = d.timelines.find_index({ t => t.id == id }) else { assert false; return }
+            let t = d.timelines[i]
+            assert t.retiring && t.export_fd == fd
+            let _ = try d.timelines.swap_remove(i)
+        }
+        .Shut { .. } => if confirmed { d.delivery.shuts -= 1 } else { d.cleanup_failed() }
+    }
+}
+
+/// Hold the slot through Costly and the exact release report, even on
+/// an early last close. A failed signal keeps its representative pinned.
+fn Guard.delivered(mut d: Guard, id: core.TimelineId, point: u64, confirmed: bool) needs { os.Waiting, std.os.Libc } {
+    let .Some(i) = d.timelines.find_index({ t => t.id == id }) else { assert false; return }
+    let t = d.timelines[i]
+    assert t.busy && t.last == .Some(point) && t.failed == !confirmed
+    d.timelines[i].busy = false
+    if confirmed && t.closing { d.destroy(t) }
+}

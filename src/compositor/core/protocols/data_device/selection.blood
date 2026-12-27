@@ -1,0 +1,336 @@
+namespace core.data_device
+
+/// One seat. A source can outlive focus; the offers made to the old reader cannot.
+@derive(Eq) pub struct Data {
+    pub enabled: bool = true
+    sources: core.Pool<Source>
+    devices: core.Pool<Device>
+    offers: core.Pool<Offer>
+    drag: Option<Drag> = .None
+    icon: Option<Icon> = .None
+    owners: Owners = Owners {}
+    blocked: bool = false
+    pending: bool = false
+    pub handed: u64 = 0
+}
+
+@derive(Copy, Eq, Hash, Show) enum Kind { Clipboard, Primary }
+
+@derive(Copy, Eq, Hash, Show) struct Owners {
+    focus: Option<core.ClientId> = .None
+    clipboard: core.Key = core.Key.NONE
+    primary: core.Key = core.Key.NONE
+}
+
+/// Formats are opaque bytes. The payload never enters Core.
+@derive(Eq) struct Source {
+    client: core.ClientId
+    raw: u32
+    kind: Kind
+    formats: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(128)
+    names: Vec<u8> = Vec.with_capacity<u8>(16384)
+    wire_bytes: u64 = 0
+    actions: Option<u32> = .None
+    used: bool = false
+}
+
+@derive(Copy, Eq) struct Device {
+    client: core.ClientId
+    raw: u32
+    version: u32
+    kind: Kind
+    current: core.Key = core.Key.NONE
+    due: bool = false
+}
+
+@derive(Copy, Eq) enum Purpose { Selection(Kind), Drag(Negotiation) }
+
+@derive(Copy, Eq) struct Offer {
+    client: core.ClientId
+    raw: u32 = 0
+    device: core.Key
+    source: core.Key
+    purpose: Purpose
+    legacy: bool = false
+    target: core.surfaces.SurfaceId = core.input.NOBODY
+}
+
+pub fn offers_wl_data_device_manager(data: Data, link: core.Link) -> bool { data.enabled && (link is .App | .Shell) }
+
+pub fn offers_zwp_primary_selection_device_manager_v1(data: Data, link: core.Link) -> bool { offers_wl_data_device_manager(data, link) }
+
+pub fn Data.new(enabled: bool = true) -> Data {
+    Data { enabled, sources: core.Pool.with_capacity<Source>(16), devices: core.Pool.with_capacity<Device>(32), offers: core.Pool.with_capacity<Offer>(32) }
+}
+
+pub fn Data.waiting(d: Data) -> bool { d.pending }
+
+pub fn Data.active(d: Data) -> bool { d.drag.is_some() || !d.devices.all().is_empty() }
+
+fn Owners.get(o: Owners, kind: Kind) -> core.Key { if kind == .Primary { o.primary } else { o.clipboard } }
+
+fn Owners.replace(mut o: Owners, kind: Kind, client: core.ClientId, link: core.Link, key: core.Key, authorized: bool, blocked: bool) -> bool {
+    if blocked || o.get(kind) == key { return false }
+    if link != .Shell && (!authorized || o.focus != .Some(client)) { return false }
+    if kind == .Primary { o.primary = key } else { o.clipboard = key }
+    true
+}
+
+fn Owners.lost(mut o: Owners, key: core.Key) -> Option<Kind> {
+    if key == core.Key.NONE { return .None }
+    if key == o.clipboard { o.clipboard = core.Key.NONE; return .Some(.Clipboard) }
+    if key == o.primary { o.primary = core.Key.NONE; return .Some(.Primary) }
+    .None
+}
+
+fn full() -> core.Fault {
+    core.Fault { object: core.apps.DISPLAY, code: wire.wl_display.Error.NoMemory.to_raw(), why: "too many data devices, sources, offers or formats" }
+}
+
+fn Data.source(mut d: Data, mut apps: core.apps.Apps, client: core.ClientId, object: wire.wl.Object, kind: Kind) fails { core.Fault } {
+    let count: u64 = 0
+    for s in d.sources.all() { if s.client == client { count += 1 } }
+    if count >= 32 { fail full() }
+    apps.stand(client, object, d.sources.add(Source { client, raw: object.raw, kind }))
+}
+
+fn Source.knows(s: Source, mime: wire.wl.Text) -> bool {
+    for (a, b) in s.formats { if s.names.view_of()[a..b] == mime.bytes() { return true } }
+    false
+}
+
+fn Data.advertise(mut d: Data, key: core.Key, mime: wire.wl.Text) fails { core.Fault } {
+    let .Some(s) = d.sources.get(key) else { return }
+    if s.used || s.knows(mime) { return }
+    if s.formats.len() >= 128 || s.names.len() + mime.bytes().len() > 16384 { fail full() }
+    let _ = d.sources.change(key) { mut source =>
+        let start = source.names.len()
+        for b in mime.bytes() { source.names.push(b) }
+        source.formats.push((start, source.names.len()))
+        source.wire_bytes += 8 + wire.wl.text_size(mime)
+    }
+}
+
+fn Source.cancel(s: Source, mut apps: core.apps.Apps, kind: Kind) needs { core.Clients } {
+    if kind == .Primary { apps.send(s.client, wire.zwp_primary_selection_source_v1.Id { raw: s.raw }.event(.Cancelled), []) }
+    else { apps.send(s.client, wire.wl_data_source.Id { raw: s.raw }.event(.Cancelled), []) }
+}
+
+fn Data.refuse(mut d: Data, mut apps: core.apps.Apps, key: core.Key, kind: Kind) needs { core.Clients } {
+    let .Some(source) = d.sources.get(key) else { return }
+    if source.used || source.kind != kind { return }
+    source.cancel(mut apps, kind)
+    let _ = d.sources.change(key) { mut s => s.used = true }
+}
+
+fn Data.select(mut d: Data, mut apps: core.apps.Apps, client: core.ClientId, kind: Kind, key: core.Key, authorized: bool) -> bool needs { core.Clients } {
+    if key != core.Key.NONE {
+        let .Some(s) = d.sources.get(key) else { return false }
+        if s.client != client || s.kind != kind || s.used { return false }
+        if s.actions.is_some() { d.refuse(mut apps, key, kind); return false }
+    }
+    let old = d.owners.get(kind)
+    let link = apps.link(client)
+    if !d.owners.replace(kind, client, link, key, authorized, d.blocked) {
+        if key != old { d.refuse(mut apps, key, kind) }
+        return false
+    }
+    let _ = d.sources.change(key) { mut s => s.used = true }
+    if d.sources.get(old) is .Some(s) { s.cancel(mut apps, kind) }
+    d.refresh(mut apps, kind)
+    true
+}
+
+fn Data.forget(mut d: Data, mut apps: core.apps.Apps, key: core.Key) needs { core.Clients } {
+    let .Some(_) = d.sources.remove(key) else { return }
+    if d.owners.lost(key) is .Some(kind) { d.refresh(mut apps, kind) }
+    if d.drag is .Some(drag) && drag.source == key { d.end(mut apps, false) }
+    let i = d.offers.all().len()
+    while i > 0 {
+        i -= 1
+        if d.offers.all()[i].source == key && d.offers.key(i) is .Some(k) { let _ = d.offers.remove(k) }
+    }
+}
+
+fn Data.device(mut d: Data, mut apps: core.apps.Apps, client: core.ClientId, object: wire.wl.Object, version: u32, kind: Kind) needs { core.Clients } fails { core.Fault } {
+    let count: u64 = 0
+    for l in d.devices.all() { if l.client == client { count += 1 } }
+    if count >= 8 { fail full() }
+    let due = !d.blocked && d.owners.focus == .Some(client)
+    let key = d.devices.add(Device { client, raw: object.raw, version, kind, due })
+    apps.stand(client, object, key)
+    if due { d.pending = true; let _ = d.publish(mut apps, client, false) }
+}
+
+fn Data.release(mut d: Data, mut apps: core.apps.Apps, key: core.Key) needs { core.Clients } {
+    let .Some(device) = d.devices.remove(key) else { return }
+    let _ = d.offers.remove(device.current)
+    if d.drag is .Some(drag) && drag.initiator == key { d.end(mut apps, false) }
+    let i = d.offers.all().len()
+    while i > 0 {
+        i -= 1
+        if d.offers.all()[i].device == key && d.offers.key(i) is .Some(k) { d.revoke(mut apps, k) }
+    }
+}
+
+/// Called at lock intent and seat pause as well as after object retirement. A
+/// completed drop can still have a readable offer, even though the grab is over.
+pub fn Data.guard(mut d: Data, mut apps: core.apps.Apps, surfaces: core.surfaces.Surfaces, keyboard: core.surfaces.SurfaceId, blocked: bool) needs { core.Clients } {
+    let barrier = blocked && !d.blocked
+    d.blocked = blocked
+    if blocked || d.owners.focus is .Some(client) && !(surfaces.get(keyboard) is .Some(s) && s.client == client) { let _ = d.focus(mut apps, .None) }
+    if d.drag is .Some(drag) && (blocked || surfaces.get(drag.origin).is_none()) { d.end(mut apps, false) }
+    if barrier { d.retire_target(mut apps, core.input.NOBODY) }
+}
+
+/// Only surface destruction and barriers can take a completed drop away from
+/// its target. Avoid walking every outstanding drop on each pointer motion.
+pub fn Data.retire_target(mut d: Data, mut apps: core.apps.Apps, surface: core.surfaces.SurfaceId) needs { core.Clients } {
+    let i = d.offers.all().len()
+    while i > 0 {
+        i -= 1
+        let o = d.offers.all()[i]
+        if o.purpose is .Drag(_) && (surface == core.input.NOBODY || o.target == surface) && d.offers.key(i) is .Some(key) { d.revoke(mut apps, key) }
+    }
+}
+
+fn Data.revoke(mut d: Data, mut apps: core.apps.Apps, key: core.Key) needs { core.Clients } {
+    let .Some(o) = d.offers.remove(key) else { return }
+    if o.purpose is .Drag(n) && n.phase == .Dropped && d.sources.get(o.source) is .Some(s) { s.cancel(mut apps, .Clipboard) }
+}
+
+priv fn Data.invalidate(mut d: Data, kind: Kind, recipient: Option<core.ClientId>) {
+    for i in 0..d.devices.all().len() {
+        let device: Device = d.devices.all()[i]
+        if device.kind != kind { continue }
+        let _ = d.offers.remove(device.current)
+        let due = recipient == .Some(device.client)
+        if due { d.pending = true }
+        if d.devices.key(i) is .Some(key) { let _ = d.devices.change(key) { mut l => l.current = core.Key.NONE; l.due = due } }
+    }
+}
+
+priv fn Data.refresh(mut d: Data, mut apps: core.apps.Apps, kind: Kind) needs { core.Clients } {
+    let recipient = d.owners.focus
+    d.invalidate(kind, recipient)
+    if d.owners.focus is .Some(client) && d.pending { let _ = d.publish(mut apps, client, false) }
+}
+
+/// Switching surfaces within one app retains the selection. Losing the client
+/// invalidates all its offers before even considering room at the destination.
+pub fn Data.focus(mut d: Data, mut apps: core.apps.Apps, client: Option<core.ClientId>, entering: bool = false) -> bool needs { core.Clients } {
+    if d.blocked && client.is_some() { return false }
+    if d.owners.focus == client {
+        if d.pending && client.is_none() {
+            d.pending = false
+            d.invalidate(.Clipboard, .None)
+            d.invalidate(.Primary, .None)
+        }
+        if d.pending && client is .Some(who) && !d.publish(mut apps, who, entering) && entering {
+            // Another keyboard was bound while its first selection was pending.
+            // Its enter must wait for exactly the same sequence as a focus change.
+            d.owners.focus = .None
+            d.invalidate(.Clipboard, .None)
+            d.invalidate(.Primary, .None)
+            d.pending = false
+            return false
+        }
+        return true
+    }
+    for device in d.devices.all() {
+        if device.kind == .Primary && d.owners.focus == .Some(device.client) {
+            apps.send(device.client, wire.zwp_primary_selection_device_v1.Id { raw: device.raw }.event(.Selection { id: .None }), [])
+        }
+    }
+    d.owners.focus = .None
+    d.pending = false
+    d.invalidate(.Clipboard, client)
+    d.invalidate(.Primary, client)
+    if client is .Some(who) {
+        if d.pending && !d.publish(mut apps, who, true) { return false }
+    }
+    d.owners.focus = client
+    true
+}
+
+/// No other producer can intervene. Include every device, its new id, padded
+/// strings and selection, plus 32 keyboard enters and modifier reports. Leave
+/// headroom for a pointer frame on the old surface of this client.
+priv fn Data.publish(mut d: Data, mut apps: core.apps.Apps, client: core.ClientId, entering: bool) -> bool needs { core.Clients } {
+    let bytes: u64 = if entering { 8192 } else { 0 }
+    let count: u64 = 0
+    for device in d.devices.all() {
+        if !device.due || device.client != client { continue }
+        bytes += 12
+        if d.sources.get(d.owners.get(device.kind)) is .Some(s) { bytes += 12 + s.wire_bytes; count += 1 }
+    }
+    if !core.Clients.reserve(client, bytes) { return false }
+    if !apps.can_offer(client, count) { apps.expel(client, full()); return false }
+    d.pending = false
+    for i in 0..d.devices.all().len() {
+        let device: Device = d.devices.all()[i]
+        if !device.due || device.client != client { continue }
+        let .Some(key) = d.devices.key(i) else { continue }
+        let source = d.owners.get(device.kind)
+        let current = core.Key.NONE
+        let id: Option<u32> = .None
+        if source != core.Key.NONE {
+            current = d.offers.add(Offer { client, device: key, source, purpose: .Selection(device.kind) })
+            id = d.introduce(mut apps, device, current, source)
+            if id.is_none() { let _ = d.offers.remove(current); return false }
+        }
+        let _ = d.devices.change(key) { mut l => l.current = current; l.due = false }
+        if device.kind == .Primary {
+            let to = wire.zwp_primary_selection_device_v1.Id { raw: device.raw }
+            apps.send(client, to.event(.Selection { id: id.map { move raw => wire.zwp_primary_selection_offer_v1.Id { raw } } }), [])
+        } else {
+            let to = wire.wl_data_device.Id { raw: device.raw }
+            apps.send(client, to.event(.Selection { id: id.map { move raw => wire.wl_data_offer.Id { raw } } }), [])
+        }
+    }
+    true
+}
+
+fn Data.introduce(mut d: Data, mut apps: core.apps.Apps, device: Device, offer: core.Key, source: core.Key) -> Option<u32> needs { core.Clients } {
+    let client = device.client
+    let interface: wire.wl.Interface = if device.kind == .Primary { .ZwpPrimarySelectionOfferV1 } else { .WlDataOffer }
+    let .Some(raw) = apps.offer(client, interface, device.version, offer) else { apps.expel(client, full()); return .None }
+    let _ = d.offers.change(offer) { mut o => o.raw = raw }
+    let s = d.sources.get(source)?
+    if device.kind == .Primary {
+        let to = wire.zwp_primary_selection_device_v1.Id { raw: device.raw }
+        apps.send(client, to.event(.DataOffer { offer: wire.zwp_primary_selection_offer_v1.New { raw } }), [])
+    } else {
+        let to = wire.wl_data_device.Id { raw: device.raw }
+        apps.send(client, to.event(.DataOffer { id: wire.wl_data_offer.New { raw } }), [])
+    }
+    for (a, b) in s.formats {
+        let mime_type = wire.wl.Text.new(s.names.view_of()[a..b])
+        if device.kind == .Primary { apps.send(client, wire.zwp_primary_selection_offer_v1.Id { raw }.event(.Offer { mime_type }), []) }
+        else { apps.send(client, wire.wl_data_offer.Id { raw }.event(.Offer { mime_type }), []) }
+    }
+    .Some(raw)
+}
+
+/// The request owns the descriptor even on every refusal. Once sent, neither
+/// endpoint is ours: count that irreversible handoff, never claim paste success.
+fn Data.receive(mut d: Data, mut apps: core.apps.Apps, client: core.ClientId, key: core.Key, mime_type: wire.wl.Text, fd: wire.wl.Fd, mut descriptors: core.Descriptors) needs { core.Clients } fails { core.Fault } {
+    let pipe = descriptors.keep(fd)?
+    defer core.Clients.close(move pipe)
+    if d.blocked { return }
+    let .Some(o) = d.offers.get(key) else { return }
+    let .Some(device) = d.devices.get(o.device) else { return }
+    if o.client != client || device.client != client { return }
+    match o.purpose {
+        .Selection(kind) => if d.owners.focus != .Some(client) || d.owners.get(kind) != o.source || device.current != key || device.kind != kind { return }
+        .Drag(n) => if n.phase == .Hovering && !(d.drag is .Some(drag) && drag.target is .Some(t) && t.offer == key && t.surface == o.target) { return }
+    }
+    let .Some(s) = d.sources.get(o.source) else { return }
+    if !s.knows(mime_type) || core.Clients.is_behind(s.client) { return }
+    let sent = if o.purpose == .Selection(.Primary) {
+        apps.handoff(s.client, o.source, wire.zwp_primary_selection_source_v1.Id { raw: s.raw }.event(.Send { mime_type, fd }), pipe.lend())
+    } else {
+        apps.handoff(s.client, o.source, wire.wl_data_source.Id { raw: s.raw }.event(.Send { mime_type, fd }), pipe.lend())
+    }
+    if sent { d.handed = d.handed.saturating_add(1) }
+}

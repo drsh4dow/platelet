@@ -1,0 +1,143 @@
+namespace painter
+
+/// Charge a launch once, even if it produces no child or no usable file.
+/// Regaining the GPU and a successful open are independent recovery events.
+priv const COMPILER_ATTEMPTS: u8 = 3
+/// Bound the wait for a stop separately from the number of starts. After
+/// this interval only a positive exit can make this slot available.
+priv const STOP_LIMIT_NS: u64 = OPEN_LIMIT_NS - COMPILE_LIMIT_NS
+
+@derive(Copy, Eq, Hash, Show) struct ColdStarts {
+    attempts: u8 = 0
+    /// The last attempt still gets to finish and prove that its cache loads.
+    stopped: bool = false
+    /// One last chance to reap a child whose exit cannot wake the worker.
+    check_at_ns: Option<u64> = .None
+    unknown: bool = false
+    delayed: bool = false
+    regained: bool = false
+}
+
+fn Easel.opening_stopped(es: Easel) -> bool { es.starts.stopped || es.starts.delayed || es.starts.unknown }
+
+fn Easel.at_limit(es: Easel) -> bool { es.starts.attempts >= COMPILER_ATTEMPTS }
+
+fn Easel.stop_opening(mut es: Easel) needs { std.sys.Clock } requires es.at_limit() {
+    es.starts.stopped = true
+    es.say(.CompilerLimit)
+}
+
+fn Easel.launch_compiler(mut es: Easel) needs { GpuDriver, std.sys.Clock }
+requires !es.opening_stopped() && es.compiling.len_linear() == 0 {
+    if es.at_limit() { es.stop_opening(); return }
+    es.starts.attempts += 1
+    let launching = std.sys.Clock.now()
+    let compiler = GpuDriver.compile(es.address)
+    es.record(.Compiler, launching)
+    let missing = compiler.missing_exit()
+    let reaping = compiler.reaping
+    let lost = reaping && compiler.exit.is_none()
+    es.compiling.push_linear(Compile { compiler: move compiler, from_ns: std.sys.Clock.now() })
+    if lost { es.cannot_wait(); return }
+    if reaping {
+        // Only the reaper can signal or wait now. Keep the socket listed
+        // even after the stop deadline; expiry proves nothing about exit.
+        es.compiling[0].killed_ns = .Some(std.sys.Clock.now())
+        es.starts.stopped = true
+        es.say(.NoCompilerWake)
+        return
+    }
+    if !missing { return }
+    // Neither pidfd nor reaper. Stop now and check once without waiting.
+    es.cancel_compiler()
+    es.starts.stopped = true
+    if es.compiling.len_linear() > 0 && !es.starts.unknown { es.starts.check_at_ns = .Some(std.sys.Clock.now().saturating_add(ENDING_NS)) }
+    es.say(.NoCompilerWake)
+}
+
+fn Easel.timed_out(mut es: Easel) needs { GpuDriver, std.sys.Clock }
+requires !es.opening_stopped() {
+    es.kill_compiler()
+    if es.at_limit() { es.stop_opening() } else { es.say(.CompilerHangs) }
+}
+
+/// A failed wait proves neither that the child exited nor that its PID
+/// still names it. Stop consuming a possibly always-readable exit source.
+fn Easel.cannot_wait(mut es: Easel) needs { std.sys.Clock } {
+    if es.starts.unknown { return }
+    es.starts.unknown = true
+    // After a failed wait even a later exit may belong to another child.
+    es.starts.check_at_ns = .None
+    es.say(.CompilerUnknown)
+}
+
+/// The request may already have returned Busy. Keep ownership and listen
+/// independently of texture jobs for the exit of a frame's compiler.
+fn Easel.compiler_wake(mut es: Easel) needs { GpuDriver, std.sys.Clock } {
+    if es.compiling.len_linear() == 0 { return }
+    if es.starts.unknown { return }
+    if es.compiling.view_linear()[0].compiler.missing_exit() {
+        if es.starts.check_at_ns is .Some(at) && std.sys.Clock.now() >= at {
+            es.starts.check_at_ns = .None
+            let _ = es.compiled()
+        }
+        return
+    }
+    // Only the worker consumes this wake. Sweeps also run in the middle
+    // of orders; they can collect exits but cannot declare a missed wake.
+    if es.stop_deadline() is .Some(at) && std.sys.Clock.now() >= at {
+        if es.compiled() == .Running && !es.starts.unknown {
+            es.starts.delayed = true
+            es.say(.CompilerStillRunning)
+        }
+        return
+    }
+    if es.killed().is_some() || es.retry_open || es.opening.is_some() { return }
+    let _ = es.compiled()
+}
+
+fn Easel.collect_compiler(mut es: Easel) needs { GpuDriver, std.sys.Clock } {
+    if es.killed().is_none() || es.starts.unknown || es.compiling.view_linear()[0].compiler.missing_exit() { return }
+    let _ = es.compiled()
+}
+
+fn Easel.stop_deadline(es: Easel) -> Option<u64> {
+    let killed = es.killed()?
+    es.starts.stop_by(killed, es.compiling.view_linear()[0].compiler.reaping)
+}
+
+fn ColdStarts.stop_by(s: ColdStarts, killed: u64, reaping: bool) -> Option<u64> {
+    if s.unknown || s.delayed || s.stopped && !reaping { return .None }
+    .Some(killed.saturating_add(STOP_LIMIT_NS))
+}
+
+/// A replacement must never race a compiler which may still be alive.
+/// Retain the regain until the exact child reaches a positive end.
+fn Easel.retry_compiler(mut es: Easel) needs { GpuDriver, std.sys.Clock } {
+    if es.starts.unknown { return }
+    if es.compiling.len_linear() == 0 { es.new_attempt(); return }
+    if !es.opening_stopped() && es.killed().is_none() { return }
+    es.starts.regained = true
+    let _ = es.compiled()
+}
+
+fn Easel.collected(mut es: Easel) {
+    let regained = es.starts.regained
+    es.starts.after_exit()
+    if regained { es.clear_reports() }
+}
+
+fn ColdStarts.after_exit(mut s: ColdStarts) {
+    s.check_at_ns = .None
+    s.delayed = false
+    if s.regained { s = ColdStarts {} }
+}
+
+fn Easel.new_attempt(mut es: Easel) {
+    es.starts = ColdStarts {}
+    es.clear_reports()
+}
+
+priv fn Easel.clear_reports(mut es: Easel) {
+    es.said.retain { s => !s.told || !(s.trouble is .CompilerLimit | .NoCompilerWake | .CompilerUnknown | .CompilerStillRunning) }
+}

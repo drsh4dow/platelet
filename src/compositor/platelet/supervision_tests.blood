@@ -1,0 +1,349 @@
+namespace platelet
+
+test "one crash recovers immediately, repeated crashes wait and a healthy shell earns immediate recovery again" {
+    let s = Restart {}
+    assert s.due(0)
+    s.started(0)
+    s.failed(1)
+    assert s.due(1)
+    for delay in [50u64, 100, 200, 400, 800, 1600, 3200, 5000, 5000] {
+        s.started(0)
+        assert !s.due(100_000_000_000)
+        s.failed(1)
+        assert !s.due(delay * 1_000_000) && s.due(delay * 1_000_000 + 1)
+    }
+    s.started(0)
+    s.failed(30_000_000_000)
+    assert s.due(30_000_000_000)
+    s.failed(30_000_000_000)
+    assert !s.due(30_049_999_999) && s.due(30_050_000_000)
+}
+
+test "failed launches never retry immediately, even when the very first helper cannot start" {
+    let s = Restart {}
+    let now: u64 = 7
+    for _ in 0..100u64 {
+        s.failed(now)
+        assert !s.due(now) && s.after > now && s.after <= now + 5_000_000_000
+        now = s.after
+    }
+    s.failed(std.u64.MAX - 1)
+    assert s.after == std.u64.MAX
+}
+
+test "a disconnected shell waits for death and a dead shell waits for revocation" {
+    let s = Supervisor { program: ShellProgram { file: "/shell", folder: "", display: "" } }
+    assert s.wake(false) == .Some(0)
+    s.waiting = true
+    assert s.wake(false).is_none()
+    s.waiting = false
+    s.restart.started(1)
+    s.child = .Some(ShellChild { pid: 7, watch: 8 })
+    assert s.wake(true).is_none()
+    assert s.wake(false) == .Some(0)
+    s.child = .Some(ShellChild { pid: 7, watch: 8, stopping: true })
+    assert s.wake(false).is_none()
+    s.child = .None
+    s.restart.failed(2)
+    assert s.wake(true).is_none()
+    assert s.wake(false) == .Some(2)
+}
+
+/// Only comparisons with deadlines matter. Fold a running child to time zero and a failure
+/// to its retry interval. Each interval has a last early instant and a first eligible one.
+@derive(Copy, Eq, Hash, Show) priv struct Cycle {
+    restart: Restart = Restart {}
+    running: bool = false
+    early: bool = false
+}
+
+@derive(Copy, Eq, Show) priv enum Attempt { Start, Fail, Die, Healthy, Nothing }
+@derive(Copy) priv struct Retries { immediate: bool = false, forget: bool = false }
+
+impl verify.Model<Cycle, Attempt> for Retries {
+    fn init(_m: Self, mut out: Vec<Cycle>) { out.push(Cycle {}) }
+    fn actions(_m: Self, _s: Cycle, mut out: Vec<Attempt>) {
+        for a in [Attempt.Start, .Fail, .Die, .Healthy, .Nothing] { out.push(a) }
+    }
+    fn step(m: Self, s: Cycle, a: Attempt) -> Option<Cycle> {
+        let n = s
+        match a {
+            .Nothing => return .Some(s)
+            .Start | .Fail => {
+                if m.forget || !n.restart.due(n.restart.after) { return .None }
+                if s.running { n.early = true }
+                if a == .Start { n.restart.started(0); n.running = true }
+                else { n.restart.failed(0) }
+            }
+            .Die | .Healthy => {
+                if !s.running { return .None }
+                let now = if a == .Healthy { 30_000_000_000u64 } else { 0 }
+                n.restart.failed(now)
+                n.restart.after -= now
+                n.running = false
+            }
+        }
+        if m.immediate && !n.running { n.restart.after = 0 }
+        if !n.running {
+            let immediate = a == .Healthy || a == .Die && s.restart.delay == 0
+            if (n.restart.after == 0) != immediate || n.restart.after > 5_000_000_000 { n.early = true }
+            if n.restart.after > 0 && n.restart.due(n.restart.after - 1) { n.early = true }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Cycle, mut broken: Vec<verify.FailureId>) {
+        if s.early { broken.push(verify.FailureId.invariant("restart", .Custom("storm"))) }
+    }
+}
+
+impl verify.Named<Attempt> for Retries { fn action_name(_m: Self, a: Attempt) -> str { std.text.show(a) } }
+
+@derive(Copy, Eq) priv enum Want { Down, Up }
+@derive(Copy, Eq) priv enum Assumption { CanStart }
+
+impl verify.Temporal<Cycle, Attempt, Want, Assumption> for Retries {
+    fn holds(_m: Self, w: Want, s: Cycle) -> bool { match w { .Down => !s.running, .Up => s.running } }
+    fn law(_m: Self, a: Attempt) -> Option<Assumption> { if a == .Start { .Some(.CanStart) } else { .None } }
+    fn law_bit(_m: Self, _f: Assumption) -> u8 { 0 }
+}
+
+priv fn recovers(m: Retries) -> verify.Proof<Attempt> {
+    let sp = verify.spec<Retries, Cycle, Attempt>(m)
+    let fair: Vec<verify.Fairness<Assumption>> = [.Weak { law: .CanStart }]
+    let props: Vec<verify.Property<Want>> = [.LeadsTo { trigger: .Down, response: .Up }]
+    sp.try_liveness_of(sp.try_explore(.{ name: "restart" }).space, props, fair, .{ name: "restart" })
+}
+
+test "restarts neither overlap nor spin and recover once a launch can succeed" {
+    let _ = verify.spec<Retries, Cycle, Attempt>(Retries {}).explore(.{ name: "restart" })
+    recovers(Retries {}).assert_proved()
+    let bad = verify.spec<Retries, Cycle, Attempt>(Retries { immediate: true }).try_explore(.{ name: "restart" })
+    verify.breaks("storm", bad.verdict, op: .Some("restart"), kind: .Some(.Custom("storm"))).assert_caught()
+    verify.breaks("forgot", recovers(Retries { forget: true }), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+}
+
+test "a launcher that stops before reading its order releases the lines and retries only at the deadline" {
+    let calls = std.sync.Mutex.new(ChildCalls {})
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { std.sys.Host, clients.Host, os.Waiting, os.Slots, os.Pairs, SimShell(calls) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "pl")?
+        defer dir.close_quiet()
+        let entrance = std.sync.Mutex.new(clients.Entrance.open(dir.path())?)
+        defer std.sync.Mutex.into_inner(move entrance).close()
+        provide { clients.Sockets.Live(entrance) } {
+            let cs = clients.Connections.new()
+            defer cs.close()
+            let s = Supervisor { program: ShellProgram { file: "/shell", folder: "", display: "" } }
+            let now: u64 = 0
+            for delay in [50u64, 100, 200] {
+                let caller = os.Caller.open()?
+                let worker = os.Helper.of(caller)
+                s.helper = .Some(move caller)
+                s.listen(mut cs, now)
+                assert s.waiting && s.wake(false).is_none()
+                worker.stop(SHELL_STOPPED)
+                s.listen(mut cs, now)
+                assert !s.waiting && s.helper.is_none() && s.child.is_none() && !cs.has_shell()
+                now += delay * 1_000_000
+                assert s.wake(false) == .Some(now)
+                s.listen(mut cs, now - 1)
+                assert s.helper.is_none() && !s.waiting
+            }
+        }
+    }
+}
+
+priv struct ChildCalls {
+    state: ChildState = .Alive
+    watch: i32 = 87
+    observations: u64 = 0
+    stopped: Vec<i32> = []
+    released: Vec<i32> = []
+    launchers: u64 = 0
+    can_stop: bool = true
+}
+
+priv layer SimShell(calls: view std.sync.Mutex<ChildCalls>): ShellProcesses {
+    fn launcher() -> Option<os.Caller> { calls.with { mut c => c.launchers += 1 }; .None }
+    fn watch(pid: i32) -> i32 { let _ = pid; calls.with { mut c => c.watch } }
+    fn observe(pid: i32) -> ChildState {
+        let _ = pid
+        calls.with { mut c => c.observations += 1; c.state }
+    }
+    fn stop(pid: i32) -> bool { calls.with { mut c => c.stopped.push(pid); c.can_stop } }
+    fn release(watch: i32) { calls.with { mut c => c.released.push(watch) } }
+}
+
+test "a hundred pid notifications retire each private connection before the next start even if its socket survives" {
+    let calls = std.sync.Mutex.new(ChildCalls {})
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { std.sys.Host, clients.Host, os.Waiting, os.Slots, os.Pairs, SimShell(calls) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "pl")?
+        defer dir.close_quiet()
+        let entrance = std.sync.Mutex.new(clients.Entrance.open(dir.path())?)
+        defer std.sync.Mutex.into_inner(move entrance).close()
+        provide { clients.Sockets.Live(entrance) } {
+            let cs = clients.Connections.new()
+            defer cs.close()
+            let caller = os.Caller.open()?
+            defer caller.close()
+            let worker = os.Helper.of(caller)
+            let s = Supervisor { helper: .Some(caller.clone()), program: ShellProgram { file: "/shell", folder: "", display: "" } }
+            let msg = core.Message { object: 0, opcode: 0, body: std.bytes.Bytes.new() }
+            let now = 0u64
+            let delay = 0u64
+            for i in 0..100i32 {
+                s.listen(mut cs, now)
+                assert s.waiting && worker.next<ShellProgram>().is_some()
+                let (socket, retained) = std.os.unix_pair_nonblocking()?
+                defer std.os.close_quiet(move retained)
+                calls.with { mut c => c.state = .Alive }
+                worker.tell(ShellLaunch { pid: 10 + i, socket: std.os.into_raw(move socket) })
+                s.listen(mut cs, now)
+                assert !s.waiting && cs.has_shell() && s.wake(true).is_none()
+                let joined = cs.next(mut msg)
+                assert joined is .Some(.Joined { link: .Shell, .. })
+                cs.flush()
+                calls.with { mut c => c.state = .Ended }
+                now += 1
+                s.listen(mut cs, now)
+                assert s.child.is_none() && !s.waiting && s.wake(true).is_none()
+                assert worker.next<ShellProgram>().is_none()
+                let left = cs.next(mut msg)
+                assert joined is .Some(.Joined { client: id, .. }) && left is .Some(.Left { client, reason: .Dropped }) && id == client
+                cs.flush()
+                assert !cs.has_shell() && s.wake(false) == .Some(now + delay)
+                now += delay
+                delay = std.num.min(5_000_000_000, std.num.max(50_000_000, 2 * delay))
+            }
+            assert calls.with({ mut c => c.released.len() == 100 && c.stopped.is_empty() && c.launchers == 0 })
+        }
+    }
+}
+
+test "failure to watch, interruption and loss of child identity never authorize a replacement or a recycled pid" {
+    let calls = std.sync.Mutex.new(ChildCalls { watch: -1, state: .Interrupted, can_stop: false })
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { std.sys.Host, clients.Host, os.Waiting, os.Slots, os.Pairs, SimShell(calls) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "pl")?
+        defer dir.close_quiet()
+        let entrance = std.sync.Mutex.new(clients.Entrance.open(dir.path())?)
+        defer std.sync.Mutex.into_inner(move entrance).close()
+        provide { clients.Sockets.Live(entrance) } {
+            let cs = clients.Connections.new()
+            defer cs.close()
+            let s = Supervisor { program: ShellProgram { file: "/shell", folder: "", display: "" } }
+            let caller = os.Caller.open()?
+            defer caller.close()
+            let worker = os.Helper.of(caller)
+            s.helper = .Some(caller.clone())
+            s.listen(mut cs, 0)
+            assert worker.next<ShellProgram>().is_some()
+            let (socket, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            worker.tell(ShellLaunch { pid: 3, socket: std.os.into_raw(move socket) })
+            s.listen(mut cs, 0)
+            assert !cs.has_shell() && s.wake(false) == .Some(50_000_000)
+            calls.with { mut c => c.state = .Alive }
+            s.listen(mut cs, 49_999_999)
+            assert calls.with({ mut c => c.observations == 1 && c.stopped.is_empty() })
+            s.listen(mut cs, 50_000_000)
+            assert s.wake(false) == .Some(150_000_000)
+            calls.with { mut c => c.state = .Unknown }
+            s.listen(mut cs, 150_000_000)
+            calls.with { mut c => c.state = .Alive }
+            s.listen(mut cs, 50_000_000_000)
+            assert s.wake(false).is_none() && !cs.has_shell()
+            provide { SimWatch(false, 0) } { assert (try end_shell(.Some(move s))).is_err() }
+            assert calls.with({ mut c => c.observations == 3 && c.stopped == [3] && c.released.is_empty() && c.launchers == 0 })
+        }
+    }
+}
+
+test "desktop and preview exit stop only confirmed children, including a launch already on the line" {
+    let calls = std.sync.Mutex.new(ChildCalls {})
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { os.Memory, std.os.Libc, os.Waiting, os.Slots, os.Pairs, SimShell(calls), SimWatch(true, 0) } {
+        for state in [ChildState.Ended, .Unknown, .Interrupted, .Alive] {
+            calls.with { mut c => c.state = state }
+            let program = ShellProgram { file: "/shell", folder: "", display: "" }
+            let result = try end_shell(.Some(Supervisor { program, child: .Some(ShellChild { pid: 12, watch: 87 }) }))
+            assert result.is_ok() == (state == .Ended)
+        }
+        let caller = os.Caller.open()?
+        defer caller.close()
+        let worker = os.Helper.of(caller)
+        let (socket, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        worker.tell(ShellLaunch { pid: 13, socket: std.os.into_raw(move socket) })
+        let program = ShellProgram { file: "/shell", folder: "/example", display: "preview" }
+        assert (try end_shell(.Some(Supervisor { program, waiting: true, helper: .Some(caller.clone()) }))).is_err()
+        assert calls.with({ mut c => c.stopped == [12, 13] && c.released == [87, 87, 87, 87, 87] && c.launchers == 0 })
+    }
+}
+
+priv layer SimWatch(ready: bool, at: u64): os.Polling {
+    fn now() -> u64 { at }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        let _ = limit_ns
+        for i in 0..fds.len() { fds[i].revents = if ready && fds[i].fd == 87 { std.os.POLLIN } else { 0 } }
+    }
+}
+
+test "a dropped link asks once for termination and only the child watch wakes a stopped shell" {
+    let calls = std.sync.Mutex.new(ChildCalls {})
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { std.sys.Host, clients.Host, os.Waiting, os.Slots, os.Pairs, SimShell(calls) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "pl")?
+        defer dir.close_quiet()
+        let entrance = std.sync.Mutex.new(clients.Entrance.open(dir.path())?)
+        defer std.sync.Mutex.into_inner(move entrance).close()
+        provide { clients.Sockets.Live(entrance) } {
+            let cs = clients.Connections.new()
+            defer cs.close()
+            let s = Supervisor { program: ShellProgram { file: "/shell", folder: "", display: "" }, child: .Some(ShellChild { pid: 16, watch: 87 }) }
+            s.restart.started(0)
+            let listing = os.Listing.new()
+            s.list(true, mut listing)
+            provide { SimWatch(false, 1) } { assert !listing.has_news()? }
+            listing.clear()
+            s.list(false, mut listing)
+            provide { SimWatch(false, 2) } { assert listing.has_news()? }
+            s.listen(mut cs, 2)
+            s.listen(mut cs, 3)
+            assert calls.with({ mut c => c.stopped == [16] && c.launchers == 0 && c.released.is_empty() })
+            listing.clear()
+            s.list(false, mut listing)
+            provide { SimWatch(false, 4) } { assert !listing.has_news()? }
+            provide { SimWatch(true, 5) } { assert listing.has_news()? }
+            calls.with { mut c => c.state = .Ended }
+            s.listen(mut cs, 5)
+            assert calls.with({ mut c => c.stopped == [16] && c.launchers == 1 && c.released == [87] })
+            // SimShell refused that launch. Do not try a second time before the deadline.
+            listing.clear()
+            s.list(false, mut listing)
+            provide { SimWatch(false, 50_000_004) } { assert !listing.has_news()? }
+            provide { SimWatch(false, 50_000_005) } { assert listing.has_news()? }
+        }
+    }
+}
+
+test "a pending launch reply alone cannot confirm shell teardown" {
+    let calls = std.sync.Mutex.new(ChildCalls {})
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, SimShell(calls), SimWatch(true, 0) } {
+        for ended in [false, true] {
+            let caller = os.Caller.open()?
+            defer caller.close()
+            let worker = os.Helper.of(caller)
+            let (socket, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            worker.tell(ShellLaunch { pid: 11, socket: std.os.into_raw(move socket) })
+            calls.with { mut c => c.state = if ended { .Ended } else { .Unknown } }
+            let program = ShellProgram { file: "/shell", folder: "/run", display: "test" }
+            let result = try end_shell(.Some(Supervisor { program, waiting: true, helper: .Some(caller.clone()) }))
+            assert result.is_ok() == ended
+            assert calls.with({ mut c => c.stopped.is_empty() })
+        }
+    }
+}

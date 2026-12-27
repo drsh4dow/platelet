@@ -1,0 +1,122 @@
+namespace painter
+
+/// Two textures suffice to distinguish retiring the oldest from renewing
+/// it on unrelated traffic. Tick visits one ns before and exactly at expiry.
+/// Assume monotonic time progresses and the listed timer gets a turn.
+@derive(Copy, Eq, Hash, Show) priv enum ReplyAge { Fresh, LastNs, Answered, Timeout }
+@derive(Copy, Eq, Show) priv enum ReplyStep { Idle, Other, Own, Tick }
+@derive(Copy) priv struct ReplyAges { stuck: bool = false }
+
+impl verify.Model<ReplyAge, ReplyStep> for ReplyAges {
+    fn init(_m: Self, mut out: Vec<ReplyAge>) { out.push(.Fresh) }
+    fn actions(_m: Self, s: ReplyAge, mut out: Vec<ReplyStep>) {
+        out.push(.Idle)
+        if s == .Fresh || s == .LastNs { out.push(.Other); out.push(.Own); out.push(.Tick) }
+    }
+    fn step(m: Self, s: ReplyAge, a: ReplyStep) -> Option<ReplyAge> {
+        if a == .Own { return .Some(.Answered) }
+        if a == .Tick && !m.stuck { return .Some(if s == .Fresh { .LastNs } else { .Timeout }) }
+        .Some(s)
+    }
+    fn check(_m: Self, _s: ReplyAge, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<ReplyStep> for ReplyAges { fn action_name(_m: Self, a: ReplyStep) -> str { "$a" } }
+
+@derive(Copy, Eq) priv enum ReplyWish { Pending, Done }
+@derive(Copy, Eq) priv enum ReplyFair { Clock }
+
+impl verify.Temporal<ReplyAge, ReplyStep, ReplyWish, ReplyFair> for ReplyAges {
+    fn holds(_m: Self, wish: ReplyWish, s: ReplyAge) -> bool {
+        (s == .Fresh || s == .LastNs) == (wish == .Pending)
+    }
+    fn law(_m: Self, a: ReplyStep) -> Option<ReplyFair> { if a == .Tick { .Some(.Clock) } else { .None } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ReplyWish>>, mut fair: Vec<verify.Fairness<ReplyFair>>) {
+        props.push(.LeadsTo { trigger: .Pending, response: .Done })
+        fair.push(.Weak { law: .Clock })
+    }
+}
+
+priv struct ReplyWatch { side: Side, serial: u64 = 0, now_ns: u64 = 0, renew: bool }
+@derive(Eq) priv struct SavedWait { asked: Vec<Asked>, serial: u64, now_ns: u64 }
+
+/// Only Has and Refused on distinct absent textures: no cache entry,
+/// denial, descriptor or cleanup changes on any edge.
+impl verify.Snapshot<SavedWait> for ReplyWatch {
+    fn save(c: Self) -> SavedWait { SavedWait { asked: c.side.asked.clone(), serial: c.serial, now_ns: c.now_ns } }
+    fn restore(mut c: Self, move saved: SavedWait) {
+        c.side.asked.clear()
+        for a in saved.asked { c.side.asked.push(a) }
+        c.serial = saved.serial
+        c.now_ns = saved.now_ns
+    }
+}
+
+priv fn ReplyWatch.ask(mut c: ReplyWatch, raw: u64) {
+    c.serial += 1
+    let a = Asked { load: core.LoadId { raw: c.serial }, texture: core.TextureId { raw }, wish: .Has, reply_by_ns: response_by(c.now_ns) }
+    assert c.side.admit(a)
+    let at = c.side.asked.len() - 1
+    c.side.asked[at].dispatch = .Child(c.side.incarnation)
+}
+
+impl verify.Sut<ReplyAge, ReplyStep> for ReplyWatch {
+    fn reset(mut c: Self) {
+        c.serial = 0
+        c.now_ns = 0
+        c.side.asked.clear()
+        c.ask(1)
+    }
+    fn observe(c: Self) -> ReplyAge {
+        let limit = texture_limit(c.side.asked)
+        if limit.is_none() { return .Answered }
+        if expired(limit, c.now_ns) { return .Timeout }
+        if c.now_ns == 0 { .Fresh } else { .LastNs }
+    }
+    fn apply(mut c: Self, a: ReplyStep) fails { verify.Refused } {
+        if a == .Idle { return }
+        if a == .Tick {
+            c.now_ns = if c.now_ns == 0 { 14_999_999_999 } else { 15_000_000_000 }
+            return
+        }
+        if a == .Other {
+            // Other owns no live name between steps. Use two alternating
+            // names, both distinct from Own. Only equality with a live
+            // request matters; the worker never issues a load number.
+            if c.serial == 3 { c.serial = 1 }
+            c.ask(2)
+            let stale = if c.serial == 2 { 3u64 } else { 2u64 }
+            let q = Asked { load: core.LoadId { raw: stale }, texture: core.TextureId { raw: 2 }, wish: .Has }
+            assert c.side.reply_slot(q, false).is_none()
+        }
+        let texture = core.TextureId { raw: if a == .Other { 2 } else { 1 } }
+        let event = core.PaintEvent.Refused { load: core.LoadId { raw: if a == .Other { c.serial } else { 1 } }, gpu: NVIDIA, texture, error: .Unsupported }
+        let .Some(q) = wish_of(event) else { fail verify.Refused {} }
+        if c.side.accept_texture(q, event, false).is_none() { fail verify.Refused {} }
+        if c.renew && a == .Other { c.side.asked[0].reply_by_ns = response_by(c.now_ns) }
+    }
+}
+
+test "a waiting texture gets a terminal answer or times out even under sustained traffic" {
+    let sp = verify.spec<ReplyAges, ReplyAge, ReplyStep>(ReplyAges {})
+    let space = sp.explore(.{ name: "response" })
+    assert space.states_len() == 4
+    sp.liveness(space, .{ name: "response" })
+    let stuck = verify.spec<ReplyAges, ReplyAge, ReplyStep>(ReplyAges { stuck: true })
+    let wrong = stuck.try_liveness(stuck.explore(.{ name: "response" }), .{ name: "response" })
+    verify.breaks("timer never fires", wrong, kind: .Some(.Liveness)).assert_caught()
+    provide { os.Memory, os.Pairs, os.Slots, std.os.Libc } {
+        for renew in [false, true] {
+            let code = ReplyWatch { side: Side.over(NVIDIA, NVIDIA_AT)?, renew }
+            defer code.side.helper.close()
+            code.side.isolate()
+            let proof = sp.try_refine_out(space, mut code, .{ name: "response" }, { s: ReplyAge => s },
+                { s: ReplyAge, a: ReplyStep, c: ReplyWatch =>
+                    if s == .Answered || a == .Own { c.side.asked.is_empty() }
+                    else { c.side.asked.len() == 1 && c.side.asked[0].texture.raw == 1 && c.side.asked[0].load.raw == 1 && texture_limit(c.side.asked) == .Some(15_000_000_000) }
+                })
+            if renew { verify.breaks("other reply renewed wait", proof, .{}).assert_caught() }
+            else { proof.assert_proved() }
+        }
+    }
+}

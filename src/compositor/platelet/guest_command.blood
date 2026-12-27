@@ -1,0 +1,105 @@
+namespace platelet
+
+priv fn guest_observation(v: core.PrivateProjection) -> PrivateObservation {
+    PrivateObservation {
+        turn: v.turn, revision: v.revision, focus: v.focus, keyboard: v.keyboard, pictures: v.pictures
+        output_generation: v.output_generation, rotation: v.rotation, home_id: v.home_id, from: v.from, to: v.to
+        source: v.source, target: v.target, focus_after: v.focus_after
+    }
+}
+
+/// One reservation, one action, one recovery and final withdrawal.
+/// Normal wakes continue to process the preview, clients and virtual clock.
+priv bundle GuestServices = { core.Outside, core.PrivateSupervisor, GuestOwner }
+
+priv fn next_owner_message(mut s: core.Session, runner: view std.sync.Mutex<headless.Runner>) -> Option<GuestMessage> needs { core.Outside, GuestOwner } {
+    for _ in 0..65536 {
+        let step: Option<Option<core.Ending>> = try s.next()
+        if step != .Some(.None) { return .None }
+        let over = runner.with { mut r => after_turn(s, mut r); r.is_over() }
+        if over || s.is_locked() || s.ended_ns().is_some() { return .None }
+        let next = GuestOwner.receive()?
+        if next is .Some(m) { return .Some(m) }
+    }
+    .None
+}
+
+priv fn guest_applied(r: wire.control.Reply, q: wire.control.Request, turn: u64) -> bool {
+    r.ok && r.matches(q) && r.turn == turn && r.decision == "applied" &&
+        r.delivery == "unknown" && r.presentation == "unknown" && r.effect == "unknown"
+}
+
+/// The owner may remove the decision on the way to the ledger. Never
+/// infer the missing decision from visible changes, even on recovery.
+priv fn guest_dispatch(mut s: core.Session, runner: view std.sync.Mutex<headless.Runner>, mut run: PrivateRun,
+    slot: PrivateSlot, move b: core.PrivateBaseline, q: wire.control.Request, lose: bool) -> Option<u64> needs { GuestServices } {
+    let v = b.projection()
+    let answer = run.admit(slot, .Some(guest_observation(v)), q.clone(), events.Rest.now())
+    let .Dispatch(d) = move answer else { return .None }
+    if d.slot != slot || d.kind != .Workspace || d.expected != guest_observation(v) { run.disconnect(slot); return .None }
+    let PrivateDispatch { approved, incoming, .. } = move d
+    let outcome: Option<core.PrivateOutcome> = try s.next_supervised(move b, .Workspace, v, move approved, move incoming)
+    let .Some(done) = move outcome else { run.disconnect(slot); return .None }
+    if s.decision_turn() != v.turn { runner.with { mut r => after_turn(s, mut r) } }
+    if done.ending.is_some() || v.turn == std.u64.MAX || s.decision_turn() != v.turn + 1 {
+        run.disconnect(slot)
+        return .None
+    }
+    if lose { run.disconnect(slot); return .Some(0) }
+    if !run.finish(slot, done.reply.clone(), events.Rest.now()) { return .None }
+    if !guest_applied(done.reply, q, s.decision_turn()) { return .None }
+    let changes = done.selection?
+    if changes.count != 1 || changes.changes[0] != .Some(.ExpectedFocus) { return .None }
+    .Some(done.reply.turn)
+}
+
+priv fn send_disposition(s: core.Session, pin: core.PrivateRecipient, slot: PrivateSlot, turn: u64, duplicate: bool) -> bool
+needs { GuestOwner, core.PrivateSupervisor, events.Rest } {
+    if s.is_locked() || s.ended_ns().is_some() { return false }
+    if !s.terminal_present(pin) || turn != 0 && !s.terminal_moved(pin) { return false }
+    if core.PrivateSupervisor.reserved() != .Some(slot.guest_ticket()) { return false }
+    let kind: u64 = if turn == 0 { 13 } else if duplicate { 12 } else { 11 }
+    GuestOwner.send(slot.message(kind, pin.window(), turn))
+}
+
+priv fn guest_recovery(mut s: core.Session, runner: view std.sync.Mutex<headless.Runner>, mut run: PrivateRun,
+    slot: PrivateSlot, pin: core.PrivateRecipient, turn: u64) -> bool needs { GuestServices } {
+    if !send_disposition(s, pin, slot, turn, false) { return false }
+    let .Some(again) = next_owner_message(mut s, runner) else { return false }
+    let .Some(q) = again.request(slot, pin.window()) else { return false }
+    if core.PrivateSupervisor.reserved() != .Some(slot.guest_ticket()) { return false }
+    let before = s.decision_turn()
+    match run.admit(slot, .None, q.clone(), events.Rest.now()) {
+        .Original(saved) => if turn == 0 || !guest_applied(saved, q, turn) { return false }
+        .Unknown => if turn != 0 { return false }
+        _ => return false
+    }
+    if s.decision_turn() != before || !send_disposition(s, pin, slot, turn, true) { return false }
+    let stop = next_owner_message(mut s, runner)
+    GuestOwner.revoke()
+    run.revoke()
+    if core.PrivateSupervisor.reserved().is_some() || !(run.admit(slot, .None, move q, events.Rest.now()) is .Denied) { return false }
+    stop == .Some(slot.message(4, pin.window(), 1))
+}
+
+priv fn guest_trial(mut s: core.Session, runner: view std.sync.Mutex<headless.Runner>) -> bool needs { GuestServices } {
+    defer GuestOwner.revoke()
+    let .Some(arm) = next_owner_message(mut s, runner) else { return false }
+    let .Some(slot) = GuestOwner.arm(arm) else { return false }
+    let .Some(pin) = s.pin_terminal(slot.guest_ticket()) else { return false }
+    if !GuestOwner.pin(pin.client()) || !GuestOwner.send(slot.message(10, pin.window(), 1)) { return false }
+    let .Some(packet) = next_owner_message(mut s, runner) else { return false }
+    // Only the owner's predicate can propose the operation. Bind the exact
+    // settled baseline before interpreting the actor's action or target.
+    let .Some(b) = s.terminal_move(pin) else { return false }
+    let now = events.Rest.now()
+    let op = PrivateOperation {
+        step: slot.step, kind: .Workspace, action: .MoveToWorkspace(settings.workspace_numbers()[1])
+        expected: guest_observation(b.projection()), from_ns: now, until_ns: slot.until_ns
+    }
+    let .Some(run) = PrivateRun.bind(slot.scope.run, slot.scope, slot.channel, [move op], now) else { return false }
+    defer run.revoke()
+    let .Some(q) = packet.request(slot, pin.window()) else { return false }
+    let .Some(turn) = guest_dispatch(mut s, runner, mut run, slot, move b, q, arm.second == 1) else { return false }
+    guest_recovery(mut s, runner, mut run, slot, pin, turn)
+}

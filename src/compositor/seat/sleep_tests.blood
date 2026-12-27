@@ -1,0 +1,263 @@
+namespace seat
+
+priv fn sleep_signal(leaving: bool) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Signal, serial: 1, sender: OWNER, path: MANAGER_PATH, interface: MANAGER, member: "PrepareForSleep" }
+    m.push_bool(leaving)
+    m
+}
+
+priv fn limit_reply(reply_to: u32, us: u64) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Reply, serial: 2, reply_to, sender: OWNER, signature: "v" }
+    m.payload.push_bytes(b"\x01t\x00\x00\x00\x00\x00\x00")
+    m.payload.push_u64_le(us)
+    m
+}
+
+priv fn preparing_reply(reply_to: u32, leaving: bool) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Reply, serial: 3, reply_to, sender: OWNER, signature: "v" }
+    m.payload.push_bytes(b"\x01b\x00\x00")
+    m.payload.push_u32_le(if leaving { 1 } else { 0 })
+    m
+}
+
+priv fn sleep_news(mut c: Control, now_ns: u64) -> Option<core.SleepNews> needs { Host } fails { core.SessionError } {
+    match move c.live_change(now_ns)? {
+        .None => .None
+        .Some(.Sleep(news)) => .Some(news)
+        .Some(.Given { fd, .. }) => { std.os.close_quiet(fd.take()); fail .TakenOver }
+        .Some(.Replaced { fd, .. }) => { std.os.close_quiet(fd.take()); fail .TakenOver }
+        .Some(.Stopped { .. }) | .Some(.Returned { .. }) | .Some(.Lost { .. }) | .Some(.MoreLogin) => fail .TakenOver
+    }
+}
+
+test "only the current manager on the manager path can prepare sleep and a damaged signal cannot mean return" {
+    let t = Talk { owner: OWNER }
+    let wrong = sleep_signal(false)
+    wrong.sender = ":1.999"
+    assert t.hear(wrong).event.is_none()
+    wrong.sender = OWNER
+    wrong.path = SESSION_PATH
+    assert t.hear(wrong).event.is_none()
+    wrong.path = MANAGER_PATH
+    wrong.interface = SESSION
+    assert t.hear(wrong).event.is_none()
+    wrong.interface = MANAGER
+    wrong.payload.set(0, 2)
+    assert t.hear(wrong).event is .Some(.SleepUnclear)
+    wrong.payload.set(0, 0)
+    wrong.descriptors = 1
+    assert t.hear(wrong).event is .Some(.SleepUnclear)
+    assert t.hear(sleep_signal(true)).event is .Some(.PrepareForSleep(true))
+    assert t.hear(sleep_signal(false)).event is .Some(.PrepareForSleep(false))
+}
+
+test "the delay descriptor survives preparation and an expired interval until its replacement arrives" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        errdefer c.close()
+        defer peer.close()
+        defer keys.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none()
+        let sent = asked(mut peer)?
+        assert sent.len() == 4 && sent[0].member == "AddMatch" && sent[1].member == "Inhibit"
+        let rule = sent[0].arguments("s")?
+        assert rule.text()?.contains("member='PrepareForSleep'")
+        let args = sent[1].arguments("ssss")?
+        assert args.text()? == "sleep" && args.text()? == "Platelet" && !args.text()?.is_empty() && args.text()? == "delay"
+        let limit = sent[2].arguments("ss")?
+        assert sent[2].member == "Get" && limit.text()? == MANAGER && limit.text()? == "InhibitDelayMaxUSec"
+        say(mut peer, wire.dbus.Message { kind: .Reply, serial: 4, reply_to: sent[0].serial, sender: bus.NAME }, [])?
+        let old = say_with_descriptor(mut peer, lock_reply(sent[1].serial))?
+        defer old.close()
+        say(mut peer, limit_reply(sent[2].serial, 3), [])?
+        say(mut peer, preparing_reply(sent[3].serial, false), [])?
+        assert sleep_news(mut c, 1)?.is_none() && c.wake().is_none()
+        c.input_due = .Some(2)
+        say_bytes(mut keys, input(1, 30, 1))?
+        c.collect_inputs()
+        say(mut peer, sleep_signal(true), [])?
+        assert sleep_news(mut c, 2)? == .Some(.Preparing { held: true, limit_us: .Some(3) })
+        assert c.event().is_none()
+        assert sleep_news(mut c, 10_000)?.is_none() && !is_closed(mut old)
+        assert c.live_event() is .Some(.Key { code: 30, down: true, .. })
+        say(mut peer, sleep_signal(false), [])?
+        assert sleep_news(mut c, 10_001)? == .Some(.Returned)
+        assert sleep_news(mut c, 10_002)?.is_none() && !is_closed(mut old)
+        let renewal = asked(mut peer)?
+        assert renewal.len() == 3 && renewal[0].member == "Inhibit"
+        let fresh = say_with_descriptor(mut peer, lock_reply(renewal[0].serial))?
+        defer fresh.close()
+        assert sleep_news(mut c, 10_003)?.is_none() && is_closed(mut old) && !is_closed(mut fresh)
+        c.close()
+        assert is_closed(mut fresh)
+    }
+}
+
+test "missing replies report a gap once and late grants cannot replace the next delay lock" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none() && c.wake() == .Some(SLEEP_REPLY_NS)
+        let sent = asked(mut peer)?
+        assert sleep_news(mut c, SLEEP_REPLY_NS)? == .Some(.Unprotected) && c.wake().is_none()
+        say(mut peer, sleep_signal(true), [])?
+        assert sleep_news(mut c, SLEEP_REPLY_NS)? == .Some(.Preparing { held: false, limit_us: .None })
+        say(mut peer, sleep_signal(false), [])?
+        assert sleep_news(mut c, SLEEP_REPLY_NS)? == .Some(.Returned)
+        assert sleep_news(mut c, SLEEP_REPLY_NS)?.is_none()
+        let renewal = asked(mut peer)?
+        let fresh = say_with_descriptor(mut peer, lock_reply(renewal[0].serial))?
+        defer fresh.close()
+        let late = say_with_descriptor(mut peer, lock_reply(sent[1].serial))?
+        defer late.close()
+        say(mut peer, limit_reply(renewal[1].serial, 0), [])?
+        assert sleep_news(mut c, SLEEP_REPLY_NS)? == .Some(.Unprotected)
+        assert is_closed(mut late) && !is_closed(mut fresh)
+        say(mut peer, preparing_reply(renewal[2].serial, true), [])?
+        assert sleep_news(mut c, SLEEP_REPLY_NS)? == .Some(.Preparing { held: true, limit_us: .Some(0) })
+        assert !is_closed(mut fresh)
+    }
+}
+
+test "a replacement manager must issue its own delay descriptor; stale replies and signals are discarded" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none()
+        let sent = asked(mut peer)?
+        say(mut peer, wire.dbus.Message { kind: .Reply, serial: 4, reply_to: sent[0].serial, sender: bus.NAME }, [])?
+        let old = say_with_descriptor(mut peer, lock_reply(sent[1].serial))?
+        defer old.close()
+        say(mut peer, owner_changed(OWNER, ""), [])?
+        assert sleep_news(mut c, 1)? == .Some(.Unprotected)
+        assert !is_closed(mut old) && c.wake().is_none()
+        say(mut peer, owner_changed("", ":1.93"), [])?
+        say(mut peer, sleep_signal(true), [])?
+        say(mut peer, limit_reply(sent[2].serial, 123), [])?
+        assert sleep_news(mut c, 2)?.is_none() && c.sleep.limit_us.is_none()
+        assert sleep_news(mut c, 3)?.is_none()
+        let renewed = asked(mut peer)?
+        assert renewed.len() == 3 && renewed[0].member == "Inhibit"
+        let stale = say_with_descriptor(mut peer, lock_reply(renewed[0].serial))?
+        defer stale.close()
+        assert sleep_news(mut c, 4)?.is_none() && is_closed(mut stale) && !is_closed(mut old)
+        let m = lock_reply(renewed[0].serial)
+        m.sender = ":1.93"
+        let fresh = say_with_descriptor(mut peer, m)?
+        defer fresh.close()
+        let prepare = sleep_signal(true)
+        prepare.sender = ":1.93"
+        say(mut peer, prepare, [])?
+        assert sleep_news(mut c, 5)? == .Some(.Preparing { held: true, limit_us: .None })
+        assert is_closed(mut old) && !is_closed(mut fresh)
+    }
+}
+
+test "a refused subscription and a malformed delay value do not promise any protection" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none()
+        let sent = asked(mut peer)?
+        say(mut peer, wire.dbus.Message { kind: .Error, serial: 2, reply_to: sent[0].serial, sender: bus.NAME, error: "org.example.Refused" }, [])?
+        say(mut peer, preparing_reply(sent[2].serial, false), [])?
+        say(mut peer, preparing_reply(sent[3].serial, true), [])?
+        assert sleep_news(mut c, 1)? == .Some(.Unprotected)
+        assert sleep_news(mut c, 2)? == .Some(.Unprotected)
+        assert sleep_news(mut c, 3)? == .Some(.Preparing { held: false, limit_us: .None })
+    }
+}
+
+test "a silent subscription expires independently of a newer grant and neither deadline polls" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none()
+        let first = asked(mut peer)?
+        assert first.len() == 4
+        let old = say_with_descriptor(mut peer, lock_reply(first[1].serial))?
+        defer old.close()
+        say(mut peer, sleep_signal(false), [])?
+        let now = SLEEP_REPLY_NS - 1
+        assert sleep_news(mut c, now)? == .Some(.Returned)
+        assert sleep_news(mut c, now)?.is_none()
+        let renewal = asked(mut peer)?
+        assert renewal.len() == 3 && !listed(c, now) && listed(c, SLEEP_REPLY_NS)
+        assert sleep_news(mut c, SLEEP_REPLY_NS)? == .Some(.Unprotected)
+        assert c.wake() == .Some(now + SLEEP_REPLY_NS) && !listed(c, SLEEP_REPLY_NS)
+        let fresh = say_with_descriptor(mut peer, lock_reply(renewal[0].serial))?
+        defer fresh.close()
+        assert sleep_news(mut c, SLEEP_REPLY_NS)?.is_none()
+        assert is_closed(mut old) && !is_closed(mut fresh)
+        assert sleep_news(mut c, now + SLEEP_REPLY_NS)? == .Some(.Unprotected)
+        assert c.wake().is_none() && !listed(c, std.u64.MAX)
+        assert sleep_news(mut c, std.u64.MAX)?.is_none() && !is_closed(mut fresh)
+        say(mut peer, sleep_signal(true), [])?
+        assert sleep_news(mut c, std.u64.MAX)? == .Some(.Preparing { held: true, limit_us: .None })
+    }
+}
+
+test "a full batch of login changes defers a ready key through the sleep signal behind it" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none()
+        let _ = asked(mut peer)?
+        say_bytes(mut keys, input(1, 30, 1))?
+        c.collect_inputs()
+        c.input_due = .Some(0)
+        for _ in 1..core.LOANS_PER_TURN { say(mut peer, sleep_signal(true), [])? }
+        say(mut peer, sleep_signal(false), [])?
+        for _ in 1..core.LOANS_PER_TURN {
+            assert sleep_news(mut c, 1)? == .Some(.Preparing { held: false, limit_us: .None })
+        }
+        match move c.live_change(1)? {
+            .Some(.MoreLogin) => {}
+            .Some(.Replaced { fd, .. }) => { std.os.close_quiet(fd.take()); assert false }
+            .Some(.Given { fd, .. }) => { std.os.close_quiet(fd.take()); assert false }
+            .None | .Some(.Sleep(_)) | .Some(.Stopped { .. }) | .Some(.Returned { .. }) | .Some(.Lost { .. }) => assert false
+        }
+        assert c.login_backlog && listed(c, 1) && c.event().is_none()
+        assert sleep_news(mut c, 1)? == .Some(.Returned)
+        assert sleep_news(mut c, 1)?.is_none() && !c.login_backlog
+        assert c.live_event() is .Some(.Key { code: 30, down: true, .. })
+    }
+}
+
+test "subscribing before the bus greeting queues all three sleep requests behind the greeting" {
+    provide { Host } {
+        let (near, peer) = pair()?
+        defer peer.close()
+        let l = Logind.over(bus.Bus.over(move near)?)
+        let c = Control.over(move l, "self", [], [], settings.Touchpad {})
+        defer c.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none()
+        let greeting = heard(mut peer)?
+        assert greeting.view_of() == std.bytes.of_str(bus.GREETING).view_of()
+        say_bytes(mut peer, WELCOME)?
+        assert sleep_news(mut c, 1)?.is_none()
+        let sent = heard(mut peer)?
+        assert sent.len() > c.sleep.inhibit.len() + c.sleep.limit.len() + c.sleep.preparing.len()
+        assert c.logind.talk.pending.any({ p => p.request == .Inhibit })
+        assert c.logind.talk.pending.any({ p => p.request == .ReadDelay })
+        assert c.logind.talk.pending.any({ p => p.request == .ReadPreparing })
+        assert c.sleep.answer_by.is_some() && !c.sleep.granted
+    }
+}

@@ -1,0 +1,397 @@
+namespace core.frame
+
+/// Every monitor with its clock and its images, and what it takes to get a frame on its way.
+@derive(Eq) pub struct Monitors {
+    priv all: Vec<Output>
+    priv next_output: [u32; 256] = [0; 256]
+    priv refusal: Option<core.RefusedMonitor> = .None
+    priv names: Names
+    priv backdrop: Backdrop
+    priv detour: core.Detour = core.Detour {}
+    /// Another virtual terminal has the displays.
+    priv paused: bool = false
+    /// The session ends, and no new picture is made.
+    priv finishing: bool = false
+    /// Whether the session was locked when `settle` last looked.
+    priv locked: bool = false
+    priv cursor_plan: core.Plan = core.Plan { hardware_layers: [], vrr: false, tearing: false }
+    priv reads: CursorReads = CursorReads {}
+    priv scratch: Scratch
+    pub changes: Changes
+}
+
+/// What monitors show behind windows. The moving one asks for a new frame at every refresh.
+@derive(Copy, Eq, Show) pub enum Backdrop { Still, Moving }
+
+pub fn Monitors.new(backdrop: Backdrop) -> Monitors { Monitors { all: Vec.with_capacity<Output>(core.MONITOR_ROOM), names: Names.new(), backdrop, scratch: Scratch.new(), changes: Changes.new() } }
+
+/// Has another GPU draw a monitor's pictures. Call it before the first turn.
+pub fn Monitors.detour(mut m: Monitors, move d: core.Detour) { m.detour = d }
+
+/// In no order. Where they stand is in their `area`.
+pub fn Monitors.all(m: Monitors) -> [Output] from { m } { m.all.view_of() }
+
+/// When a frame is due without an event: a monitor could not take its frame and gets another try.
+pub fn Monitors.wake(m: Monitors) -> Option<u64> {
+    if m.holds_back() { return .None }
+    let first: Option<u64> = .None
+    for o in m.all {
+        if o.cursor.retry is .Some(at) && !(first is .Some(f) && f <= at) { first = .Some(at) }
+        if o.due() is .Some(at) && !(first is .Some(f) && f <= at) { first = .Some(at) }
+    }
+    first
+}
+
+/// No new picture is made from now on.
+pub fn Monitors.finish(mut m: Monitors) { m.finishing = true }
+
+/// Whether no frame is on its way.
+pub fn Monitors.are_still(m: Monitors) -> bool { !m.all.any { o => o.card == .Flipping } }
+
+/// Whether nothing may be shown now.
+fn Monitors.holds_back(m: Monitors) -> bool { m.paused || m.finishing }
+
+/// Whether another program has the displays.
+pub fn Monitors.are_paused(m: Monitors) -> bool { m.paused }
+
+pub fn Monitors.pause(mut m: Monitors) {
+    m.paused = true
+    for o in mut m.all { o.refresh.stop() }
+}
+
+pub fn Monitors.resume(mut m: Monitors) {
+    m.paused = false
+    for o in mut m.all { o.regained() }
+}
+
+/// Discard stale timing and retry delays without changing terminal ownership,
+/// pending flips or which buffers the driver might still use.
+pub fn Monitors.replace_after_sleep(mut m: Monitors) requires m.locked {
+    for o in mut m.all {
+        o.dirty = true
+        o.deadline = .None
+        o.clock = Clock { period_ns: o.clock.period_ns }
+        o.rests_until = 0
+        o.refusals = 0
+    }
+}
+
+/// Has every monitor drawn again that shows something else by now.
+pub fn Monitors.settle(mut m: Monitors, lock: core.lock.Lock) {
+    if m.locked == lock.locked { return }
+    m.locked = lock.locked
+    for o in mut m.all {
+        o.refresh.stop()
+        if m.locked { o.overlay = .None; o.deadline = .None }
+        o.dirty = true
+    }
+}
+
+pub fn Monitors.names(m: Monitors) -> view Names from { m } { m.names }
+
+/// A refused connection or stale removal must not reach the registry or change the layout.
+pub fn Monitors.hear(mut m: Monitors, settings: settings.Settings, e: core.ScreenEvent, mut buffers: core.buffers.Buffers, now: u64) -> bool needs { core.Painter, core.Screens } {
+    match e {
+        .Cursor { .. } => {}
+        .Connected { output, connector, model, serial, gpu, w, h, millihertz, layouts, reads_on, refresh, .. } => {
+            let route = match try m.place(settings, output, gpu, connector, model, serial, w, h, layouts.len(), reads_on, millihertz, refresh) {
+                .Ok(route) => route
+                .Err(error) => {
+                    let name = if (try core.Connector.named(gpu, connector)).is_ok() { connector.clone() } else { "unknown" }
+                    m.refusal = .Some(core.RefusedMonitor { output, connector: name, error })
+                    return false
+                }
+            }
+            core.Painter.connect(output, connector, gpu, w.to_u32(), h.to_u32(), layouts)
+            if route != .Own { core.Painter.route(output, route) }
+        }
+        .Gone { output } => {
+            let .Some(i) = m.all.find_index { o => o.id == output } else { return false }
+            m.scratch.displays.hear(mut m.all[i], e, mut buffers)
+            m.leave(output)
+            m.changes.disconnect(output)
+            core.Painter.disconnect(output)
+        }
+        .Flipped { output, .. } | .Unknown { output, .. } | .Cleared { output, .. } | .Imported { output, .. } | .Failed { output, .. } => {
+            let .Some(i) = m.all.find_index { o => o.id == output } else { return false }
+            let at = m.moment(now)
+            m.scratch.displays.hear(mut m.all[i], e, mut buffers)
+            let step = m.all[i].on_screen(e, at)
+            m.follow(i, step, now)
+        }
+    }
+    true
+}
+
+priv fn Monitors.moment(m: Monitors, now: u64) -> Moment { Moment { now, held_back: m.holds_back(), locked: m.locked, backdrop: m.backdrop } }
+
+/// A refusal can change the route once. No other work starts until the next turn.
+fn Monitors.follow(mut m: Monitors, i: u64, step: Step, now: u64) needs { core.Painter, core.Screens } {
+    let o = m.all[i]
+    let_go(mut o)
+    let next: Step = match step {
+        .Nothing => .Nothing
+        .Reroute => .Reroute
+        .Import { slot, buffer } => match try core.Screens.import(o.id, buffer) {
+            .Ok(_) => { o.took(slot); .Nothing }
+            .Err(error) => o.spurned(error, now)
+        }
+        .Show { slot, ready, version } => match try m.scratch.painted(mut o, slot, ready) {
+            .Ok(_) => {
+                assert o.images.at(slot).is_some()
+                o.images.sent(slot)
+                o.sent(version, now, m.locked)
+                o.goes_ahead(m.backdrop)
+                .Nothing
+            }
+            .Err(error) => o.declined(error, now)
+        }
+    }
+    if next is .Reroute { reroute(mut o) }
+    m.all[i] = o
+}
+
+/// Has the painter use the route that `o` just changed to.
+priv fn reroute(mut o: Output) needs { core.Painter, core.Screens } {
+    let_go(mut o)
+    o.cursor.unavailable = .None
+    core.Painter.route(o.id, o.route)
+}
+
+/// Gives back the images that nothing needs any more.
+priv fn let_go(mut o: Output) needs { core.Screens } { while o.images.spent() is .Some(fb) { core.Screens.release(o.id, fb) } }
+
+pub fn Monitors.flying(m: Monitors, id: core.OutputId, submission: core.Submission) -> Option<Output> { .Some(m.all[m.all.find_index({ o => o.id == id && o.awaits(submission) })?]) }
+
+/// The submission, and at most one newer picture with the painter or waiting behind it.
+pub fn Monitors.retains(m: Monitors, id: core.OutputId, version: u64) -> bool {
+    let .Some(i) = m.all.find_index({ o => o.id == id }) else { return false }
+    let o = m.all[i]
+    (o.card == .Flipping || o.card == .Unknown) && o.submitted == .Some(version) || (o.asked is .Some(a) && a.asked.version == .Some(version)) || o.images.ready_version() == .Some(version)
+}
+
+pub fn Monitors.are_covered(m: Monitors) -> bool { m.cursors_clear() && !m.all.any { o => o.is_exposed() } }
+
+pub fn Monitors.place_of(m: Monitors, id: core.OutputId) -> Option<(core.Rect, settings.Turn)> {
+    let o = m.all[m.all.find_index({ o => o.id == id })?]
+    .Some((o.area, o.turn))
+}
+
+/// The GPUs of those monitors.
+pub fn Monitors.gpus(m: Monitors, outputs: [Option<core.OutputId>; 2]) -> core.pictures.Gpus {
+    let (found, count) = (core.pictures.NO_GPU, 0u64)
+    for i in 0..outputs.len() {
+        let .Some(output) = outputs[i] else { continue }
+        if i > 0 && outputs[0] == outputs[i] { continue }
+        for o in m.all {
+            if output != o.id || count > 0 && found.all[0] == .Some(o.artist()) { continue }
+            found.all[count] = .Some(o.artist())
+            count += 1
+            break
+        }
+    }
+    found
+}
+
+priv fn Monitors.leave(mut m: Monitors, output: core.OutputId) {
+    let .Some(i) = m.all.find_index { o => o.id == output } else { return }
+    let plane = m.all[i].cursor
+    // Gone can also mean that the worker stopped answering. There is no
+    // evidence of a successful plane disable in that report.
+    if plane.pending.is_some() || plane.confirmed.is_some() || plane.uncertain { m.reads.lost = true }
+    m.names.leave(m.all[i].monitor)
+    let _ = m.all.try_remove(i)
+    m.names.line_up(mut m.all)
+}
+
+pub fn Monitors.refused_monitor(mut m: Monitors) -> Option<core.RefusedMonitor> { std.mem.replace(mut m.refusal, .None) }
+
+/// Validate the whole layout before recording a name, reserving a number or starting work.
+priv fn Monitors.place(mut m: Monitors, settings: settings.Settings, id: core.OutputId, gpu: core.GpuId, name: str, model: str, serial: str, w: i32, h: i32, layouts: u64, reads_on: bool, millihertz: u32, refresh: core.RefreshSupport) -> core.Route fails { core.ConnectionError } {
+    let connector = core.Connector.check(gpu, name, w, h, layouts)?
+    id.check(m.next_output[id.source()])?
+    for o in m.all {
+        if o.id == id { fail .Reused }
+        if o.connector == connector { fail .Duplicate }
+    }
+    if m.all.len() >= core.MONITOR_ROOM { fail .Full }
+    let turn = settings.turn(name)
+    let (wide, high) = if turn.sideways() { (h, w) } else { (w, h) }
+    let percent = settings.scale(name)
+    if percent < 50 || percent > 400 { fail .Size }
+    let projection = Projection.new(Scale.percent(percent), wide, high)
+    let .Some(area) = projection.logical() else { fail .Outside }
+    let room = std.i32.MAX - area.w
+    for o in m.all { if o.area.w > room { fail .Outside }; room -= o.area.w }
+    let monitor = m.names.arrive(Nameplate { gpu, connector: name.clone(), model: model.clone(), serial: serial.clone() })
+    let route: core.Route = if m.detour.connector == name { m.detour.route } else { .Own }
+    let output = Output { id, connector, monitor, gpu, clock: Clock.new(millihertz), refresh: Refresh { support: refresh, millihertz }, area, projection, turn, images: Images { reads_on, ahead: route.ahead() }, route, best: route }
+    assert output.picture() == core.Rect { x: 0, y: 0, w, h }
+    m.next_output[id.source()] = id.raw + 1
+    m.all.push(output)
+    m.names.line_up(mut m.all)
+    m.changes.connect(id)
+    route
+}
+
+pub fn Monitors.look_at(mut m: Monitors, lock: core.lock.Lock, desk: core.desk.Desk, panels: core.panels.Panels, output: core.OutputId, skip: u64 = 0) {
+    m.scratch.look_at(lock, desk, panels, output, skip)
+}
+
+pub fn Monitors.sights(m: Monitors) -> [core.Sight] from { m } { m.scratch.sights() }
+
+pub fn Monitors.present(mut m: Monitors, lock: core.lock.Lock, desk: core.desk.Desk, panels: core.panels.Panels, cover: core.lock.Cover, pictures: core.pictures.Pictures, mut textures: Textures, mut surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, now: u64) needs { core.Painter, core.Screens } {
+    if m.holds_back() { return }
+    for i in 0..m.all.len() {
+        let o = m.all[i]
+        if o.waits_for_loss(lock, desk, panels, pictures, textures) { continue }
+        let windows = visible_windows(desk, o.id, lock.locked)
+        // An app cursor or drag icon can displace a covering window at the scene limit.
+        let others = panels.count()
+        if o.overlay.is_some() { others += 1 }
+        if o.cursor.paint is .Some(pointer) && pointer.image is .App(_, _) { others += 1 }
+        if m.changes.look(o.id, windows, pictures, others, .Some(o.artist())) { o.dirty = true }
+        let (changed, transient, fading) = m.changes.look_at_panels(o.id, lock, desk, panels, pictures, o.artist())
+        o.transient = transient
+        if changed || fading { o.dirty = true }
+        let shown = if lock.locked && !panels.guards(o.id) { cover } else { core.lock.NO_COVER }
+        if o.cover != shown { o.cover = shown; o.dirty = true }
+        if o.card == .Idle && o.asked.is_none() {
+            o.notify = false
+            if !o.dirty {
+                let cursor_waits = !lock.locked && o.cursor.paint is .Some(mark) && mark.image is .App(id, _) && pictures.waiting(surfaces, id, o.id, m.changes, .Some(o.artist()))
+                let icon_waits = !lock.locked && o.overlay is .Some(icon) && pictures.waiting(surfaces, icon.picture, o.id, m.changes, .Some(o.artist()))
+                o.notify = cursor_waits || icon_waits || core.in_front(lock, desk, panels, o.id, { sight => pictures.waiting(surfaces, sight.picture, o.id, m.changes, .Some(o.artist())) })
+                if !o.notify { o.deadline = .None }
+            }
+        }
+        m.all[i] = o
+        let .Some(at) = o.can_start(true) else { continue }
+        m.scratch.look_at(lock, desk, panels, o.id, 0, 1)
+        let candidate: Option<Read> = if lock.locked || o.overlay.is_some() || o.cursor.paint.is_some() || o.projection.scale != Scale.ONE { .None } else { m.scratch.candidate(o, desk, pictures, surfaces, buffers) }
+        let path: Path = if candidate.is_some() { .Direct } else { o.path(lock.locked, m.sights(), pictures) }
+        // A changed scene can invalidate an earlier direct deadline.
+        if o.paint_failure.is_some() {
+            if path != .Direct { m.all[i].deadline = .None; continue }
+        } else if candidate.is_none() && o.images.next().is_none() { m.all[i].deadline = .None; continue }
+        // Cover private pictures at once. Later lock frames can still take fresh input.
+        let immediate = if lock.locked { o.is_exposed() } else { m.backdrop == .Moving && m.sights().is_empty() }
+        if m.all[i].ready_at(path, now, immediate, at) { m.frame(i, lock, desk, panels, pictures, mut textures, mut surfaces, mut buffers, candidate, now) }
+    }
+    surfaces.bind_feedback(m)
+}
+
+/// Gets one monitor's next frame on its way.
+priv fn Monitors.frame(mut m: Monitors, output: u64, lock: core.lock.Lock, desk: core.desk.Desk, panels: core.panels.Panels, pictures: core.pictures.Pictures, mut textures: Textures, mut surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, candidate: Option<Read>, now: u64) needs { core.Painter, core.Screens } {
+    let o = m.all[output]
+    if o.paint_failure.is_none() && o.tries_again() { reroute(mut o); o.deadline = .Some(o.clock.plan(.Prepare, now)) }
+    if !lock.locked && o.shows_windows && o.deadline is .Some(d) && d.path == .Repeat && o.images.current() is .Some(fb) {
+        match try m.scratch.repeat(mut o, fb) {
+            .Ok(_) => {
+                o.begins(now)
+                o.notify = false
+                o.sent(.Some(pictures.version()), now, lock.locked)
+                m.changes.include(o.id, pictures, mut surfaces)
+            }
+            .Err(error) => { if o.declined(error, now) is .Reroute { reroute(mut o) } }
+        }
+        m.all[output] = o
+        return
+    }
+    match try m.scratch.direct(mut o, lock.locked, pictures, candidate, mut buffers) {
+        .Ok(shown) => {
+            if !shown && (o.paint_failure.is_some() || o.images.next().is_none()) {
+                // Wait for the worker or a matching clear before painting.
+                o.dirty = true
+                o.deadline = .None
+                m.all[output] = o
+                return
+            }
+            o.notify = false
+            o.dirty = false
+            o.begins(now)
+            if !shown && o.deadline is .Some(d) && d.path == .Direct {
+                let fallback = o.clock.plan(.Paint, now)
+                o.deadline = .Some(Deadline { start: d.start, target: d.target, begun: d.begun, ..fallback })
+            }
+            o.started = now
+            // The bare lock cover has no app callbacks. A shell lock panel does.
+            let version: Option<u64> = if lock.locked && m.sights().is_empty() { .None } else { .Some(pictures.version()) }
+            if shown {
+                let picture = m.sights()[0].picture
+                m.changes.after_direct(o.id, picture, pictures)
+                o.cursor_flying = .None
+                o.cursor_frame = .None
+                o.sent(version, now, lock.locked)
+            } else if o.images.next() is .Some(slot) {
+                o.asks(slot, lock.locked, version)
+                if !lock.locked && o.cursor.paint.is_some() && o.images.at(slot).is_some() { o.cursor_counts.painted += 1 }
+                m.scratch.ask(mut m.changes, o, lock, desk, panels, pictures, mut textures, mut buffers)
+            }
+            if shown || (o.images.next() is .Some(slot) && o.images.at(slot).is_some()) {
+                m.changes.include(o.id, pictures, mut surfaces)
+            }
+        }
+        .Err(error) => {
+            o.rejected_picture(error)
+            o.direct_failed(error, now, candidate.is_some())
+        }
+    }
+    m.all[output] = o
+}
+
+pub fn Monitors.painted(mut m: Monitors, e: core.PaintEvent, now: u64) needs { core.Painter, core.Screens } {
+    if e is .OpeningReady { gpu } {
+        for o in mut m.all { o.opening_ready(gpu) }
+        return
+    }
+    for o in mut m.all { if o.cursor.hear(e, o.artist()) { o.dirty = true } }
+    let id = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output, _ => return }
+    let .Some(i) = m.all.find_index { o => o.id == id } else { return }
+    let .Some(open) = m.all[i].asked else { return }
+    if !m.all[i].waits_for(e, open.slot) { return }
+    let cancelled = m.changes.cancelled(id)
+    match e {
+        .Made { slot, .. } => m.changes.made(id, slot)
+        .Drawn { .. } => {
+            let started = m.all[i].started
+            m.all[i].clock.drew(started, now)
+            m.changes.drew(id)
+        }
+        .Failed { .. } => m.changes.failed(id)
+        _ => return
+    }
+    let at = m.moment(now)
+    if cancelled { at.held_back = true }
+    let step = m.all[i].on_paint(e, at)
+    m.follow(i, step, now)
+}
+
+/// Where a monitor is on the desktop. One that is gone is nowhere, at the corner that all others are measured from.
+pub fn Monitors.corner(m: Monitors, id: Option<core.OutputId>) -> core.Rect {
+    if m.all.find_index({ o => id == .Some(o.id) }) is .Some(i) { m.all[i].area } else { core.Rect { x: 0, y: 0, w: 0, h: 0 } }
+}
+
+/// The GPUs of all monitors that a place on the desktop reaches.
+pub fn Monitors.gpus_at(m: Monitors, place: core.Rect) -> core.pictures.Gpus {
+    let (found, count) = (core.pictures.NO_GPU, 0u64)
+    for o in m.all {
+        if !o.area.overlaps(place) || count == found.all.len() || found.all.any({ g => g == .Some(o.artist()) }) { continue }
+        found.all[count] = .Some(o.artist())
+        count += 1
+    }
+    found
+}
+
+/// In desktop coordinates. Each intersected output draws its own clipped part.
+@derive(Copy, Eq) pub struct Overlay { pub picture: core.pictures.PictureId, pub area: core.Rect, pub version: u64 }
+
+pub fn Monitors.drag_icon(mut m: Monitors, icon: Option<Overlay>) {
+    for o in mut m.all {
+        let next: Option<Overlay> = if !m.locked && !m.paused && icon is .Some(item) && !item.area.cut(o.area).is_empty() { icon } else { .None }
+        if o.overlay == next { continue }
+        o.overlay = next
+        o.dirty = true
+        o.notify = false
+    }
+}

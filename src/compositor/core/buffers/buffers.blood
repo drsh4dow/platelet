@@ -1,0 +1,278 @@
+namespace core.buffers
+
+/// The memory that apps draw into, and who still needs it. Each commit
+/// that shows a buffer is a `Use`. Each possible reader holds that use
+/// until it can prove that it has finished.
+@derive(Eq, Show) pub struct Buffers {
+    priv pools: core.Pool<Memory>
+    priv all: core.Pool<Buffer>
+    priv admission: Admission
+    priv drawings: Drawings
+    priv uses: core.Pool<Use>
+    priv asked: core.Pool<Asked>
+    priv plans: core.Pool<Plan>
+    pub timelines: Timelines
+    /// Uses that nobody holds any more, and whose apps don't know yet.
+    priv over: Vec<core.Key>
+    /// Textures of buffers that are gone.
+    priv spent: Vec<core.TextureId>
+}
+
+/// Shared memory of an app. It stays open for as long as a buffer lies in it. Only the painter reads it, and
+/// never through a mapping, because the app can take it away at any time.
+@derive(Copy, Eq, Show) priv struct Memory { client: core.ClientId, fd: events.Lent, size: i32, buffers: u32 = 0, named: bool = true }
+
+/// Where its pixels are: in shared memory, which has to be copied, or on a GPU.
+@derive(Copy, Eq, Show) pub enum Source { Shared(core.Pixels), Gpu(core.DmaBuf) }
+
+@derive(Eq, Show) pub struct Buffer {
+    pub client: core.ClientId
+    pub id: wire.wl_buffer.Id
+    pub source: Source
+    /// What GPUs know a GPU buffer by, once one had to draw it. It lasts as long as the buffer.
+    pub texture: Option<core.TextureId> = .None
+    /// The GPUs that turned out not to be able to read it.
+    pub refused: core.pictures.Gpus = core.pictures.NO_GPU
+    priv life: core.apps.Life
+    priv memory: core.Key
+    /// The first use to acquire these pixels, or zero while none can read.
+    pub content: u64 = 0
+    priv readable: u32 = 0
+    priv checking: Option<core.Key> = .None
+    priv uses: u32 = 0
+    /// Whether the app still has an object for it.
+    priv named: bool = true
+}
+
+@derive(Copy, Eq, Show) priv enum Acquire { Waiting, Ready, Abandoned }
+
+/// One commit that shows a buffer. `acquire` says when the app is done drawing, and `free` is the point that it wants
+/// to be told with. Without one it gets an event. `asked` is the last of those who want to hear of it besides.
+@derive(Copy, Eq, Show) priv struct Use { buffer: core.Key, departure: u32 = 0, holds: u32 = 1, acquire: Acquire = .Waiting, free: Option<Point>, drawn: Drawn = Drawn {}, asked: core.Key = core.Key.NONE }
+
+@derive(Copy, Eq, Show) priv struct Asked { callback: wire.wl_callback.Id, life: core.apps.Life, before: core.Key }
+
+/// How much memory one app may share at a time, in pools and GPU buffers. Each stands for one of the descriptors
+/// that Platelet can have. How large they are costs nothing, because none is mapped.
+priv const MOST_SHARED: u64 = 256
+
+/// What GPUs can take, as Wayland and as the kernel call it.
+pub const FORMATS: [(wire.wl_shm.Format, u32); 4] = [(.Argb8888, 0x34325241), (.Xrgb8888, 0x34325258), (.Abgr8888, 0x34324241), (.Xbgr8888, 0x34324258)]
+
+/// Reserve a batch of new buffers and all admitted uses and their replies.
+/// At a scene cleanup a spent texture can have belonged to a named GPU
+/// buffer or one retained by a use after its name was destroyed.
+pub fn Buffers.new() -> Buffers {
+    Buffers {
+        pools: core.Pool.new()
+        all: core.Pool.with_capacity<Buffer>(core.MESSAGES_PER_TURN)
+        admission: Admission.new()
+        drawings: Drawings.new()
+        uses: core.Pool.with_capacity<Use>(CAPACITY)
+        asked: core.Pool.with_capacity<Asked>(CAPACITY)
+        plans: core.Pool.new()
+        timelines: Timelines.new()
+        over: Vec.with_capacity<core.Key>(CAPACITY)
+        spent: Vec.with_capacity<core.TextureId>(CAPACITY + MOST_SHARED * core.CLIENT_PLACES)
+    }
+}
+
+pub fn Buffers.get(b: Buffers, key: core.Key) -> Option<view Buffer> from { b } { b.all.get(key) }
+
+/// The buffer that a commit shows.
+pub fn Buffers.shown(b: Buffers, commit: core.Key) -> Option<view Buffer> from { b } { b.all.get(b.uses.get(commit)?.buffer) }
+
+/// The key of that buffer.
+pub fn Buffers.shown_key(b: Buffers, commit: core.Key) -> core.Key { if b.uses.get(commit) is .Some(u) { u.buffer } else { core.Key.NONE } }
+
+/// How large it is, and how it stores its pixels.
+pub fn Buffer.content(b: Buffer) -> core.surfaces.Content {
+    match b.source {
+        .Shared(p) => core.surfaces.Content { w: p.w.to_i32(), h: p.h.to_i32(), format: p.format }
+        .Gpu(d) => core.surfaces.Content { w: d.w.to_i32(), h: d.h.to_i32(), format: d.format }
+    }
+}
+
+/// Whether the app may share more memory. What it gave up counts while something still lies in it.
+pub fn Buffers.has_room(b: Buffers, client: core.ClientId) -> bool {
+    let held: u64 = 0
+    for m in b.pools.all() { if m.client == client { held += 1 } }
+    for f in b.all.all() { if f.client == client && f.source is .Gpu(_) { held += 1 } }
+    for p in b.plans.all() { if p.client == client && p.first is .Some(plane) && plane.fd.is_some() { held += 1 } }
+    held < MOST_SHARED
+}
+
+/// Takes over a descriptor that `core.Clients.keep` gave.
+pub fn Buffers.share(mut b: Buffers, client: core.ClientId, fd: events.Lent, size: i32) -> core.Key { b.pools.add(Memory { client, fd, size }) }
+
+/// False if the memory would get smaller.
+pub fn Buffers.grow(mut b: Buffers, pool: core.Key, size: i32) -> bool {
+    let .Some(m) = b.pools.get(pool) else { return true }
+    if size < m.size { return false }
+    b.pools.change(pool) { mut m => m.size = size }
+}
+
+/// A buffer in shared memory. Nothing if it doesn't fit in there.
+pub fn Buffers.add(mut b: Buffers, id: wire.wl_buffer.Id, life: core.apps.Life, pool: core.Key, offset: i32, w: i32, h: i32, stride: i32, format: u32) -> Option<core.Key> {
+    let m = b.pools.get(pool)?
+    if offset < 0 || w <= 0 || h <= 0 || stride.to_i64() < w.to_i64() * 4 { return .None }
+    if offset.to_i64() + stride.to_i64() * h.to_i64() > m.size.to_i64() { return .None }
+    let pixels = core.Pixels { fd: m.fd, offset: offset.to_u32(), stride: stride.to_u32(), w: w.to_u32(), h: h.to_u32(), format }
+    let key = b.all.add(Buffer { client: m.client, id, source: .Shared(pixels), life, memory: pool })
+    let _ = b.pools.change(pool) { mut m => m.buffers += 1 }
+    .Some(key)
+}
+
+/// A GPU buffer. Takes over its descriptor, which `core.Clients.keep` gave.
+pub fn Buffers.add_gpu(mut b: Buffers, client: core.ClientId, id: wire.wl_buffer.Id, life: core.apps.Life, from: core.DmaBuf) -> core.Key { b.all.add(Buffer { client, id, source: .Gpu(from), life, memory: core.Key.NONE }) }
+
+/// The buffer owns one texture until its last use ends and its name is gone.
+pub fn Buffers.set_texture(mut b: Buffers, key: core.Key, texture: core.TextureId) {
+    let assigned = b.all.change(key) { mut f =>
+        assert f.source is .Gpu(_) && f.uses > 0 && f.texture.is_none() && texture.raw != 0
+        f.texture = .Some(texture)
+    }
+    assert assigned
+}
+
+/// `gpu` can't read the buffer.
+pub fn Buffers.refuse(mut b: Buffers, key: core.Key, gpu: core.GpuId) { let _ = b.all.change(key) { mut f => f.refused.add(gpu) } }
+
+/// A texture that nobody needs any more, because its buffer is gone.
+pub fn Buffers.next_spent(mut b: Buffers) -> Option<core.TextureId> {
+    if b.spent.is_empty() { .None } else { (try b.spent.pop()).ok() }
+}
+
+/// A commit shows a buffer from now on, and whoever commits holds that. `acquire` says when the app is done drawing.
+/// Without it the buffer itself knows. The result names nothing if there is no such buffer.
+pub fn Buffers.begin(mut b: Buffers, key: core.Key, acquire: Option<Point>, free: Option<Point>) -> core.Key needs { core.Sharing } fails { core.Fault } {
+    b.attach(key, acquire, free, core.Key.NONE, 0)?
+}
+
+/// Reserve a use and all its replies before asking for a wait. Only an attachment
+/// displacing an existing commit of this app can use the replacement allowance.
+pub fn Buffers.replace(mut b: Buffers, key: core.Key, acquire: Option<Point>, free: Option<Point>, old: core.Key, releases: [wire.wl_callback.Id], apps: core.apps.Apps) -> core.Key needs { core.Sharing } fails { core.Fault } {
+    let commit = b.attach(key, acquire, free, old, releases.len())?
+    if commit == core.Key.NONE || releases.is_empty() { return commit }
+    let .Some(f) = b.all.get(key) else { assert false; return commit }
+    let client = f.client
+    let asked = core.Key.NONE
+    for callback in releases {
+        let life = apps.life(client, callback.object())
+        asked = b.asked.add(Asked { callback, life, before: asked })
+    }
+    let linked = b.uses.change(commit) { mut u => u.asked = asked }
+    assert linked
+    commit
+}
+
+priv fn Buffers.attach(mut b: Buffers, key: core.Key, acquire: Option<Point>, free: Option<Point>, old: core.Key, replies: u64) -> core.Key needs { core.Sharing } fails { core.Fault } {
+    let .Some(f) = b.all.get(key) else { return core.Key.NONE }
+    let (client, source) = (f.client, f.source)
+    let replacing = b.uses.get(old) is .Some(u) && u.holds > 0 && b.all.get(u.buffer) is .Some(previous) && previous.client == client
+    let charge = b.admission.offer(client, replies, replacing)?
+    if free is .Some(p) { b.timelines.check_release(client, p)? }
+    let ready = if acquire is .Some(p) { b.timelines.wait(client, p)? } else if source is .Gpu(d) { b.timelines.wait_for(client, d.fd)? } else { READY }
+    if free is .Some(p) { b.timelines.reserve_release(p) }
+    b.admission.take(client, charge)
+    let commit = b.uses.add(Use { buffer: key, free })
+    let _ = b.all.change(key) { mut f => f.uses += 1 }
+    if ready == READY { b.acquired(commit) } else { b.timelines.bind_wait(ready, commit) }
+    commit
+}
+
+/// A waiting attachment does not keep old pixels current. It can name a
+/// future drawing that the app will start after the last reader lets go.
+/// Once acquired, the pixels stay fixed through every overlapping reader.
+fn Buffers.acquired(mut b: Buffers, commit: core.Key) {
+    let key = core.Key.NONE
+    let live = b.uses.change(commit) { mut u =>
+        assert u.acquire == .Waiting
+        u.acquire = .Ready
+        key = u.buffer
+    }
+    // The compositor can release a discarded commit before its acquire.
+    if !live { return }
+    let found = b.all.change(key) { mut f =>
+        if f.readable == 0 { f.content = commit.life }
+        assert f.readable < f.uses && f.content != 0
+        f.readable += 1
+    }
+    assert found
+}
+
+/// Whether the app is done drawing what this commit shows.
+pub fn Buffers.is_ready(b: Buffers, commit: core.Key) -> bool { if b.uses.get(commit) is .Some(u) { u.acquire == .Ready } else { true } }
+
+/// Someone needs what the commit shows. Someone else has to hold it already.
+pub fn Buffers.hold(mut b: Buffers, commit: core.Key) { let _ = b.uses.change(commit) { mut u => assert u.holds > 0; u.holds += 1 } }
+
+/// Whoever held it needs it no more.
+pub fn Buffers.let_go(mut b: Buffers, commit: core.Key) {
+    let last = false
+    let _ = b.uses.change(commit) { mut u =>
+        if u.holds > 0 {
+            u.holds -= 1
+            last = u.holds == 0
+        }
+    }
+    if last { b.over.push(commit) }
+}
+
+/// The app has no object for this memory any more, or is gone.
+pub fn Buffers.unshare(mut b: Buffers, pool: core.Key) needs { core.Clients } {
+    let _ = b.pools.change(pool) { mut m => m.named = false }
+    b.close(pool)
+}
+
+/// The app has no object for this buffer any more, or is gone. Its content is needed until no use is left.
+pub fn Buffers.unname(mut b: Buffers, key: core.Key) needs { core.Clients } {
+    let _ = b.all.change(key) { mut f => f.named = false }
+    b.forget(key)
+}
+
+/// Tells apps which of their buffers are free.
+pub fn Buffers.settle(mut b: Buffers, mut apps: core.apps.Apps) needs { core.Clients, core.Sharing } {
+    while (try b.over.pop()) is .Ok(key) {
+        let .Some(done) = b.uses.remove(key) else { continue }
+        assert done.holds == 0 && done.departure == 0 && done.drawn == Drawn {}
+        let replies: u64 = 0
+        let next = done.asked
+        while b.asked.remove(next) is .Some(a) {
+            apps.answer(a.life, a.callback.event(.Done { callback_data: 0 }), [])
+            replies += 1
+            next = a.before
+        }
+        if done.free is .Some(p) { b.timelines.signal(p) }
+        let .Some(f) = b.all.get(done.buffer) else { assert false; continue }
+        b.admission.returned(f.client, replies)
+        let (id, life, last) = (f.id, f.life, f.uses == 1)
+        let _ = b.all.change(done.buffer) { mut f =>
+            f.uses -= 1
+            if done.acquire == .Ready {
+                assert f.readable > 0
+                f.readable -= 1
+                if f.readable == 0 { f.content = 0 }
+            }
+            assert f.readable <= f.uses
+        }
+        if last && done.free.is_none() { apps.answer(life, id.event(.Release), []) }
+        b.forget(done.buffer)
+    }
+}
+
+/// Lets go of a buffer that neither the app nor anyone here needs.
+priv fn Buffers.forget(mut b: Buffers, key: core.Key) needs { core.Clients } {
+    let .Some(f) = b.all.get(key) else { return }
+    if f.named || f.uses > 0 { return }
+    let .Some(gone) = b.all.remove(key) else { return }
+    if gone.texture is .Some(t) { b.spent.push(t) }
+    if gone.source is .Gpu(d) { core.Clients.let_go(d.fd); return }
+    let _ = b.pools.change(gone.memory) { mut m => m.buffers -= 1 }
+    b.close(gone.memory)
+}
+
+priv fn Buffers.close(mut b: Buffers, pool: core.Key) needs { core.Clients } {
+    if !(b.pools.get(pool) is .Some(m) && !m.named && m.buffers == 0) { return }
+    if b.pools.remove(pool) is .Some(gone) { core.Clients.let_go(gone.fd) }
+}

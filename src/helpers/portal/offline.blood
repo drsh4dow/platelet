@@ -1,0 +1,87 @@
+namespace portal
+
+/// Both peers are synchronous. A completed local send must already be
+/// readable. Probe the actual registered descriptors once; never sleep
+/// or invent readiness when an expected packet is missing.
+priv layer SimReady: os.Polling needs { os.Waiting } {
+    fn now() -> u64 { 14 }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        if limit_ns != .Some(0) || fds.len() != 2 || fds[0].fd == fds[1].fd { fail .Failed("unexpected wait") }
+        for f in fds {
+            if f.fd < 0 || f.events & std.os.POLLIN == 0 { fail .Failed("unwatched peer") }
+        }
+        let .Ok(count) = try os.Waiting.poll(mut fds, std.ffi.CNfds.from_u64(2), 0) else { fail .Failed("poll failed") }
+        if count != 1 || (fds[0].revents | fds[1].revents) & std.os.POLLIN == 0 { fail .Failed("missing wake") }
+    }
+}
+
+@derive(std.Json) priv struct Observation {
+    session: u64
+    wakes: u64 = 0
+    frames: u64 = 0
+    dropped: u64 = 0
+    stopped: bool = false
+    bytes: Vec<u64> = []
+    retired: Vec<u64> = []
+}
+
+@derive(Show) priv enum Divergence { Frontend, Question, Denial, Write, Retirement, Stop }
+
+priv fn negotiate(session: view std.sync.Mutex<Session>, mut listing: os.Listing, mut far: os.UnixStream, mut other: os.Packet, stream: wire.capture.Stream) needs { os.Sources, os.Polling, os.SocketSys, std.os.Libc } fails { Divergence } {
+    let greeting = b"DATA\r\nOK 53f29bd33a008f49b19685a36c5a9b6a\r\nAGREE_UNIX_FD\r\n"
+    if (try far.send(greeting, [])) != .Ok(greeting.len()) || !serve(session, mut listing) { fail .Frontend }
+    check_queries(mut far) catch { _ => fail .Frontend }
+    // Withhold each reply until the previous one has been consumed.
+    for m in [answer(1, ":1.6"), answer(2), answer(3, ":1.42")] {
+        if (try take_request(mut other)) != .Err(.Empty) { fail .Question }
+        let reply = m.encode()
+        if (try far.send(reply, [])) != .Ok(reply.len()) || !serve(session, mut listing) { fail .Frontend }
+    }
+    if (try take_request(mut other)) != .Ok(.Ask { stream, sources: 1 }) { fail .Question }
+    if !session.with({ mut s => s.frontend.stage == .Sent && s.cast.phase == .Asking }) { fail .Question }
+    let bytes = [0u8; 56]
+    let asked = wire.cast.Reply.Asked { stream, request: 7 }
+    if !asked.encode(mut bytes) || !other.send(bytes) { fail .Question }
+    if !serve(session, mut listing) || (try take_request(mut other)) != .Err(.Empty) { fail .Question }
+    if !session.with({ mut s => s.received == 1 && s.cast.phase == .Waiting(7) && s.cast.reader.active().is_none() }) { fail .Question }
+}
+
+priv fn rehearse(session: view std.sync.Mutex<Session>, mut far: os.UnixStream, mut other: os.Packet, stream: wire.capture.Stream, deny: bool) -> Observation needs { os.Sources, os.Polling, os.SocketSys, std.os.Libc } fails { Divergence } {
+    let listing = os.Listing.new()
+    negotiate(session, mut listing, mut far, mut other, stream)?
+    let result = Observation { session: stream.session }
+    let grant = synthetic_grant(stream)
+    if deny {
+        if !session.with({ mut s => denied(mut s.cast, grant, stream) }) { fail .Denial }
+    } else {
+        if !session.with({ mut s => s.cast.chosen(sample_access(grant, stream, 1)) }) { fail .Write }
+        for storage in 1..=2 {
+            let out = [93u8; 16]
+            if !session.with({ mut s => observe(mut s.cast, grant, stream, storage, mut out) }) { fail .Write }
+            if (try take_request(mut other)) != .Err(.Empty) { fail .Retirement }
+            if storage == 2 {
+                let bytes = [0u8; 56]
+                if !wire.cast.Reply.Stop(stream).encode(mut bytes) || !other.send(bytes) { fail .Stop }
+                if !serve(session, mut listing) || !session.with({ mut s => s.stopped && closed(mut s.cast, grant, stream) }) { fail .Stop }
+                if (try take_request(mut other)) != .Err(.Empty) { fail .Retirement }
+            }
+            let receipt = wire.capture.Receipt { request: 7, target: .Portal(stream), storage }
+            for byte in out { result.bytes.push(byte.to_u64()) }
+            if !session.with({ mut s => finish_read(mut s, receipt, out) }) { fail .Retirement }
+            let .Ok(.ReadEnded { stream: target, request, storage: ended }) = try take_request(mut other) else { fail .Retirement }
+            if target != stream || request != 7 || ended != storage { fail .Retirement }
+            result.retired.push(ended)
+        }
+        // Recheck with the slot free: backpressure cannot mask a missed Stop.
+        if !session.with({ mut s => closed(mut s.cast, grant, stream) }) { fail .Stop }
+    }
+    session.with { mut s => {
+        result.wakes = s.turns
+        result.stopped = s.stopped
+        result.frames = s.cast.reader.progress().frames
+        result.dropped = s.cast.reader.progress().dropped
+    } }
+    if result.wakes != (if deny { 5 } else { 6 }) || result.frames != result.retired.len() || result.dropped != result.frames { fail .Write }
+    if (try take_request(mut other)) != .Err(.Empty) { fail .Retirement }
+    result
+}

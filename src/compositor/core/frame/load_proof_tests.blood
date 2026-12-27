@@ -1,0 +1,346 @@
+namespace core.frame
+
+priv layer SimLoadPainter(order: view std.sync.Mutex<UploadOrder>, id: core.TextureId): core.Painter {
+    fn withdrawals(mut _out: core.Withdrawals) {}
+    fn next() -> Option<core.PaintEvent> { .None }
+    fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) { let _ = (output, gpu, w, h); let _ = connector; let _ = layouts }
+    fn route(output: core.OutputId, route: core.Route) { let _ = (output, route) }
+    fn disconnect(output: core.OutputId) { let _ = output }
+    fn image(output: core.OutputId, slot: u32) { let _ = (output, slot) }
+    fn upload(gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region, load: core.LoadId) {
+        let valid = texture == id && from == GPU_PIXELS && areas == core.Region.NONE
+        order.with { mut o => o = if valid && o == .Quiet { .Sent(gpu.raw.to_u64(), load.raw) } else { .Wrong } }
+    }
+    fn import(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf, load: core.LoadId) {
+        let _ = (gpu, texture, buffer, load)
+        order.with { mut o => o = .Wrong }
+    }
+    fn carry(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf, rows: core.RowCopy) {
+        let _ = (gpu, texture, buffer, rows)
+        order.with { mut o => o = .Wrong }
+    }
+    fn finish(gpu: core.GpuId, texture: core.TextureId, batch: core.FinishId) { let _ = (gpu, texture, batch); order.with { mut o => o = .Wrong } }
+    fn forget(gpu: core.GpuId, texture: core.TextureId) { let _ = (gpu, texture); order.with { mut o => o = .Wrong } }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) { let _ = (output, slot, areas); let _ = scene.items.len() }
+}
+
+priv fn send_upload(mut t: Textures, id: core.TextureId, gpu: core.GpuId) -> UploadOrder {
+    let order = std.sync.Mutex.new(UploadOrder.Quiet)
+    let result: Result<(), TextureError> = provide { SimLoadPainter(order, id) } { try t.upload(id, gpu, GPU_PIXELS, core.Region.NONE) }
+    let sent = std.sync.Mutex.into_inner(move order)
+    if result is .Err(.Busy) && sent == .Quiet { return .Busy }
+    if result.is_ok() && sent is .Sent(_, _) { return sent }
+    .Wrong
+}
+
+@derive(Copy, Eq, Show) priv enum UploadFault {
+    None, Double, Global, StillActive, DropRead, EarlyRelease, BadFree, Reset, WrongOwner
+    PublishLate, Stale, MissClosure, MissRelease, LostEcho, Restore
+}
+
+priv struct UploadCode {
+    t: Textures = Textures { all: [] }
+    first: core.LoadId = core.LoadId {}
+    second: core.LoadId = core.LoadId {}
+    again: core.LoadId = core.LoadId {}
+    order: UploadOrder = .Quiet
+    fault: UploadFault = .None
+}
+
+@derive(Copy, Eq, Show) priv struct UploadSaved {
+    held: Held
+    last: core.LoadId
+    first: core.LoadId
+    second: core.LoadId
+    again: core.LoadId
+}
+
+impl verify.Snapshot<UploadSaved> for UploadCode {
+    fn save(c: Self) -> UploadSaved {
+        UploadSaved { held: c.t.all[0], last: c.t.last_load, first: c.first, second: c.second, again: c.again }
+    }
+    fn restore(mut c: Self, move saved: UploadSaved) {
+        c.t.all[0] = saved.held
+        c.t.last_load = saved.last
+        c.first = saved.first
+        c.second = saved.second
+        c.again = saved.again
+        c.order = .Quiet
+        if c.fault == .Restore { c.first = core.LoadId {} }
+    }
+}
+
+priv fn UploadCode.request(mut c: UploadCode, a: UploadStep) {
+    let gpu = row_gpu(if a is .Second | .ProbeB { 1 } else { 0 })
+    if c.fault == .Global && a == .Second && c.t.asked(ROW_APP) > 0 { c.order = .Busy; return }
+    if c.fault == .Double && a == .ProbeA { c.t.all[0].on[0] = OnGpu {} }
+    c.order = send_upload(mut c.t, ROW_ID, gpu)
+    if c.order is .Sent(_, raw) {
+        let load = core.LoadId { raw }
+        match a {
+            .First => c.first = load
+            .Second => c.second = load
+            .Reuse => c.again = load
+            _ => {}
+        }
+        if c.fault == .LostEcho { c.order = .Sent(gpu.raw.to_u64(), 0) }
+    }
+}
+
+/// Echo the actual Painter order even after closure. A bad receipt
+/// changes one component of the triple while preserving the other two.
+priv fn UploadCode.answer(mut c: UploadCode, echo: LoadEcho, taken: bool) {
+    let current = if c.again.raw == 0 { c.first } else { c.again }
+    let load = match echo {
+        .Zero => core.LoadId {}
+        .OtherLoad => c.second
+        .First if c.fault != .Stale => c.first
+        _ => current
+    }
+    let gpu = row_gpu(if echo == .WrongGpu { 1 } else { 0 })
+    let texture = if echo == .WrongTexture { core.TextureId { raw: 2 } } else { ROW_ID }
+    if c.fault == .MissClosure && c.t.blocked(texture, gpu) { return }
+    if taken { c.t.hear(.Taken { gpu, texture, load }) }
+    else { c.t.hear(.Refused { gpu, texture, load, error: .Busy }) }
+    if c.fault == .PublishLate && taken && echo == .Current {
+        for r in mut c.t.all[0].on { if r.gpu == .Some(gpu) && r.cache == .Retired { r.there = true } }
+    }
+}
+
+priv fn UploadCode.damage(mut c: UploadCode, a: UploadStep) {
+    for r in mut c.t.all[0].on {
+        if r.gpu != .Some(row_gpu(0)) { continue }
+        match c.fault {
+            .StillActive if a == .Lose => r.uncertain = false
+            .DropRead if a == .Lose => r.asked = 0
+            .EarlyRelease if a == .Release && r.uncertain => r = OnGpu {}
+            .BadFree if a == .Free => r = OnGpu {}
+            .Reset if a == .Empty => r = OnGpu {}
+            .WrongOwner if a == .Release && r.cache == .Active => r = OnGpu {}
+            _ => {}
+        }
+    }
+}
+
+priv fn upload_place(r: OnGpu) -> UploadPlace {
+    if r.asked > 0 { return if r.uncertain { .Unknown } else { .Waiting } }
+    if r.cache == .Retired { return if r.there { .Former } else { .Closed } }
+    .Visible
+}
+
+impl verify.Sut<Uploads, UploadStep> for UploadCode {
+    fn reset(mut c: Self) {
+        c.t = Textures { all: [] }
+        let _ = try c.t.add(ROW_APP, 10, 10)
+        c.first = core.LoadId {}
+        c.second = core.LoadId {}
+        c.again = core.LoadId {}
+        c.order = .Quiet
+    }
+
+    fn apply(mut c: Self, a: UploadStep) fails { verify.Refused } {
+        c.order = .Quiet
+        let (gpu, texture) = (row_gpu(0), ROW_ID)
+        match a {
+            .Idle => {}
+            .First | .Second | .Reuse | .ProbeA | .ProbeB => c.request(a)
+            .AcceptB | .DuplicateB => c.t.hear(.Taken { gpu: row_gpu(1), texture, load: c.second })
+            .Answer(echo, taken) => c.answer(echo, taken)
+            .Lose => c.t.hear(.Invalidated { gpu, texture: .Some(texture) })
+            .Release => if c.fault != .MissRelease { c.t.hear(.Released { gpu, texture }) }
+            .Empty => c.t.hear(.Emptied { gpu })
+            .Free => c.t.hear(.Freed { gpu, texture })
+            .ReleaseB => c.t.hear(.Released { gpu: row_gpu(1), texture })
+            .FreeB => c.t.hear(.Freed { gpu: row_gpu(1), texture })
+        }
+        if c.fault != .None { c.damage(a) }
+    }
+
+    fn observe(c: Self) -> Uploads {
+        let s = Uploads { issued: c.t.last_load.raw }
+        for r in c.t.all[0].on {
+            if r.gpu == .Some(row_gpu(0)) { s.a = upload_place(r) }
+            if r.gpu == .Some(row_gpu(1)) { s.b = upload_place(r) }
+        }
+        s
+    }
+}
+
+priv fn UploadCode.agrees(c: UploadCode, before: Uploads, a: UploadStep) -> bool {
+    let s = before
+    if c.order != s.advance(a) || c.t.last_load.raw != s.issued { return false }
+    if c.first.raw != (if s.issued > 0 { 1u64 } else { 0 }) { return false }
+    if c.second.raw != (if s.issued >= 2 { 2u64 } else { 0 }) { return false }
+    if c.again.raw != (if s.issued == 3 { 3u64 } else { 0 }) { return false }
+    let (reads, active, bytes) = (0u64, 0u64, 0u64)
+    for i in 0..2u64 {
+        let gpu = row_gpu(i)
+        let p = if i == 0 { s.a } else { s.b }
+        let raw = if i == 1 { 2u64 } else if s.issued == 3 { 3u64 } else { 1u64 }
+        let expected: Option<core.LoadId> = if p.reading() { .Some(core.LoadId { raw }) } else { .None }
+        if c.t.pending_load(ROW_ID, gpu) != expected { return false }
+        if c.t.is_on(ROW_ID, gpu) != (p == .Visible) || c.t.blocked(ROW_ID, gpu) != p.retired() { return false }
+        if p.reading() { reads += 1 }
+        if p == .Waiting { active += 1 }
+        if p != .Gone { bytes += 65536 }
+        let found = false
+        for r in c.t.all[0].on {
+            if r.gpu != .Some(gpu) { continue }
+            if found || r.freeing || r.bytes != 65536 { return false }
+            found = true
+            if r.load != (expected ?? core.LoadId {}) || r.asked != (if p.reading() { 1u32 } else { 0 }) { return false }
+            if r.uncertain != (p == .Unknown) || r.there != (p is .Visible | .Former) { return false }
+            if r.cache != (if p.retired() { Cache.Retired } else { .Active }) { return false }
+        }
+        if found != (p != .Gone) { return false }
+    }
+    for r in c.t.all[0].on { if r.gpu is .Some(gpu) && gpu.raw >= 2 { return false } }
+    c.t.asked(ROW_APP) == reads && c.t.active_requests(ROW_APP) == active && c.t.load(ROW_APP).1 == bytes
+}
+
+/// A direct prefix for each state. Use the same prefix before every
+/// edge to compare a restored machine with a freshly constructed one.
+priv fn UploadCode.reach(mut c: UploadCode, s: Uploads) {
+    verify.Sut.reset(mut c)
+    if s.issued == 0 { return }
+    c.checked(.First)
+    if s.issued >= 2 { c.checked(.Second) }
+    if s.issued == 3 {
+        c.checked(.Answer(.Current, false))
+        c.checked(.Reuse)
+    }
+    if s.b == .Visible { c.checked(.AcceptB) }
+    match s.a {
+        .Gone => c.checked(.Answer(.Current, false))
+        .Waiting => {}
+        .Unknown => c.checked(.Lose)
+        .Closed => { c.checked(.Lose); c.checked(.Answer(.Current, true)) }
+        .Visible => c.checked(.Answer(.Current, true))
+        .Former => { c.checked(.Answer(.Current, true)); c.checked(.Lose) }
+    }
+}
+
+test "a lost upload gives back only admission until its exact answer and named release" {
+    let m = UploadModel {}
+    let sp = verify.spec<UploadModel, Uploads, UploadStep>(m)
+    let space = sp.explore(.{ name: "uploads" })
+    assert space.states_len() == 31
+    let (edges, busy, sent, changed) = (0u64, 0u64, 0u64, 0u64)
+    let warm = UploadCode {}
+    let direct = UploadCode {}
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { assert false; return }
+        let actions: Vec<UploadStep> = []
+        verify.Model.actions(m, s, mut actions)
+        warm.reach(s)
+        assert verify.Sut.observe(warm) == s
+        let saved = verify.Snapshot.save(warm)
+        for a in actions {
+            direct.reach(s)
+            verify.Snapshot.restore(mut warm, saved)
+            assert verify.Snapshot.save(warm) == saved && warm.order == .Quiet
+            warm.checked(a)
+            direct.checked(a)
+            assert warm.t == direct.t && warm.order == direct.order
+            assert verify.Snapshot.save(warm) == verify.Snapshot.save(direct)
+            let next = s
+            let order = next.advance(a)
+            edges += 1
+            if order == .Busy { busy += 1 }
+            if order is .Sent(_, _) { sent += 1 }
+            if next != s { changed += 1 }
+        }
+    }
+    assert edges == 573 && busy == 32 && sent == 9 && changed == 61
+    for fault in [UploadFault.None, .Double, .Global, .StillActive, .DropRead, .EarlyRelease, .BadFree,
+        .Reset, .WrongOwner, .PublishLate, .Stale, .MissClosure, .MissRelease, .LostEcho, .Restore] {
+        let code = UploadCode { fault }
+        let proof = sp.try_refine_out(space, mut code, .{ name: "uploads" }, { s: Uploads => s },
+            { s: Uploads, a: UploadStep, c: UploadCode => c.agrees(s, a) })
+        if fault == .None { proof.assert_proved() } else { verify.breaks("$fault", proof, .{}).assert_caught() }
+    }
+}
+
+priv fn UploadCode.checked(mut c: UploadCode, a: UploadStep) {
+    let before = verify.Sut.observe(c)
+    assert (try verify.Sut.apply(mut c, a)).is_ok()
+    assert c.agrees(before, a)
+    let next = before
+    let _ = next.advance(a)
+    assert verify.Sut.observe(c) == next
+}
+
+test "revisiting the same two reads restores both slot orders and all three receipt identities" {
+    let c = UploadCode {}
+    let saves: Vec<UploadSaved> = []
+    for early in [true, false] {
+        verify.Sut.reset(mut c)
+        c.checked(.First)
+        if early { c.checked(.Second) }
+        c.checked(.Lose)
+        c.checked(.Answer(.Current, true))
+        c.checked(.Release)
+        if !early { c.checked(.Second) }
+        c.checked(.Reuse)
+        c.checked(.Lose)
+        assert verify.Sut.observe(c) == Uploads { issued: 3, a: .Unknown, b: .Waiting }
+        saves.push(verify.Snapshot.save(c))
+    }
+    assert saves[0].held.on[0].gpu != saves[1].held.on[0].gpu
+    for i in [0u64, 1, 0, 1] {
+        let saved = saves[i]
+        verify.Snapshot.restore(mut c, saved)
+        assert verify.Snapshot.save(c) == saved && c.order == .Quiet
+        c.checked(.Answer(.First, true))
+        c.checked(.Release)
+        c.checked(.AcceptB)
+        c.checked(.Answer(.Current, i == 0))
+        c.checked(.Release)
+        assert c.t.load(ROW_APP) == (0u32, 65536u64) && c.t.is_on(ROW_ID, row_gpu(1))
+    }
+}
+
+test "four lost uploads keep their reads while the same app fills a healthy request window" {
+    let t = Textures.new()
+    let (a, b) = (row_gpu(0), row_gpu(1))
+    let reads: Vec<(core.TextureId, core.LoadId)> = []
+    for i in 1..=4u64 {
+        let id = t.add(ROW_APP, 10, 10)?
+        let .Sent(card, raw) = send_upload(mut t, id, a) else { assert false; return }
+        assert card == 0 && raw == i
+        reads.push((id, core.LoadId { raw }))
+    }
+    let fifth = t.add(ROW_APP, 10, 10)?
+    assert send_upload(mut t, fifth, b) == .Busy
+    assert t.active_requests(ROW_APP) == 4 && t.last_load.raw == 4
+    for (texture, load) in reads {
+        t.hear(.Invalidated { gpu: a, texture: .Some(texture) })
+        t.hear(.Released { gpu: a, texture })
+        assert t.pending_load(texture, a) == .Some(load)
+        assert send_upload(mut t, texture, a) == .Busy
+    }
+    assert t.active_requests(ROW_APP) == 0 && t.load(ROW_APP) == (4u32, 262144u64)
+    let .Sent(card, raw) = send_upload(mut t, fifth, b) else { assert false; return }
+    assert card == 1 && raw == 5
+    for i in 0..3u64 { assert send_upload(mut t, reads[i].0, b) == .Sent(1, 6 + i) }
+    assert send_upload(mut t, reads[3].0, b) == .Busy
+    assert t.active_requests(ROW_APP) == 4 && t.load(ROW_APP) == (8u32, 524288u64)
+    t.hear(.Taken { gpu: b, texture: fifth, load: core.LoadId { raw } })
+    assert t.is_on(fifth, b) && send_upload(mut t, reads[3].0, b) == .Sent(1, 9)
+    for (texture, load) in reads {
+        let other = reads[load.raw % 4].0
+        let before = t.pending_load(other, a)
+        t.hear(.Refused { gpu: a, texture: other, load, error: .BadMemory })
+        assert t.pending_load(other, a) == before
+        assert t.pending_load(texture, a) == .Some(load)
+        t.hear(.Taken { gpu: a, texture, load: reads[0].1 })
+        if load == reads[0].1 { assert t.pending_load(texture, a).is_none() }
+        else {
+            assert t.pending_load(texture, a) == .Some(load)
+            t.hear(.Refused { gpu: a, texture, load, error: .Busy })
+        }
+        assert !t.is_on(texture, a) && t.active_requests(ROW_APP) == 4
+        t.hear(.Released { gpu: a, texture })
+    }
+    assert t.load(ROW_APP) == (4u32, 327680u64) && t.is_on(fifth, b)
+}

@@ -1,0 +1,372 @@
+namespace core.buffers
+
+/// Two commits A and B of one GPU buffer. In order: A on both cards,
+/// twice more on the first (including a repeated wait), again on the
+/// second, then B on both in reverse order. Finally drop both original
+/// holds. Try every reply between departures. Seven departures suffice
+/// for simultaneous old and new reads, promotion, unlink and slot reuse.
+priv const DEPARTURES: [u64; 7] = [0, 1, 0, 0, 1, 3, 2]
+
+/// One entry per (commit, destination), never per storage slot.
+/// Each read is covered by a numbered request, still to be covered,
+/// or both. Record the newest linked commit for ordered final drops.
+@derive(Copy, Eq, Hash, Show) priv struct Departures {
+    cursor: u64 = 0
+    last: u64 = 0
+    covered: [u64; 4] = [0; 4]
+    later: [bool; 4] = [false; 4]
+    newest: u64 = 0
+    over: [u64; 2] = [0; 2]
+    invalid: bool = false
+}
+
+@derive(Copy, Eq, Show) priv enum DepartureStep {
+    Advance, Answer(u64), Other(u64, u64), WrongTexture(u64), Idle
+}
+
+priv fn Departures.request(s: Departures, g: u64) -> u64 {
+    if s.covered[g] != 0 { s.covered[g] } else { s.covered[g + 2] }
+}
+
+priv fn Departures.pending(s: Departures, g: u64) -> bool {
+    s.request(g) != 0 || s.later[g] || s.later[g + 2]
+}
+
+priv fn Departures.reads(s: Departures, k: u64) -> u32 {
+    let n = 0u32
+    for j in [2 * k, 2 * k + 1] {
+        if s.covered[j] != 0 { n += 1 }
+        if s.later[j] { n += 1 }
+    }
+    n
+}
+
+priv fn Departures.dispatch(mut s: Departures, g: u64) {
+    if s.request(g) != 0 || !s.pending(g) || s.last == std.u64.MAX { return }
+    s.last += 1
+    for j in [g, g + 2] {
+        if s.later[j] {
+            s.covered[j] = s.last
+            s.later[j] = false
+        }
+    }
+}
+
+priv fn Departures.after(s: Departures, a: DepartureStep) -> Departures {
+    let next = s
+    match a {
+        .Advance => {
+            if s.cursor < 7 {
+                let j = DEPARTURES[s.cursor]
+                if s.reads(j / 2) == 0 { next.newest = j / 2 }
+                next.later[j] = true
+                next.dispatch(j % 2)
+            }
+            next.cursor += 1
+        }
+        .Answer(g) => {
+            next.covered[g] = 0
+            next.covered[g + 2] = 0
+            next.dispatch(g)
+            if next.reads(s.newest) == 0 { next.newest = if next.reads(1) > 0 { 1 } else { 0 } }
+        }
+        _ => return s
+    }
+    if next.cursor == 8 {
+        let first = if a == .Advance { 0u64 } else { s.newest }
+        for k in [first, 1 - first] {
+            if next.reads(k) == 0 && next.over[0] != k + 1 && next.over[1] != k + 1 {
+                if next.over[0] == 0 { next.over[0] = k + 1 } else { next.over[1] = k + 1 }
+            }
+        }
+    }
+    next
+}
+
+@derive(Copy) priv struct DepartureModel { start: u64, stall: bool = false }
+
+impl verify.Model<Departures, DepartureStep> for DepartureModel {
+    fn init(m: Self, mut out: Vec<Departures>) { out.push(Departures { last: m.start }) }
+
+    fn actions(m: Self, s: Departures, mut out: Vec<DepartureStep>) {
+        out.push(.Idle)
+        if s.cursor < 8 { out.push(.Advance) }
+        for g in 0..2u64 {
+            out.push(.WrongTexture(g))
+            out.push(.Other(g, 0))
+            let count = if m.start == 0 { 7u64 } else { 2u64 }
+            for i in 1..=count {
+                let id = m.start + i
+                if id == s.request(g) { out.push(.Answer(g)) } else { out.push(.Other(g, id)) }
+            }
+        }
+    }
+
+    fn step(m: Self, s: Departures, a: DepartureStep) -> Option<Departures> {
+        match a {
+            .Advance if s.cursor == 8 => return .None
+            .Answer(g) if s.request(g) == 0 => return .None
+            .Other(g, id) if id != 0 && id == s.request(g) => return .None
+            .Answer(1) if m.stall => return .Some(s)
+            _ => {}
+        }
+        .Some(s.after(a))
+    }
+
+    fn check(_m: Self, s: Departures, mut broken: Vec<verify.FailureId>) {
+        for g in 0..2u64 {
+            let id = s.request(g)
+            if s.invalid || id > s.last || id != 0 && id == s.request(1 - g) ||
+                s.covered[g + 2] != 0 && s.covered[g + 2] != id ||
+                s.pending(g) && id == 0 && s.last != std.u64.MAX {
+                broken.push(verify.FailureId.invariant("departures", .Custom("unaccounted read")))
+            }
+        }
+    }
+}
+
+impl verify.Named<DepartureStep> for DepartureModel {
+    fn action_name(_m: Self, a: DepartureStep) -> str { "$a" }
+}
+
+/// Assume only the selected GPU eventually answers its outstanding
+/// requests. The other may be silent forever. At exhaustion only the
+/// numbered work drains; a later read must stay charged indefinitely.
+@derive(Copy, Eq) priv enum DepartureGoal { Outstanding(u64), Clear(u64) }
+@derive(Copy, Eq) priv enum DepartureLaw { First, Second }
+
+impl verify.Temporal<Departures, DepartureStep, DepartureGoal, DepartureLaw> for DepartureModel {
+    fn holds(m: Self, goal: DepartureGoal, s: Departures) -> bool {
+        match goal {
+            .Outstanding(g) => s.request(g) != 0
+            .Clear(g) => if m.start == 0 { !s.pending(g) } else { s.request(g) == 0 }
+        }
+    }
+    fn law(_m: Self, a: DepartureStep) -> Option<DepartureLaw> {
+        match a { .Answer(0) => .Some(.First), .Answer(1) => .Some(.Second), _ => .None }
+    }
+    fn law_bit(_m: Self, law: DepartureLaw) -> u8 { if law == .First { 0 } else { 1 } }
+}
+
+priv const DEPARTURE_TEXTURE: core.TextureId = core.TextureId { raw: 91 }
+priv const DESTINATIONS: [core.GpuId; 2] = [core.GpuId { raw: 255 }, core.GpuId { raw: std.u32.MAX }]
+
+@derive(Eq) priv struct DepartureSave {
+    b: Buffers
+    keys: [core.Key; 2]
+    cursor: u64 = 0
+}
+
+priv fn departure_start(last: u64) -> DepartureSave {
+    let b = Buffers.new()
+    let buffer = admission_gpu(mut b, core.apps.Apps.new(), 1)
+    let keys = [core.Key.NONE; 2]
+    provide { core.NoSharing() } {
+        for i in 0..2u64 {
+            keys[i] = b.begin(buffer, .None, .None) ?? core.Key.NONE
+            assert keys[i] != core.Key.NONE
+        }
+    }
+    assert keys[0] != keys[1]
+    b.set_texture(buffer, DEPARTURE_TEXTURE)
+    b.number_finishes(core.FinishId { raw: last })
+    DepartureSave { b, keys }
+}
+
+priv fn DepartureSave.current(r: DepartureSave, g: u64) -> u64 {
+    for readers in r.b.drawings.sets.all() {
+        if readers.slot(DESTINATIONS[g]) is .Some(i) { return readers.batches[i].raw }
+    }
+    0
+}
+
+priv fn DepartureSave.observe_reads(r: DepartureSave, exact: bool) -> Departures {
+    let s = Departures { cursor: r.cursor, last: r.b.last_finish().raw, invalid: !exact }
+    let b = r.b
+    let buffer = b.shown_key(r.keys[0])
+    if buffer == core.Key.NONE || b.shown_key(r.keys[1]) != buffer || b.uses.all().len() != 2 { s.invalid = true }
+    for w in b.drawing_holds() {
+        let k = if w.commit == r.keys[0] { 0u64 } else { 1u64 }
+        let g = if w.gpu == DESTINATIONS[0] { 0u64 } else { 1u64 }
+        if w.texture != DEPARTURE_TEXTURE || w.commit != r.keys[k] || w.gpu != DESTINATIONS[g] { s.invalid = true }
+        let j = 2 * k + g
+        if w.batch.raw == 0 {
+            if s.later[j] { s.invalid = true }
+            s.later[j] = true
+        } else {
+            if s.covered[j] != 0 { s.invalid = true }
+            s.covered[j] = w.batch.raw
+        }
+    }
+    let d = b.drawings
+    let empty = !s.pending(0) && !s.pending(1)
+    if (d.root == core.Key.NONE) != empty || d.sets.all().is_empty() != empty || d.sets.all().len() > 1 { s.invalid = true }
+    for readers in d.sets.all() {
+        if readers.head == r.keys[1] { s.newest = 1 }
+        if readers.head != r.keys[s.newest] || readers.buffer != buffer || readers.texture != DEPARTURE_TEXTURE { s.invalid = true }
+    }
+    if b.over.len() > 2 { return Departures { invalid: true } }
+    for i in 0..b.over.len() {
+        let k = if b.over[i] == r.keys[0] { 0u64 } else { 1u64 }
+        if b.over[i] != r.keys[k] { s.invalid = true }
+        s.over[i] = k + 1
+    }
+    for i in 0..2u64 {
+        let base = if r.cursor < 8 { 1u32 } else { 0u32 }
+        if b.copy_holds(r.keys[i]) != base + s.reads(i) || b.drawing_pending(DESTINATIONS[i], DEPARTURE_TEXTURE) != s.pending(i) {
+            s.invalid = true
+        }
+    }
+    s
+}
+
+@derive(Copy, Eq, Show) priv enum DepartureBug {
+    None, Alias, CountAgain, Cross, WrongTexture, Duplicate, HidePromotion, FreeUnnumbered, Restore
+}
+
+priv struct DepartureCode {
+    now: DepartureSave
+    start: u64
+    bug: DepartureBug
+    exact: bool = true
+    accepted: bool = false
+    issued: u64 = 0
+}
+
+impl verify.Snapshot<DepartureSave> for DepartureCode {
+    fn save(c: Self) -> DepartureSave { c.now.clone() }
+    fn restore(mut c: Self, move saved: DepartureSave) {
+        c.now = saved.clone()
+        c.accepted = false
+        c.issued = 0
+        if c.bug == .Restore { c.now.b.counts_from(99) }
+        c.exact = c.now == saved
+    }
+}
+
+priv fn DepartureCode.advance(mut c: DepartureCode) {
+    let i = c.now.cursor
+    c.now.cursor += 1
+    if i == 7 {
+        for key in c.now.keys { c.now.b.let_go(key) }
+        return
+    }
+    let j = DEPARTURES[i]
+    let key = c.now.keys[j / 2]
+    let gpu = if c.bug == .Alias { DESTINATIONS[0] } else { DESTINATIONS[j % 2] }
+    c.issued = c.now.b.end_drawing(gpu, DEPARTURE_TEXTURE, key).raw
+    if c.bug == .CountAgain && i == 3 { c.now.b.hold(key) }
+    if c.bug == .FreeUnnumbered && c.issued == 0 && c.now.b.last_finish().raw == std.u64.MAX { c.now.b.let_go(key) }
+}
+
+priv fn DepartureCode.reply(mut c: DepartureCode, g: u64, texture: core.TextureId, id: u64) {
+    let gpu = DESTINATIONS[g]
+    let batch = core.FinishId { raw: id }
+    c.accepted = c.now.b.expects_finish(gpu, texture, batch)
+    if c.bug == .Cross && id != 0 && id == c.now.current(1 - g) { gpu = DESTINATIONS[1 - g] }
+    if c.bug == .Duplicate && id == 1 && c.now.current(g) > 1 { batch.raw = c.now.current(g) }
+    let target = if c.bug == .WrongTexture { DEPARTURE_TEXTURE } else { texture }
+    c.issued = c.now.b.finished_drawing(gpu, target, batch).raw
+    if c.bug == .HidePromotion { c.issued = 0 }
+}
+
+impl verify.Sut<Departures, DepartureStep> for DepartureCode {
+    fn reset(mut c: Self) {
+        c.now = departure_start(c.start)
+        c.exact = true
+        c.issued = 0
+        c.accepted = false
+    }
+
+    fn apply(mut c: Self, a: DepartureStep) fails { verify.Refused } {
+        c.issued = 0
+        c.accepted = false
+        match a {
+            .Advance => {
+                if c.now.cursor >= DEPARTURES.len() + 1 { fail verify.Refused {} }
+                c.advance()
+            }
+            .Answer(g) => {
+                let id = c.now.current(g)
+                if id == 0 { fail verify.Refused {} }
+                c.reply(g, DEPARTURE_TEXTURE, id)
+            }
+            .Other(g, id) => {
+                if id != 0 && id == c.now.current(g) { fail verify.Refused {} }
+                c.reply(g, DEPARTURE_TEXTURE, id)
+            }
+            .WrongTexture(g) => {
+                let id = c.now.current(g)
+                c.reply(g, core.TextureId { raw: 92 }, id)
+            }
+            .Idle => {}
+        }
+    }
+
+    fn observe(c: Self) -> Departures { c.now.observe_reads(c.exact) }
+}
+
+priv fn DepartureCode.matches(c: DepartureCode, s: Departures, a: DepartureStep) -> bool {
+    let next = s.after(a)
+    let issued = if next.last == s.last { 0u64 } else { next.last }
+    c.exact && c.issued == issued && c.accepted == (a is .Answer(_))
+}
+
+test "two destinations repay exactly their own reads of repeated commits" {
+    for start in [0u64, std.u64.MAX - 2] {
+        let sp = verify.spec<DepartureModel, Departures, DepartureStep>(DepartureModel { start })
+        let graph = sp.try_explore(.{ name: "drawing destinations" })
+        graph.verdict.assert_proved()
+        if start == 0 {
+            assert graph.space.states_len() == 317 && graph.space.generated_edges() == 6231
+        } else {
+            assert graph.space.states_len() == 31 && graph.space.generated_edges() == 306
+        }
+        for bug in [DepartureBug.None, .Alias, .CountAgain, .Cross, .WrongTexture, .Duplicate, .HidePromotion, .FreeUnnumbered, .Restore] {
+            if start == 0 && bug == .FreeUnnumbered || start != 0 && bug != .None && bug != .FreeUnnumbered { continue }
+            let code = DepartureCode { now: departure_start(start), start, bug }
+            let proof = sp.try_refine_out(graph.space, mut code, .{ name: "drawing destinations" }, { s: Departures => s },
+                { s: Departures, a: DepartureStep, c: DepartureCode => c.matches(s, a) })
+            if bug == .None { proof.assert_proved() } else { verify.breaks("$bug", proof, .{}).assert_caught() }
+        }
+        for g in 0..2u64 {
+            let props: Vec<verify.Property<DepartureGoal>> = [.LeadsTo { trigger: .Outstanding(g), response: .Clear(g) }]
+            let law: DepartureLaw = if g == 0 { .First } else { .Second }
+            let fair: Vec<verify.Fairness<DepartureLaw>> = [.Weak { law }]
+            sp.try_liveness_of(graph.space, props, fair, .{ name: "independent answers" }).assert_proved()
+            if g == 1 {
+                let stuck = verify.spec<DepartureModel, Departures, DepartureStep>(DepartureModel { start, stall: true })
+                let failure = stuck.try_liveness_of(stuck.explore(.{ name: "ignored answer" }), props, fair, .{ name: "ignored answer" })
+                verify.breaks("ignored second GPU", failure, kind: .Some(.Liveness)).assert_caught()
+            }
+        }
+    }
+}
+
+test "restoring the same drawing reads in opposite destination slots preserves both identities" {
+    let c = DepartureCode { now: departure_start(0), start: 0, bug: .None }
+    for a in [DepartureStep.Advance, .Answer(0), .Advance, .Advance] { assert (try verify.Sut.apply(mut c, a)).is_ok() }
+    let first = verify.Snapshot.save(c)
+    verify.Sut.reset(mut c)
+    for a in [DepartureStep.Advance, .Advance, .Answer(0), .Advance] { assert (try verify.Sut.apply(mut c, a)).is_ok() }
+    let second = verify.Snapshot.save(c)
+    assert first != second && first.observe_reads(true) == second.observe_reads(true)
+    assert first.b.drawings.sets.all()[0].slot(DESTINATIONS[0]) == .Some(1)
+    assert second.b.drawings.sets.all()[0].slot(DESTINATIONS[0]) == .Some(0)
+    for _ in 0..2u64 {
+        for saved in [first.clone(), second.clone()] {
+            verify.Snapshot.restore(mut c, saved.clone())
+            assert c.exact && c.now == saved && !c.accepted && c.issued == 0
+            let refused = try verify.Sut.apply(mut c, DepartureStep.Other(0, 3))
+            assert refused.is_err() && c.now == saved && !c.accepted && c.issued == 0
+            let s = verify.Sut.observe(c)
+            for a in [DepartureStep.Other(0, 1), .Other(1, 3), .Advance, .Advance, .Advance, .Advance, .Advance,
+                .Answer(1), .Answer(0), .Other(0, 3), .Answer(0), .Answer(1)] {
+                assert (try verify.Sut.apply(mut c, a)).is_ok() && c.matches(s, a)
+                s = s.after(a)
+                assert verify.Sut.observe(c) == s
+            }
+            assert !s.invalid && s.over == [2, 1] && c.now.b.drawings.root == core.Key.NONE
+        }
+    }
+}

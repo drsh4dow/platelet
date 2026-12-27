@@ -1,0 +1,128 @@
+namespace platelet
+
+/// A slow reader makes no progress during the session. Any attempt to
+/// enter its write path before the owner is finished would block.
+priv layer StalledCopyReader: std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(text: str) { let _ = text; assert false }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes; assert false }
+    ..
+}
+
+priv fn one_attempt(move attempts: std.sync.Mutex<u64>) { assert std.sync.Mutex.into_inner(move attempts) == 1 }
+
+priv layer ClosedCopyReader: std.sys.Stdio needs { std.sys.Stdio } {
+    let attempts: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    defer one_attempt(move attempts)
+    fn eprintln(text: str) { let _ = text; assert false }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+        attempts.with { mut count => count += 1 }
+        fail std.sys.io(.Invalid, "stderr")
+    }
+    ..
+}
+
+priv fn stopped_copy(gpu: u32, texture: u64, request: u64, cause: core.CopyStop) needs { core.Notices } {
+    core.Notices.tell(.StoppedCopy {
+        gpu: core.GpuId { raw: gpu }
+        texture: core.TextureId { raw: texture }
+        request: core.CarryId { raw: request }
+        cause
+    })
+}
+
+priv fn stopped_load(load: u64, cause: core.CopyStop) needs { core.Notices } {
+    core.Notices.tell(.StoppedLoad {
+        gpu: core.GpuId { raw: 4 }
+        texture: core.TextureId { raw: 9 }
+        load: core.LoadId { raw: load }
+        cause
+    })
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn copy_burst() needs { core.Notices } {
+    stopped_copy(4, 9, 8, .Deadline)
+    stopped_load(8, .Deadline)
+    stopped_copy(1, 9, 7, .Uncertain(.DeviceLost))
+    stopped_load(7, .Uncertain(.DeviceLost))
+    stopped_copy(4, 8, 7, .Exhausted(.Busy))
+    stopped_load(std.u64.MAX, .Shutdown)
+    for i in 6..COPY_NOTICE_LIMIT { stopped_copy(1, 2, i, .Shutdown) }
+}
+
+test "a stalled reader cannot delay the last turn, a source check or a copy at capacity" {
+    let cards: Vec<Card> = []
+    let m = std.sync.Mutex.new(Sim.new([]))
+    defer { let _ = std.sync.Mutex.into_inner(move m) }
+    let (labels, line) = report_buffers()
+    defer close_reports(move labels, move line)
+    let copies = std.sync.Mutex.new(CopyNotices.new())
+    provide { std.sys.Stdio.Capture } {
+        provide { StalledCopyReader, QuietDrawing, SimDisplays(m), Spoken(cards.view_of(), copies), GrantReports(labels, line) } {
+            copy_burst()
+            let listing = os.Listing.new()
+            os.Sources.list(mut listing)
+            os.Sources.hear()
+            copies.with { mut log => assert log.first.len() == COPY_NOTICE_LIMIT && log.omitted == 0 }
+            copy_burst()
+            stopped_copy(9, 9, 9, .Shutdown)
+        }
+        copies.with { mut log =>
+            assert log.first.len() == COPY_NOTICE_LIMIT && log.omitted == COPY_NOTICE_LIMIT + 1
+            assert log.first[0].request == .Carry(core.CarryId { raw: 8 })
+            assert log.first[1].request == .Load(core.LoadId { raw: 8 })
+            assert log.first[2].cause == .Uncertain(.DeviceLost) && log.first[4].cause == .Exhausted(.Busy)
+            for i in 6..COPY_NOTICE_LIMIT { assert log.first[i].request == .Carry(core.CarryId { raw: i }) && log.first[i].cause == .Shutdown }
+        }
+        finish_copy_notices(move copies)
+        let lines = std.sys.Stdio.Capture.stderr_text()?.trim().lines()
+        assert lines.len() == COPY_NOTICE_LIMIT + 1
+        assert lines[0].contains("GPU 4 texture 9 request 8: a GPU copy timed out")
+        assert lines[1].contains("GPU 4 texture 9 load 8: the texture load timed out")
+        assert lines[2].contains("GPU 1 texture 9 request 7:") && lines[2].contains("DeviceLost")
+        assert lines[3].contains("GPU 4 texture 9 load 7:") && lines[3].contains("DeviceLost")
+        assert lines[4].contains("GPU 4 texture 8 request 7:") && lines[4].contains("Busy")
+        assert lines[5].contains("GPU 4 texture 9 load ${std.u64.MAX}: the session ended")
+        for i in [1u64, 3, 5] { assert lines[i].contains("might still have been reading the source buffer") }
+        for i in 6..COPY_NOTICE_LIMIT { assert lines[i].contains("GPU 1 texture 2 request $i: the session ended") }
+        assert lines[COPY_NOTICE_LIMIT] == "platelet: GPU copy or load notice overflow: at least ${COPY_NOTICE_LIMIT + 1} later notices omitted"
+    }
+}
+
+test "a closed diagnostic stream receives one attempt only after the virtual session ends" {
+    let copies = std.sync.Mutex.new(CopyNotices.new())
+    provide { std.sys.Stdio.Null } {
+        provide { StalledCopyReader, PixelNotices(copies) } {
+            copy_burst()
+            copy_burst()
+        }
+        copies.with { mut log =>
+            assert log.first.len() == COPY_NOTICE_LIMIT && log.omitted == COPY_NOTICE_LIMIT
+            assert log.first[0].request == .Carry(core.CarryId { raw: 8 })
+            assert log.first[1].request == .Load(core.LoadId { raw: 8 })
+            assert log.first[3].cause == .Uncertain(.DeviceLost) && log.first[5].cause == .Shutdown
+            log.omitted = std.u64.MAX
+        }
+        provide { StalledCopyReader, PixelNotices(copies) } { stopped_load(1, .Deadline) }
+        assert copies.with({ mut log => log.omitted }) == std.u64.MAX
+        provide { ClosedCopyReader } { finish_copy_notices(move copies) }
+    }
+}
+
+test "a session with only copy failures retains the copy report at capacity" {
+    let copies = std.sync.Mutex.new(CopyNotices.new())
+    provide { std.sys.Stdio.Capture } {
+        provide { StalledCopyReader, PixelNotices(copies) } {
+            for i in 1..=COPY_NOTICE_LIMIT { stopped_copy(1, 2, i, .Shutdown) }
+            stopped_copy(3, 1, 1, .Deadline)
+        }
+        finish_copy_notices(move copies)
+        let lines = std.sys.Stdio.Capture.stderr_text()?.trim().lines()
+        assert lines.len() == COPY_NOTICE_LIMIT + 1
+        for i in 1..=COPY_NOTICE_LIMIT {
+            assert lines[i - 1] == "platelet: GPU 1 texture 2 request $i: the session ended before a GPU copy could be confirmed. Its buffer stayed reserved"
+        }
+        assert lines[COPY_NOTICE_LIMIT] == "platelet: GPU copy notice overflow: at least 1 later notices omitted"
+    }
+}

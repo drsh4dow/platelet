@@ -1,7 +1,11 @@
 namespace painter
 
-/// Every GPU that draws, as the main thread sees them. Each is on a thread of its own, and nothing here
-/// ever waits for one.
+/// One deferred Finish and Forget for each retained transfer.
+priv const PARKED_ROOM: u64 = 2 * CARRY_ROOM
+priv const REQUEST_ROOM: u64 = PENDING + CARRY_ROOM
+const DENIAL_ROOM: u64 = 2 * PENDING
+
+/// The main thread routes requests to drawing workers without waiting for them.
 linear struct Painting {
     priv sides: Vec<Side> = []
     priv monitors: Vec<Wired> = []
@@ -9,14 +13,19 @@ linear struct Painting {
     priv serial: u64 = 0
     /// Routes that people were not told of yet. They are put into words only then, because frames may not wait for it.
     priv changes: std.VecDeque<Change>
-    priv answers: std.VecDeque<core.PaintEvent>
+    priv answers: Answers
+    priv notifying: Option<core.GpuId> = .None
     /// The descriptor in the last answer that `next` returned.
     priv lent: Option<events.Lent> = .None
+    /// Primary nodes to inspect again after a previous owner drained.
+    priv rescans: u64 = 0
+    priv retired_allocations: u64 = 0
     priv reading: u64 = 0
     /// Says that `calls` had no room for some.
     priv missing: Option<Took> = .None
     priv calls: std.VecDeque<Took>
-    priv troubles: std.VecDeque<str>
+    priv troubles: std.VecDeque<Warning>
+    priv omitted: u64 = 0
     priv slow: Slow
 }
 
@@ -24,375 +33,360 @@ linear struct Painting {
 const MOST_CALLS: u64 = os.NOTES
 /// How many changes of route wait to be told, at most. After that the oldest is forgotten.
 priv const MOST_CHANGES: u64 = 16
-/// Enough for eight monitors that go and eight that come, `Warm` and `Regained`.
+/// Enough for eight monitors that go and eight that come, `Warm` and `Regained`. A thread also needs room for `Retire`.
 priv const ORDERS_ROOM: u64 = 18
+const MOST_WORKERS: u64 = 64
 
 /// One GPU, and the monitors plugged into it.
 struct Side {
     priv witness: Option<Witness> = .None
     priv gpu: core.GpuId
+    /// Retirement releases the card number first. The address stays
+    /// assigned until disposal and all outstanding cleanup are confirmed.
+    priv address: str
+    /// Repeat the startup charge if the reserve inherits this assignment.
+    priv preflight: bool = false
+    priv waiting_cards: u64 = 0
     helper: os.Caller
     priv ledger: os.Ledger
+    retired: bool = false
+    priv drained: bool = false
+    /// Only cleanup was pending when the line closed. No drain is implied.
+    empty_at_stop: bool = false
+    /// Prefix of cancelled texture requests settled after confirmed drain.
+    priv settled: u64 = 0
+    isolated: bool = false
+    incarnation: u32 = 1
+    /// Orders written to the local line but not yet read by the supervisor.
+    relayed: u64 = 0
+    broken_relay: bool = false
+    /// A driver left behind by this child cannot be reclaimed by a
+    /// subsequent device, even when it uses the same texture numbers.
+    unconfirmed_close: bool = false
+    sealed: bool = false
+    stopped: bool = false
+    exhausted: bool = false
+    exposed: Vec<core.TextureId> = Vec.with_capacity<core.TextureId>(TRACKED)
+    /// A local upload refusal never reaches this worker. A subset of possible residents.
+    missed_uploads: Vec<core.TextureId> = Vec.with_capacity<core.TextureId>(TRACKED)
+    remote_allocated: u64 = 0
     /// What the thread has to know but could not be told yet, because it is behind.
     unsent: Vec<Order> = []
     /// The kernel's numbers for its threads that nobody asked about yet.
     priv threads: Vec<u64> = Vec.with_capacity<u64>(os.LINE_BATCH)
     priv crew: Crew = Crew {}
     priv used: u64 = 0
+    /// Ordinary answers and retained uses share FIFO order, not capacity.
+    priv asked: Vec<Asked> = Vec.with_capacity<Asked>(REQUEST_ROOM)
+    priv refusals: Vec<Denied> = Vec.with_capacity<Denied>(DENIAL_ROOM)
+    priv parked: Vec<Cleanup> = Vec.with_capacity<Cleanup>(PARKED_ROOM)
+    priv ready_cleanup: u64 = 0
     priv last_transfer: u64 = 0
+    /// Highest discarded local transfer after the first gap.
+    priv discarded: u64 = 0
+    priv end_line: bool = false
+    return_by: Option<u64> = .None
+    regains: u64 = 0
+    acknowledged: u64 = 0
+    frame_stopped: bool = false
+    held: u64 = 0
+    missed_return: bool = false
+    /// A stopped line can answer a retry definitively. Wait for the
+    /// loss batch, including any vacancy that already wakes Core.
+    priv loss_through: u64 = 0
+    priv busy_at_loss: Option<u64> = .None
+    restarting: bool = false
+    busy_through: Option<u64> = .None
+    /// Keep the first promised wake fixed. Later refusals still need a
+    /// wake if Core has not heard them when it receives the first one.
+    priv first_order: Option<u64> = .None
+    priv last_order: u64 = 0
+    /// A carry needs both an order slot and a place to retain its source.
+    priv first_copy: Option<u64> = .None
+    priv last_copy: u64 = 0
+    /// A new identity also needs an actual vacancy in the cache.
+    priv waits_for_identity: Option<u64> = .None
+    priv copy_identity: Option<u64> = .None
+    priv marked: bool = false
+    priv losing: Vec<core.TextureId> = Vec.with_capacity<core.TextureId>(TRACKED)
+    priv later: std.VecDeque<Cleanup>
 }
-
-/// A monitor, the GPU of the card that it is plugged into, and which GPUs work for it now.
-@derive(Copy) priv struct Wired { gpu: core.GpuId, plug: Plug, path: Path = .Missing, phase: Phase = .Idle, withdrawn: bool = false }
-
-/// A monitor's pictures take this route from now on.
-@derive(Copy) priv struct Change { name: Name, route: core.Route }
-
-/// A monitor whose frames are drawn many times over, to test that a slow GPU holds back no other.
-@derive(Eq, Show) pub struct Slow { pub connector: str = "", pub times: u32 = 1 }
 
 /// The thread's own function, by its name in C.
 pub extern service DrawingThread {
     @c_symbol("platelet_drawing_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("platelet_isolated_drawing") fn isolated() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
 fn Painting.new(slow: Slow) -> Painting {
-    Painting { changes: std.VecDeque.with_capacity<Change>(MOST_CHANGES), answers: std.VecDeque.with_capacity<core.PaintEvent>(16), calls: std.VecDeque.with_capacity<Took>(MOST_CALLS), troubles: std.VecDeque.with_capacity<str>(4), slow: slow.clone() }
+    Painting { changes: std.VecDeque.with_capacity<Change>(MOST_CHANGES), answers: Answers.new(MOST_WORKERS), calls: std.VecDeque.with_capacity<Took>(MOST_CALLS), troubles: std.VecDeque.with_capacity<Warning>(WARNING_ROOM), slow: slow.clone() }
 }
 
-/// For the end of the program. The threads are left alone, because a driver may never answer: the
-/// process has to end right after this.
+/// At process exit the drawing threads are left alone, because a driver may never answer.
 fn Painting.close(move p: Painting) needs { std.os.Libc } {
     p.give_back()
-    while p.answers.pop_front() is .Some(e) { shut(e) }
+    for side in p.sides { for o in side.unsent { o.discard() } }
+    p.answers.close()
     let Painting { .. } = move p
 }
 
 /// There is this GPU. Starts its thread. If that fails, its monitors stay dark. Every signal that the
 /// program handles itself has to be blocked by now, because the thread inherits that.
 fn Painting.add(mut p: Painting, artist: Artist, launch: os.Caller -> Result<(), std.os.Errno>) needs { os.Memory, os.Slots, os.Pairs, std.os.Libc } {
-    if (try p.start(artist, launch)) is .Err(e) { p.troubles.push_back("the GPU of card${artist.gpu.raw} cannot draw: no thread for it: ${e.message()}") }
+    if (try p.start(artist.gpu, artist.address, artist.witness, launch, artist.preflight)) is .Err(e) {
+        p.warn("the GPU of card${artist.gpu.raw} cannot draw: no thread for it: ${e.message()}")
+        return
+    }
+    if artist.needed { p.warm(artist.gpu) }
 }
 
-priv fn Painting.start(mut p: Painting, artist: Artist, launch: os.Caller -> Result<(), std.os.Errno>) needs { os.Memory, os.Slots, os.Pairs, std.os.Libc } fails { std.os.Errno } {
-    let side = Side.over(artist.gpu, artist.address)?
-    side.witness = artist.witness
+fn Painting.start(mut p: Painting, gpu: core.GpuId, address: str, witness: Option<Witness>, launch: os.Caller -> Result<(), std.os.Errno>, preflight: bool = false) needs { os.Memory, os.Slots, os.Pairs, std.os.Libc } fails { std.os.Errno } {
+    if !p.can_start(gpu, address) { fail std.os.Errno { code: std.os.ENOBUFS } }
+    let side = Side.over(gpu, address, preflight)?
+    side.witness = witness
     errdefer side.helper.close()
     if launch(side.helper) is .Err(e) { fail e }
     p.sides.push(move side)
 }
 
+fn Painting.room(p: Painting, gpu: core.GpuId) -> bool { p.sides.len() < MOST_WORKERS && p.of(gpu).is_none() }
+
+fn Painting.can_start(p: Painting, gpu: core.GpuId, address: str) -> bool {
+    p.room(gpu) && !p.sides.any({ side => side.address == address })
+}
+
+/// Check a verified loan before starting either worker. A blocked loan
+/// goes back immediately. Remember only the minor, never a file or grant.
+fn Painting.admit(mut p: Painting, gpu: core.GpuId, address: str, existing: bool) -> bool {
+    if gpu.raw >= 64 { return false }
+    if p.sides.find_index({ side => side.address == address }) is .Some(i) {
+        if existing && p.sides[i].gpu == gpu && !p.sides[i].retired { return !p.sides[i].unavailable() }
+        p.sides[i].waiting_cards |= 1u64 << gpu.raw.to_u64()
+        return false
+    }
+    !existing && p.room(gpu)
+}
+
+fn Painting.rescan(mut p: Painting) -> u64 { std.mem.replace(mut p.rescans, 0) }
+
 /// Without a thread, for a test to be the other side.
-fn Side.over(gpu: core.GpuId, address: str) -> Side needs { os.Memory, os.Slots, os.Pairs, std.os.Libc } fails { std.os.Errno } {
-    let side = Side { gpu, helper: os.Caller.open()?, ledger: os.Ledger.new(), unsent: Vec.with_capacity<Order>(ORDERS_ROOM) }
-    side.tell(.Begin { gpu, address: address.clone() })
+fn Side.over(gpu: core.GpuId, address: str, preflight: bool = false) -> Side needs { os.Memory, os.Slots, os.Pairs, std.os.Libc } fails { std.os.Errno } {
+    let side = Side { gpu, address: address.clone(), preflight, helper: os.Caller.open()?, ledger: os.Ledger.new(), later: std.VecDeque.with_capacity<Cleanup>(CLEANUP_ROOM), unsent: Vec.with_capacity<Order>(PENDING + ORDERS_ROOM + 2) }
+    errdefer side.helper.close()
+    if !side.helper.order(Order.Begin { gpu, address: address.clone(), preflight }) { fail std.os.Errno { code: std.os.EAGAIN } }
     side
 }
 
 /// Opens a GPU before its monitors need it.
-fn Painting.warm(mut p: Painting, gpu: core.GpuId) needs { std.os.Libc } { if p.of(gpu) is .Some(i) { p.sides[i].tell(.Warm) } }
+fn Painting.warm(mut p: Painting, gpu: core.GpuId) needs { std.os.Libc } {
+    let .Some(i) = p.of(gpu) else { return }
+    if !p.sides[i].unsent.any({ o => o is .Warm }) { p.sides[i].tell(.Warm) }
+}
 
 /// Another program had the monitors of this GPU, and the GPU may work again.
-fn Painting.regained(mut p: Painting, gpu: core.GpuId) needs { std.os.Libc } {
+fn Painting.regained(mut p: Painting, gpu: core.GpuId, now_ns: u64 = 0) needs { std.os.Libc } {
     let .Some(i) = p.of(gpu) else { return }
-    if p.sides[i].unsent.find_index({ o => o is .Regained }).is_none() { p.sides[i].tell(.Regained) }
+    if p.sides[i].retired { return }
+    if p.sides[i].unavailable() {
+        p.sides[i].missed_return = p.sides[i].frame_stopped
+        return
+    }
+    if p.sides[i].unsent.any({ o => o is .Regained }) { return }
+    if p.sides[i].regains == std.u64.MAX { return }
+    p.sides[i].regains += 1
+    p.sides[i].tell(.Regained)
+    if p.sides[i].isolated { p.sides[i].update_return(now_ns) }
+}
+
+/// Paths index the side vector. Only a stopped worker leaves it, and
+/// retirement already detached every route which mentioned that worker.
+priv fn Path.after_stop(path: Path, at: u64) -> Path {
+    if path.includes(at) { return .Missing }
+    match path {
+        .Missing => .Missing
+        .Single(i) => .Single(if i > at { i - 1 } else { i })
+        .Pair { source, display } => .Pair {
+            source: if source > at { source - 1 } else { source }
+            display: if display > at { display - 1 } else { display }
+        }
+    }
 }
 
 /// Brings in what the threads said.
-fn Painting.listen(mut p: Painting) needs { os.Slots, os.Waiting, std.os.Libc } { for i in 0..p.sides.len() { p.hear_all(i) } }
+fn Painting.listen(mut p: Painting) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    let i: u64 = 0
+    while i < p.sides.len() {
+        p.hear_all(i)
+        if p.sides[i].retired && p.sides[i].helper.has_given_up() && p.sides[i].drained && p.sides[i].settled_all() && p.sides[i].busy_at_loss.is_none() {
+            assert !p.sides[i].isolated
+            while p.sides[i].call(.None) is .Some(took) { p.keep(took) }
+            p.retired_allocations = p.retired_allocations.saturating_add(p.sides[i].helper.allocated())
+            for m in mut p.monitors { m.path = m.path.after_stop(i) }
+            if i < p.reading { p.reading -= 1 }
+            if p.sides.try_remove(i) is .Some(side) {
+                p.rescans |= side.waiting_cards
+                side.helper.close()
+            }
+        } else { i += 1 }
+    }
+}
 
 priv fn Painting.hear_all(mut p: Painting, i: u64) needs { os.Slots, os.Waiting, std.os.Libc } {
     for _ in 0..os.LINE_BATCH {
+        // A cancelled job takes one reply slot, just like a real answer.
+        if p.sides[i].can_settle() { p.settle_cleanup(i); continue }
+        if p.sides[i].drained {
+            if !p.resume_cleanup(i) { break }
+            continue
+        }
         let heard: Option<os.Heard<Word>> = p.sides[i].helper.hear()
         match move heard {
-            .Some(.Started { thread }) => { p.sides[i].crew.start(thread); p.sides[i].threads.push(thread) }
-            .Some(.Stopped { reason }) => p.give_up(i, reason)
+            .Some(.Started { thread }) => if !p.sides[i].stopped { p.sides[i].crew.start(thread); p.sides[i].threads.push(thread) }
+            .Some(.Stopped { reason }) => p.give_up(i, move reason)
             .Some(.Word(w)) => p.hear(i, move w)
             .None => break
         }
     }
-    p.sides[i].catch_up()
+    if p.sides[i].discarded != 0 { p.sides[i].end_broken_line() }
+    else { p.queue_more(i) }
 }
 
 /// Lists everything that can have something for `listen`, and wakes at once if there is news already.
 fn Painting.watch(p: Painting, mut into: os.Listing) {
-    for side in p.sides { side.helper.list("the drawing threads", mut into) }
-    if !p.answers.is_empty() || !p.troubles.is_empty() || !p.changes.is_empty() { into.run_now() }
-}
-
-/// Every call to a driver since the last time, and how long each drawing took that a thread waited for.
-fn Painting.call(mut p: Painting) -> Option<Took> needs { os.Slots } {
-    if p.calls.pop_front() is .Some(took) { return .Some(took) }
-    if std.mem.replace(mut p.missing, .None) is .Some(gap) { return .Some(gap) }
-    while p.reading < p.sides.len() {
-        if p.sides[p.reading].call(.None) is .Some(took) { return .Some(took) }
-        p.reading += 1
+    for side in p.sides {
+        if side.can_retry(p.answers) { into.run_now() }
+        if side.stopped {
+            if side.discarded != 0 { side.helper.list("the stopped drawing thread", mut into) }
+            continue
+        }
+        if side.exhausted || side.drained || side.can_resume() || side.can_settle() { into.run_now(); continue }
+        side.helper.list("the drawing threads", mut into)
+        if !side.unsent.is_empty() && !side.helper.is_behind() { into.run_now() }
     }
-    p.reading = 0
-    .None
-}
-
-priv fn Side.call(mut s: Side, through: Option<u64>) -> Option<Took> needs { os.Slots } {
-    let noted: Option<os.Noted<Took>> = s.helper.noted(through)
-    let .Note(took) = noted? else { return .Some(Took { gpu: s.gpu, work: .Missing, from_ns: 0, until_ns: 0 }) }
-    if took.work == .Memory { s.used = took.used }
-    .Some(took)
-}
-
-/// Preserve the order in which answers were heard, including calls made before
-/// one GPU's answer caused work to start on another.
-priv fn Painting.keep(mut p: Painting, took: Took) {
-    if p.calls.len() < MOST_CALLS { p.calls.push_back(took) } else { p.missing = .Some(Took { work: .Missing, ..took }) }
-}
-
-/// What went wrong or takes another route since the last call, one at a time.
-fn Painting.trouble(mut p: Painting) -> Option<str> {
-    if p.troubles.pop_front() is .Some(reason) { return .Some(reason) }
-    let c = p.changes.pop_front()?
-    let pictures = match c.route {
-        .Own => "of its own GPU"
-        .Straight(gpu) => "that the GPU of card${gpu.raw} draws where its card reads them"
-        .Copied(gpu) => "that the GPU of card${gpu.raw} draws and copies"
-        .Pulled(gpu) => "that the GPU of card${gpu.raw} draws and its own GPU copies"
-    }
-    .Some("the monitor on ${c.name.spelled()} now shows pictures $pictures")
-}
-
-/// The kernel's number for each thread, once, as soon as it runs.
-fn Painting.started(mut p: Painting) -> Option<u64> {
-    for i in 0..p.sides.len() { if (try p.sides[i].threads.pop()) is .Ok(thread) { return .Some(thread) } }
-    .None
-}
-
-/// Last reported identities, independent of the queue drained by the priority service.
-/// A later start cannot say which thread ran when the scheduler was sampled.
-@derive(Copy, Eq) pub struct Crew {
-    pub drawing: Option<u64> = .None
-    pub lookout: Option<u64> = .None
-    pub open: bool = false
-    pub uncertain: bool = false
-}
-
-fn Crew.start(mut c: Crew, thread: u64) {
-    if c.drawing.is_some() { c.uncertain = true }
-    c.drawing = .Some(thread)
-}
-
-fn Crew.watch(mut c: Crew) {
-    if c.open { c.uncertain = true }
-    c.open = true
-}
-
-fn Crew.interrupt(mut c: Crew) { c.uncertain = true }
-
-fn Crew.waits(mut c: Crew, thread: u64) {
-    if !c.open || c.lookout.is_some() { c.uncertain = true }
-    c.lookout = .Some(thread)
-}
-
-fn Painting.crew(p: Painting, gpu: core.GpuId) -> Crew {
-    let .Some(i) = p.of(gpu) else { return Crew { uncertain: true } }
-    p.sides[i].crew
-}
-
-/// How often the threads allocated on Blood's heap.
-fn Painting.allocated(p: Painting) -> u64 {
-    let sum: u64 = 0
-    for side in p.sides { sum += side.helper.allocated() }
-    sum
-}
-
-/// How many bytes of memory this program uses on a GPU, or 0 if its driver doesn't tell.
-fn Painting.used(mut p: Painting, gpu: core.GpuId) -> u64 needs { os.Slots } {
-    let .Some(i) = p.of(gpu) else { return 0 }
-    while p.sides[i].call(.None) is .Some(call) { p.keep(call) }
-    p.sides[i].used
-}
-
-fn Painting.connect(mut p: Painting, output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) needs { std.os.Libc } {
-    let times: u32 = if connector == p.slow.connector { p.slow.times } else { 1 }
-    p.monitors.push(Wired { gpu, plug: Plug { output, name: Name { letters: short(connector) }, w, h, layouts: Layouts.of(layouts), times } })
-    p.plug(p.monitors.len() - 1, .Own)
-}
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Painting.route(mut p: Painting, output: core.OutputId, route: core.Route) needs { std.os.Libc } {
-    let .Some(m) = p.wired(output) else { return }
-    if p.monitors[m].withdrawn { return }
-    if p.changes.len() == MOST_CHANGES { let _ = p.changes.pop_front() }
-    p.changes.push_back(Change { name: p.monitors[m].plug.name, route })
-    p.unplug(m)
-    p.plug(m, route)
-}
-
-/// Has the GPUs that `route` takes work for this monitor. Without one of them, every question about the monitor
-/// fails.
-priv fn Painting.plug(mut p: Painting, m: u64, route: core.Route) needs { std.os.Libc } {
-    p.serial += 1
-    p.monitors[m].plug.epoch = p.serial
-    p.monitors[m].plug.route = route
-    let path = p.path(p.monitors[m].gpu, route)
-    p.monitors[m].path = path
-    for i in 0..p.sides.len() {
-        if !path.includes(i) { continue }
-        p.sides[i].ledger.add(p.monitors[m].plug.output.raw)
-        // The display gets only pixels, even if it is itself a producer for another monitor.
-        let witness = if p.sides[i].witness is .Some(w) && p.sides[i].gpu != w.display &&
-            w.display == p.monitors[m].gpu && w.route == route && w.connector == p.monitors[m].plug.name.letters { w.seed } else { 0 }
-        p.sides[i].tell(.Connect(Plug { witness, ..p.monitors[m].plug }))
-    }
-}
-
-priv fn Painting.path(p: Painting, own: core.GpuId, route: core.Route) -> Path {
-    match route {
-        .Own => Path.of(p.of(own))
-        .Straight(gpu) | .Copied(gpu) => Path.of(p.of(gpu))
-        .Pulled(gpu) => if p.of(gpu) is .Some(source) && p.of(own) is .Some(display) && source != display && !p.sides[display].helper.has_given_up() { .Pair { source, display } } else { .Missing }
-    }
-}
-
-fn Painting.disconnect(mut p: Painting, output: core.OutputId) needs { std.os.Libc } {
-    let .Some(m) = p.wired(output) else { return }
-    p.unplug(m)
-    let _ = p.monitors.try_remove(m)
-}
-
-/// Nothing works for this monitor from now on, and what was asked is not answered any more.
-priv fn Painting.unplug(mut p: Painting, m: u64) needs { std.os.Libc } {
-    let output = p.monitors[m].plug.output
-    for _ in 0..p.answers.len() {
-        if p.answers.pop_front() is .Some(e) { if about(e) == output { shut(e) } else { p.answers.push_back(e) } }
-    }
-    p.withdraw(m)
-}
-
-/// Prevent any further use without discarding an answer that was already handed over.
-priv fn Painting.withdraw(mut p: Painting, m: u64) needs { std.os.Libc } {
-    let output = p.monitors[m].plug.output
-    p.monitors[m].phase = .Idle
-    let path = std.mem.replace(mut p.monitors[m].path, .Missing)
-    for i in 0..p.sides.len() {
-        if !path.includes(i) { continue }
-        p.sides[i].ledger.drop(output.raw)
-        // The thread need not hear of a monitor that went again before it could.
-        if p.sides[i].unsent.find_index({ o => o is .Connect(plug) && plug.output == output }) is .Some(at) { let _ = p.sides[i].unsent.try_remove(at) } else { p.sides[i].tell(.Disconnect(output)) }
-    }
+    if p.rescans != 0 || p.notifying.is_some() || !p.answers.is_empty() || !p.troubles.is_empty() || p.omitted != 0 || !p.changes.is_empty() { into.run_now() }
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 fn Painting.next(mut p: Painting) -> Option<core.PaintEvent> needs { std.os.Libc } {
     p.give_back()
+    if p.notifying is .Some(gpu) { return p.notice(gpu) }
+    for i in 0..p.sides.len() {
+        if !p.sides[i].can_retry(p.answers) { continue }
+        let gpu = p.sides[i].gpu
+        p.sides[i].consume_retry(p.answers)
+        p.delivered_room(gpu)
+        return .Some(.Room { gpu })
+    }
     let e = p.answers.pop_front()?
+    if e is .Invalidated { gpu, texture: .None } {
+        p.notifying = .Some(gpu)
+        return p.notice(gpu)
+    }
+    match e {
+        .Taken { gpu, .. } | .Carried { gpu, .. } | .Freed { gpu, .. } | .Unused { gpu, .. }
+        | .Released { gpu, .. } | .Emptied { gpu } => p.delivered_room(gpu)
+        _ => {}
+    }
     p.lent = lent_in(e)
     .Some(e)
 }
 
-fn Painting.image(mut p: Painting, output: core.OutputId, slot: u32) needs { std.os.Libc } { p.ask(output, slot, .None) }
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Painting.paint(mut p: Painting, output: core.OutputId, slot: u32, scene: core.Scene) needs { std.os.Libc } {
-    if scene.quads.len() > 0 { p.fail_with(output, .Unsupported); return }
-    p.ask(output, slot, .Some((scene.turn, scene.step)))
+/// A new frame must not pass an earlier upload still waiting for its turn.
+fn Side.order(mut s: Side, o: Order) -> bool needs { std.os.Libc } {
+    if s.unavailable() || !s.unsent.is_empty() || !s.can_post(o) || !s.helper.order(o) { return false }
+    s.enqueued(o)
+    true
 }
 
-/// Asks for a picture in the image of `slot`, or without one for that image. The core hears one answer, however many
-/// GPUs that takes.
-priv fn Painting.ask(mut p: Painting, output: core.OutputId, slot: u32, picture: Option<(settings.Turn, u32)>) needs { std.os.Libc } {
-    let .Some(m) = p.wired(output) else { p.fail_with(output, .Unsupported); return }
-    if p.monitors[m].withdrawn { p.fail_with(output, .Malformed); return }
-    if p.monitors[m].phase != .Idle { return }
-    let .Some(first) = p.monitors[m].path.first() else { p.fail_with(output, .Unsupported); return }
-    p.serial += 1
-    let ticket = Ticket { output, epoch: p.monitors[m].plug.epoch, slot, request: p.serial }
-    if picture is .Some((turn, step)) {
-        p.monitors[m].phase = .Drawing(ticket)
-        p.send(m, first, .Paint { ticket, turn, step })
-    } else {
-        p.monitors[m].phase = .Making(ticket)
-        p.send(m, first, .Image(ticket))
-    }
-}
-
-/// Has the thread of side `i` carry out the next step for monitor `m`, or fails what was asked.
-priv fn Painting.send(mut p: Painting, m: u64, i: u64, order: Order) needs { std.os.Libc } {
-    let output = p.monitors[m].plug.output
-    if (try p.sides[i].ledger.ask(output.raw)).is_ok() {
-        if p.sides[i].helper.order(order) { return }
-        p.sides[i].ledger.answered(output.raw)
-    }
-    order.discard()
-    p.monitors[m].phase = .Idle
-    // The core asks again if the thread is only behind, less and less often.
-    p.fail_with(output, if p.sides[i].helper.has_given_up() { .Unsupported } else { .Busy })
-}
-
-/// Goes on with what a thread answered. One that nobody waits for any more is let go.
-priv fn Painting.answered(mut p: Painting, i: u64, ticket: Ticket, event: core.PaintEvent, took: Took) needs { std.os.Libc } {
-    let .Some(m) = p.wired(ticket.output) else { p.keep(took); shut(event); return }
-    // A disconnected route may finish after its replacement is plugged in.
-    // Keep the old worker's time without touching the new wait.
-    if ticket.epoch < p.monitors[m].plug.epoch && ticket.request > ticket.epoch && ticket.request < p.monitors[m].plug.epoch {
-        p.keep(took)
-        shut(event)
-        return
-    }
-    let next = p.monitors[m].phase.advance(p.monitors[m].path, i, ticket, event, took, p.sides[i].gpu)
-    if next != .Ignore { p.sides[i].ledger.answered(ticket.output.raw) }
-    if next != .Ignore && next != .Malformed { p.keep(took) }
-    match next {
-        .Malformed => {
-            p.keep(Took { gpu: p.sides[i].gpu, work: .Missing, from_ns: 0, until_ns: 0 })
-            shut(event)
-            p.monitors[m].withdrawn = true
-            p.fail_with(ticket.output, .Malformed)
-        }
-        .Ignore => shut(event)
-        .Answer => p.answers.push_back(event)
-        // The destination import pins the storage while this pair winds down.
-        .Withdraw => { p.withdraw(m); p.answers.push_back(event) }
-        .Bind(to) => if event is .Made { buffer, .. } { p.send(m, to, .Bind { ticket, buffer: SentBuffer.of(buffer) }) }
-        .Pull(to) => { shut(event); p.send(m, to, .Pull(ticket)) }
-    }
-}
-
-priv fn Painting.fail_with(mut p: Painting, output: core.OutputId, error: core.PaintError) { p.answers.push_back(.Failed { output, error }) }
+fn Side.room_for_order(s: Side) -> bool { s.unsent.len() < PENDING + ORDERS_ROOM }
 
 /// Tells the thread `o`, now or once it has caught up.
-priv fn Side.tell(mut s: Side, move o: Order) needs { std.os.Libc } { if !s.helper.order(o) && !s.helper.has_given_up() { s.unsent.push(move o) } }
-
-priv fn Side.catch_up(mut s: Side) needs { os.Waiting, std.os.Libc } {
-    if s.helper.caught_up() { while s.unsent.len() > 0 && s.helper.order(s.unsent[0]) { let _ = s.unsent.try_remove(0) } }
+fn Side.tell(mut s: Side, move o: Order) needs { std.os.Libc } {
+    if s.order(o) { return }
+    // Reserve a return and a retirement even when every ordinary order is waiting.
+    let limit = PENDING + ORDERS_ROOM
+    if o is .Regained { limit += 1 }
+    if !s.isolated && o is .Retire { limit += 2 }
+    if s.unavailable() || s.unsent.len() >= limit {
+        if s.isolated && !s.stopped { s.exhausted = true }
+        o.discard()
+        return
+    }
+    s.unsent.push(move o)
 }
 
-priv fn Painting.hear(mut p: Painting, i: u64, move w: Word) needs { os.Slots, std.os.Libc } {
+priv fn Side.catch_up(mut s: Side) needs { os.Waiting, std.os.Libc } {
+    if s.unavailable() || s.helper.is_behind() && !s.helper.caught_up() { return }
+    for _ in 0..os.LINE_BATCH {
+        if s.unsent.is_empty() || !s.can_post(s.unsent[0]) || !s.helper.order(s.unsent[0]) { break }
+        if s.unsent.try_remove(0) is .Some(o) { s.enqueued(o) }
+    }
+}
+
+fn Painting.hear(mut p: Painting, i: u64, move w: Word) needs { os.Slots, std.os.Libc } {
+    if !p.in_sequence(i, w) { return }
     match move w {
-        .Answer { ticket, event, took, through, transfer } => {
-            // First deliveries on this line are FIFO. A replay owns nothing,
-            // even when the descriptor number already belongs to another file.
-            if transfer <= p.sides[i].last_transfer { return }
-            p.sides[i].last_transfer = transfer
+        .Answer { ticket, event, took, through, spent, .. } => {
             while p.sides[i].call(.Some(through)) is .Some(call) { p.keep(call) }
-            p.answered(i, ticket, event.received(), took)
+            let answer = event.received()
+            if p.sides[i].retired { p.keep(took); shut(answer) } else { p.answered(i, ticket, answer, took, spent) }
+        }
+        .News { event: sent, through, .. } => {
+            let event = sent.received()
+            if !sent.news_for(p.sides[i].gpu) {
+                shut(event)
+                return
+            }
+            while p.sides[i].call(.Some(through)) is .Some(call) { p.keep(call) }
+            p.texture_news(i, sent)
         }
         .Waits { thread } => { p.sides[i].crew.waits(thread); p.sides[i].threads.push(thread) }
+        .OpeningHeld { regain, .. } => {
+            if p.sides[i].expects_regain(regain) { p.sides[i].held = regain }
+        }
+        .OpeningReady { regain, .. } => {
+            if !p.sides[i].expects_regain(regain) { return }
+            p.sides[i].acknowledged = regain
+            if std.mem.replace(mut p.sides[i].frame_stopped, false) { p.answers.push_back(.OpeningReady { gpu: p.sides[i].gpu }) }
+        }
+        .Retry { .. } => {
+            if p.sides[i].retired || p.sides[i].stopped { return }
+            p.sides[i].retry_after(p.answers.number)
+        }
         .Watching => p.sides[i].crew.watch()
         .Interrupted => p.sides[i].crew.interrupt()
-        .Trouble { reason } => p.troubles.push_back(reason)
+        .Trouble { reason } => if !p.sides[i].retired { p.warn(move reason) }
     }
 }
 
 /// Goes on without a thread that stopped. Its monitors keep the picture they have.
-priv fn Painting.give_up(mut p: Painting, i: u64, reason: str) needs { std.os.Libc } {
+priv fn Painting.give_up(mut p: Painting, i: u64, move reason: str) needs { std.os.Libc } {
     while true {
         let unread: Option<Order> = p.sides[i].helper.unread()
-        if unread is .Some(o) { o.discard() } else { break }
+        if unread is .Some(o) {
+            p.sides[i].recovered(o)
+            o.discard()
+        } else { break }
     }
     p.sides[i].crew.interrupt()
-    p.sides[i].unsent.clear()
-    p.troubles.push_back("no more frames for the monitors on card${p.sides[i].gpu.raw}: $reason")
-    // A stopped reader can still have an import in flight. Close the writer's route too.
+    while (try p.sides[i].unsent.pop()) is .Ok(o) { o.discard() }
+    if p.sides[i].discarded != 0 { return }
+    // A missing texture reply still owns its place, even after the line closes.
+    if p.sides[i].retired {
+        // Only the worker that completed its drain sends this final word.
+        p.sides[i].drained = reason == "retired"
+        p.lost_reads(i)
+        if !p.sides[i].drained {
+            p.sides[i].empty_at_stop = !p.sides[i].has_readers()
+            p.sides[i].end_admission(p.answers.number)
+        }
+        return
+    }
+    p.warn(move reason, .Some(p.sides[i].gpu))
+    // After handoff only the reader's ledger knows the ticket. If either GPU
+    // stops, settle it before Emptied and close both ends to further work.
     for m in 0..p.monitors.len() {
-        if p.monitors[m].path is .Pair { display, .. } && display == i {
+        if p.monitors[m].path is .Pair { .. } && p.monitors[m].path.includes(i) {
             if p.monitors[m].phase != .Idle { p.fail_with(p.monitors[m].plug.output, .Unsupported) }
             p.withdraw(m)
         }
@@ -403,13 +397,82 @@ priv fn Painting.give_up(mut p: Painting, i: u64, reason: str) needs { std.os.Li
         if p.wired(output) is .Some(m) { p.monitors[m].phase = .Idle }
         p.fail_with(output, .Unsupported)
     }
+    // A lost worker may still have readers. Emptied would remove the GPU
+    // from the next finish request. Keep earlier requests charged too.
+    let gpu = p.sides[i].gpu
+    p.answers.withdraw_rows(gpu)
+    p.lost_reads(i, .Loads)
+    p.unusable(i)
+    p.lost_reads(i)
+    if !p.sides[i].has_readers() {
+        if !p.sides.any({ s => s.gpu == gpu && s.has_readers() }) { p.answers.push_back(.Emptied { gpu }) }
+        p.sides[i].empty_at_stop = true
+    }
+    p.sides[i].end_admission(p.answers.number)
 }
 
-priv fn Painting.of(p: Painting, gpu: core.GpuId) -> Option<u64> { p.sides.find_index { s => s.gpu == gpu } }
-
-fn Painting.wired(p: Painting, output: core.OutputId) -> Option<u64> { p.monitors.find_index { m => m.plug.output == output } }
+fn Painting.of(p: Painting, gpu: core.GpuId) -> Option<u64> { p.sides.find_index { s => !s.retired && s.gpu == gpu } }
 
 priv fn Painting.give_back(mut p: Painting) needs { std.os.Libc } { if std.mem.replace(mut p.lent, .None) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd.raw())) } }
 
 /// Closes the descriptor in an answer from a thread.
 fn shut(e: core.PaintEvent) needs { std.os.Libc } { if lent_in(e) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd.raw())) } }
+
+fn Painting.queue_more(mut p: Painting, i: u64, now_ns: u64 = 0) needs { os.Waiting, std.os.Libc } { p.sides[i].catch_up(); p.sides[i].send_cleanup(now_ns) }
+
+/// A vacancy can promote an older refusal after a newer order was denied.
+fn Side.retry_after(mut s: Side, number: u64) {
+    if s.first_order is .Some(first) {
+        s.first_order = .Some(std.num.min(first, number))
+        s.last_order = std.num.max(s.last_order, number)
+    } else {
+        s.first_order = .Some(number)
+        s.last_order = number
+    }
+}
+
+fn Side.retry_copy_after(mut s: Side, number: u64) {
+    if s.first_copy is .Some(first) {
+        s.first_copy = .Some(std.num.min(first, number))
+        s.last_copy = std.num.max(s.last_copy, number)
+    } else {
+        s.first_copy = .Some(number)
+        s.last_copy = number
+    }
+}
+
+priv fn Side.copy_retry(s: Side, answers: Answers) -> bool {
+    s.first_copy is .Some(first) && answers.past(first) && s.copy_room()
+}
+
+/// Core wakes all waits it has already heard for this GPU. A later
+/// refusal on a replacement still has its own position in Answers.
+priv fn Painting.delivered_room(mut p: Painting, gpu: core.GpuId) {
+    for side in mut p.sides {
+        if side.gpu == gpu { side.delivered_room(p.answers) }
+    }
+}
+
+priv fn Side.consume_retry(mut s: Side, answers: Answers) {
+    if s.marked { return }
+    if s.first_order is .Some(first) && answers.past(first) {
+        s.first_order = if answers.past(s.last_order) { .None } else { .Some(s.last_order) }
+    }
+    if s.copy_retry(answers) {
+        s.first_copy = if answers.past(s.last_copy) { .None } else { .Some(s.last_copy) }
+    }
+}
+
+/// Check the actual window, including deferred cleanup and unsent orders.
+/// A busy worker cannot produce a wake by repeating the same refusal.
+priv fn Side.can_retry(s: Side, answers: Answers) -> bool {
+    let due = s.busy_at_loss.is_some() && answers.past(s.loss_through)
+    if s.marked { return due }
+    if s.retired { return false }
+    let order = s.first_order is .Some(first) && answers.past(first)
+    (order || s.copy_retry(answers) || due && !s.restarting) && s.has_window()
+}
+
+fn Side.owes_answer(s: Side) -> bool { s.ledger.waiting().is_some() || !s.asked.is_empty() || !s.parked.is_empty() || !s.later.is_empty() }
+
+fn Side.unavailable(s: Side) -> bool { s.stopped || s.exhausted || s.helper.has_given_up() }

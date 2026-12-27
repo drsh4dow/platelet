@@ -1,0 +1,140 @@
+namespace core.frame
+
+priv const QUALIFIED: core.RefreshSupport = core.RefreshSupport { adaptive_sync: true, qualified: .Some(.Upright), minimum_millihertz: 48000, tearing: true }
+
+test "a connector hint never qualifies a mode, a turn or a different monitor" {
+    let r = Refresh { support: QUALIFIED, millihertz: 165000 }
+    assert r.choice(.Upright, false, false) == .Adaptive
+    assert r.choice(.Upright, true, false) == .Adaptive
+    assert r.choice(.Upright, false, true) == .Adaptive
+    assert r.choice(.Upright, true, true) == .Tearing
+    assert r.choice(.Quarter, true, true) == .Fixed
+    r.support.qualified = .Some(.Quarter)
+    assert r.choice(.Quarter, false, true) == .Adaptive
+    r.support.minimum_millihertz = 165000
+    assert r.choice(.Quarter, false, true) == .Fixed
+    r.support.qualified = .None
+    assert r.choice(.Quarter, true, true) == .Fixed
+    r.support = core.RefreshSupport { adaptive_sync: false, ..QUALIFIED }
+    assert r.choice(.Upright, true, true) == .Fixed
+}
+
+@derive(Copy) priv struct Attempts {
+    error: core.ScreenError
+    count: u64 = 0
+    first: RefreshMode = .Fixed
+    last: RefreshMode = .Fixed
+    submission: u64 = 0
+    image: Option<core.HardwareLayer> = .None
+    wrong: bool = false
+}
+
+priv layer RejectRefresh(log: view std.sync.Mutex<Attempts>): core.Screens {
+    fn next() -> Option<core.ScreenEvent> { .None }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) { let _ = (output, buffer) }
+    fn release(output: core.OutputId, fb: core.FbId) { let _ = (output, fb) }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { let _ = output; let _ = plan; false }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        let error = log.with { mut a =>
+            a.count += 1
+            a.wrong = a.wrong || output.raw != 1 || plan.vrr && plan.tearing || plan.submission.raw != a.submission + 1
+            a.submission = plan.submission.raw
+            a.last = if plan.vrr { .Adaptive } else if plan.tearing { .Tearing } else { .Fixed }
+            if a.count == 1 { a.first = a.last; a.image = plan.hardware_layers.get_cloned(0) }
+            a.wrong = a.wrong || a.image.is_none() || a.image != plan.hardware_layers.get_cloned(0)
+            a.error
+        }
+        if plan.vrr || plan.tearing { fail error }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn try_refresh(mut s: Scratch, mut o: Output) needs { core.Screens } fails { core.ScreenError } {
+    s.painted(mut o, 0, .Some(events.Lent.made_up(8)))?
+}
+
+test "a refused picture retries once at fixed refresh with its fence and a new submission" {
+    let scratch = Scratch.new()
+    for error in [core.ScreenError.Refused, .Busy, .Paused, .Gone] {
+        let log = std.sync.Mutex.new(Attempts { error })
+        let o = Output { id: core.OutputId { raw: 1 }, area: DESK, turn: .Upright, images: Images { reads_on: false } }
+        o.images.fill(0, core.FbId { raw: 1 })
+        o.refresh = Refresh { support: QUALIFIED, millihertz: 165000, owner: .Some(core.desk.WindowId { raw: 1 }), wanted: .Tearing, drawing: .Tearing }
+        provide { RejectRefresh(log) } {
+            assert (try try_refresh(mut scratch, mut o)).is_ok() == (error == .Refused)
+        }
+        let a = std.sync.Mutex.into_inner(move log)
+        assert !a.wrong && a.first == .Tearing && a.submission == o.submission.raw
+        assert a.image is .Some(h) && h.ready == .Some(events.Lent.made_up(8))
+        if error == .Refused {
+            assert a.count == 2 && a.last == .Fixed && o.refresh.choice(.Upright, true, true) == .Fixed
+        } else { assert a.count == 1 && !o.refresh.refused }
+    }
+}
+
+test "only the outstanding refusal retires the optional attempt, even after an unknown answer" {
+    let o = Output { id: core.OutputId { raw: 1 }, area: DESK, turn: .Upright, images: Images { reads_on: true }, submission: FRAME_ATTEMPT, card: .Flipping }
+    o.refresh = Refresh { support: QUALIFIED, millihertz: 165000, requested: .Adaptive, wanted: .Adaptive }
+    o.images.fill(0, core.FbId { raw: 1 })
+    o.images.sent(0)
+    let at = Moment { now: 100_000_000, held_back: false, locked: false, backdrop: .Still }
+    let id = o.id
+    let _ = o.on_screen(.Unknown { output: id, submission: FRAME_ATTEMPT }, at)
+    let _ = o.on_screen(.Failed { output: id, submission: .Some(core.Submission { raw: 6 }), error: .Refused }, at)
+    assert o.card == .Unknown && !o.refresh.refused && o.images.at(0).is_none() && o.due().is_none()
+    let _ = o.on_screen(.Failed { output: id, submission: .Some(FRAME_ATTEMPT), error: .Refused }, at)
+    assert o.card == .Idle && o.refresh.refused && o.refresh.wanted == .Fixed
+    assert o.images.at(0).is_some() && o.dirty && o.route == .Own && o.rests_until == 0
+}
+
+test "pause and lock cancel the queued choice without relabelling the outstanding frame" {
+    for pause in [false, true] {
+        let m = Monitors.new(.Still)
+        let refresh = Refresh { support: QUALIFIED, millihertz: 165000, requested: .Adaptive, wanted: .Tearing, drawing: .Tearing }
+        m.put(Output { id: core.OutputId { raw: 1 }, area: DESK, turn: .Upright, images: Images { reads_on: true }, refresh, card: .Flipping })
+        if pause { m.pause() } else { m.settle(core.lock.Lock.new().engage()) }
+        let r = m.all()[0].refresh
+        assert r.wanted == .Fixed && r.drawing == .Fixed && r.requested == .Adaptive
+        assert m.wake().is_none()
+    }
+}
+
+test "late reports and a fixed refresh on exit cannot free an extended reader" {
+    for mode in [RefreshMode.Adaptive, .Tearing] {
+        let id = core.OutputId { raw: 3 }
+        let o = Output { id, area: DESK, turn: .Upright, images: Images { reads_on: true }, clock: Clock.new(100000) }
+        for i in 0..3u32 { o.images.fill(i, core.FbId { raw: i }) }
+        o.images.sent(0)
+        o.images.flipped(core.Submission { raw: 1 })
+        o.submission = core.Submission { raw: 2 }
+        o.refresh.requested = mode
+        o.images.sent(1)
+        o.sent(.Some(2), 1)
+        let at = Moment { now: 80_000_000, held_back: false, locked: false, backdrop: .Still }
+        let _ = o.on_screen(.Flipped { output: id, submission: core.Submission { raw: 2 }, at_ns: 70_000_000, sequence: .None }, at)
+        assert o.images.at(0).is_none() && o.images.next() == .Some(2)
+        o.submission = core.Submission { raw: 3 }
+        o.refresh.requested = .Fixed
+        o.images.sent(2)
+        o.sent(.Some(3), at.now)
+        at.now = 90_000_000
+        let _ = o.on_screen(.Flipped { output: id, submission: core.Submission { raw: 3 }, at_ns: at.now, sequence: .None }, at)
+        let _ = o.on_screen(.Cleared { output: id, submission: core.Submission { raw: 3 } }, at)
+        assert o.images.at(1).is_some() && o.images.at(0).is_none() && o.images.at(2).is_none()
+        let _ = o.on_screen(.Cleared { output: id, submission: core.Submission { raw: 2 } }, at)
+        assert o.images.at(0).is_some() && o.images.at(2).is_none()
+    }
+}
+
+test "a fading window or loose menu cannot take the fullscreen refresh choice" {
+    let output = core.OutputId { raw: 1 }
+    let w = core.desk.Window {
+        id: core.desk.WindowId { raw: 1 }, client: core.ClientId { raw: 1 }, toplevel: core.Key.NONE
+        picture: core.pictures.PictureId { key: core.Key.NONE }, area: DESK, fullscreen: true, output: .Some(output)
+    }
+    assert fills_screen(w, output, DESK)
+    assert !fills_screen(core.desk.Window { opacity: 254, ..w }, output, DESK)
+    assert !fills_screen(core.desk.Window { loose: true, ..w }, output, DESK)
+    assert !fills_screen(core.desk.Window { blur: true, ..w }, output, DESK)
+    assert !fills_screen(core.desk.Window { late: true, ..w }, output, DESK)
+}

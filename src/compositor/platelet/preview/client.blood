@@ -1,0 +1,215 @@
+namespace platelet.preview
+
+@derive(Copy, Eq) enum InputStage { NoSeat, Setup, Mapped }
+
+fn input_stage(keyboard: Delivery, first_frame: Delivery) -> InputStage {
+    if keyboard != .Sent { return .NoSeat }
+    if first_frame == .Sent { .Mapped } else { .Setup }
+}
+
+fn InputStage.begin(previous: InputStage, current: InputStage, empty: bool) -> InputStage {
+    if empty { current } else { previous }
+}
+
+fn InputStage.allows_files(stage: InputStage, count: u64) -> bool {
+    stage != .NoSeat || count == 0
+}
+
+fn InputStage.accepts(stage: InputStage, object: u32, opcode: u16) -> bool {
+    if object != 13 && object != 14 { return true }
+    match stage {
+        .NoSeat => false
+        .Setup => object == 14 && (opcode == 0 || opcode == 5)
+        .Mapped => true
+    }
+}
+
+/// The parent provides exactly one connected Wayland socket. Only this process may speak on it.
+pub linear struct Window {
+    priv stream: os.UnixStream
+    priv incoming: std.bytes.Bytes = std.bytes.Bytes.with_capacity(os.MAX_BYTES)
+    priv started: InputStage = .NoSeat
+    priv started_at: Size = Size {}
+    priv held_at_start: [Delivery; 4] = [.Absent; 4]
+    priv keymaps: u64 = 0
+    priv out: Requests = Requests {}
+    priv glass: Glass = Glass {}
+    priv input: Input = Input {}
+    priv buffers: Buffers = Buffers {}
+    priv sequence: u64 = 0
+    priv moved: u64 = 0
+    priv failed: Option<Failure> = .None
+}
+
+pub fn Window.open() -> Window needs { os.Memory, std.os.Libc } fails { Failure } {
+    let _ = std.os.Libc.fcntl(3, 2, 1) ?? fail .Lost
+    Window.over(std.os.from_raw(3))?
+}
+
+fn Window.over(move fd: std.os.Fd) -> Window needs { os.Memory, std.os.Libc } fails { Failure } {
+    let stream = os.UnixStream.over(move fd) ?? fail .Lost
+    let w = Window { stream: move stream }
+    errdefer w.close()
+    let display = wire.wl_display.Id { raw: 1 }
+    w.out.send(display.request(.GetRegistry { registry: wire.wl_registry.New { raw: 2 } }))?
+    w.out.send(display.request(.Sync { callback: wire.wl_callback.New { raw: 3 } }))?
+    move w
+}
+
+pub fn Window.close(move w: Window) needs { os.Memory, std.os.Libc } {
+    let Window { stream, buffers, out, .. } = move w
+    stream.close()
+    out.close()
+    buffers.close()
+}
+
+/// A leave and reentry in one batch still revoke the old request.
+pub fn Window.can_launch(mut w: Window) -> bool {
+    let closed = w.closed()
+    w.input.can_launch(closed)
+}
+
+fn Input.can_launch(mut input: Input, closed: bool) -> bool {
+    let lost = input.lost_keyboard
+    input.lost_keyboard = false
+    !lost && !closed && input.keyboard.here
+}
+
+fn Window.closed(w: Window) -> bool { w.failed.is_some() || w.glass.closed || w.input.closed }
+
+pub fn Window.problem(w: Window) -> str {
+    match w.failed {
+        .Some(.Lost) => "the window connection closed"
+        .Some(.Protocol) => "the host sent an invalid event or the virtual monitor lost its image"
+        .Some(.Unsupported) => "the host lacks a required Wayland interface"
+        .Some(.Full) => "the preview ran out of space"
+        .None => ""
+    }
+}
+
+fn Window.list(w: Window, mut into: os.Listing) {
+    if w.closed() { return }
+    let fd = w.stream.fd().raw_fd()
+    if w.out.bytes.is_empty() { into.add("preview", fd, w.moved) }
+    else { into.add_both_ways("preview", fd, w.moved) }
+}
+
+/// Descriptors go with the first byte, even when only part of the message fits.
+fn Window.flush(mut w: Window, now: u64 = 0) needs { os.SocketSys, std.os.Libc } fails { Failure } {
+    if w.out.bytes.is_empty() { return }
+    let files = w.out.files.view_linear()
+    if files.len() > 1 { fail .Protocol }
+    let fds: [i32; 1] = [if files.is_empty() { -1 } else { files[0].borrow().raw_fd() }]
+    let sent = w.stream.send(w.out.bytes.view_of()[w.out.sent..], fds[..files.len()]) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => return
+        _ => fail .Lost
+    }
+    if sent == 0 { fail .Lost }
+    if w.out.files.try_remove(0) is .Some(fd) { std.os.close_quiet(move fd) }
+    w.out.sent += sent
+    w.moved += sent
+    w.out.keyboard.advance(w.out.sent)
+    w.out.first_frame.advance(w.out.sent)
+    w.buffers.advance(w.out.sent)
+    if w.glass.resizes.advance(w.out.sent) { w.reproject(now)? }
+    if w.out.sent == w.out.bytes.len() { w.out.bytes.clear(); w.out.sent = 0 }
+}
+
+priv fn Window.reproject(mut w: Window, now: u64) fails { Failure } {
+    let size = w.glass.resizes.active
+    let box = if w.glass.layered { letterbox(size) ?? fail .Protocol } else { size.stretched() }
+    w.input.resized(box, now, w.glass.layered)?
+}
+
+/// A descriptor can end a read with more events already waiting behind it.
+/// Drain them before sending the keyboard request or the first picture.
+priv const SETUP_READS: u64 = 16
+
+fn Window.receive(mut w: Window, now: u64) needs { os.Shm, os.Memory, os.SocketSys, std.os.Libc } fails { Failure } {
+    let stage = input_stage(w.out.keyboard, w.out.first_frame)
+    for _ in 0..SETUP_READS {
+        if !w.read_events(stage, now)? || stage == .Mapped || w.closed() { return }
+    }
+    fail .Full
+}
+
+/// The only file the host sends is its keyboard map. The virtual seat uses its own map.
+priv fn Window.read_events(mut w: Window, stage: InputStage, now: u64) -> bool needs { os.Shm, os.Memory, os.SocketSys, std.os.Libc } fails { Failure } {
+    let empty = w.incoming.is_empty()
+    w.started = w.started.begin(stage, empty)
+    if empty { w.started_at = w.glass.resizes.active; w.held_at_start = w.buffers.held }
+    let files = Vec.new_linear<std.os.Fd>()
+    defer files.drain_with { move fd => std.os.close_quiet(move fd) }
+    // Leave excess input on the watched socket. Limit only new bytes so
+    // even a maximum-size message can complete over successive turns.
+    let room = os.MAX_BYTES - w.incoming.len()
+    let limit = if stage == .Mapped { std.num.min(room, MAPPED_BYTES) } else { room }
+    match try w.stream.recv(limit, mut w.incoming, mut files) {
+        .Ok(0) => fail .Lost
+        .Ok(n) => w.moved += n
+        .Err(e) if e.code == std.os.EAGAIN => return false
+        .Err(_) => fail .Lost
+    }
+    // A descriptor can precede its message. Drop the file now and keep just
+    // its place in the stream, bounded by one batch of descriptors.
+    if !stage.allows_files(files.len_linear()) { fail .Protocol }
+    w.keymaps += files.len_linear()
+    if w.keymaps > os.MAX_DESCRIPTORS { fail .Full }
+    let reproject = false
+    let at: u64 = 0
+    while !w.closed() && w.incoming.len() - at >= 8 {
+        let bytes = w.incoming.view_of()[at..]
+        let h = wire.Header.decode([bytes.load_u32_le(0), bytes.load_u32_le(4)]) ?? fail .Protocol
+        let n = h.size.to_u64()
+        if bytes.len() < n { break }
+        // A split event dates from its first byte, even across a successful flush.
+        if !w.started.accepts(h.object, h.opcode) { fail .Protocol }
+        if h.object >= 16 && h.object <= 19 && w.held_at_start[(h.object - 16).to_u64()] != .Sent { fail .Protocol }
+        // Only the first event can predate the active picture. Let a following
+        // motion supply its own position, but settle before a key or the end
+        // of this read, even if the next event is already partly buffered.
+        if h.object == 14 && reproject { w.reproject(now)?; reproject = false }
+        if (h.object == 13 || h.object == 14) && w.started_at != w.glass.resizes.active { reproject = true }
+        let raw = wire.wl.Raw { opcode: h.opcode, body: bytes[8..n], descriptors: w.keymaps }
+        dispatch(mut w.glass, mut w.input, mut w.buffers, mut w.out, h.object, raw, now, w.started_at) catch {
+            wire.wl.Refused.UnknownOpcode | wire.wl.Refused.Truncated | wire.wl.Refused.Leftover | wire.wl.Refused.BadText | wire.wl.Refused.NoDescriptor | wire.wl.Refused.WrongObject => fail .Protocol
+            _ => ?
+        }
+        if h.object == 14 && h.opcode == 0 { w.keymaps -= 1 }
+        at += n
+        w.started = stage
+        w.started_at = w.glass.resizes.active
+        w.held_at_start = w.buffers.held
+    }
+    if reproject { w.reproject(now)? }
+    if at > 0 {
+        let left = w.incoming.len() - at
+        let bytes = w.incoming.slice_mut(0, w.incoming.len())
+        for i in 0..left { bytes[i] = bytes[i + at] }
+        w.incoming.truncate(left)
+    }
+    true
+}
+
+priv fn dispatch(mut glass: Glass, mut input: Input, mut buffers: Buffers, mut out: Requests, id: u32, raw: wire.wl.Raw, now: u64, at: Size = Size {}) needs { os.Shm, os.Memory, std.os.Libc } fails { Failure, wire.wl.Refused } {
+    if id == 13 || id == 14 {
+        if !glass.ready { fail .Protocol }
+        if glass.layered {
+            let .Some(box) = letterbox(at) else { fail .Protocol }
+            input.hear_in(id, raw, box, now)?
+        } else { input.hear(id, raw, at, now)? }
+        return
+    }
+    if id >= 16 && id <= 19 { buffers.release(id, raw)?; return }
+    let ready = glass.ready
+    glass.hear(mut out, id, raw)?
+    if ready || !glass.ready { return }
+    let seat = wire.wl_seat.Id { raw: 8 }
+    out.send(seat.request(.GetPointer { id: wire.wl_pointer.New { raw: 13 } }))?
+    out.send(seat.request(.GetKeyboard { id: wire.wl_keyboard.New { raw: 14 } }))?
+    out.keyboard = .Queued(out.bytes.len())
+    if glass.subcompositor != 0 {
+        buffers.open_layered(mut out)?
+        glass.add_guest(mut out)?
+    } else { buffers.open(mut out)? }
+}

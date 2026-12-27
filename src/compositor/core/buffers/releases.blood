@@ -1,0 +1,269 @@
+namespace core.buffers
+
+/// An import owns one reference to its service id. Overlapping references
+/// to the same id share one order, even after their protocol names go away.
+@derive(Copy, Eq, Show) priv struct Order {
+    id: core.TimelineId
+    /// Once clients share the order, a slow signal cannot be attributed
+    /// to one of them, even if the others leave before the report.
+    only: Option<core.ClientId>
+    costly: bool = false
+    imports: u64 = 1
+    pending: u64 = 0
+    root: core.Key = core.Key.NONE
+    /// Includes work sent to Sharing that may still be in flight.
+    sent: Option<u64> = .None
+    delivery: Delivery = .Idle
+}
+
+/// A blocked order has sent nothing for its current minimum. A lower
+/// point can still arrive. In flight, sent identifies the pinned minimum.
+@derive(Copy, Eq, Show) priv enum Delivery { Idle, Blocked, InFlight, Failed }
+
+/// Reserve each commit through confirmation, including completed discards.
+priv const PER_ORDER: u64 = 256
+priv const PER_PLACE: u64 = 512
+priv const RESERVED: u64 = 16
+priv const EXTRA: u64 = 4096
+priv const RECORDS: u64 = core.CLIENT_PLACES * RESERVED + EXTRA
+
+/// Imports and release obligations have separate allowances. Old debt
+/// counts against the transport place even after a client leaves.
+@derive(Eq, Show) struct Charges {
+    used: Vec<u64> = Vec.with_capacity<u64>(core.CLIENT_PLACES)
+    borrowed: u64 = 0
+}
+
+fn Charges.room(c: Charges, client: core.ClientId, limit: u64) -> bool {
+    let used = c.used.get_cloned(place(client)) ?? 0
+    used < limit && (used < RESERVED || c.borrowed < EXTRA)
+}
+
+fn Charges.take(mut c: Charges, client: core.ClientId) {
+    let i = place(client)
+    while c.used.len() <= i { c.used.push(0) }
+    if c.used[i] >= RESERVED { c.borrowed += 1 }
+    c.used[i] += 1
+    assert c.borrowed <= EXTRA
+}
+
+fn Charges.refund(mut c: Charges, client: core.ClientId) {
+    let i = place(client)
+    if c.used[i] > RESERVED { c.borrowed -= 1 }
+    c.used[i] -= 1
+}
+
+@derive(Copy, Eq, Show) priv struct Threshold { busy: u64, holds: core.Key }
+@derive(Copy, Eq, Show) priv struct ReleaseHold { timeline: core.Key, next: core.Key }
+
+@derive(Eq, Show) struct Releases {
+    ids: Index
+    root: core.Key = core.Key.NONE
+    orders: core.Pool<Order>
+    points: Index
+    thresholds: core.Pool<Threshold>
+    holds: core.Pool<ReleaseHold>
+    charges: Charges = Charges {}
+}
+
+fn Releases.new() -> Releases {
+    Releases {
+        ids: Index.new(RECORDS)
+        orders: core.Pool.with_capacity<Order>(RECORDS)
+        points: Index.new(RECORDS)
+        thresholds: core.Pool.with_capacity<Threshold>(RECORDS)
+        holds: core.Pool.with_capacity<ReleaseHold>(RECORDS)
+    }
+}
+
+fn Releases.open(mut r: Releases, id: core.TimelineId, client: core.ClientId) -> core.Key {
+    let raw = id.raw.to_u64()
+    if r.ids.find(r.root, raw) is .Some(key) {
+        let found = r.orders.change(key) { mut o =>
+            o.imports += 1
+            if o.only != .Some(client) { o.only = .None }
+        }
+        assert found
+        return key
+    }
+    let key = r.orders.add(Order { id, only: .Some(client) })
+    let root = r.root
+    r.root = r.ids.insert(root, raw, key)
+    key
+}
+
+/// Stop adding new work. Already promised releases must still drain.
+fn Releases.slow(mut r: Releases, id: core.TimelineId) -> Option<core.ClientId> {
+    let key = r.ids.find(r.root, id.raw.to_u64())?
+    let found = r.orders.change(key) { mut o => o.costly = true }
+    assert found
+    r.orders.get(key)?.only
+}
+
+fn Releases.close(mut r: Releases, key: core.Key) {
+    let last = false
+    let found = r.orders.change(key) { mut o =>
+        o.imports -= 1
+        last = o.imports == 0
+        if last { assert o.pending == 0 && o.root == core.Key.NONE }
+    }
+    assert found
+    if last && r.orders.remove(key) is .Some(gone) {
+        let root = r.root
+        r.root = r.ids.remove(root, gone.id.raw.to_u64())
+    }
+}
+
+/// Single decision thread: preflight before the fallible wait, commit
+/// immediately after success. A point already sent cannot protect a new read.
+fn Timelines.check_release(t: Timelines, client: core.ClientId, p: Point) fails { core.Fault } {
+    let .Some(l) = t.all.get(p.timeline) else { fail no_fence() }
+    let .Some(o) = t.releases.orders.get(l.order) else { fail no_fence() }
+    if l.client != client { fail no_fence() }
+    if o.costly || o.delivery == .Failed { fail unavailable() }
+    if o.sent is .Some(at) && p.at <= at {
+        fail core.Fault { object: core.apps.DISPLAY, code: wire.wl_display.Error.Implementation.to_raw(), why: "cannot reserve an unsignalled release point" }
+    }
+    if o.pending >= PER_ORDER || !t.releases.charges.room(client, PER_PLACE) {
+        fail core.Fault { object: core.apps.DISPLAY, code: wire.wl_display.Error.NoMemory.to_raw(), why: "too many pending release points" }
+    }
+}
+
+priv fn Releases.insert(mut r: Releases, order: core.Key, p: Point) {
+    let root = core.Key.NONE
+    let found = r.orders.change(order) { mut o =>
+        assert o.pending < PER_ORDER
+        root = o.root
+        o.pending += 1
+    }
+    assert found
+    if r.points.find(root, p.at) is .Some(key) {
+        let .Some(previous) = r.thresholds.get(key) else { assert false; return }
+        let head = r.holds.add(ReleaseHold { timeline: p.timeline, next: previous.holds })
+        let changed = r.thresholds.change(key) { mut level =>
+            level.busy += 1
+            level.holds = head
+        }
+        assert changed
+        return
+    }
+    let holds = r.holds.add(ReleaseHold { timeline: p.timeline, next: core.Key.NONE })
+    let key = r.thresholds.add(Threshold { busy: 1, holds })
+    let next = r.points.insert(root, p.at, key)
+    let linked = r.orders.change(order) { mut o => o.root = next }
+    assert linked
+}
+
+fn Timelines.reserve_release(mut t: Timelines, p: Point) {
+    let .Some(l) = t.all.get(p.timeline) else { assert false; return }
+    let (order, client) = (l.order, l.client)
+    t.hold(p)
+    t.releases.charges.take(client)
+    t.releases.insert(order, p)
+}
+
+/// Only final-use evidence decrements busy. Neither a wake nor unname does.
+fn Releases.finish(mut r: Releases, order: core.Key, at: u64) {
+    let .Some(o) = r.orders.get(order) else { assert false; return }
+    let .Some(key) = r.points.find(o.root, at) else { assert false; return }
+    let found = r.thresholds.change(key) { mut level => level.busy -= 1 }
+    assert found
+}
+
+priv fn unavailable() -> core.Fault {
+    core.Fault { object: core.apps.DISPLAY, code: wire.wl_display.Error.Implementation.to_raw(), why: "timeline release could not be confirmed" }
+}
+
+fn Releases.ready(r: Releases, order: core.Key) -> Option<(core.TimelineId, u64)> {
+    let o = r.orders.get(order)?
+    if o.delivery != .Idle { return .None }
+    let (at, key) = r.points.first(o.root)?
+    if r.thresholds.get(key)?.busy != 0 { return .None }
+    .Some((o.id, at))
+}
+
+/// The room check cannot run another decision. Reserve the ceiling before
+/// any publication; a refused signal leaves the same obligations pinned.
+fn Releases.offer(mut r: Releases, order: core.Key, at: u64, room: bool) {
+    let found = r.orders.change(order) { mut o =>
+        assert o.delivery == .Idle
+        assert !(o.sent is .Some(previous) && previous >= at)
+        if room {
+            o.sent = .Some(at)
+            o.delivery = .InFlight
+        } else { o.delivery = .Blocked }
+    }
+    assert found
+}
+
+priv fn Releases.fail_delivery(mut r: Releases, order: core.Key) {
+    let found = r.orders.change(order) { mut o =>
+        assert o.delivery == .InFlight
+        o.delivery = .Failed
+    }
+    assert found
+}
+
+priv fn Releases.dispatch(mut r: Releases, order: core.Key) needs { core.Sharing } {
+    let .Some((id, at)) = r.ready(order) else { return }
+    let room = core.Sharing.can_signal(id)
+    r.offer(order, at, room)
+    if room && !core.Sharing.signal(id, at) { r.fail_delivery(order) }
+}
+
+fn Releases.room_again(mut r: Releases, id: core.TimelineId) needs { core.Sharing } {
+    let .Some(order) = r.ids.find(r.root, id.raw.to_u64()) else { return }
+    let .Some(o) = r.orders.get(order) else { return }
+    if o.id != id || o.delivery != .Blocked { return }
+    let found = r.orders.change(order) { mut current => current.delivery = .Idle }
+    assert found
+    r.dispatch(order)
+}
+
+fn Timelines.signal(mut t: Timelines, p: Point) needs { core.Sharing } {
+    let .Some(l) = t.all.get(p.timeline) else { assert false; return }
+    let order = l.order
+    t.releases.finish(order, p.at)
+    t.releases.dispatch(order)
+}
+
+/// Check the report against both the outstanding request and the minimum
+/// before detaching a single hold. A negative answer is terminal.
+priv fn Releases.answer(mut r: Releases, id: core.TimelineId, at: u64, confirmed: bool) -> Option<(core.Key, core.Key)> {
+    let order = r.ids.find(r.root, id.raw.to_u64())?
+    let o = r.orders.get(order)?
+    if o.id != id || o.delivery != .InFlight || o.sent != .Some(at) { return .None }
+    let root = o.root
+    let (first, key) = r.points.first(root)?
+    if first != at || r.thresholds.get(key)?.busy != 0 { return .None }
+    if !confirmed { r.fail_delivery(order); return .None }
+    let holds = r.thresholds.remove(key)?.holds
+    let next = r.points.remove(root, at)
+    let found = r.orders.change(order) { mut current =>
+        current.root = next
+        current.delivery = .Idle
+    }
+    assert found
+    .Some((order, holds))
+}
+
+/// At most PER_ORDER tied imports. The last let_go may remove the order.
+/// Its generational key then makes dispatch a no-op.
+fn Timelines.released(mut t: Timelines, id: core.TimelineId, at: u64, confirmed: bool) needs { core.Sharing } {
+    let .Some((order, holds)) = t.releases.answer(id, at, confirmed) else { return }
+    let next = holds
+    for _ in 0..PER_ORDER {
+        let .Some(h) = t.releases.holds.remove(next) else { assert false; return }
+        let .Some(owner) = t.all.get(h.timeline) else { assert false; return }
+        assert owner.order == order && owner.id == id
+        let client = owner.client
+        t.releases.charges.refund(client)
+        let found = t.releases.orders.change(order) { mut o => o.pending -= 1 }
+        assert found
+        t.let_go(Point { timeline: h.timeline, at })
+        next = h.next
+        if next == core.Key.NONE { break }
+    }
+    assert next == core.Key.NONE
+    t.releases.dispatch(order)
+}

@@ -1,0 +1,109 @@
+namespace platelet.preview
+
+priv const FRAME_BYTES: u32 = WIDTH * HEIGHT * 4
+priv const FIRST_BUFFER: u32 = 16
+
+struct Buffers {
+    map: Option<os.SharedMap> = .None
+    layered: bool = false
+    held: [Delivery; 4] = [.Absent; 4]
+}
+
+fn Buffers.open(mut b: Buffers, mut out: Requests) needs { os.Shm, os.Memory, std.os.Libc } fails { Failure } {
+    b.open_pool(mut out, false)?
+}
+
+fn Buffers.open_layered(mut b: Buffers, mut out: Requests) needs { os.Shm, os.Memory, std.os.Libc } fails { Failure } {
+    b.open_pool(mut out, true)?
+}
+
+priv fn Buffers.open_pool(mut b: Buffers, mut out: Requests, layered: bool) needs { os.Shm, os.Memory, std.os.Libc } fails { Failure } {
+    if b.map.is_some() || out.files.len_linear() != 0 { fail .Protocol }
+    let frames = FRAME_BYTES.to_u64() * 3
+    let size = frames + (if layered { 4 } else { 0 })
+    let file = std.os.from_raw(os.shared_memory() ?? fail .Lost)
+    errdefer std.os.close_quiet(move file)
+    // Back every page before writing through the mapping.
+    let zero: [u8; 4096] = [0; 4096]
+    let left = size
+    while left > 0 {
+        let n = std.num.min(left, 4096)
+        std.os.write_raw_all(file.borrow().raw_fd(), zero[..n]) ?? fail .Lost
+        left -= n
+    }
+    let pool = wire.wl_shm_pool.New { raw: 15 }
+    out.send(wire.wl_shm.Id { raw: 5 }.request(.CreatePool { id: pool, fd: wire.wl.Fd { index: 0 }, size: size.to_i32() }))?
+    for i in 0..3u32 {
+        let id = wire.wl_buffer.New { raw: FIRST_BUFFER + i }
+        out.send(pool.id().request(.CreateBuffer {
+            id, offset: (i * FRAME_BYTES).to_i32(), width: WIDTH.to_i32(), height: HEIGHT.to_i32(),
+            stride: WIDTH.to_i32() * 4, format: .Xrgb8888
+        }))?
+    }
+    // The zero-filled XRGB pixel stays outside the writable guest mapping.
+    if layered {
+        out.send(pool.id().request(.CreateBuffer {
+            id: wire.wl_buffer.New { raw: 19 }, offset: frames.to_i32(), width: 1, height: 1,
+            stride: 4, format: .Xrgb8888
+        }))?
+    }
+    out.send(pool.id().request(.Destroy))?
+    let map = os.SharedMap.open(file.borrow(), 0, frames) ?? fail .Lost
+    out.files.push_linear(move file)
+    b.layered = layered
+    b.map = .Some(map)
+}
+
+fn Buffers.release(mut b: Buffers, id: u32, raw: wire.wl.Raw) fails { Failure, wire.wl.Refused } {
+    if id < FIRST_BUFFER || id > 19 { fail .Protocol }
+    let _ = wire.wl_buffer.Event.decode(raw, 1) { _, _ => false }?
+    let i = (id - FIRST_BUFFER).to_u64()
+    if b.held[i] != .Sent { fail .Protocol }
+    b.held[i] = .Absent
+}
+
+fn Buffers.advance(mut b: Buffers, sent: u64) {
+    for i in 0..4u64 { b.held[i].advance(sent) }
+}
+
+fn Buffers.available(b: Buffers) -> Option<u64> {
+    for i in 0..3u64 {
+        if b.held[i] == .Absent { return .Some(i) }
+    }
+    .None
+}
+
+priv fn attach(mut out: Requests, surface: wire.wl_surface.Id, id: u32, width: i32, height: i32) fails { Failure } {
+    let buffer = wire.wl_buffer.Id { raw: id }
+    out.send(surface.request(.Attach { buffer: .Some(buffer), x: 0, y: 0 }))?
+    out.send(surface.request(.DamageBuffer { x: 0, y: 0, width, height }))?
+}
+
+fn Buffers.show(mut b: Buffers, mut out: Requests, pixels: [u32]) -> bool needs { os.Pixels } fails { Failure } {
+    let .Some(map) = b.map else { fail .Protocol }
+    if pixels.len() != FRAME_BYTES.to_u64() / 4 { fail .Protocol }
+    let .Some(i) = b.available() else { return false }
+    let first = out.first_frame == .Absent
+    // Requests.send reserves MAX_MESSAGE before each message. Preflight everything
+    // preceding the final commit so a full queue cannot strand a partial attachment.
+    let preceding: u64 = if !b.layered { 44 } else if first { 96 } else { 52 }
+    if out.bytes.len() + preceding + wire.wl.MAX_MESSAGE > os.MAX_BYTES { fail .Full }
+    let guest = if b.layered { GUEST } else { WINDOW }
+    map.write(i * FRAME_BYTES.to_u64(), pixels)
+    attach(mut out, guest, FIRST_BUFFER + i.to_u32(), WIDTH.to_i32(), HEIGHT.to_i32())?
+    out.send(guest.request(.Commit))?
+    // Even a synchronized child can be copied and released at its own commit.
+    let committed = out.bytes.len()
+    if b.layered {
+        if first { attach(mut out, WINDOW, 19, 1, 1)? }
+        out.send(WINDOW.request(.Commit))?
+        if first { b.held[3] = .Queued(out.bytes.len()) }
+    }
+    b.held[i] = .Queued(committed)
+    if first { out.first_frame = .Queued(out.bytes.len()) }
+    true
+}
+
+fn Buffers.close(b: Buffers) needs { os.Memory } {
+    if b.map is .Some(map) { map.close() }
+}

@@ -1,0 +1,184 @@
+namespace core.apps
+
+/// Every app that is connected, and the objects that it and the compositor call by number.
+pub struct Apps {
+    priv all: Vec<App>
+    /// One slot per connected client above the initial capacity. Clients assigns
+    /// the full id, including its generation; a large number costs no extra room.
+    priv slots: Map<core.ClientId, u64> = Map.new<core.ClientId, u64>()
+    /// Objects one app may have at once.
+    priv most: u64
+    priv lives: u64
+    /// One place on the stack for every live object and every undelivered end.
+    /// Reusing a number before the drain needs another place.
+    priv outstanding: u64 = 0
+    /// Objects that ended while the parts of `Core` haven't heard of it yet.
+    priv ended: Vec<Ended>
+    /// Room for one event.
+    priv out: std.bytes.Bytes
+}
+
+/// A number costs nothing once its object is gone, so an app can go on to new ones for ever.
+@derive(Eq, Show) struct App {
+    client: core.ClientId
+    link: core.Link
+    /// Until it is told to go.
+    hears: bool
+    /// The first number it never used.
+    next: u32
+    /// In the order of their numbers, so ours come last.
+    objects: Vec<Entry>
+    /// Retired client feedback keeps its sorted number with life zero.
+    vacancies: u64 = 0
+    /// All live wl_output objects in number order, including inert ones.
+    outputs: Vec<Binding>
+}
+
+pub fn Apps.new() -> Apps { Apps.within(MOST_OBJECTS) }
+
+fn Apps.within(most: u64) -> Apps { Apps { all: Vec.with_capacity<App>(INITIAL_APPS), most, lives: 0, ended: Vec.with_capacity<Ended>(64), out: std.bytes.Bytes.with_capacity(wire.wl.MAX_MESSAGE) } }
+
+pub fn Apps.join(mut a: Apps, client: core.ClientId, link: core.Link) {
+    if a.all.len() == INITIAL_APPS {
+        for i in 0..INITIAL_APPS { a.slots.insert(a.all[i].client, i) }
+    }
+    if a.all.len() >= INITIAL_APPS { a.slots.insert(client, a.all.len()) }
+    // Reserve a complete table on arrival, and room to retire it even
+    // when replacements fill it again before settlement. Extra table
+    // users beyond the transport limit still pay at admission.
+    let connected = a.all.len() + 1
+    let initial = if connected <= core.CLIENT_PLACES { a.most } else { 64 }
+    if connected <= core.CLIENT_PLACES { a.ended.reserve(2 * connected * a.most) }
+    let bindings = if connected <= core.CLIENT_PLACES { std.num.min(a.most, MOST_BINDINGS) } else { 0 }
+    a.all.push(App { client, link, hears: true, next: 2, objects: Vec.with_capacity<Entry>(initial), outputs: Vec.with_capacity<Binding>(bindings) })
+    a.enter(a.all.len() - 1, 0, DISPLAY, 1, core.Key.NONE)
+}
+
+/// The app and all of its objects are gone at once. `next_ended` tells what they were.
+pub fn Apps.leave(mut a: Apps, client: core.ClientId) {
+    let .Some(i) = a.find(client) else { return }
+    for e in a.all[i].objects { if e.life != 0 { a.ended.push(e.ended(client)) } }
+    let _ = try a.all.swap_remove(i)
+    if a.all.len() == INITIAL_APPS {
+        a.slots = Map.new<core.ClientId, u64>()
+    } else if a.all.len() > INITIAL_APPS {
+        let _ = a.slots.remove(client)
+        if i < a.all.len() { a.slots.insert(a.all[i].client, i) }
+    }
+}
+
+/// What a number means to an app.
+pub fn Apps.object(a: Apps, client: core.ClientId, raw: u32) -> Option<Found> {
+    let i = a.find(client)?
+    let e = a.all[i].entry(raw)?
+    .Some(Found { object: e.object(), version: e.version, key: e.key })
+}
+
+pub fn Apps.has(a: Apps, client: core.ClientId, raw: u32, interface: wire.wl.Interface) -> bool { a.object(client, raw) is .Some(f) && f.object.interface == interface }
+
+/// What an object stands for.
+pub fn Apps.key(a: Apps, client: core.ClientId, object: wire.wl.Object) -> core.Key { if a.entry(client, object) is .Some(e) { e.key } else { core.Key.NONE } }
+
+/// Expulsion revokes requests immediately, even while the objects await Left.
+pub fn Apps.listens(a: Apps, client: core.ClientId) -> bool { a.find(client) is .Some(i) && a.all[i].hears }
+
+/// A dropped client loses its authority before the transport reports its departure.
+pub fn Apps.participates(a: Apps, client: core.ClientId) -> bool {
+    a.find(client) is .Some(i) && a.all[i].hears && a.all[i].link == .App
+}
+
+/// How the app came in.
+pub fn Apps.link(a: Apps, client: core.ClientId) -> core.Link { if a.find(client) is .Some(i) { a.all[i].link } else { .App } }
+
+/// The shell loses its authority at expulsion, even before the connection reports Left.
+pub fn Apps.picker(a: Apps, client: core.ClientId) -> Option<Life> {
+    let i = a.find(client)?
+    if !a.all[i].hears || a.all[i].link != .Shell { return .None }
+    // Refuse during a shell handover, even while both inherited connections are open.
+    if a.all.any({ other => other.hears && other.link == .Shell && other.client != client }) { return .None }
+    .Some(Life { client, number: a.entry(client, DISPLAY)?.life })
+}
+
+fn Apps.find(a: Apps, client: core.ClientId) -> Option<u64> {
+    if a.all.len() <= INITIAL_APPS {
+        for i in 0..a.all.len() { if a.all[i].client == client { return .Some(i) } }
+        return .None
+    }
+    let i = a.slots.lookup(client)?
+    assert i < a.all.len() && a.all[i].client == client
+    .Some(i)
+}
+
+/// Queues an event. Nothing happens if its object is gone or too old to know it. An event that ends its
+/// object does.
+pub fn Apps.send<M: wire.wl.Message>(mut a: Apps, client: core.ClientId, e: wire.wl.Addressed<M>, fds: [events.Lent]) needs { core.Clients } {
+    let .Some(i) = a.find(client) else { return }
+    let at = a.all[i].place(e.to.raw)
+    let .Some(known) = a.all[i].objects.get_cloned(at) else { return }
+    let about = e.message.about()
+    if known.life == 0 || known.object() != e.to || !a.all[i].hears || about.since > known.version { return }
+    if a.emit(client, e, fds) && about.ends { a.retire(i, at, known) }
+}
+
+priv fn Apps.emit<M: wire.wl.Message>(mut a: Apps, client: core.ClientId, e: wire.wl.Addressed<M>, fds: [events.Lent]) -> bool needs { core.Clients } {
+    a.out.clear()
+    if (try wire.wl.encode(e, mut a.out)) is .Err(_) { return false }
+    core.Clients.send(client, a.out.view_of(), fds)
+    true
+}
+
+/// SyncOutput never ends the feedback object. No request can change either
+/// table during delivery, so validate the destination once for all aliases.
+pub fn Apps.sync_outputs(mut a: Apps, client: core.ClientId, id: wire.wp_presentation_feedback.Id, key: core.Key) needs { core.Clients } {
+    if key == core.Key.NONE { return }
+    let .Some(i) = a.find(client) else { return }
+    if !a.all[i].hears || a.all[i].outputs.is_empty() { return }
+    let .Some(e) = a.all[i].entry(id.raw) else { return }
+    if e.interface != .WpPresentationFeedback { return }
+    for j in 0..a.all[i].outputs.len() {
+        let binding = a.all[i].outputs[j]
+        if binding.key != key { continue }
+        let event = id.event(.SyncOutput { output: wire.wl_output.Id { raw: binding.raw } })
+        let about = event.message.about()
+        assert !about.ends
+        if about.since > e.version { return }
+        let sent = a.emit(client, event, [])
+        assert sent
+    }
+}
+
+/// Only the source that originally offered the formats gets the receiver's pipe.
+pub fn Apps.handoff<M: wire.wl.Message>(mut a: Apps, client: core.ClientId, key: core.Key, e: wire.wl.Addressed<M>, pipe: events.Lent) -> bool needs { core.Clients } {
+    let .Some(i) = a.find(client) else { return false }
+    let .Some(known) = a.entry(client, e.to) else { return false }
+    if !a.all[i].hears || known.key != key || key == core.Key.NONE || e.message.about().since > known.version { return false }
+    a.out.clear()
+    if (try wire.wl.encode(e, mut a.out)) is .Err(_) { return false }
+    core.Clients.handoff(client, a.out.view_of(), pipe)
+}
+
+/// Sends an event for something that an app asked a while ago. Nothing happens if that object is gone,
+/// even if its number means something again.
+pub fn Apps.answer<M: wire.wl.Message>(mut a: Apps, life: Life, e: wire.wl.Addressed<M>, fds: [events.Lent]) needs { core.Clients } { if a.is(life, e.to) { a.send(life.client, e, fds) } }
+
+/// Tells an app what it did wrong, as the last thing it hears. Its objects stay until it has left.
+pub fn Apps.expel(mut a: Apps, client: core.ClientId, fault: core.Fault) needs { core.Clients } {
+    let .Some(i) = a.find(client) else { return }
+    let why = fault.why
+    a.send(client, wire.wl_display.Id { raw: DISPLAY.raw }.event(.Error { object_id: fault.object.raw, code: fault.code, message: wire.wl.Text.new(why) }), [])
+    a.all[i].hears = false
+    core.Clients.drop(client)
+}
+
+/// Lets the app use the number of an object again. It is the last that the app hears of it, so every part
+/// has let go of the object before.
+pub fn Apps.release(mut a: Apps, e: Ended) needs { core.Clients } {
+    if e.object.raw < wire.wl.COMPOSITOR_IDS { a.send(e.client, wire.wl_display.Id { raw: DISPLAY.raw }.event(.DeleteId { id: e.object.raw }), []) }
+}
+
+/// Only the socket adopted by the compositor has this link. Never use
+/// credentials, shell identity or an app-supplied property to assign it.
+pub fn Apps.xwayland(a: Apps) -> Option<core.ClientId> {
+    for app in a.all { if app.link == .Xwayland && app.hears { return .Some(app.client) } }
+    .None
+}

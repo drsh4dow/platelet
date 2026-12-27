@@ -1,0 +1,212 @@
+namespace shell
+
+/// Six launches per configuration: the first, then after 1, 2, 4, 8 and 16 seconds.
+@derive(Copy, Eq, Hash, Show) enum FeedPhase { Off, Ready, Running, Ending(bool), Exhausted }
+
+@derive(Copy, Eq, Hash, Show) struct FeedLife {
+    phase: FeedPhase = .Off
+    starts: u64 = 0
+}
+
+fn FeedLife.configure(mut life: FeedLife, enabled: bool) {
+    life.starts = 0
+    if life.phase is .Running | .Ending(_) { life.phase = .Ending(enabled) }
+    else { life.phase = if enabled { .Ready } else { .Off } }
+}
+
+fn FeedLife.begin(mut life: FeedLife) -> bool {
+    if life.phase != .Ready { return false }
+    life.starts += 1
+    life.phase = .Running
+    true
+}
+
+/// Only after collecting the child, or if spawn itself failed. Returns the delay until a retry.
+fn FeedLife.ended(mut life: FeedLife) -> u64 {
+    if life.phase is .Ending(wanted) {
+        life.phase = if wanted { .Ready } else { .Off }
+        return 0
+    }
+    if life.phase != .Running { return 0 }
+    if life.starts == 6 { life.phase = .Exhausted; return 0 }
+    life.phase = .Ready
+    1_000_000_000u64 << (life.starts - 1)
+}
+
+/// The shell can have one change on the way and the worker one reply. Acknowledgements
+/// keep an idle shell from accumulating a queue of stale text.
+@derive(bind.Pack) enum FeedOrder { Change { version: u64, argv: Vec<str> }, Taken }
+@derive(bind.Pack) enum FeedReply { Changed, Line { version: u64, caption: widgets.bar.Caption } }
+
+extern service FeedThread {
+    @c_symbol("platelet_feed_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+priv bundle FeedHost = { FeedProcess, os.Spawn, os.Memory, os.SocketSys, os.Waiting, std.Unsafe, std.os.Libc, std.sys.Clock }
+
+/// The worker owns these descriptors until waitpid reports this exact child gone.
+@derive(Copy) struct FeedChild { pid: i32, socket: i32, watch: i32, closing: bool = false }
+
+priv fn launch_feed(argv: [str]) -> FeedChild needs { os.Spawn, os.Memory, FeedProcess, os.SocketSys, std.Unsafe, std.os.Libc } fails { std.os.Errno } {
+    let (reader, writer) = std.os.unix_pair_nonblocking()?
+    errdefer std.os.close_quiet(move reader)
+    defer std.os.close_quiet(move writer)
+    let args: Vec<str> = [FEED_MODE, "${FeedProcess.pid()}"]
+    for word in argv { args.push(word.clone()) }
+    let pid = os.socket_program("/proc/self/exe", writer.borrow().raw_fd(), args)?
+    let watch = os.Spawn.watch(pid, 0) ?? -1
+    let socket = std.os.into_raw(move reader)
+    // On failure, closing the socket denies permission to exec. Never signal a numeric PID.
+    let child = FeedChild { pid, socket, watch }
+    if watch < 0 || (os.send_directly(socket, [1]) ?? 0) != 1 { child.stop() }
+    child
+}
+
+fn FeedChild.stop(mut c: FeedChild) needs { FeedProcess, std.os.Libc } {
+    if c.closing { return }
+    c.closing = true
+    if c.watch >= 0 { let _ = try FeedProcess.stop(c.watch, 9, 0, 0) }
+    std.os.close_quiet(std.os.from_raw(c.socket))
+    c.socket = -1
+}
+
+fn FeedChild.release(c: FeedChild) needs { std.os.Libc } {
+    if c.socket >= 0 { std.os.close_quiet(std.os.from_raw(c.socket)) }
+    if c.watch >= 0 { std.os.close_quiet(std.os.from_raw(c.watch)) }
+}
+
+priv struct FeedWorker {
+    life: FeedLife = FeedLife {}
+    version: u64 = 0
+    argv: Vec<str> = []
+    child: Option<FeedChild> = .None
+    lines: FeedLines = FeedLines {}
+    sent: bool = false
+    printed: bool = false
+    next_read: u64 = 0
+    start_after: u64 = 0
+    stop_by: u64 = 0
+}
+
+priv fn FeedWorker.stop(mut w: FeedWorker, now: u64) needs { FeedProcess, std.os.Libc } {
+    if w.child is .Some(c) && !c.closing {
+        let closing = c
+        closing.stop()
+        w.child = .Some(closing)
+        w.stop_by = now + 2_000_000_000
+    }
+}
+
+priv fn FeedWorker.order(mut w: FeedWorker, move order: FeedOrder, now: u64, mut h: os.Helper) needs { os.Waiting, std.os.Libc, FeedProcess } {
+    match move order {
+        .Taken => w.sent = false
+        .Change { version, argv } => {
+            w.stop(now)
+            w.life.configure(settings.valid_feed(argv))
+            w.start_after = std.num.min(w.start_after, now + FEED_INTERVAL)
+            w.version = version
+            w.argv = move argv
+            w.lines = FeedLines {}
+            h.tell(FeedReply.Changed)
+        }
+    }
+}
+
+priv fn FeedWorker.ended(mut w: FeedWorker, now: u64) {
+    let wait = w.life.ended()
+    w.start_after = std.num.max(now + wait, w.start_after)
+    if w.life.phase == .Exhausted {
+        w.lines.latest = .Some(widgets.bar.Caption { text: "Feed stopped" })
+    }
+}
+
+/// The only read in a turn. Discard a flood and its partial line as one failure.
+priv fn FeedWorker.read(mut w: FeedWorker, socket: i32, now: u64) needs { FeedProcess, std.os.Libc } {
+    let bytes: [u8; 1024] = [0; 1024]
+    match try std.os.Libc.read(socket, mut bytes) {
+        .Ok(n) if n > 0 => {
+            w.next_read = now + FEED_INTERVAL
+            if !w.lines.take(bytes[..n.to_u64()]) {
+                w.lines.latest = .Some(widgets.bar.Caption { text: "Feed too busy" })
+                w.stop(now)
+            }
+            if w.lines.latest.is_some() { w.printed = true }
+        }
+        .Err(e) if e.code == std.os.EAGAIN || e.code == std.os.EINTR => {}
+        _ => w.stop(now)
+    }
+}
+
+priv fn FeedWorker.turn(mut w: FeedWorker, mut h: os.Helper, now: u64) -> bool needs { FeedHost } {
+    let order: Option<FeedOrder> = h.next()
+    if h.is_over() { return false }
+    if move order is .Some(o) { w.order(move o, now, mut h) }
+    if w.child is .Some(c) {
+        if !c.closing && !w.sent && now >= w.next_read { w.read(c.socket, now) }
+        // The peer may have exited with a final line still in the socket. Drain it at the
+        // same bounded rate before collection. Closing cancels the drain on a change or lock.
+        if w.child is .Some(done) && done.closing && os.ended(done.pid).is_some() {
+            done.release()
+            if w.life.phase == .Running && !w.printed {
+                w.lines.latest = .Some(widgets.bar.Caption { text: "Feed unavailable" })
+            }
+            w.child = .None
+            w.ended(now)
+        } else if c.closing && now >= w.stop_by {
+            // Keep the slot closed if cleanup cannot be confirmed. Never start over it.
+            return false
+        }
+    }
+    if now >= w.start_after && w.life.begin() {
+        w.start_after = now + FEED_INTERVAL
+        w.printed = false
+        w.lines = FeedLines {}
+        if (try launch_feed(w.argv)) is .Ok(c) {
+            w.child = .Some(c)
+            w.stop_by = now + 2_000_000_000
+        } else {
+            w.lines.latest = .Some(widgets.bar.Caption { text: "Feed unavailable" })
+            w.ended(now)
+        }
+    }
+    if !w.sent && std.mem.replace(mut w.lines.latest, .None) is .Some(caption) {
+        h.tell(FeedReply.Line { version: w.version, caption: move caption })
+        w.sent = true
+    }
+    true
+}
+
+/// Only orders, EOF or a readable stream can wake a quiet feed. While throttled leave the
+/// stream out of the poll set. A hung program never keeps another slot from working.
+priv fn FeedWorker.wait(w: FeedWorker, h: os.Helper, mut watch: os.Watched) needs { os.Waiting, std.sys.Clock } fails { std.os.Errno } {
+    watch.clear()
+    h.watch(mut watch)
+    let now = std.sys.Clock.now()
+    let deadline: Option<u64> = .None
+    if w.child is .Some(c) {
+        if c.closing {
+            if c.watch >= 0 { watch.add(c.watch) }
+            deadline = .Some(w.stop_by)
+        } else if !w.sent {
+            if w.next_read > now { deadline = .Some(w.next_read) } else { watch.add(c.socket) }
+        }
+    } else if w.life.phase == .Ready { deadline = .Some(w.start_after) }
+    if deadline is .Some(at) { watch.nap(at.saturating_sub(now))? } else { watch.sleep(-1)? }
+}
+
+@c_fn("platelet_feed_thread")
+pub fn feed_thread(given: u64) -> u64 {
+    provide { FeedProcess, os.Spawn, os.Memory, os.SocketSys, os.Waiting, os.Slots, os.Threads, std.Unsafe, std.os.Libc, std.sys.Clock.Live } {
+        let h = os.Helper.received(given)
+        let watch = os.Watched.new()
+        let w = FeedWorker {}
+        h.begin()
+        while w.turn(mut h, std.sys.Clock.now()) {
+            if (try w.wait(h, mut watch)).is_err() { break }
+        }
+        w.stop(std.sys.Clock.now())
+        if w.child is .Some(c) { c.release() }
+        h.stop("bar program supervision ended")
+    }
+    0
+}

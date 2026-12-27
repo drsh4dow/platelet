@@ -1,0 +1,143 @@
+namespace core
+
+/// An atlas prepared before the event loop. Positions in it and hotspots are
+/// measured in pixels, at the chosen output density.
+@derive(Eq) pub struct Theme { pub percent: u32 = 100, pub pixels: Pixels, pub shapes: Vec<CursorShape> }
+@derive(Copy, Eq) pub struct CursorShape { pub from: Rect, pub x: i32, pub y: i32 }
+@derive(Eq) struct Atlas { theme: Theme, texture: TextureId }
+
+@derive(Eq) struct Cursors {
+    themes: Vec<Atlas> = []
+    picture: Option<core.pictures.PictureId> = .None
+    moved_at: Option<u64> = .None
+    hide_at: Option<u64> = .None
+}
+
+pub fn Core.install(mut c: Core, move themes: Vec<Theme>) {
+    for theme in move themes {
+        if theme.shapes.is_empty() || theme.shapes.len() > 36 || theme.pixels.w > 1536 || theme.pixels.h > 1536 { continue }
+        let .Ok(texture) = try c.textures.theme(theme.pixels.w, theme.pixels.h) else { continue }
+        c.cursors.themes.push(Atlas { theme: move theme, texture })
+    }
+}
+
+/// Keep the app's tree under the same acquisition, upload, copy and retirement
+/// rules as a window. A cursor never enters the desk or participates in aim.
+fn Core.cursor_picture(mut c: Core, now: u64) needs { Painter } {
+    let root = if c.input.cursor() is .Surface { id, .. } { id } else { core.input.NOBODY }
+    let active = !c.lock.locked && !c.monitors.are_paused() && !c.monitors.all().is_empty() && c.surfaces.get(root) is .Some(s) && s.now.content != core.surfaces.NO_CONTENT
+    if c.cursors.picture is .Some(old) && (!active || c.pictures.root(old) != root) {
+        c.pictures.close_overlay(mut c.surfaces, mut c.buffers, mut c.textures, old)
+        c.cursors.picture = .None
+    }
+    if !active { return }
+    let .Some(surface) = c.surfaces.get(root) else { return }
+    let client = surface.client
+    if c.cursors.picture.is_none() { c.cursors.picture = .Some(c.pictures.open_overlay(mut c.surfaces, client, root)) }
+    let .Some(picture) = c.cursors.picture else { return }
+    let gpus = core.pictures.NO_GPU
+    for o in c.monitors.all() { gpus.add(o.artist()) }
+    c.pictures.place(mut c.textures, picture, gpus)
+    c.pictures.renew(mut c.surfaces, mut c.buffers, mut c.textures, mut c.monitors.changes, c.gpus, picture, .None, now)
+}
+
+priv const HIDE_AFTER_NS: u64 = 3_000_000_000
+
+/// Use the settled pointer after the last batch of real input. Never send an
+/// extrapolated position back to a client or replay input for a placement.
+fn Core.display_cursor(mut c: Core, now: u64) needs { Screens, Painter } {
+    c.cursors.hide_at = .None
+    if c.lock.locked || c.monitors.are_paused() || c.monitors.all().is_empty() { c.cursors.moved_at = .None }
+    let moved = c.cursors.moved_at
+    let until = std.num.min(now, moved ?? 0).saturating_add(HIDE_AFTER_NS)
+    if now >= until { c.cursors.moved_at = .None }
+    for i in 0..c.monitors.all().len() {
+        let sample: Option<core.frame.CursorSample> = if c.cursors.moved_at.is_some() { c.cursor_sample(c.monitors.all()[i]) } else { .None }
+        if sample.is_some() { c.cursors.hide_at = .Some(until) }
+        c.monitors.place_cursor(i, sample, mut c.buffers, mut c.textures, moved ?? now, now)
+        if sample is .Some(s) && s.pixels.is_none() && s.mark.image is .Theme(texture, _) {
+            // A resampled atlas belongs to the painter alone. Keep its pixels
+            // out of the independent cursor proposal, even on the first move.
+            let o = c.monitors.all()[i]
+            if o.cursor.paint != .Some(s.mark) || o.cursor.unavailable == .Some(texture) || c.textures.is_on(texture, o.artist()) { continue }
+            if c.cursors.themes.find_index({ a => a.texture == texture }) is .Some(index) {
+                let _ = try c.textures.upload(texture, o.artist(), c.cursors.themes[index].theme.pixels, Region.NONE, now)
+            }
+        }
+    }
+}
+
+/// Keep the original destination when it straddles a seam. Each output clips
+/// the same picture independently, after computing its own physical hotspot.
+priv fn Core.cursor_sample(c: Core, o: core.frame.Output) -> Option<core.frame.CursorSample> {
+    let (x, y) = c.pointer.at()?
+    let at = (x - o.area.x.to_f64(), y - o.area.y.to_f64())
+    let whole = o.area.within(o.area)
+    match c.input.cursor() {
+        .Hidden => .None
+        .Shape(shape) => {
+            let units = o.projection.scale.preferred()
+            let percent = (units * 100 + 60) / 120
+            let exact = c.cursors.themes.find_index({ a => a.theme.percent == percent })
+            let index = if exact is .Some(i) { i } else { c.cursors.themes.find_index({ a => a.theme.percent == 100 })? }
+            let atlas = c.cursors.themes[index]
+            let glyph = atlas.theme.shapes.get_cloned(shape.to_raw().to_u64().saturating_sub(1)) ?? atlas.theme.shapes[0]
+            let from = glyph.from
+            if from.cut(atlas.theme.pixels.all()) != from { return .None }
+            let to = theme_rect(o.upright(), at, glyph, units, atlas.theme.percent)?
+            let mark = core.frame.Mark { to, image: .Theme(atlas.texture, from) }
+            .Some(core.frame.CursorSample { mark, from, pixels: if exact.is_some() { .Some(atlas.theme.pixels) } else { .None } })
+        }
+        .Surface { id, x: hot_x, y: hot_y } => {
+            let picture = c.cursors.picture?
+            let s = c.surfaces.get(id)?
+            let commit = c.surfaces.newest(id)
+            if c.pictures.root(picture) != id || !c.pictures.current_cursor(picture, commit) { return .None }
+            if !c.pictures.is_seen(c.textures, picture, o.artist()) || !c.buffers.is_ready(s.now.buffer) { return .None }
+            let size = c.pictures.size(picture)
+            // Pictures.draw feeds logical app coordinates to Stack, which
+            // projects them once, including transformed or cropped pieces.
+            let to = cursor_rect(whole, at, hot_x, hot_y, size.w, size.h)?
+            let from = s.now.content.whole()
+            let mark = core.frame.Mark { to, image: .App(picture, c.pictures.changed(picture)) }
+            let sample = core.frame.CursorSample { mark, from }
+            // A hardware cursor has no presentation timestamp. A request for
+            // this commit needs a real refresh, even if its pixels did not change.
+            if c.surfaces.waiting(id, commit, 0, { => true }) { return .Some(sample) }
+            if o.projection.scale != core.frame.Scale.ONE || s.now.viewport != (core.surfaces.Viewport {}) || s.now.scale != 1 { return .Some(sample) }
+            if s.now.moved != (core.surfaces.Offset {}) || !c.pictures.shows_root(picture, id, commit) { return .Some(sample) }
+            if !s.now.stack.is_empty() || s.now.transform != .Normal || from.w != to.w || from.h != to.h { return .Some(sample) }
+            if c.buffers.shown(s.now.buffer) is .Some(b) && b.source is .Shared(pixels) {
+                return .Some(core.frame.CursorSample { pixels: .Some(pixels), buffer: s.now.buffer, ..sample })
+            }
+            .Some(sample)
+        }
+    }
+}
+
+/// Theme marks go straight into the upright pixel grid. Only the startup
+/// atlas at 100 percent needs resizing when an exact density is missing.
+fn theme_rect(whole: Rect, at: (f64, f64), glyph: CursorShape, units: u32, atlas: u32) -> Option<Rect> {
+    let point = (at.0 * units.to_f64() / 120.0, at.1 * units.to_f64() / 120.0)
+    let from = glyph.from
+    if atlas != 100 { return cursor_rect(whole, point, glyph.x, glyph.y, from.w, from.h) }
+    if from.is_empty() { return .None }
+    let w = std.num.max(1i32, cursor_pixels(from.w, units, 120))
+    let h = std.num.max(1i32, cursor_pixels(from.h, units, 120))
+    cursor_rect(whole, point, cursor_pixels(glyph.x, units, 120), cursor_pixels(glyph.y, units, 120), w, h)
+}
+
+/// Round signed hotspot coordinates once, in the output pixel grid. An
+/// app may place the hotspot far outside the picture.
+fn cursor_pixels(logical: i32, units: u32, base: i64 = 100) -> i32 requires base == 100 || base == 120 {
+    let value = logical.to_i64() * units.to_i64()
+    let rounded = if value < 0 { (value - base / 2) / base } else { (value + base / 2) / base }
+    std.num.clamp(rounded, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+fn cursor_rect(whole: Rect, at: (f64, f64), hot_x: i32, hot_y: i32, w: i32, h: i32) -> Option<Rect> {
+    let x = at.0.floor().to_i64() - hot_x.to_i64()
+    let y = at.1.floor().to_i64() - hot_y.to_i64()
+    if w <= 0 || h <= 0 || x >= whole.w.to_i64() || y >= whole.h.to_i64() || x + w.to_i64() <= 0 || y + h.to_i64() <= 0 { return .None }
+    .Some(Rect { x: x.to_i32(), y: y.to_i32(), w, h })
+}

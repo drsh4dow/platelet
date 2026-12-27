@@ -1,0 +1,258 @@
+namespace painter
+
+/// Only the exit number is virtual. Keep a process token as in NoCompilerWake
+/// so the real admission check distinguishes no child from no registration.
+@derive(Copy, Eq) enum WaitFault { None, Missing, Refused }
+
+struct SimExit {
+    fault: WaitFault = .None
+    missing: bool = false
+    reaping: bool = false
+    ended: bool = false
+    launched: u64 = 0
+    killed: u64 = 0
+    collected: u64 = 0
+    waits: u64 = 0
+    last_stop: Option<CompilerStop> = .None
+}
+
+/// Leave await_compiler to GpuDriver.Live. No device is opened.
+layer SimColdDriver(state: view std.sync.Mutex<SimExit>): GpuDriver needs { GpuDriver, std.sys.Process } {
+    fn open(address: str, compiling: Compiling) -> Gpu fails { DriverError } {
+        assert address == NVIDIA_AT && compiling == .Never
+        fail .NotCompiled
+    }
+    fn compile(address: str) -> Compiler {
+        assert address == NVIDIA_AT
+        let child = Vec.new_linear<std.sys.IoChild>()
+        let .Ok(token) = try std.sys.spawn_io(std.sys.command("true"), unheard()) else {
+            assert false
+            return Compiler { child, exit: .None }
+        }
+        child.push_linear(move token)
+        let missing = state.with { mut s =>
+            assert s.launched == s.collected
+            s.launched += 1
+            s.ended = false
+            s.missing
+        }
+        if state.with({ mut s => s.reaping }) {
+            assert missing
+            child.drain_with { move token => token.abort() }
+            return Compiler { child: Vec.new_linear<std.sys.IoChild>(), exit: .Some(std.os.from_raw(0)), reaping: true }
+        }
+        if missing { return Compiler { child, exit: .None } }
+        Compiler { child, exit: .Some(std.os.from_raw(0)) }
+    }
+    fn compiler_state(mut compiler: Compiler) -> CompilerState {
+        assert compiler.child.len_linear() == if compiler.reaping { 0u64 } else { 1u64 }
+        state.with { mut s =>
+            s.waits += 1
+            match s.fault {
+                .None => if s.ended { .Exited } else { .Running }
+                .Missing => compiler_status(.Ok(.Some(.Unknown)))
+                .Refused => compiler_status(.Err(std.sys.io(.Invalid, "waitpid")))
+            }
+        }
+    }
+    fn kill(mut compiler: Compiler) {
+        assert compiler.child.len_linear() == 1
+        state.with { mut s => s.killed += 1 }
+    }
+    fn stop(move compiler: Compiler, how: CompilerStop) {
+        let Compiler { child, exit, .. } = move compiler
+        // Consume the virtual number without closing any host descriptor.
+        if move exit is .Some(fd) { let n = std.os.into_raw(move fd); assert n == 0 }
+        child.drain_with { move token => token.abort() }
+        state.with { mut s => s.collected += 1; s.last_stop = .Some(how) }
+    }
+    ..
+}
+
+/// Mask virtual zero before polling the real order line. Only a listed
+/// readable zero can deliver the simulated exit. No wall clock waits.
+layer SimExitPoll(state: view std.sync.Mutex<SimExit>): os.Polling needs { os.Waiting, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        let zero: Option<u64> = .None
+        for i in 0..fds.len() {
+            if fds[i].fd != 0 { continue }
+            assert zero.is_none() && fds[i].events == std.os.POLLIN
+            zero = .Some(i)
+            fds[i].fd = -1
+        }
+        let ready = os.Waiting.poll(mut fds, std.ffi.CNfds.from_u64(fds.len()), 0) catch { e => fail .Failed(e.message()) }
+        if zero is .Some(i) {
+            fds[i].fd = 0
+            if state.with({ mut s => s.ended }) { fds[i].revents = std.os.POLLIN; return }
+        }
+        if ready > 0 { return }
+        let .Some(ns) = limit_ns else { fail .Failed("no scheduled compiler wake") }
+        std.sys.Clock.TestControl.advance(std.time.nanos(ns))
+    }
+}
+
+fn compiler_wake(mut w: Worker, mut p: Painting, mut listing: os.Listing, after_ns: u64) needs { GpuDriver, os.Memory, os.Slots, os.Waiting, std.os.Libc, std.sys.Clock, os.Polling } {
+    listing.clear()
+    w.watch(mut listing)
+    let before = std.sys.Clock.now()
+    assert (try listing.rest(.None)).is_ok()
+    assert std.sys.Clock.now() - before == after_ns && listing.stall().is_none()
+    w.turn()
+    p.listen()
+}
+
+fn compiler_quiet(w: Worker, mut listing: os.Listing) needs { GpuDriver, os.Polling, os.Waiting, std.os.Libc, std.sys.Clock } {
+    listing.clear()
+    w.watch(mut listing)
+    assert (try listing.rest(.None)) is .Err(e) && e.reason == "no scheduled compiler wake"
+    assert listing.stall().is_none()
+}
+
+test "a late exit on descriptor zero wakes a refused import exactly once" {
+    let state = std.sync.Mutex.new(SimExit {})
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, Waits, AppMemory, os.Pixels, os.Exits, os.Memory, os.Pairs, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live, SimExitPoll(state) } { provide { SimColdDriver(state) } {
+        let listing = os.Listing.new()
+        let before = open_now()
+        let (p, w) = two_sides()?
+        p.import(NVIDIA, PICTURE_OF, lent_buffer(), core.LoadId { raw: 1 })
+        for delay in [0u64, 10_000_000, 9_990_000_000] {
+            compiler_wake(mut w[0], mut p, mut listing, delay)
+            assert p.next().is_none()
+        }
+        assert state.with({ mut s => s.killed == 1 && s.collected == 0 })
+        compiler_wake(mut w[0], mut p, mut listing, 2_000_000_000)
+        assert p.next() is .Some(.Refused { load, gpu, texture, error: .Busy }) && load.raw == 1 && gpu == NVIDIA && texture == PICTURE_OF
+        assert p.next().is_none()
+        compiler_quiet(w[0], mut listing)
+        state.with { mut s => s.ended = true }
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        assert p.next() is .Some(.Room { gpu }) && gpu == NVIDIA && p.next().is_none()
+        compiler_quiet(w[0], mut listing)
+        assert state.with({ mut s => s.launched == 1 && s.collected == 1 })
+        end(move p, move w)
+        assert open_now() == before
+    } } } }
+}
+
+test "an unregistered compiler has one cleanup deadline and needs positive exit before recovery" {
+    for ends in [false, true] {
+        let state = std.sync.Mutex.new(SimExit { missing: true })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, Waits, AppMemory, os.Pixels, os.Exits, os.Memory, os.Pairs, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live, SimExitPoll(state) } { provide { SimColdDriver(state) } {
+            let listing = os.Listing.new()
+            let before = open_now()
+            let (p, w) = two_sides()?
+            p.import(NVIDIA, PICTURE_OF, lent_buffer(), core.LoadId { raw: 1 })
+            compiler_wake(mut w[0], mut p, mut listing, 0)
+            assert p.next() is .Some(.Refused { load, error: .Busy, .. }) && load.raw == 1 && p.next().is_none()
+            assert p.trouble() is .Some(reason) && reason.contains("compiler exit")
+            state.with { mut s => s.ended = ends }
+            compiler_wake(mut w[0], mut p, mut listing, 1_000_000_000)
+            assert p.next().is_none() && state.with({ mut s => (s.collected == 1) == ends })
+            compiler_quiet(w[0], mut listing)
+            p.regained(NVIDIA)
+            compiler_wake(mut w[0], mut p, mut listing, 0)
+            if ends { assert p.next() is .Some(.Room { gpu }) && gpu == NVIDIA }
+            assert p.next().is_none()
+            compiler_quiet(w[0], mut listing)
+            assert state.with({ mut s => s.launched == 1 && s.killed == 1 && (s.collected == 1) == ends })
+            end(move p, move w)
+            assert open_now() == before && state.with({ mut s => s.collected == 1 })
+        } } } }
+    }
+}
+
+test "a compiler started for an image still has a timeout if the monitor stops asking" {
+    let state = std.sync.Mutex.new(SimExit {})
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, Waits, AppMemory, os.Pixels, os.Exits, os.Memory, os.Pairs, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live, SimExitPoll(state) } { provide { SimColdDriver(state) } {
+        let listing = os.Listing.new()
+        let (p, w) = two_sides()?
+        p.connect(monitor(0), "DP-1", NVIDIA, 64, 64, [LINEAR])
+        p.image(monitor(0), 0)
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        assert p.next() is .Some(.Failed { error: .Busy, .. }) && p.next().is_none()
+        compiler_wake(mut w[0], mut p, mut listing, 10_000_000_000)
+        assert state.with({ mut s => s.killed == 1 && s.collected == 0 })
+        state.with { mut s => s.ended = true }
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        assert state.with({ mut s => s.collected == 1 }) && p.next().is_none()
+        compiler_quiet(w[0], mut listing)
+        end(move p, move w)
+    } } } }
+}
+
+test "a second withdrawal after regain tells the waiting producer why it stopped again" {
+    let state = std.sync.Mutex.new(SimExit { missing: true })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, Waits, AppMemory, os.Pixels, os.Exits, os.Memory, os.Pairs, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live, SimExitPoll(state) } { provide { SimColdDriver(state) } {
+        let listing = os.Listing.new()
+        let (p, w) = two_sides()?
+        let reasons: u64 = 0
+        for i in 0..2u64 {
+            p.import(NVIDIA, PICTURE_OF, lent_buffer(), core.LoadId { raw: i + 1 })
+            compiler_wake(mut w[0], mut p, mut listing, 0)
+            assert p.next() is .Some(.Refused { load, error: .Busy, .. }) && load.raw == i + 1 && p.next().is_none()
+            if p.trouble() is .Some(reason) && reason.contains("compiler exit") { reasons += 1 }
+            assert p.trouble().is_none()
+            state.with { mut s => s.ended = true }
+            compiler_wake(mut w[0], mut p, mut listing, 1_000_000_000)
+            assert p.next().is_none()
+            compiler_quiet(w[0], mut listing)
+            if i == 0 {
+                p.regained(NVIDIA)
+                compiler_wake(mut w[0], mut p, mut listing, 0)
+                assert p.next() is .Some(.Room { gpu }) && gpu == NVIDIA && p.next().is_none()
+            }
+        }
+        end(move p, move w)
+        assert state.with({ mut s => s.launched == 2 && s.collected == 2 && s.killed == 2 })
+        assert reasons == 2
+    } } } }
+}
+
+test "regain during the last stop waits for the registered exit then wakes the refused job" {
+    let state = std.sync.Mutex.new(SimExit {})
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, LookoutThread, Obedient, Resumes, Waits, AppMemory, os.Pixels, os.Exits, os.Memory, os.Pairs, os.Slots, os.Threads, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } { provide { GpuDriver.Live, SimExitPoll(state) } { provide { SimColdDriver(state) } {
+        let listing = os.Listing.new()
+        let (p, w) = two_sides()?
+        p.import(NVIDIA, PICTURE_OF, lent_buffer(), core.LoadId { raw: 1 })
+        for delay in [0u64, 10_000_000, 9_990_000_000] {
+            compiler_wake(mut w[0], mut p, mut listing, delay)
+            assert p.next().is_none()
+        }
+        state.with { mut s => s.ended = true }
+        // Exit at 10 s starts another compiler inside the original 12 s window.
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        compiler_wake(mut w[0], mut p, mut listing, 20_000_000)
+        assert p.next().is_none()
+        compiler_wake(mut w[0], mut p, mut listing, 1_980_000_000)
+        assert p.next() is .Some(.Refused { load, error: .Busy, .. }) && load.raw == 1 && p.next().is_none()
+        compiler_wake(mut w[0], mut p, mut listing, 8_000_000_000)
+        assert state.with({ mut s => s.killed == 2 }) && p.next().is_none()
+        state.with { mut s => s.ended = true }
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        assert p.next() is .Some(.Room { gpu }) && gpu == NVIDIA && p.next().is_none()
+        p.import(NVIDIA, PICTURE_OF, lent_buffer(), core.LoadId { raw: 2 })
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        compiler_wake(mut w[0], mut p, mut listing, 40_000_000)
+        assert p.next().is_none()
+        compiler_wake(mut w[0], mut p, mut listing, 9_960_000_000)
+        assert p.next() is .Some(.Refused { load, error: .Busy, .. }) && load.raw == 2 && p.next().is_none()
+        assert state.with({ mut s => s.killed == 3 && s.collected == 2 })
+        p.regained(NVIDIA)
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        assert p.next().is_none()
+        compiler_quiet(w[0], mut listing)
+        state.with { mut s => s.ended = true }
+        compiler_wake(mut w[0], mut p, mut listing, 0)
+        let answer = p.next()
+        assert p.next().is_none() && state.with({ mut s => s.launched == 3 && s.collected == 3 })
+        compiler_quiet(w[0], mut listing)
+        end(move p, move w)
+        assert answer is .Some(.Room { gpu }) && gpu == NVIDIA
+    } } } }
+}

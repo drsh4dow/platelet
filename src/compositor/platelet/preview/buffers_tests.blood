@@ -1,0 +1,245 @@
+namespace platelet.preview
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn present(mut b: Buffers, mut out: Requests, pixels: [u32]) -> bool needs { os.Pixels } fails { Failure } {
+    b.show(mut out, pixels)?
+}
+
+test "only the released picture changes while the host holds the others" {
+    provide { os.Shm, os.Memory, os.Pixels, std.os.Libc } {
+        let out = Requests {}
+        defer out.close()
+        let b = Buffers {}
+        b.open(mut out)?
+        defer b.close()
+        let size = 1152u64 * 720 * 4
+        assert out.files.len_linear() == 1
+        assert out.bytes.len() == 16 + 3 * 32 + 8
+        let pixels = Vec.filled<u32>(size / 4, 0)
+        for i in 0..3u64 {
+            let at = 16 + i * 32
+            let bytes = out.bytes.view_of()
+            assert bytes.load_u32_le(at) == 15
+            assert bytes.load_u32_le(at + 8) == 16 + i.to_u32()
+            assert bytes.load_u32_le(at + 12) == (size * i).to_u32()
+            assert bytes.load_u32_le(at + 28) == 1
+            pixels[0] = i.to_u32() + 1
+            assert present(mut b, mut out, pixels)?
+        }
+        let before = out.bytes.len()
+        pixels[0] = 9
+        assert !present(mut b, mut out, pixels)?
+        assert out.bytes.len() == before
+        let release = wire.wl.Raw { opcode: 0, body: b"", descriptors: 0 }
+        b.advance(120 + 2 * 52 - 1)
+        assert refused(mut b, 17, release)
+        b.advance(before)
+        assert refused(mut b, 15, release)
+        assert refused(mut b, 19, release)
+        assert refused(mut b, 16, wire.wl.Raw { opcode: 1, body: b"", descriptors: 0 })
+        assert refused(mut b, 16, wire.wl.Raw { opcode: 0, body: b"junk", descriptors: 0 })
+        b.release(17, release)?
+        assert refused(mut b, 17, release)
+        assert present(mut b, mut out, pixels)?
+        assert out.bytes.view_of().load_u32_le(before + 8) == 17
+        assert !present(mut b, mut out, pixels)?
+        let fd = out.files.view_linear()[0].borrow().raw_fd()
+        let expected = [1u8, 9, 3]
+        for i in 0..3u64 {
+            let sample: [u8; 4] = [0; 4]
+            assert std.os.Libc.pread(fd, mut sample, (size * i).to_i64())? == 4
+            assert sample[0] == expected[i]
+        }
+    }
+}
+
+test "a full request queue takes no ownership of the pool" {
+    provide { os.Shm, os.Memory, std.os.Libc } {
+        let out = Requests { bytes: std.bytes.Bytes.zeroed(os.MAX_BYTES) }
+        defer out.close()
+        let b = Buffers {}
+        assert (try b.open(mut out)).is_err()
+        assert b.map.is_none() && out.files.len_linear() == 0
+    }
+}
+
+priv fn refused(mut b: Buffers, id: u32, raw: wire.wl.Raw) -> bool {
+    let accepted: Option<()> = try b.release(id, raw)
+    accepted.is_none()
+}
+
+// A host may keep any subset indefinitely. Availability after a release is immediate.
+priv struct PoolModel { partial: bool = false }
+@derive(Copy, Eq, Show) priv enum Operation { Take, Return(u32), Idle, Queue, Flush }
+
+impl verify.Model<u8, Operation> for PoolModel {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0) }
+    fn actions(m: Self, _s: u8, mut out: Vec<Operation>) {
+        if m.partial { out.push(.Queue); out.push(.Flush) }
+        out.push(.Take)
+        out.push(.Idle)
+        for id in 15..20u32 { out.push(.Return(id)) }
+    }
+    fn step(_m: Self, s: u8, a: Operation) -> Option<u8> {
+        // Low bits mark unavailable slots; high bits mark those still queued.
+        let busy = s & 7
+        match a {
+            .Idle => .Some(s)
+            .Flush => .Some(busy)
+            .Take => if busy == 7 { .None } else { .Some(busy | (busy + 1)) }
+            .Queue => {
+                if busy == 7 { return .None }
+                let next = busy | (busy + 1)
+                .Some(s | next | ((next - busy) << 3))
+            }
+            .Return(id) => {
+                let bit: u8 = match id { 16 => 1, 17 => 2, 18 => 4, _ => 0 }
+                if s & bit == 0 || s & (bit << 3) != 0 { .None } else { .Some(s - bit) }
+            }
+        }
+    }
+    fn check(_m: Self, s: u8, mut broken: Vec<verify.FailureId>) {
+        if (s >> 3) & (s & 7) != s >> 3 { broken.push(verify.FailureId.invariant("pool", .Custom("unknown buffer"))) }
+    }
+}
+
+impl verify.Named<Operation> for PoolModel {
+    fn action_name(_m: Self, a: Operation) -> str { std.text.show(a) }
+}
+
+priv struct PoolCode { b: Buffers = Buffers {}, bug: bool = false }
+
+impl verify.Snapshot<[Delivery; 4]> for PoolCode {
+    fn save(c: Self) -> [Delivery; 4] { c.b.held }
+    fn restore(mut c: Self, move saved: [Delivery; 4]) { c.b.held = saved }
+}
+
+priv fn PoolCode.queue(mut c: PoolCode) fails { verify.Refused } {
+    if c.bug { c.b.held[0] = .Absent }
+    let .Some(i) = c.b.available() else { fail verify.Refused {} }
+    c.b.held[i] = .Queued(1)
+}
+
+impl verify.Sut<u8, Operation> for PoolCode {
+    fn reset(mut c: Self) { c.b = Buffers {} }
+    fn apply(mut c: Self, a: Operation) fails { verify.Refused } {
+        match a {
+            .Idle => {}
+            .Flush => c.b.advance(1)
+            .Queue => c.queue()?
+            .Take => { c.queue()?; c.b.advance(1) }
+            .Return(id) => {
+                if refused(mut c.b, id, wire.wl.Raw { opcode: 0, body: b"", descriptors: 0 }) { fail verify.Refused {} }
+            }
+        }
+    }
+    fn observe(c: Self) -> u8 {
+        let mask: u8 = 0
+        for i in 0..3u64 {
+            if c.b.held[i] != .Absent { mask += 1u8 << i.to_u8() }
+            if c.b.held[i] is .Queued(_) { mask += 8u8 << i.to_u8() }
+        }
+        mask
+    }
+}
+
+test "all eight combinations of held pictures agree with the host" {
+    let sp = verify.spec<PoolModel, u8, Operation>(PoolModel {})
+    let space = sp.explore(.{ name: "pool" })
+    assert space.states_len() == 8
+    let code = PoolCode {}
+    sp.refine(space, mut code, .{ name: "pool" }) { s: u8 => s }
+    let broken = PoolCode { bug: true }
+    verify.breaks("reuse", sp.try_refine(space, mut broken, .{ name: "pool" }) { s: u8 => s }, .{}).assert_caught()
+}
+
+test "all combinations of queued and sent pictures reject premature returns" {
+    let sp = verify.spec<PoolModel, u8, Operation>(PoolModel { partial: true })
+    let space = sp.explore(.{ name: "delivery" })
+    assert space.states_len() == 27
+    let code = PoolCode {}
+    sp.refine(space, mut code, .{ name: "delivery" }) { s: u8 => s }
+}
+
+priv fn attachment(bytes: [u8], at: u64, surface: u32, buffer: u32, width: u32, height: u32) {
+    assert bytes.load_u32_le(at) == surface && bytes.load_u32_le(at + 4) == 0x0014_0001
+    assert bytes.load_u32_le(at + 8) == buffer
+    assert bytes.load_u32_le(at + 20) == surface && bytes.load_u32_le(at + 24) == 0x0018_0009
+    assert bytes.load_u32_le(at + 36) == width && bytes.load_u32_le(at + 40) == height
+    assert bytes.load_u32_le(at + 44) == surface && bytes.load_u32_le(at + 48) == 0x0008_0006
+}
+
+test "the host can finish copying the child before the first frame maps" {
+    provide { os.Shm, os.Memory, os.Pixels, std.os.Libc } {
+        let out = Requests {}
+        defer out.close()
+        let b = Buffers {}
+        b.open_layered(mut out)?
+        defer b.close()
+        let frames = 1152u32 * 720 * 4 * 3
+        assert out.files.len_linear() == 1 && out.bytes.len() == 152
+        let pool = out.bytes.view_of()
+        assert pool.load_u32_le(12) == frames + 4
+        assert pool.load_u32_le(120) == 19 && pool.load_u32_le(124) == frames
+        assert pool.load_u32_le(128) == 1 && pool.load_u32_le(132) == 1
+        assert pool.load_u32_le(136) == 4 && pool.load_u32_le(140) == 1
+        let pixels = Vec.filled<u32>(1152 * 720, 0xffffffff)
+        let release = wire.wl.Raw { opcode: 0, body: b"", descriptors: 0 }
+        for i in 0..3u64 {
+            let at = out.bytes.len()
+            assert present(mut b, mut out, pixels)?
+            attachment(out.bytes.view_of(), at, 21, 16 + i.to_u32(), 1152, 720)
+            if i == 0 {
+                attachment(out.bytes.view_of(), at + 52, 9, 19, 1, 1)
+                assert out.bytes.len() == at + 104
+            } else {
+                assert out.bytes.len() == at + 60
+                assert out.bytes.view_of().load_u32_le(at + 52) == 9
+                assert out.bytes.view_of().load_u32_le(at + 56) == 0x0008_0006
+            }
+        }
+        assert !present(mut b, mut out, pixels)?
+        b.advance(203)
+        assert refused(mut b, 16, release) && refused(mut b, 19, release)
+        b.advance(204)
+        b.release(16, release)?
+        assert refused(mut b, 16, release)
+        assert present(mut b, mut out, pixels)?
+        b.advance(255)
+        out.first_frame.advance(255)
+        assert out.first_frame == .Queued(256)
+        assert refused(mut b, 19, release) && refused(mut b, 16, release)
+        b.advance(256)
+        out.first_frame.advance(256)
+        assert out.first_frame == .Sent
+        b.release(19, release)?
+        assert refused(mut b, 19, release) && !present(mut b, mut out, pixels)?
+        b.advance(out.bytes.len())
+        for id in 16..19u32 { b.release(id, release)? }
+        assert present(mut b, mut out, pixels)?
+        assert out.bytes.len() == 256 + 4 * 60 && out.first_frame == .Sent
+        let sample: [u8; 4] = [1; 4]
+        let fd = out.files.view_linear()[0].borrow().raw_fd()
+        assert std.os.Libc.pread(fd, mut sample, frames.to_i64())? == 4
+        for byte in sample { assert byte == 0 }
+    }
+}
+
+test "a queue one byte short of the parent commit leaves both buffers free" {
+    provide { os.Shm, os.Memory, os.Pixels, std.os.Libc } {
+        let out = Requests {}
+        defer out.close()
+        let b = Buffers {}
+        b.open_layered(mut out)?
+        defer b.close()
+        let pixels = Vec.filled<u32>(1152 * 720, 0)
+        let before = os.MAX_BYTES - wire.wl.MAX_MESSAGE - 95
+        out.bytes = std.bytes.Bytes.zeroed(before)
+        assert (try present(mut b, mut out, pixels)).is_err()
+        assert out.bytes.len() == before && out.first_frame == .Absent
+        out.bytes = std.bytes.Bytes.with_capacity(os.MAX_BYTES)
+        assert present(mut b, mut out, pixels)?
+        attachment(out.bytes.view_of(), 0, 21, 16, 1152, 720)
+        attachment(out.bytes.view_of(), 52, 9, 19, 1, 1)
+    }
+}

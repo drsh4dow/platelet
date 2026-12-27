@@ -1,0 +1,301 @@
+namespace painter
+
+/// Exercise the supervisor's send path even in tests which supply their
+/// own child replies. Receiving a local order alone gives no authority.
+priv fn send_fixture(mut side: Side, mut reader: os.Helper) needs { os.Memory, os.Pairs, os.SocketSys, std.os.Libc } fails { std.os.Errno, BrokenLink } {
+    let (near, far) = ports()?
+    defer near.close()
+    defer far.close()
+    let relay = OrderRelay {}
+    defer relay.discard()
+    let count = side.relayed
+    assert count > 0 && count <= os.LINE_BATCH
+    relay.send(mut near, mut reader, mut side)?
+    assert relay.pending.is_none() && side.relayed == 0
+    for _ in 0..count {
+        let .Some(o) = far.order()? else { fail .Malformed }
+        o.discard()
+    }
+}
+
+priv fn premature(mut p: Painting, stamp: Stamp, raw: u64) needs { std.os.Libc, os.Slots } fails { std.os.Errno } {
+    let fd = std.os.into_raw(os.keep(lent().fd)?)
+    let buffer = SentBuffer { fd, ..SentBuffer.of(lent_buffer()) }
+    let request = carry_plan(raw).request
+    let event = SentEvent.Carried { gpu: NVIDIA, texture: PICTURE_OF, request, buffer, fresh: true }
+    let d = DrawingReply.Said(.News { event, through: 0, transfer: 1 })
+    assert (try p.receive_from(0, stamp, move d, 0)) is .Err(.Malformed)
+    assert !is_open(fd)
+    for end in [core.CarryEnd.NeverSubmitted, .Finished, .Unknown, .Disposed] {
+        let refused = DrawingReply.Said(.News { event: refused_copy(raw, end), through: 0, transfer: 1 })
+        assert (try p.receive_from(0, stamp, move refused, 0)) is .Err(.Malformed)
+    }
+    assert p.sides[0].last_transfer == 0 && p.next().is_none()
+    assert p.sides[0].asked.len() == 1 && !p.sides[0].asked[0].closing
+}
+
+/// A full SOCK_SEQPACKET socket forces the real EAGAIN path. Releasing
+/// room is explicit; none of these tests sleep or wait for a process.
+priv fn fill_port(mut near: Port) -> u64 needs { os.SocketSys } fails { BrokenLink } {
+    for n in 0..8192u64 {
+        if !near.send(Order.Warm, .None)? { return n }
+    }
+    fail .Backlog
+}
+
+test "a backpressured carry can be answered only after retry on its own port" {
+    provide { os.Memory, os.Slots, os.Pairs, os.SocketSys, std.os.Libc } {
+        for retry in [false, true] {
+            let p = Painting.new(Slow {})
+            defer close_pair(move p)
+            let h = cleanup_line(mut p, NVIDIA, 0)?
+            defer discard_orders(mut h)
+            p.sides[0].isolate()
+            let (near, far) = ports()?
+            defer near.close()
+            defer far.close()
+            let relay = OrderRelay {}
+            defer relay.discard()
+            let n = fill_port(mut near)?
+            let before = open_now()
+            p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(71))
+            premature(mut p, near.stamp, 71)?
+            relay.send(mut near, mut h, mut p.sides[0])?
+            let .Some(.Carry { buffer, .. }) = relay.pending else { assert false; return }
+            assert is_open(buffer.fd) && p.sides[0].relayed == 0
+            premature(mut p, near.stamp, 71)?
+            assert is_open(buffer.fd)
+            if retry {
+                for _ in 0..n { assert far.order()? is .Some(.Warm) }
+                relay.send(mut near, mut h, mut p.sides[0])?
+                assert relay.pending.is_none() && !is_open(buffer.fd)
+                let .Some(o) = far.order()? else { assert false; return }
+                o.discard()
+                assert o is .Carry { rows, .. } && rows.request.raw == 71
+                premature(mut p, Stamp { incarnation: 2, ..near.stamp }, 71)?
+                carry_news(mut p, 1, refused_copy(71, .Finished))?
+                assert p.next() is .Some(.NotCarried { end: .Finished, .. })
+            } else {
+                relay.discard()
+                p.sides[0].discard_relay(mut h)
+                p.worker_lost(0, "channel closed")
+                assert !is_open(buffer.fd)
+                assert p.next() is .Some(.NotCarried { request, end: .NeverSubmitted, .. }) && request.raw == 71
+                assert spare_allowed(p.sides[0])
+            }
+            assert p.next().is_none() && open_now() == before
+        }
+    }
+}
+
+test "a transport error retains only the ambiguous source and never grants reply authority" {
+    provide { os.Memory, os.Slots, os.Pairs, os.SocketSys, std.os.Libc } {
+        let p = Painting.new(Slow {})
+        defer close_pair(move p)
+        let h = cleanup_line(mut p, NVIDIA, 0)?
+        defer discard_orders(mut h)
+        p.sides[0].isolate()
+        let (near, far) = ports()?
+        defer near.close()
+        far.close()
+        let before = open_now()
+        let relay = OrderRelay {}
+        defer relay.discard()
+        p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(72))
+        assert (try relay.send(mut near, mut h, mut p.sides[0])) is .Err(.Transport)
+        assert relay.pending.is_none()
+        premature(mut p, near.stamp, 72)?
+        let other = core.TextureId { raw: 101 }
+        p.carry(NVIDIA, other, lent_buffer(), carry_plan(73))
+        p.sides[0].discard_relay(mut h)
+        p.worker_lost(0, "send failed")
+        p.worker_lost(0, "reaped")
+        assert p.next() is .Some(.Invalidated { texture: .Some(id), .. }) && id == PICTURE_OF
+        assert p.next() is .Some(.NotCarried { request, end: .Unknown, .. }) && request.raw == 72
+        assert p.next() is .Some(.NotCarried { request, end: .NeverSubmitted, .. }) && request.raw == 73
+        assert !spare_allowed(p.sides[0]) && !p.sides[0].may_use(other)
+        assert p.sides[0].unresolved(PICTURE_OF) && p.next().is_none() && open_now() == before
+    }
+}
+
+test "a queued carry cannot cross a replacement or release an earlier user of the same texture" {
+    provide { os.Memory, os.Slots, os.Pairs, os.SocketSys, std.os.Libc } {
+        for resident in [false, true] {
+            let p = Painting.new(Slow {})
+            defer close_pair(move p)
+            let h = cleanup_line(mut p, NVIDIA, 0)?
+            defer discard_orders(mut h)
+            p.sides[0].isolate()
+            if resident { p.sides[0].expose(PICTURE_OF) }
+            p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(74))
+            p.sides[0].discard_relay(mut h)
+            p.worker_lost(0, "exit")
+            if resident { assert p.next() is .Some(.Invalidated { texture: .Some(id), .. }) && id == PICTURE_OF }
+            assert p.next() is .Some(.NotCarried { end: .NeverSubmitted, request, .. }) && request.raw == 74
+            assert p.next().is_none() && p.sides[0].may_use(PICTURE_OF) == resident
+            for status in [CompilerState.Unknown, .Exited] {
+                for spare in [CompilerState.Running, .Unknown, .Exited] {
+                    let life = Lifetime {}
+                    let decision = life.lost_child(1, status, .Some(spare), p.sides[0].uncertain())
+                    assert decision.replace == (!resident && status == .Exited && spare == .Running)
+                }
+            }
+            if resident { continue }
+            p.replace_worker(0, NVIDIA_AT)
+            let (near, far) = ports()?
+            defer near.close()
+            defer far.close()
+            let old = near.stamp
+            near.stamp.incarnation = 2
+            far.stamp.incarnation = 2
+            let relay = OrderRelay {}
+            defer relay.discard()
+            p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(75))
+            relay.send(mut near, mut h, mut p.sides[0])?
+            assert far.order()? is .Some(.Begin { .. })
+            let .Some(o) = far.order()? else { assert false; return }
+            o.discard()
+            assert o is .Carry { rows, .. } && rows.request.raw == 75
+            premature(mut p, old, 75)?
+            let d = DrawingReply.Said(.News { event: refused_copy(75, .Disposed), through: 0, transfer: 1 })
+            p.receive_from(0, near.stamp, move d, 0)?
+            assert p.next() is .Some(.NotCarried { request, end: .Disposed, .. }) && request.raw == 75
+            assert p.next().is_none()
+        }
+    }
+}
+
+test "a stopped thread returns unsent and unread carries without clearing another reader" {
+    provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc } {
+        for resident in [false, true] {
+            let p = Painting.new(Slow {})
+            defer close_pair(move p)
+            let h = cleanup_line(mut p, NVIDIA, 0)?
+            defer discard_orders(mut h)
+            if resident { p.sides[0].expose(PICTURE_OF) }
+            let before = open_now()
+            p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(76))
+            for _ in 0..8192u64 {
+                p.regained(NVIDIA)
+                if p.sides[0].helper.is_behind() { break }
+            }
+            assert p.sides[0].helper.is_behind()
+            let other = core.TextureId { raw: 102 }
+            p.carry(NVIDIA, other, lent_buffer(), carry_plan(77))
+            assert p.sides[0].unsent.any({ o => o is .Carry { .. } })
+            h.stop("failed")
+            p.listen()
+            if resident { assert p.next() is .Some(.Invalidated { texture: .Some(id), .. }) && id == PICTURE_OF }
+            for raw in [76u64, 77] {
+                assert p.next() is .Some(.NotCarried { request, end: .NeverSubmitted, .. }) && request.raw == raw
+            }
+            if !resident { assert p.next() is .Some(.Emptied { .. }) }
+            assert p.next().is_none() && !p.sides[0].may_use(other)
+            assert p.sides[0].may_use(PICTURE_OF) == resident && open_now() == before
+        }
+    }
+}
+
+test "retirement and a failed thread return only the unread request's own charge" {
+    provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc } {
+        for resident in [false, true] {
+            let p = Painting.new(Slow {})
+            defer close_pair(move p)
+            let h = cleanup_line(mut p, NVIDIA, 0)?
+            defer discard_orders(mut h)
+            if resident { p.sides[0].expose(PICTURE_OF) }
+            p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(78))
+            p.retire(NVIDIA)
+            assert p.next() is .Some(.Invalidated { texture: .Some(id), .. }) && id == PICTURE_OF
+            h.stop("failed before reading")
+            p.listen()
+            assert p.next() is .Some(.NotCarried { request, end: .NeverSubmitted, .. }) && request.raw == 78
+            if !resident { assert p.next() is .Some(.Released { texture, .. }) && texture == PICTURE_OF }
+            assert p.next().is_none() && p.sides[0].may_use(PICTURE_OF) == resident
+        }
+    }
+}
+
+test "a missing local order blocks reuse of the relay even after the child exits" {
+    provide { os.Memory, os.Slots, os.Pairs, std.os.Libc } {
+        let p = Painting.new(Slow {})
+        defer close_pair(move p)
+        let h = cleanup_line(mut p, NVIDIA, 0)?
+        p.sides[0].isolate()
+        p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(79))
+        // Simulate a local reader failure: the known count disagrees
+        // with the socket, and there was never a process send.
+        discard_orders(mut h)
+        p.sides[0].discard_relay(mut h)
+        p.worker_lost(0, "lost relay")
+        assert p.next() is .Some(.NotCarried { request, end: .NeverSubmitted, .. }) && request.raw == 79
+        assert !p.sides[0].may_use(PICTURE_OF) && !spare_allowed(p.sides[0])
+        assert p.next().is_none()
+    }
+}
+
+test "an unsent repeat cannot erase a sent source or reorder its local refusal" {
+    provide { os.Memory, os.Slots, os.Pairs, os.SocketSys, std.os.Libc } {
+        let p = Painting.new(Slow {})
+        defer close_pair(move p)
+        let h = cleanup_line(mut p, NVIDIA, 0)?
+        defer discard_orders(mut h)
+        p.sides[0].isolate()
+        p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(80))
+        send_fixture(mut p.sides[0], mut h)?
+        p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(81))
+        let bad = core.DmaBuf { fd: events.Lent.made_up(1), ..lent_buffer() }
+        p.carry(NVIDIA, PICTURE_OF, bad, carry_plan(82))
+        assert p.next().is_none()
+        p.sides[0].discard_relay(mut h)
+        p.worker_lost(0, "broken channel")
+        p.worker_lost(0, "exit")
+        assert p.next() is .Some(.Invalidated { texture: .Some(id), .. }) && id == PICTURE_OF
+        assert p.next() is .Some(.NotCarried { request, end: .Unknown, .. }) && request.raw == 80
+        assert p.next() is .Some(.NotCarried { request, end: .NeverSubmitted, error: .DeviceLost, .. }) && request.raw == 81
+        assert p.next() is .Some(.NotCarried { request, end: .NeverSubmitted, error: .OutOfMemory, .. }) && request.raw == 82
+        assert p.next().is_none() && !spare_allowed(p.sides[0])
+        assert p.sides[0].asked.len() == 1 && p.sides[0].asked[0].request.raw == 80
+        assert p.sides[0].unresolved(PICTURE_OF)
+        assert (try carry_news(mut p, 1, refused_copy(80, .Finished))) is .Err(.Malformed)
+        assert p.next().is_none() && p.sides[0].may_use(PICTURE_OF)
+    }
+}
+
+test "a full local line permits a later thread reply only after catch up" {
+    provide { os.Memory, os.Slots, os.Pairs, os.Waiting, std.os.Libc } {
+        for retire in [false, true] {
+            let p = Painting.new(Slow {})
+            defer close_pair(move p)
+            let h = cleanup_line(mut p, NVIDIA, 0)?
+            defer discard_orders(mut h)
+            for _ in 0..8192u64 {
+                p.regained(NVIDIA)
+                if p.sides[0].helper.is_behind() { break }
+            }
+            assert p.sides[0].helper.is_behind()
+            p.carry(NVIDIA, PICTURE_OF, lent_buffer(), carry_plan(83))
+            p.hear(0, .News { event: refused_copy(83, .Finished), through: 0, transfer: 1 })
+            assert p.next().is_none() && p.sides[0].asked.len() == 1
+            if retire { p.retire(NVIDIA) }
+            discard_orders(mut h)
+            p.queue_more(0)
+            let first: Option<Order> = h.next()
+            assert first is .Some(.Regained)
+            let second: Option<Order> = h.next()
+            if retire {
+                assert second is .Some(.Retire)
+                assert p.next() is .Some(.NotCarried { end: .NeverSubmitted, request, .. }) && request.raw == 83
+                assert !p.sides[0].may_use(PICTURE_OF)
+            } else {
+                let .Some(o) = move second else { assert false; return }
+                o.discard()
+                assert o is .Carry { rows, .. } && rows.request.raw == 83
+                h.tell(Word.News { event: refused_copy(83, .Finished), through: 0, transfer: 2 })
+                p.listen()
+                assert p.next() is .Some(.NotCarried { end: .Finished, request, .. }) && request.raw == 83
+            }
+            assert p.next().is_none()
+        }
+    }
+}

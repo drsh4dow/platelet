@@ -1,0 +1,177 @@
+namespace shell
+
+/// The one session connection that accepts notifications. Read calls before
+/// gestures, then publish committed outcomes after the shell has heard the desk.
+service Alerts {
+    fn receive(mut items: widgets.notifications.Notifications, now: u64)
+    fn publish(mut items: widgets.notifications.Notifications)
+}
+
+priv const TURN_LIMIT: u64 = 16
+priv const RESPONSE_NS: u64 = 5_000_000_000
+
+linear struct NotificationBus {
+    line: Option<bus.Bus> = .None
+    path: str
+    memory: NoticeMemory
+    authority: Authority = Authority {}
+    attempts: u32 = 0
+    due: Option<u64> = .Some(0)
+    ready: bool = true
+    answers: Vec<wire.dbus.Message> = Vec.with_capacity<wire.dbus.Message>(TURN_LIMIT)
+}
+
+/// A bus restart may reissue every unique sender name. Recover only when the
+/// bus itself confirms both its identity and our ownership of the service.
+struct Authority {
+    identify: u32 = 0
+    claim: u32 = 0
+    bus_id: str = ""
+    owned: bool = false
+}
+
+fn session_path(address: Option<str>, runtime: Option<str>) -> str {
+    if address is .Some(given) {
+        if !given.starts_with("unix:path=/") || given.contains(";") || given.contains("%") { return "" }
+        let path = given.split(",")[0].clone()
+        return path[10..].clone()
+    }
+    if runtime is .Some(dir) && dir.starts_with("/") { return std.path.join(dir, "bus") }
+    ""
+}
+
+fn NotificationBus.open() -> NotificationBus needs { std.sys.Env, os.Variables, os.Memory, std.os.Libc, std.sys.Stdio } {
+    let path = session_path(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS"), std.sys.Env.var("XDG_RUNTIME_DIR"))
+    let memory = NoticeMemory.open()
+    if memory.map.is_none() { std.sys.Stdio.eprintln("shell: pending notifications cannot survive a shell restart") }
+    std.sys.Stdio.eprintln("shell: no trusted sound or tactile alert channel. Critical notifications wait during fullscreen play until review or dismissal.")
+    NotificationBus { path: move path, memory: move memory }
+}
+
+fn NotificationBus.close(move b: NotificationBus) needs { bus.Host } {
+    let NotificationBus { line, memory, .. } = move b
+    if move line is .Some(l) { l.close() }
+    memory.close()
+}
+
+fn NotificationBus.list(b: NotificationBus, mut into: os.Listing) {
+    if b.line is .Some(line) { line.watch("notifications", mut into) }
+    if b.due is .Some(at) { into.wake_at("notifications", at, b.attempts.to_u64()) }
+}
+
+priv fn NotificationBus.later(mut b: NotificationBus, now: u64) {
+    b.authority = Authority {}
+    b.answers.clear()
+    b.attempts += 1
+    b.due = if b.attempts < 8 { .Some(now.saturating_add(250_000_000u64 << b.attempts)) } else { .None }
+}
+
+fn NotificationBus.start(mut b: NotificationBus, move line: bus.Bus, now: u64) needs { bus.Host } {
+    b.authority = Authority { identify: line.ask_bus("GetId", []) }
+    b.authority.claim = line.own(NOTIFICATION_NAME)
+    b.due = .Some(now.saturating_add(RESPONSE_NS))
+    if move std.mem.replace(mut b.line, .Some(move line)) is .Some(old) { old.close() }
+}
+
+fn NotificationBus.receive(mut b: NotificationBus, mut items: widgets.notifications.Notifications, now: u64) needs { bus.Host, std.sys.Stdio } {
+    if !std.mem.replace(mut b.ready, false) { return }
+    if b.line.is_none() && b.due is .Some(at) && now >= at {
+        if b.path.is_empty() { b.due = .None; std.sys.Stdio.eprintln("shell: no supported session bus for notifications"); return }
+        match move (try bus.Bus.open(b.path)) {
+            .Ok(line) => b.start(move line, now)
+            .Err(_) => {
+                if b.attempts == 0 { std.sys.Stdio.eprintln("shell: cannot connect to the notification bus") }
+                b.later(now)
+                return
+            }
+        }
+    }
+    let .Some(line) = std.mem.replace(mut b.line, .None) else { return }
+    if (try b.read_calls(mut line, mut items, now)).is_err() || b.due is .Some(at) && at <= now {
+        line.close()
+        if b.authority.owned {
+            // Drop every draft and input target immediately on loss of identity.
+            items = widgets.notifications.Notifications.new()
+        }
+        std.sys.Stdio.eprintln("shell: notification bus unavailable")
+        b.later(now)
+        return
+    }
+    if move std.mem.replace(mut b.line, .Some(move line)) is .Some(old) { old.close() }
+}
+
+priv fn text_argument(m: wire.dbus.Message) -> str fails { bus.BusError } {
+    let c = m.arguments("s") ?? fail .Garbled
+    let value = c.text() ?? fail .Garbled
+    if c.before(m.payload.len()) ?? true { fail .Garbled }
+    value
+}
+
+priv fn NotificationBus.control(mut b: NotificationBus, m: wire.dbus.Message, mut items: widgets.notifications.Notifications, now: u64) fails { bus.BusError } {
+    if m.kind == .Error && (m.reply_to == b.authority.identify || m.reply_to == b.authority.claim) { fail .Refused }
+    if m.kind == .Reply && m.reply_to == b.authority.identify {
+        let id = text_argument(m)?
+        if id.is_empty() || id.len() > 128 { fail .Garbled }
+        b.authority.bus_id = move id
+        return
+    }
+    if m.kind == .Reply && m.reply_to == b.authority.claim {
+        let c = m.arguments("u") ?? fail .Garbled
+        let result = c.u32() ?? fail .Garbled
+        if result == 2 { b.due = .None; return }
+        if result != 1 && result != 4 { fail .Refused }
+    } else if m.kind == .Signal && m.interface == bus.NAME && (m.member == "NameAcquired" || m.member == "NameLost") {
+        if text_argument(m)? != NOTIFICATION_NAME { return }
+        if m.member == "NameLost" { fail .Refused }
+    } else { return }
+    if b.authority.owned { return }
+    if b.authority.bus_id.is_empty() { fail .Garbled }
+    b.authority.owned = true
+    b.due = .None
+    b.attempts = 0
+    items.restore(b.authority.bus_id, b.memory.saved, now)
+}
+
+priv fn NotificationBus.read_calls(mut b: NotificationBus, mut line: bus.Bus, mut items: widgets.notifications.Notifications, now: u64) needs { bus.Host } fails { bus.BusError } {
+    items.expire(now)
+    for _ in 0..TURN_LIMIT {
+        let m = line.next_message()? ?? break
+        line.close_descriptors()
+        if bus.Bus.sent(m) { b.control(m, mut items, now)?; continue }
+        if m.kind != .Call || !m.sender.starts_with(":") || m.sender.len() > 255 { continue }
+        if !b.authority.owned {
+            b.answers.push(wire.dbus.Message { kind: .Error, error: "org.freedesktop.DBus.Error.ServiceUnknown", destination: m.sender.clone(), reply_to: m.serial })
+            continue
+        }
+        b.answers.push(answer_notification(mut items, m, now))
+    }
+}
+
+fn NotificationBus.publish(mut b: NotificationBus, mut items: widgets.notifications.Notifications) needs { bus.Host, os.Pixels } {
+    let .Some(line) = std.mem.replace(mut b.line, .None) else { return }
+    // Record the new state before handing off an answer or action. A restart
+    // must never resurrect an already dispatched reply.
+    if b.authority.owned && items.save() is .Some(text) {
+        b.memory.write(text)
+        b.memory.saved = move text
+    }
+    while b.answers.try_remove(0) is .Some(m) { line.say(move m) }
+    while items.next() is .Some(event) {
+        if !event.key.is_empty() { line.say(notice_signal(event, false)) }
+        line.say(notice_signal(event, true))
+    }
+    if move std.mem.replace(mut b.line, .Some(move line)) is .Some(old) { old.close() }
+}
+
+layer LiveNotifications(notices: view std.sync.Mutex<NotificationBus>): Alerts, os.Sources needs { os.Sources, bus.Host, os.Pixels, std.sys.Stdio } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        notices.with { mut b => b.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        notices.with { mut b => b.ready = true }
+    }
+    fn receive(mut items: widgets.notifications.Notifications, now: u64) { notices.with { mut b => b.receive(mut items, now) } }
+    fn publish(mut items: widgets.notifications.Notifications) { notices.with { mut b => b.publish(mut items) } }
+}

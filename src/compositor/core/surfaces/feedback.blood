@@ -1,0 +1,227 @@
+namespace core.surfaces
+
+@derive(Copy, Eq, Show) pub struct Feedback {
+    pub id: wire.wp_presentation_feedback.Id
+    pub commit: u64
+    /// First later commit on this surface, or zero while current.
+    until: u64 = 0
+    retained: bool = false
+    version: u64 = 0
+    status: Status = .Waiting
+    priv possible: u64 = 0
+    priv main: u64 = 0
+    priv other: Option<Refresh> = .None
+    priv unknown: bool = false
+    priv lost_other: bool = false
+}
+
+/// Once the last matching picture is gone a failed submission cannot retry.
+@derive(Copy, Eq, Hash, Show) enum Status { Waiting, Sent(core.OutputId), Replaced(core.OutputId), Discarded }
+
+fn Status.newer(s: Status) -> Status {
+    match s { .Waiting => .Discarded, .Sent(output) => .Replaced(output), _ => s }
+}
+
+fn Status.failed(s: Status, output: core.OutputId) -> Status {
+    match s { .Sent(id) if id == output => .Waiting, .Replaced(id) if id == output => .Discarded, _ => s }
+}
+
+fn Status.on(s: Status, output: core.OutputId) -> bool { s == .Sent(output) || s == .Replaced(output) }
+
+/// The refresh reported for an accepted picture. Zero means its time is unknown.
+@derive(Copy, Eq, Show) pub struct Refresh { pub submission: core.Submission, pub version: Option<u64>, pub output: core.OutputId, pub key: core.Key, pub at: u64, pub period: u64, pub sequence: Option<u32> }
+
+/// A tree can change several times without a new commit on this surface.
+priv fn Feedback.belongs(f: Feedback, tree: u64) -> bool {
+    f.commit <= tree && (f.until == 0 || tree < f.until)
+}
+
+/// Only admitted requests can change a pending list. Reserve before
+/// inserting, so a refusal also leaves its backing storage untouched.
+pub fn Surfaces.ask_feedback(mut s: Surfaces, id: SurfaceId, callback: wire.wp_presentation_feedback.Id) fails { core.Fault } {
+    let .Some(surface) = s.all.get(id.key) else { return }
+    let (client, list) = (surface.client, surface.next.feedback)
+    if !s.replies.reserve(client, 1) {
+        fail core.Fault { object: core.apps.DISPLAY, code: wire.wl_display.Error.NoMemory.to_raw(), why: "too many outstanding presentation requests" }
+    }
+    s.replies.store.add(mut list, Feedback { id: callback, commit: 0 })
+    let _ = s.all.change(id.key) { mut p => p.next.feedback = list }
+}
+
+/// Skip the picture walk unless an older submission could still need a picture.
+pub fn Surfaces.has_older_feedback(s: Surfaces) -> bool {
+    s.all.all().any { p => p.now.feedback.interest.older }
+}
+
+/// A whole batch from one commit shares a single mark. The picture walk
+/// and retirement run together, without changes to membership in between.
+priv fn FeedbackStore.one_commit(s: FeedbackStore, list: FeedbackList) -> bool requires !list.is_empty() {
+    s.slots[list.first].value.commit == s.slots[list.last].value.commit
+}
+
+pub fn Surfaces.retain_feedback(mut s: Surfaces, id: SurfaceId, commit: u64) {
+    let .Some(surface) = s.all.get(id.key) else { return }
+    let list = surface.now.feedback
+    if !list.interest.older { return }
+    if s.replies.store.one_commit(list) {
+        if s.replies.store.slots[list.first].value.belongs(commit) { s.replies.store.slots[list.first].value.retained = true }
+        return
+    }
+    // Marks alone cannot change interest.
+    s.replies.store.each(mut list) { mut f => if f.until != 0 && f.belongs(commit) { f.retained = true } }
+}
+
+priv fn Surfaces.save_feedback(mut s: Surfaces, i: u64, list: FeedbackList) {
+    let .Some(key) = s.all.key(i) else { assert false; return }
+    let _ = s.all.change(key) { mut p => p.now.feedback = list }
+}
+
+/// An overtaken update with no remaining picture can only finish on an existing submission.
+pub fn Surfaces.retire_feedback(mut s: Surfaces) {
+    for i in 0..s.all.all().len() {
+        let list = s.all.all()[i].now.feedback
+        if !list.interest.older { continue }
+        if s.replies.store.one_commit(list) && s.replies.store.slots[list.first].value.retained {
+            s.replies.store.slots[list.first].value.retained = false
+            continue
+        }
+        s.replies.store.each(mut list) { mut f =>
+            if f.until != 0 && !f.retained { f.status = f.status.newer() }
+            f.retained = false
+        }
+        s.save_feedback(i, list)
+    }
+}
+
+/// A frame callback paces the app even under cover. Feedback alone can
+/// require a repeat only on a monitor which actually shows the update.
+pub fn Surfaces.waiting(s: Surfaces, id: SurfaceId, commit: u64, skipped: u64, visible: () -> bool) -> bool {
+    let .Some(surface) = s.all.get(id.key) else { return false }
+    if surface.now.frames.any({ f => f.commit <= std.num.max(commit, skipped) && f.picture != 0 }) { return true }
+    surface.now.feedback.interest.waiting && s.replies.store.any(surface.now.feedback, { f => f.belongs(commit) && f.status == .Waiting }) && visible()
+}
+
+/// A later composition or a different monitor can still show omitted
+/// content. Only actual membership creates a presentation attempt.
+pub fn Surfaces.include(mut s: Surfaces, id: SurfaceId, commit: u64, version: u64, output: core.OutputId) {
+    let .Some(surface) = s.all.get(id.key) else { return }
+    let list = surface.now.feedback
+    if list.is_empty() { return }
+    let bit = s.attempts.include(output, version)
+    s.replies.store.each(mut list) { mut f =>
+        if !f.belongs(commit) || f.unknown { return }
+        if f.status == .Waiting {
+            f.status = .Sent(output)
+            f.version = version
+            f.main = bit
+        }
+        if f.main != 0 && f.other.is_none() { f.possible = f.possible | bit }
+    }
+    let _ = s.all.change(id.key) { mut p => p.now.feedback = list }
+}
+
+pub fn Surfaces.report(mut s: Surfaces, mut apps: core.apps.Apps, refresh: Option<Refresh>) needs { core.Clients } {
+    let _ = s.dispatch_feedback(mut apps, refresh)
+}
+
+fn Surfaces.dispatch_feedback(mut s: Surfaces, mut apps: core.apps.Apps, refresh: Option<Refresh>) -> FeedbackWork needs { core.Clients } {
+    let bit = s.attempts.matching(refresh)
+    let work = s.replies.report(mut apps, bit, refresh)
+    for i in 0..s.all.all().len() {
+        let .Some(surface) = s.all.nth(i) else { continue }
+        let (client, list) = (surface.client, surface.now.feedback)
+        if !list.interest.hears(bit) { continue }
+        let before = list.count
+        work.active += s.replies.store.answer(mut list, mut apps, client, bit, refresh)
+        if list.count == before { continue }
+        s.save_feedback(i, list)
+        s.replies.release(client, before - list.count)
+    }
+    work
+}
+
+/// Called after all monitors have queued work, before hearing any answers.
+pub fn Surfaces.bind_feedback(mut s: Surfaces, monitors: core.frame.Monitors) {
+    s.attempts.bind(monitors)
+}
+
+pub fn Surfaces.unsent(mut s: Surfaces, monitors: core.frame.Monitors, output: core.OutputId) {
+    let _ = s.withdraw_feedback(monitors, output)
+}
+
+fn Surfaces.withdraw_feedback(mut s: Surfaces, monitors: core.frame.Monitors, output: core.OutputId) -> u64 {
+    let (ended, lost) = s.attempts.update(monitors, output)
+    if ended == 0 { return 0 }
+    let attempts = s.attempts
+    let visits = 0u64
+    for i in 0..s.all.all().len() {
+        let list = s.all.all()[i].now.feedback
+        if list.interest.possible & ended == 0 { continue }
+        s.replies.store.each(mut list) { mut f =>
+            visits += 1
+            f.retire(attempts, ended, lost)
+        }
+        s.save_feedback(i, list)
+    }
+    visits + s.replies.withdraw(attempts, ended, lost)
+}
+
+/// Keep the first qualified result elsewhere in case the main monitor refuses.
+/// Never use that result while the main submission might still succeed.
+fn Feedback.observe(mut f: Feedback, bit: u64, refresh: Option<Refresh>) {
+    if f.unknown || f.possible & bit == 0 { return }
+    let .Some(r) = refresh else { return }
+    if f.main == bit {
+        assert f.status.on(r.output) && f.version == (r.version ?? 0)
+        f.other = .Some(r)
+        f.main = 0
+    } else if f.other.is_none() { f.other = .Some(r) }
+}
+
+fn Feedback.finish(f: Feedback, mut apps: core.apps.Apps, client: core.ClientId) -> bool needs { core.Clients } {
+    // No further evidence can come from a departed output. Leave the object
+    // charged in Apps until disconnect without sending a fictional outcome.
+    if f.unknown { return true }
+    if f.main == 0 && f.other is .Some(r) {
+        // A flip without a reliable time proves neither a time nor a discard.
+        if r.at != 0 { r.tell(mut apps, client, f.id) }
+        return true
+    }
+    if f.status != .Discarded { return false }
+    apps.send(client, f.id.event(.Discarded), [])
+    true
+}
+
+fn Feedback.retire(mut f: Feedback, attempts: Attempts, ended: u64, lost: u64) {
+    if f.possible & ended == 0 { return }
+    if f.main & lost != 0 { f.unknown = true; return }
+    if f.possible & lost != 0 { f.lost_other = true }
+    f.possible = f.possible ^ (f.possible & ended)
+    if f.main & ended == 0 { return }
+    f.main = 0
+    if f.other.is_some() { return }
+    if f.lost_other { f.unknown = true; return }
+    if f.possible == 0 {
+        match f.status { .Sent(id) | .Replaced(id) => f.status = f.status.failed(id), _ => {} }
+        return
+    }
+    let i = attempts.preferred(f.possible)
+    let .Some(next) = attempts.slots[i] else { assert false; return }
+    f.main = 1u64 << i
+    f.version = next.version
+    f.status = if f.status is .Sent(_) { .Sent(next.output) } else { .Replaced(next.output) }
+}
+
+fn Refresh.tell(r: Refresh, mut apps: core.apps.Apps, client: core.ClientId, id: wire.wp_presentation_feedback.Id) needs { core.Clients } requires r.at != 0 {
+    apps.sync_outputs(client, id, r.key)
+    let sec = r.at / 1_000_000_000
+    apps.send(client, id.event(.Presented {
+        tv_sec_hi: (sec >> 32).to_u32()
+        tv_sec_lo: (sec % 4_294_967_296).to_u32()
+        tv_nsec: (r.at % 1_000_000_000).to_u32()
+        refresh: if r.period <= 4_294_967_295 { r.period.to_u32() } else { 0 }
+        seq_hi: 0
+        seq_lo: r.sequence ?? 0
+        flags: if r.sequence.is_some() { wire.wp_presentation_feedback.Kind.VSYNC } else { wire.wp_presentation_feedback.Kind { raw: 0 } }
+    }), [])
+}

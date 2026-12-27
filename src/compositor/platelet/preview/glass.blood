@@ -1,0 +1,149 @@
+namespace platelet.preview
+
+priv const GLOBALS: [str; 5] = ["wl_compositor", "wl_shm", "xdg_wm_base", "wp_viewporter", "wl_seat"]
+priv const VERSIONS: [u32; 5] = [4, 1, 1, 1, 5]
+const WINDOW: wire.wl_surface.Id = wire.wl_surface.Id { raw: 9 }
+
+struct Glass {
+    ready: bool = false
+    configured: bool = false
+    closed: bool = false
+    size: Size = Size {}
+    pending: Size = Size {}
+    names: [u32; 5] = [0; 5]
+    subcompositor: u32 = 0
+    layered: bool = false
+    resizes: Resizes = Resizes {}
+    region_deleted: bool = false
+    sync_deleted: bool = false
+    pool_deleted: bool = false
+}
+
+priv fn Glass.registry(mut g: Glass, event: wire.wl_registry.Event) fails { Failure } {
+    match event {
+        .Global { name, interface, version } => {
+            if name == 0 || version == 0 || interface.bytes().is_empty() { fail .Protocol }
+            for known in g.names { if known == name { fail .Protocol } }
+            if name == g.subcompositor { fail .Protocol }
+            if !g.ready && g.subcompositor == 0 && interface.bytes() == b"wl_subcompositor" {
+                g.subcompositor = name
+                return
+            }
+            for i in 0..GLOBALS.len() {
+                if interface.bytes() == wire.wl.Text.new(GLOBALS[i]).bytes() && version >= VERSIONS[i] && g.names[i] == 0 {
+                    g.names[i] = name
+                }
+            }
+        }
+        .GlobalRemove { name } => {
+            if name == 0 { fail .Protocol }
+            if name == g.subcompositor {
+                if g.layered { fail .Lost }
+                g.subcompositor = 0
+            }
+            for i in 0..g.names.len() {
+                if g.names[i] == name {
+                    if g.ready { fail .Lost }
+                    g.names[i] = 0
+                }
+            }
+        }
+    }
+}
+
+priv fn Glass.open(mut g: Glass, mut out: Requests) fails { Failure } {
+    for name in g.names { if name == 0 { fail .Unsupported } }
+    for i in 0..GLOBALS.len() {
+        let id = wire.wl.Bind { interface: wire.wl.Text.new(GLOBALS[i]), version: VERSIONS[i], raw: 4 + i.to_u32() }
+        out.send(wire.wl_registry.Id { raw: 2 }.request(.Bind { name: g.names[i], id }))?
+    }
+    let shell = wire.xdg_surface.Id { raw: 10 }
+    let top = wire.xdg_toplevel.Id { raw: 11 }
+    out.send(wire.wl_compositor.Id { raw: 4 }.request(.CreateSurface { id: wire.wl_surface.New { raw: WINDOW.raw } }))?
+    out.send(wire.xdg_wm_base.Id { raw: 6 }.request(.GetXdgSurface { id: wire.xdg_surface.New { raw: shell.raw }, surface: WINDOW }))?
+    out.send(shell.request(.GetToplevel { id: wire.xdg_toplevel.New { raw: top.raw } }))?
+    out.send(wire.wp_viewporter.Id { raw: 7 }.request(.GetViewport { id: wire.wp_viewport.New { raw: 12 }, surface: WINDOW }))?
+    out.send(top.request(.SetTitle { title: wire.wl.Text.new("Platelet · Preview   |   F12 to exit") }))?
+    out.send(top.request(.SetAppId { app_id: wire.wl.Text.new("org.platelet.Preview") }))?
+    // Ask for a fixed floating window. Hosts may still tile it into a smaller space.
+    out.send(top.request(.SetMinSize { width: WIDTH.to_i32(), height: HEIGHT.to_i32() }))?
+    out.send(top.request(.SetMaxSize { width: WIDTH.to_i32(), height: HEIGHT.to_i32() }))?
+    out.send(WINDOW.request(.Commit))?
+    g.ready = true
+}
+
+priv fn destination(width: i32, height: i32, states: [u8]) -> Size fails { Failure } {
+    // Surface coordinates must fit Wayland's signed 24.8 pointer coordinates.
+    if width < 0 || height < 0 || width > 8388607 || height > 8388607 || states.len() % 4 != 0 { fail .Protocol }
+    let w = if width == 0 { WIDTH } else { width.to_u32() }
+    let h = if height == 0 { HEIGHT } else { height.to_u32() }
+    for i in 0..(states.len() / 4) {
+        // XDG requires exact window geometry when maximized.
+        if states.load_u32_le(i * 4) == wire.xdg_toplevel.State.Maximized.to_raw() {
+            return Size { w, h }
+        }
+    }
+    let bounds = Size { w: std.num.min(w, WIDTH), h: std.num.min(h, HEIGHT) }
+    let .Some(box) = letterbox(bounds) else { fail .Protocol }
+    box.picture
+}
+
+priv fn Glass.configure(mut g: Glass, mut out: Requests, serial: u32) fails { Failure } {
+    out.send(wire.xdg_surface.Id { raw: 10 }.request(.AckConfigure { serial }))?
+    out.send(wire.wp_viewport.Id { raw: 12 }.request(.SetDestination { width: g.pending.w.to_i32(), height: g.pending.h.to_i32() }))?
+    if g.layered { position(mut out, g.pending)? }
+    // The first frame commits the initial destination. Later commits retain the attached pictures.
+    if g.configured { out.send(WINDOW.request(.Commit))? }
+    if out.first_frame == .Absent {
+        // No pointer events can arrive until the first picture has crossed the socket.
+        g.resizes.active = g.pending
+    } else if g.pending.w != g.size.w || g.pending.h != g.size.h {
+        g.resizes.queue(out.bytes.len(), g.pending)?
+    }
+    g.size = g.pending
+    g.configured = true
+}
+
+fn Glass.hear(mut g: Glass, mut out: Requests, id: u32, raw: wire.wl.Raw) fails { Failure, wire.wl.Refused } {
+    if !g.ready && id > 3 { fail .Protocol }
+    match id {
+        1 => {
+            let .DeleteId { id: old } = wire.wl_display.Event.decode(raw, 1, { _, _ => true })? else { fail .Protocol }
+            if g.ready && old == 3 && !g.sync_deleted { g.sync_deleted = true }
+            else if g.ready && old == 15 && !g.pool_deleted { g.pool_deleted = true }
+            else if g.layered && old == 24 && !g.region_deleted { g.region_deleted = true }
+            else { fail .Protocol }
+        }
+        2 => g.registry(wire.wl_registry.Event.decode(raw, 1, { _, _ => false })?)?
+        3 if !g.ready => {
+            let _ = wire.wl_callback.Event.decode(raw, 1) { _, _ => false }?
+            g.open(mut out)?
+        }
+        5 => { let _ = wire.wl_shm.Event.decode(raw, 1) { _, _ => false }? }
+        6 => {
+            let .Ping { serial } = wire.xdg_wm_base.Event.decode(raw, 1) { _, _ => false }?
+            out.send(wire.xdg_wm_base.Id { raw: 6 }.request(.Pong { serial }))?
+        }
+        8 => {
+            if wire.wl_seat.Event.decode(raw, 5, { _, _ => false })? is .Capabilities { capabilities } {
+                if (capabilities.raw & 3) != 3 { fail .Unsupported }
+            }
+        }
+        9 | 21 => {
+            if id == GUEST.raw && !g.layered { fail .Protocol }
+            let _ = wire.wl_surface.Event.decode(raw, 4) { _, _ => false }?
+        }
+        10 => {
+            let .Configure { serial } = wire.xdg_surface.Event.decode(raw, 1) { _, _ => false }?
+            g.configure(mut out, serial)?
+        }
+        11 => {
+            match wire.xdg_toplevel.Event.decode(raw, 1, { _, _ => false })? {
+                .Close => g.closed = true
+                .Configure { width, height, states } => g.pending = destination(width, height, states)?
+                _ => fail .Protocol
+            }
+        }
+        _ => fail .Protocol
+    }
+}

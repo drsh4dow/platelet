@@ -1,0 +1,341 @@
+namespace core.frame
+
+priv const PRESSURE_OUTPUT: core.OutputId = core.OutputId { raw: 0 }
+priv const PRESSURE_FB: core.FbId = core.FbId { raw: 1 }
+
+/// Record at the service boundary before answering, including rejected
+/// submissions. A warning before the last attempt or a second call fails.
+@derive(Copy, Eq) struct PressureLog {
+    refusal: Option<core.ScreenError> = .None
+    attempt: Option<core.Submission> = .None
+    told: Option<core.DisplayStop> = .None
+    wrong: bool = false
+}
+
+priv layer SimPressure(log: view std.sync.Mutex<PressureLog>): core.Screens, core.Notices {
+    fn next() -> Option<core.ScreenEvent> { log.with { mut l => l.wrong = true }; .None }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) { let _ = (output, buffer); assert false }
+    fn release(output: core.OutputId, fb: core.FbId) { let _ = (output, fb); assert false }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { let _ = output; let _ = plan; log.with { mut l => l.wrong = true }; false }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        let error = log.with { mut l =>
+            if output != PRESSURE_OUTPUT || l.attempt.is_some() || l.told.is_some() || plan.hardware_layers.len() != 1 ||
+                plan.hardware_layers[0].fb != PRESSURE_FB || plan.hardware_layers[0].to != DESK || plan.app.is_some() ||
+                plan.vrr || plan.tearing || plan.cursor.is_some() || plan.hardware_layers[0].ready.is_some() {
+                l.wrong = true
+            }
+            l.attempt = .Some(plan.submission)
+            l.refusal
+        }
+        if error is .Some(e) { fail e }
+    }
+    fn tell(notice: core.Notice) {
+        log.with { mut l =>
+            if notice is .StoppedMonitor { connector, cause } && connector == pressure_connector() && l.told.is_none() {
+                l.told = .Some(cause)
+            } else { l.wrong = true }
+        }
+    }
+}
+
+priv fn pressure_connector() -> core.Connector { core.Connector.named(core.GpuId { raw: 0 }, "DP-1") ?? core.NO_CONNECTOR }
+
+/// The fixture supplies completed drawings. A local display must never
+/// delegate a reroute, release the old picture or start another drawing.
+priv layer SimPressurePainter(): core.Painter {
+    fn withdrawals(mut _out: core.Withdrawals) {}
+    fn next() -> Option<core.PaintEvent> { .None }
+    fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) { let _ = (output, gpu, w, h); let _ = connector; let _ = layouts; assert false }
+    fn disconnect(output: core.OutputId) { let _ = output; assert false }
+    fn route(output: core.OutputId, route: core.Route) { let _ = (output, route); assert false }
+    fn image(output: core.OutputId, slot: u32) { let _ = (output, slot); assert false }
+    fn upload(gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region, load: core.LoadId) { let _ = (gpu, texture, from, areas, load); assert false }
+    fn import(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf, load: core.LoadId) { let _ = (gpu, texture, buffer, load); assert false }
+    fn carry(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf, rows: core.RowCopy) { let _ = (gpu, texture, buffer, rows); assert false }
+    fn finish(gpu: core.GpuId, texture: core.TextureId, batch: core.FinishId) { let _ = (gpu, texture, batch); assert false }
+    fn forget(gpu: core.GpuId, texture: core.TextureId) { let _ = (gpu, texture); assert false }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) { let _ = (output, slot, areas); let _ = scene; assert false }
+}
+
+@derive(Copy, Eq, Show) enum PressureFault { None, Early, Silent, SkipReturn, OldAnswer, LoseShortage, LostRetry, DiscardCount, ReleaseEarly, Restore }
+@derive(Copy, Eq) struct PressureSave { output: Output, now_ns: u64 }
+struct PressureCode {
+    screens: Monitors
+    now_ns: u64 = 0
+    previous: core.Submission = core.Submission {}
+    log: PressureLog = PressureLog {}
+    fault: PressureFault
+    exact: bool = true
+}
+
+/// No app buffers, adaptive refresh, cursor or drawing work in this slice.
+/// Only the output and time persist. Scratch.show rewrites the whole primary
+/// plan before use; a painted submission never opens an app read ledger.
+impl verify.Snapshot<PressureSave> for PressureCode {
+    fn save(c: Self) -> PressureSave { PressureSave { output: c.screens.all[0], now_ns: c.now_ns } }
+    fn restore(mut c: Self, move saved: PressureSave) {
+        c.screens.restore_retry(false, .Some(saved.output))
+        c.now_ns = saved.now_ns
+        c.previous = saved.output.submission
+        c.log = PressureLog {}
+        if c.fault == .Restore { c.screens.all[0].shortage = .None }
+        c.exact = verify.Snapshot.save(c) == saved
+    }
+}
+
+fn PressureCode.perform(mut c: PressureCode, a: PressureAct) fails { verify.Refused } {
+    let o = c.screens.all[0]
+    let now = c.now_ns
+    let output = o.id
+    let at = Moment { now, held_back: false, locked: false, backdrop: .Still }
+    let step = Step.Nothing
+    let log = PressureLog {}
+    match a {
+        .Idle => {}
+        .Stale => {
+            let id = if c.fault == .OldAnswer { o.submission } else { core.Submission { raw: 1 } }
+            step = o.on_screen(.Failed { output, submission: .Some(id), error: .Busy }, at)
+        }
+        .Return => {
+            if o.card != .Idle || !o.dirty || o.due().is_some() { fail verify.Refused {} }
+            if c.fault != .SkipReturn { o.regained() }
+        }
+        .Deadline => {
+            let .Some(due) = o.due() else { fail verify.Refused {} }
+            if due <= now { fail verify.Refused {} }
+            c.now_ns = due
+        }
+        .Offer(error) => {
+            if !o.ready(.Paint, now) { fail verify.Refused {} }
+            let .Some(slot) = o.images.next() else { fail verify.Refused {} }
+            o.asks(slot, false, .Some(2))
+            step = o.on_paint(.Drawn { output, slot, ready: .None }, at)
+            log.refusal = error
+        }
+        .Answer(error) => {
+            if o.card != .Flipping { fail verify.Refused {} }
+            let event: core.ScreenEvent = if error is .Some(e) {
+                .Failed { output, submission: .Some(o.submission), error: e }
+            } else { .Flipped { output, submission: o.submission, sequence: .None, at_ns: now } }
+            step = o.on_screen(event, at)
+        }
+    }
+    c.previous = c.screens.all[0].submission
+    c.screens.all[0] = o
+    let calls = std.sync.Mutex.new(log)
+    provide { SimPressure(calls), SimPressurePainter() } {
+        c.screens.follow(0, step, c.now_ns)
+        if c.fault == .Silent { c.screens.all[0].notice = .None }
+        assert c.screens.report_stops(c.now_ns).is_none()
+        assert c.screens.report_stops(c.now_ns).is_none()
+    }
+    c.log = std.sync.Mutex.into_inner(move calls)
+    if c.fault == .DiscardCount { c.screens.all[0].rejected = 0 }
+    if c.fault == .ReleaseEarly { let _ = c.screens.all[0].images.failed() }
+    if c.fault == .Early { c.screens.all[0].rests_until = 0 }
+    if c.fault == .LoseShortage { c.screens.all[0].shortage = .None }
+    if c.fault == .LostRetry && c.screens.all[0].rejected > 0 { c.screens.all[0].dirty = false }
+}
+
+const EPISODE_NS: u64 = 10_230_000_000
+
+/// Retain the first two complete episodes. At a later return the two
+/// slots have no outstanding handoff, the clock has no reference flip,
+/// and there is no deadline. Check the entire raw return before moving
+/// the origin. Offers use only +1; stale replies always name 1. Only
+/// sent can make submitted_at live again, and it assigns the new value.
+/// Neither timestamp nor submission exhaustion is in this model.
+priv fn PressureCode.returned(mut c: PressureCode, before: PressureSave) {
+    let was = before.output
+    let o = c.screens.all[0]
+    let second = c.now_ns == EPISODE_NS * 2
+    let raw: u64 = if second { 23 } else { 12 }
+    if !c.exact || c.now_ns != before.now_ns || !(second || c.now_ns == EPISODE_NS) ||
+        c.previous != was.submission || was.submission.raw != raw || was.submitted_at > c.now_ns ||
+        was.card != .Idle || was.flight.is_some() || was.rejected != 11 || was.refusals != 11 ||
+        was.asked.is_some() || !was.images.retry_pair(false, false, was.submission) ||
+        c.log != (PressureLog {}) || c.screens.wake() != .Some(0) {
+        c.exact = false
+        return
+    }
+    let expected = Output {
+        id: PRESSURE_OUTPUT, connector: pressure_connector(), area: DESK, turn: .Upright,
+        clock: Clock.new(60000), images: was.images, submission: was.submission,
+        submitted_at: was.submitted_at, submitted: was.submitted, brings_windows: was.brings_windows
+    }
+    if o != expected { c.exact = false; return }
+    if !second { return }
+    // A value from before this episode remains inactive throughout it.
+    // Keep the actual earlier value, or the position of the last attempt.
+    let sent = if o.submitted_at >= EPISODE_NS { o.submitted_at - EPISODE_NS } else { o.submitted_at }
+    c.now_ns = EPISODE_NS
+    c.previous = core.Submission { raw: 12 }
+    c.screens.all[0] = Output { submission: c.previous, submitted_at: sent, ..o }
+}
+
+impl verify.Sut<PicturePressure, PressureAct> for PressureCode {
+    fn reset(mut c: Self) {
+        let images = Images { reads_on: false }
+        images.fill(0, core.FbId { raw: 0 })
+        images.fill(1, PRESSURE_FB)
+        images.sent(0)
+        let first = core.Submission { raw: 1 }
+        images.flipped(first)
+        let output = Output { id: PRESSURE_OUTPUT, connector: pressure_connector(), submission: first, area: DESK, turn: .Upright, clock: Clock.new(60000), images }
+        verify.Snapshot.restore(mut c, PressureSave { output, now_ns: 0 })
+    }
+    fn apply(mut c: Self, a: PressureAct) fails { verify.Refused } {
+        c.log = PressureLog {}
+        let before = verify.Snapshot.save(c)
+        if (try c.perform(a)).is_err() {
+            assert verify.Snapshot.save(c) == before
+            fail verify.Refused {}
+        }
+        if a == .Return { c.returned(before) }
+    }
+    fn observe(c: Self) -> PicturePressure {
+        let o = c.screens.all[0]
+        let stage: PressureStage = if o.card == .Flipping { .Flying }
+            else if o.images.current() == .Some(PRESSURE_FB) { .Shown }
+            else if o.due() is .Some(at) { if at > c.now_ns { .Waiting } else { .Ready } }
+            else { .Stopped }
+        PicturePressure { stage, lost: o.rejected, shortage: o.shortage }
+    }
+}
+
+fn PressureCode.agrees(c: PressureCode, before: PicturePressure, a: PressureAct) -> bool {
+    if !c.exact { return false }
+    let .Some(next) = before.after(a) else { return c.log == PressureLog {} && verify.Sut.observe(c) == before }
+    let o = c.screens.all[0]
+    let flying = next.stage == .Flying
+    let shown = next.stage == .Shown
+    if c.log.wrong || o.notice.is_some() || o.asked.is_some() || o.refusals != next.lost || o.dirty != (!shown && !flying) { return false }
+    if o.card != (if flying { CardWork.Flipping } else { .Idle }) || !o.images.retry_pair(shown, flying, o.submission) { return false }
+    if a is .Offer(_) {
+        if o.submission.raw != c.previous.raw + 1 || c.log.attempt != .Some(o.submission) { return false }
+    } else if o.submission != c.previous || c.log.attempt.is_some() { return false }
+    let notice: Option<core.DisplayStop> = .None
+    if before.stage != .Stopped && next.stage == .Stopped {
+        let reason = match a { .Offer(.Some(e)) => e, .Answer(.Some(e)) => e, _ => return false }
+        notice = .Some(.Refused(next.shortage ?? reason))
+    }
+    if c.log.told != notice { return false }
+    if next.stage == .Waiting {
+        let due = c.now_ns + next.delay_ns()
+        let early = o
+        return c.screens.wake() == .Some(due) && !early.ready(.Paint, due - 1)
+    }
+    if next.stage == .Ready { return c.screens.wake() is .Some(at) && at <= c.now_ns }
+    c.screens.wake().is_none()
+}
+
+priv fn pressure_proof(fault: PressureFault) -> verify.Proof<PressureAct> needs { std.test.Asserts } {
+    let sp = verify.spec<PressureModel, PicturePressure, PressureAct>(PressureModel {})
+    let space = sp.explore(.{ name: "pressure" })
+    // Ready and flying at zero; three shortage histories in each of three
+    // stages at counts 1..10; three stops and one successful presentation.
+    assert space.states_len() == 96
+    let c = PressureCode { screens: Monitors.new(.Still), fault }
+    sp.try_refine_out(space, mut c, .{ name: "pressure" }, { s: PicturePressure => s },
+        { s: PicturePressure, a: PressureAct, code: PressureCode => code.agrees(s, a) })
+}
+
+test "each charged retry keeps the old image and reports the reason for stopping exactly once" {
+    let model = PressureModel {}
+    let space = verify.spec<PressureModel, PicturePressure, PressureAct>(model).explore(.{ name: "pressure" })
+    let accepted = 0u64
+    let refused = 0u64
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { assert false; return }
+        let acts: Vec<PressureAct> = []
+        verify.Model.actions(model, s, mut acts)
+        assert acts.len() == 14
+        for a in acts {
+            if verify.Model.step(model, s, a).is_some() { accepted += 1 } else { refused += 1 }
+        }
+    }
+    assert accepted == 535 && refused == 809
+    pressure_proof(.None).assert_proved()
+}
+
+test "retry decisions detect early work, a lost stop, a stale answer and a damaged restore" {
+    for fault in [PressureFault.Early, .Silent, .SkipReturn, .OldAnswer, .LoseShortage, .LostRetry, .DiscardCount, .ReleaseEarly, .Restore] {
+        verify.breaks("$fault", pressure_proof(fault), .{}).assert_caught()
+    }
+}
+
+/// Return to the same abstract beginning with a different clock and a
+/// later submission. Alternate both donors, including rejected actions.
+test "a second episode preserves its own deadlines, submission numbers and stop evidence" {
+    let c = PressureCode { screens: Monitors.new(.Still), fault: .None }
+    verify.Sut.reset(mut c)
+    let first = verify.Snapshot.save(c)
+    let initial = verify.Sut.observe(c)
+    for n in 1..=11u32 {
+        let reason: core.ScreenError = if n == 1 { .NoSpace } else if n == 2 { .NoMemory } else { .Busy }
+        let before = verify.Sut.observe(c)
+        let a = PressureAct.Offer(.Some(reason))
+        assert (try c.perform(a)).is_ok() && c.agrees(before, a)
+        if n != 11 { assert (try c.perform(.Deadline)).is_ok() }
+    }
+    let stop = verify.Snapshot.save(c)
+    assert c.log.told == .Some(.Refused(.NoMemory))
+    assert (try c.perform(.Return)).is_ok()
+    let second = verify.Snapshot.save(c)
+    assert initial == verify.Sut.observe(c)
+    assert first.now_ns == 0 && second.now_ns == 10_230_000_000
+    assert first.output.submission.raw == 1 && second.output.submission.raw == 12
+    for saved in [first, second, first, second] {
+        verify.Snapshot.restore(mut c, stop)
+        assert verify.Snapshot.save(c) == stop
+        assert (try c.perform(.Offer(.None))).is_err() && (try c.perform(.Deadline)).is_err()
+        assert verify.Snapshot.save(c) == stop
+        assert (try c.perform(.Idle)).is_ok() && c.log.told.is_none() && c.screens.wake().is_none()
+        verify.Snapshot.restore(mut c, saved)
+        assert verify.Snapshot.save(c) == saved
+        assert (try c.perform(.Offer(.Some(.Busy)))).is_ok()
+        assert c.log.attempt == .Some(core.Submission { raw: saved.output.submission.raw + 1 })
+        assert c.screens.wake() == .Some(saved.now_ns + 10_000_000)
+        assert (try c.perform(.Deadline)).is_ok() && (try c.perform(.Offer(.None))).is_ok()
+        assert (try c.perform(.Answer(.None))).is_ok()
+        assert verify.Sut.observe(c) == PicturePressure { stage: .Shown }
+    }
+}
+
+/// Exercise the unmodified transitions past the second return with
+/// immediate and delayed answers at every possible last accepted slot.
+test "each returned monitor keeps its own stale picture and elapsed time when offers resume" {
+    let c = PressureCode { screens: Monitors.new(.Still), fault: .None }
+    for last in 0..=11u64 {
+        verify.Sut.reset(mut c)
+        for episode in 1..=3u64 {
+            for n in 1..=11u64 {
+                let refusal: Option<core.ScreenError> = if n == last { .None } else { .Some(.Busy) }
+                let reason: core.ScreenError = if n == 11 { .NoSpace } else { .Refused }
+                let send = PressureAct.Offer(refusal)
+                let ready = verify.Sut.observe(c)
+                assert (try c.perform(send)).is_ok() && c.agrees(ready, send)
+                if n == last {
+                    let flying = verify.Sut.observe(c)
+                    assert (try c.perform(.Stale)).is_ok() && c.agrees(flying, .Stale)
+                    let fail_once = PressureAct.Answer(.Some(reason))
+                    assert (try c.perform(fail_once)).is_ok() && c.agrees(flying, fail_once)
+                }
+                if n < 11 {
+                    let wait = verify.Sut.observe(c)
+                    assert (try c.perform(.Deadline)).is_ok() && c.agrees(wait, .Deadline)
+                }
+            }
+            let stopped = verify.Sut.observe(c)
+            assert stopped.stage == .Stopped
+            assert (try c.perform(.Return)).is_ok() && c.agrees(stopped, .Return)
+            assert c.now_ns == EPISODE_NS * episode
+            assert c.screens.all[0].submission.raw == episode * 11 + 1
+        }
+        let ready = verify.Sut.observe(c)
+        assert (try c.perform(.Offer(.None))).is_ok() && c.agrees(ready, .Offer(.None))
+        let flying = verify.Sut.observe(c)
+        assert (try c.perform(.Answer(.None))).is_ok() && c.agrees(flying, .Answer(.None))
+        assert verify.Sut.observe(c) == PicturePressure { stage: .Shown }
+    }
+}

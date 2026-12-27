@@ -1,35 +1,92 @@
 namespace seat
 
-/// The login session, the cards and keyboards that it lends us, and what is typed.
-pub layer Live(move session: Control): core.Loans, core.Seat, os.Sources needs { Host, os.Sources, std.sys.Clock } {
+/// Subscribe before enumerating devices so that a new arrival cannot be missed.
+pub service Hotplug {
+    fn watch(mut into: os.Listing)
+    fn update(mut c: Control)
+}
+
+pub layer Hotplug.Live: Hotplug needs { os.Netlink, std.os.Libc, std.sys.Fs } fails { core.SessionError } {
+    let arrivals: std.sync.Mutex<Arrivals> = listening()?
+    defer deafened(move arrivals)
+    fn watch(mut into: os.Listing) { arrivals.with { mut a => a.watch(mut into) } }
+    fn update(mut c: Control) {
+        let found = arrivals.with { mut a => a.hear() }
+        for f in found { c.found(f) }
+    }
+}
+
+/// Discovery proposes a device. Only a checked login grant can name
+/// a new pair. Consume its identity or decline its file before change runs again.
+pub service Offers {
+    fn discover(card: core.GpuId, address: Option<str>)
+    fn recheck(lost: bool) -> u64
+    fn rescan(mask: u64)
+    fn newcomer() -> Option<(core.GpuId, str)>
+    /// Close the unused file and return this loan to the owner.
+    fn decline(card: core.GpuId, move fd: events.Owned)
+}
+
+/// The login session, the cards, keyboards, mice and touchpads that it lends us, and what people do with them.
+pub layer Live(move session: Control, startup: view [(core.GpuId, str)]): Offers, core.Loans, core.Seat, core.Pads, os.Sources needs { Hotplug, Host, Identities, os.Sources, std.sys.Clock } {
     let control: std.sync.Mutex<Control> = std.sync.Mutex.new(move session)
     defer closed(move control)
 
+    fn discover(card: core.GpuId, address: Option<str>) { control.with { mut c => c.discover(card, address) } }
+    fn rescan(mask: u64) { control.with { mut c => c.arrivals.due |= mask } }
+    fn recheck(lost: bool) -> u64 { control.with { mut c => c.arrivals.recheck(c.cards, lost) } }
+    fn newcomer() -> Option<(core.GpuId, str)> { control.with { mut c => std.mem.replace(mut c.arrivals.newcomer, .None) } }
+    fn decline(card: core.GpuId, move fd: events.Owned) {
+        let offered = fd.lend()
+        std.os.close_quiet(fd.take())
+        control.with { mut c => c.decline(card, offered) }
+    }
+
     fn change() -> Option<core.Loan> fails { core.SessionError } {
         let now = std.sys.Clock.now()
-        control.with { mut c => c.loan(now)? }
+        control.with { mut c => c.approved(now, startup)? }
     }
     fn let_go(card: core.GpuId, pause: u64) { control.with { mut c => c.let_go(os.Device.graphics(card.raw), pause) } }
-    fn forget(card: core.GpuId) { control.with { mut c => c.forget(os.Device.graphics(card.raw)) } }
+    fn forget(card: core.GpuId) { control.with { mut c => c.abandon(os.Device.graphics(card.raw)) } }
 
-    fn next() -> Option<core.SeatEvent> { control.with { mut c => c.event() } }
+    fn between_gestures() -> bool { control.with { mut c => c.between_gestures() } }
+    fn tune(next: settings.Touchpad) { control.with { mut c => c.tune(next) } }
+    fn next() -> Option<core.SeatEvent> { control.with { mut c => c.live_event() } }
     fn switch_vt(vt: u32) { control.with { mut c => c.switch_terminal(vt) } }
+    fn light(locks: core.Locks) { control.with { mut c => c.light(locks) } }
 
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
         control.with { mut c => c.watch(mut into) }
+        Hotplug.watch(mut into)
     }
     fn hear() {
         os.Sources.hear()
-        control.with { mut c => c.listen() }
+        let now = std.sys.Clock.now()
+        control.with { mut c => {
+            c.changes = 0
+            Hotplug.update(mut c)
+            // Keep successive wakes distinct even if nobody requested a key.
+            // On backpressure leave further input with the kernel.
+            c.collect_wake(now)
+        } }
     }
 }
 
-pub fn Control.open(cards: [os.Device]) -> Control needs { os.Memory, std.os.Libc, std.sys.Fs } fails { core.SessionError } {
-    let found = keyboards() catch { std.sys.IoError { kind, path } => fail .Refused { reason: "$path: ${kind.message()}" } }
-    let bus = Bus.open(SYSTEM_BUS) catch { e => fail ControlError.Bus(e).told() }
-    Control.over(Logind.over(move bus), cards, found)
+priv fn listening() -> std.sync.Mutex<Arrivals> needs { os.Netlink, std.os.Libc } fails { core.SessionError } {
+    let a = Arrivals.open() catch { e => fail .Refused { reason: "listening for new devices: ${e.message()}" } }
+    std.sync.Mutex.new(move a)
 }
+
+pub fn Control.open(session: str, cards: [os.Device], habits: settings.Touchpad) -> Control needs { os.Memory, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { core.SessionError } {
+    let found = plugged_in() catch { std.sys.IoError { kind, path } => fail .Refused { reason: "$path: ${kind.message()}" } }
+    let system = bus.Bus.open(bus.SYSTEM_BUS) catch { e => fail ControlError.Bus(e).told() }
+    let c = Control.over(Logind.over(move system), session, cards, found, habits)
+    c.watch_sleep(std.sys.Clock.now())
+    move c
+}
+
+priv fn deafened(move arrivals: std.sync.Mutex<Arrivals>) needs { std.os.Libc } { std.sync.Mutex.into_inner(move arrivals).close() }
 
 priv fn closed(move control: std.sync.Mutex<Control>) needs { os.Memory, std.os.Libc } { std.sync.Mutex.into_inner(move control).close() }
 
@@ -42,20 +99,62 @@ fn ControlError.told(e: ControlError) -> core.SessionError {
     }
 }
 
+fn Control.collect_wake(mut c: Control, now: u64) needs { std.os.Libc } {
+    if c.login_backlog { return }
+    c.finish_inputs()
+    c.collect_inputs()
+    c.input_due = .Some(now)
+}
+
+/// Keep raw batches separate by wake. Wait to turn them into seat events
+/// until the login queue has been heard, even if they would fill Untold.
+fn Control.live_event(mut c: Control) -> Option<core.SeatEvent> needs { std.os.Libc } {
+    if c.login_backlog { return .None }
+    c.finish_inputs()
+    c.event()
+}
+
+priv fn Control.finish_inputs(mut c: Control) needs { std.os.Libc } {
+    if std.mem.replace(mut c.input_due, .None) is .Some(now) {
+        c.judge_inputs()
+        c.tick(now)
+    }
+}
+
+/// Reserve the last change in the batch for backpressure.
+fn Control.live_change(mut c: Control, now_ns: u64) -> Option<core.Loan> needs { os.SocketSys, std.os.Libc } fails { core.SessionError } {
+    c.changes += 1
+    if c.changes >= core.LOANS_PER_TURN {
+        c.changes = 0
+        c.login_backlog = true
+        return .Some(.MoreLogin)
+    }
+    let loan = c.loan(now_ns)?
+    if loan.is_none() { c.changes = 0 }
+    move loan
+}
+
 /// `next` in the core's terms.
 fn Control.loan(mut c: Control, now_ns: u64) -> Option<core.Loan> needs { os.SocketSys, std.os.Libc } fails { core.SessionError } {
-    let next = try c.next(now_ns)
+    let next = try c.next(now_ns, true)
     let change = match move next {
         // Revoke display access in both cases. Only the caller knows if a card is required.
         .Err(.TakenOver(card)) => Change.Lost { card, reason: "it was removed or taken over" }
         .Err(e) => fail e.told()
-        .Ok(.None) => return .None
+        .Ok(.None) => {
+            if std.mem.replace(mut c.sleep.news, .None) is .Some(news) { return .Some(.Sleep(news)) }
+            if c.login_backlog { return .Some(.MoreLogin) }
+            return .None
+        }
         .Ok(.Some(change)) => move change
     }
     .Some(match move change {
         .Lent { card, paused } => .Given { card: core.GpuId { raw: card.minor }, fd: c.received(), paused }
         .Stopped { card, pause } => .Stopped { card: core.GpuId { raw: card.minor }, pause }
-        .Returned { card } => .Returned { card: core.GpuId { raw: card.minor } }
-        .Lost { card, reason } => .Lost { card: core.GpuId { raw: card.minor }, reason: reason.clone() }
+        .Returned { card } => {
+            let id = core.GpuId { raw: card.minor }
+            if move c.logind.received() is .Some(fd) { .Replaced { card: id, fd: events.Owned.of(move fd) } } else { .Returned { card: id } }
+        }
+        .Lost { card, reason } => .Lost { card: core.GpuId { raw: card.minor }, reason: move reason }
     })
 }

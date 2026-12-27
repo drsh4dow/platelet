@@ -1,0 +1,230 @@
+namespace headless.admission
+
+/// Capacity proves interleaving and reuse. For one reservation use the final
+/// transfer and inspection numbers: earlier numbers have the same guards
+/// except that another transfer or retry is possible (tested separately).
+@derive(Copy, Eq, Hash, Show) priv enum Stage {
+    Starting, Cancelled, Open, Copying, Copied, Closing, Waiting, Watching, Released
+}
+@derive(Copy, Eq, Show) priv enum Step { Complete, Fail, Cancel, Begin, Finish, Inspect, Confirm, Idle }
+@derive(Copy) priv struct Lifecycle { lost: bool = false }
+
+impl verify.Model<Stage, Step> for Lifecycle {
+    fn init(_m: Self, mut out: Vec<Stage>) { out.push(.Starting) }
+    fn actions(_m: Self, _s: Stage, mut out: Vec<Step>) {
+        for a in [Step.Complete, .Fail, .Cancel, .Begin, .Finish, .Inspect, .Confirm, .Idle] { out.push(a) }
+    }
+    fn step(m: Self, s: Stage, a: Step) -> Option<Stage> {
+        match a {
+            .Idle => return .Some(s)
+            .Complete | .Fail => {
+                if s == .Cancelled { return .Some(.Waiting) }
+                if s == .Starting { return .Some(if a == .Fail { Stage.Waiting } else { .Open }) }
+            }
+            .Cancel => {
+                if s == .Starting { return .Some(.Cancelled) }
+                if s == .Open || s == .Copied { return .Some(.Waiting) }
+                if s == .Copying { return .Some(.Closing) }
+            }
+            .Begin => if s == .Open { return .Some(.Copying) }
+            .Finish => {
+                if s == .Copying { return .Some(.Copied) }
+                if s == .Closing { return .Some(.Waiting) }
+            }
+            .Inspect => if s == .Waiting { return .Some(.Watching) }
+            .Confirm => if s == .Watching && !m.lost { return .Some(.Released) }
+        }
+        .None
+    }
+    fn check(_m: Self, _s: Stage, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Step> for Lifecycle {
+    fn action_name(_m: Self, a: Step) -> str { "$a" }
+}
+
+@derive(Copy, Eq) priv enum Condition { Owed, Free }
+@derive(Copy, Eq) priv enum Progress { Advance }
+
+/// Each enabled non-idle step advances in an acyclic graph. Assume the
+/// outside owner eventually ends the run, receives setup and export returns,
+/// and obtains conclusive evidence before watcher identities run out.
+impl verify.Temporal<Stage, Step, Condition, Progress> for Lifecycle {
+    fn holds(_m: Self, g: Condition, s: Stage) -> bool {
+        if g == .Free { s == .Released } else { s != .Released }
+    }
+    fn law(_m: Self, a: Step) -> Option<Progress> { if a == .Idle { .None } else { .Some(.Advance) } }
+    fn law_bit(_m: Self, _p: Progress) -> u8 { 0 }
+}
+
+@derive(Copy, Eq) priv enum Fault { None, ForgetSetup, ForgetExport, IgnoreFailure }
+priv struct LoopOwner { supervisor: Supervisor, fault: Fault }
+@derive(Copy, Eq) priv struct Snapshot { slot: Slot, work: Work, stopping: bool }
+
+impl verify.Snapshot<Snapshot> for LoopOwner {
+    fn save(o: Self) -> Snapshot {
+        Snapshot { slot: o.supervisor.table.slots[0], work: o.supervisor.work[0], stopping: o.supervisor.stopping }
+    }
+    fn restore(mut o: Self, move saved: Snapshot) {
+        o.supervisor.table.slots[0] = saved.slot
+        o.supervisor.work[0] = saved.work
+        o.supervisor.stopping = saved.stopping
+    }
+}
+
+priv fn first() -> Reservation { Reservation { run: Run { slot: 0, generation: 1 } } }
+
+priv fn complete_cleanup() -> Cleanup {
+    Cleanup { launch_settled: true, tree_empty: true, resources_closed: true, exports_finished: true, files_gone: true }
+}
+
+impl verify.Sut<Stage, Step> for LoopOwner {
+    fn reset(mut o: Self) {
+        o.supervisor.table.slots[0] = Slot {}
+        o.supervisor.stopping = false
+        assert o.supervisor.reserve() == .Some(first())
+        o.supervisor.work[0].transfers = std.u64.MAX - 1
+        o.supervisor.work[0].inspections = std.u64.MAX - 1
+    }
+    fn apply(mut o: Self, a: Step) fails { verify.Refused } {
+        let r = first()
+        let transfer = Export { owner: r, number: std.u64.MAX }
+        let watch = Inspection { owner: r, number: std.u64.MAX }
+        let accepted = match a {
+            .Idle => true
+            .Complete => o.supervisor.settled(r, .Completed).is_some()
+            .Fail => o.supervisor.settled(r, if o.fault == .IgnoreFailure { Setup.Completed } else { .Failed }).is_some()
+            .Cancel => {
+                let changed = o.supervisor.cancel(r)
+                if changed && o.fault == .ForgetSetup { o.supervisor.work[0].starting = false }
+                if changed && o.fault == .ForgetExport { o.supervisor.work[0].exporting = false }
+                changed
+            }
+            .Begin => o.supervisor.begin_export(r) == .Some(transfer)
+            .Finish => o.supervisor.finish_export(transfer)
+            .Inspect => o.supervisor.inspect(r) == .Some(watch)
+            .Confirm => o.supervisor.release(watch, complete_cleanup())
+        }
+        if !accepted { fail verify.Refused {} }
+    }
+    fn observe(o: Self) -> Stage {
+        let w = o.supervisor.work[0]
+        match o.supervisor.phase(first()) {
+            .None => .Released
+            .Some(.Starting) => .Starting
+            .Some(.Running) => if w.exporting { .Copying } else if w.transfers == std.u64.MAX { .Copied } else { .Open }
+            .Some(.Draining) => if w.starting { .Cancelled } else if w.exporting { .Closing } else if w.inspecting { .Watching } else { .Waiting }
+        }
+    }
+}
+
+test "setup and export returns precede the final outside observation" {
+    let goals: Vec<verify.Property<Condition>> = [.LeadsTo { trigger: .Owed, response: .Free }]
+    let fair: Vec<verify.Fairness<Progress>> = [.Weak { law: .Advance }]
+    for lost in [false, true] {
+        let sp = verify.spec<Lifecycle, Stage, Step>(Lifecycle { lost })
+        let space = sp.explore(.{ name: "supervisor" })
+        let live = sp.try_liveness_of(space, goals, fair, .{ name: "supervisor" })
+        if lost {
+            verify.breaks("lost watcher", live, kind: .Some(.Liveness)).assert_caught()
+            continue
+        }
+        live.assert_proved()
+        assert space.states_len() == 9
+        for fault in [Fault.None, .ForgetSetup, .ForgetExport, .IgnoreFailure] {
+            let .Some(supervisor) = Supervisor.new(1) else { assert false; return }
+            let owner = LoopOwner { supervisor: move supervisor, fault }
+            let proof = sp.try_refine(space, mut owner, .{ name: "supervisor" }) { s: Stage => s }
+            if fault == .None { proof.assert_proved() } else { verify.breaks("supervisor", proof, .{}).assert_caught() }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn overlap(mut s: Supervisor) {
+    let .Some(a) = s.reserve() else { assert false; return }
+    let .Some(b) = s.reserve() else { assert false; return }
+    assert s.charged() == 2 && s.reserve().is_none()
+    assert s.settled(a, .Completed) == .Some(.Running)
+    let .Some(old) = s.begin_export(a) else { assert false; return }
+    assert s.finish_export(old)
+    let .Some(current) = s.begin_export(a) else { assert false; return }
+    assert s.cancel(a) && !s.cancel(a)
+    assert !s.finish_export(old) && s.inspect(a).is_none()
+    assert s.settled(b, .Failed) == .Some(.Draining)
+    let .Some(failed) = s.inspect(b) else { assert false; return }
+    assert !s.release(failed, Cleanup {})
+    let .Some(retry) = s.inspect(b) else { assert false; return }
+    assert !s.release(failed, complete_cleanup())
+    assert s.reserve().is_none()
+    assert s.release(retry, complete_cleanup())
+    let .Some(c) = s.reserve() else { assert false; return }
+    assert c != b && !s.cancel(b)
+    s.shutdown()
+    assert s.phase(c) == .Some(.Draining) && s.inspect(c).is_none()
+    assert s.settled(c, .Completed) == .Some(.Draining)
+    let .Some(last) = s.inspect(c) else { assert false; return }
+    assert !s.release(retry, complete_cleanup()) && s.charged() == 2
+    assert s.release(last, complete_cleanup()) && s.charged() == 1
+    assert s.reserve().is_none() && s.finish_export(current)
+    let .Some(done) = s.inspect(a) else { assert false; return }
+    assert s.release(done, complete_cleanup()) && s.charged() == 0
+    assert s.reserve().is_none()
+}
+
+test "cancellation mid-export and a lost wait keep independent charges through shutdown" {
+    let .Some(s) = Supervisor.new(2) else { assert false; return }
+    overlap(mut s)
+}
+
+test "no combination of incomplete watcher replies releases a retired slot" {
+    assert Supervisor.new(0).is_none() && Supervisor.new(std.u64.MAX).is_none()
+    let .Some(s) = Supervisor.new(1) else { assert false; return }
+    s.table.slots[0].generation = std.u64.MAX - 1
+    let .Some(r) = s.reserve() else { assert false; return }
+    assert s.settled(r, .Failed) == .Some(.Draining)
+    for mask in 0..31u8 {
+        let .Some(watch) = s.inspect(r) else { assert false; return }
+        let facts = Cleanup {
+            launch_settled: mask & 1 != 0
+            tree_empty: mask & 2 != 0
+            resources_closed: mask & 4 != 0
+            exports_finished: mask & 8 != 0
+            files_gone: mask & 16 != 0
+        }
+        assert !s.release(watch, facts)
+        assert !s.release(watch, complete_cleanup()) && s.charged() == 1
+    }
+    let .Some(final_watch) = s.inspect(r) else { assert false; return }
+    assert s.release(final_watch, complete_cleanup()) && s.charged() == 0
+    assert s.reserve().is_none()
+}
+
+test "an inconclusive last inspection never wraps to an earlier watcher" {
+    let .Some(s) = Supervisor.new(1) else { assert false; return }
+    let .Some(r) = s.reserve() else { assert false; return }
+    assert s.cancel(r)
+    assert s.settled(r, .Failed) == .Some(.Draining)
+    s.work[0].inspections = std.u64.MAX - 1
+    let .Some(watch) = s.inspect(r) else { assert false; return }
+    assert !s.release(watch, Cleanup {})
+    assert s.inspect(r).is_none() && s.reserve().is_none() && s.charged() == 1
+}
+
+test "restoring the outside owner replaces setup, transfer, watcher and shutdown state" {
+    let .Some(supervisor) = Supervisor.new(1) else { assert false; return }
+    let o = LoopOwner { supervisor: move supervisor, fault: .None }
+    verify.Sut.reset(mut o)
+    let saved = verify.Snapshot.save(o)
+    for finish in [false, true] {
+        assert o.supervisor.settled(first(), .Completed) == .Some(.Running)
+        let .Some(t) = o.supervisor.begin_export(first()) else { assert false; return }
+        if finish {
+            o.supervisor.shutdown()
+            assert o.supervisor.finish_export(t)
+            assert o.supervisor.inspect(first()).is_some()
+        }
+        verify.Snapshot.restore(mut o, saved)
+        assert verify.Snapshot.save(o) == saved
+    }
+}

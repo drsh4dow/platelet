@@ -1,0 +1,322 @@
+namespace core.frame
+
+/// The two denials carry different end evidence. The public storage
+/// observations still have to cover each possible physical allocation.
+@derive(Copy, Eq, Hash, Show) priv struct RecoveryView {
+    asks: u64
+    source: bool
+    reader: bool
+    peer: bool
+    blocked: bool
+    importing: bool
+    copying: bool
+}
+
+priv fn Recovery.expected_view(s: Recovery) -> RecoveryView {
+    let pending = s.waiting() || s.copying() || s.phase == .PeerAsked
+    RecoveryView {
+        asks: if pending { 1 } else { 0 }, source: s.source, reader: s.reader != .Gone
+        peer: s.phase is .PeerAsked | .PeerReady, blocked: s.pinned
+        importing: s.waiting(), copying: s.copying()
+    }
+}
+
+@derive(Copy, Eq, Show) priv enum RecoveryFault {
+    None, ForgetIdle, Alias, DropLate, RebindLate, ClearReset, SkipRelease, LoseRestore, DiscardFailed
+}
+
+priv struct RecoveryCode {
+    // The driver can observe its own allocations and the actual outcome
+    // hidden by a failed handoff. Only the end evidence reaches Textures.
+    device: Recovery = Recovery {}
+    rows: RowCode = RowCode {}
+    fault: RecoveryFault = .None
+    // Fixed by reset before the first snapshot and constant for this episode.
+    original: u64 = 0
+    // Input to the last edge, like the recorded order it is not persistent.
+    incoming: u64 = 0
+}
+
+@derive(Copy, Eq, Show) priv struct RecoverySaved { device: Recovery, rows: RowSaved }
+
+impl verify.Snapshot<RecoverySaved> for RecoveryCode {
+    fn save(c: Self) -> RecoverySaved { RecoverySaved { device: c.device, rows: verify.Snapshot.save(c.rows) } }
+    fn restore(mut c: Self, move saved: RecoverySaved) {
+        c.device = saved.device
+        verify.Snapshot.restore(mut c.rows, saved.rows)
+        c.incoming = 0
+        if c.fault == .LoseRestore { c.rows.t.all[0].on[0].incoming = 0 }
+    }
+}
+
+priv fn RecoveryCode.deliver(mut c: RecoveryCode, a: RecoveryStep) {
+    let gpu = row_gpu(0)
+    let texture = ROW_ID
+    c.rows.order = .Quiet
+    c.incoming = c.rows.t.all[0].on[0].incoming
+    c.device.advance(a)
+    let request = c.rows.dispatched
+    match a {
+        .Idle => {}
+        .Peer => c.rows.request(.Import(1))
+        .Ready => c.rows.answer(.Taken(1))
+        .LosePeer => c.rows.answer(.Empty(1))
+        .Unused => c.rows.t.finish_reader(gpu, texture)
+        .Copy => { c.rows.content = 2; c.rows.request(.Carry) }
+        .Duplicate | .Apart => c.rows.request(.Carry)
+        .Reset | .SourceGone => c.rows.answer(.Empty(2))
+        .InPlace | .Fresh => c.rows.t.hear(.Carried { gpu: ROW_SOURCE, texture, buffer: ROW_EXPORT, fresh: a == .Fresh, request })
+        .BeforeSubmit | .AfterCopy => c.rows.t.hear(.NotCarried { gpu: ROW_SOURCE, texture, error: .OutOfMemory, request, end: if a == .BeforeSubmit { .NeverSubmitted } else { .Finished } })
+        .Probe | .Replace => c.rows.request(.Import(0))
+        .Taken => c.rows.answer(.Taken(0))
+        .Refused => c.rows.answer(.Refused(0))
+        .Retire => c.rows.answer(.Invalidate(0))
+        .LostTaken | .LostRefusal => c.rows.t.refuse_load(texture, gpu, .DeviceLost)
+        .ReaderGone | .ReplacementEmpty => c.rows.answer(.Empty(0))
+        .Released => if c.fault != .SkipRelease { c.rows.answer(.Release(0)) }
+    }
+    match c.fault {
+        .ForgetIdle if a == .Unused => c.rows.t.all[0].on[0].imported = 0
+        .Alias if a == .Replace => c.rows.t.all[0].on[0].incoming = c.original
+        .DropLate if a == .LostTaken => c.rows.t.all[0].on[0].incoming = 0
+        .RebindLate if a == .LostTaken => c.rows.t.all[0].on[0].incoming = 99
+        .ClearReset if a == .Reset => c.rows.t.all[0].producers[0].asked = .None
+        .DiscardFailed if a == .AfterCopy => c.rows.answer(.Empty(2))
+        _ => {}
+    }
+}
+
+impl verify.Sut<Recovery, RecoveryStep> for RecoveryCode {
+    fn reset(mut c: Self) {
+        c.device = Recovery {}
+        verify.Sut.reset(mut c.rows)
+        c.rows.request(.Carry)
+        c.rows.answer(.Copied)
+        c.rows.request(.Import(0))
+        c.rows.answer(.Taken(0))
+        c.original = c.rows.t.all[0].on[0].imported
+        c.incoming = 0
+        c.rows.order = .Quiet
+    }
+
+    fn apply(mut c: Self, a: RecoveryStep) fails { verify.Refused } { c.deliver(a) }
+
+    // The device and the code together realize a history. The device
+    // disambiguates indistinguishable replies. Compare the actual code's
+    // answers, observations and storage against that history on every edge.
+    fn observe(c: Self) -> Recovery {
+        let s = c.device
+        s.source = c.rows.t.is_carried(ROW_ID)
+        s.pinned = c.rows.t.blocked(ROW_ID, row_gpu(0))
+        s
+    }
+}
+
+priv fn RecoveryCode.sees(c: RecoveryCode) -> RecoveryView {
+    let h = c.rows.t.all[0]
+    RecoveryView {
+        asks: c.rows.t.asked(ROW_APP), source: c.rows.t.is_carried(ROW_ID)
+        reader: c.rows.t.gpus(ROW_ID).has(row_gpu(0)), peer: c.rows.t.gpus(ROW_ID).has(row_gpu(1))
+        blocked: c.rows.t.blocked(ROW_ID, row_gpu(0)), importing: h.on[0].asked != 0
+        copying: h.producers[0].asked.is_some()
+    }
+}
+
+/// Two indistinguishable retired results must cover both A and the new
+/// import even after the producer is gone. A queued Write can allocate on
+/// reopen. A single in-place result discharges that extra reservation.
+priv fn Recovery.covers(s: Recovery, bytes: u64) -> bool {
+    if bytes > MOST_BYTES || bytes % 65536 != 0 { return false }
+    let charged = bytes / 65536
+    if charged < s.actual() { return false }
+    if s.done() { return charged == 0 }
+    if s.copying() { return charged == (if s.phase == .Apart { 3 } else { 2 }) }
+    if s.pinned {
+        // A lost Taken can free A physically. The same reply also admits
+        // a refusal that kept A and never installed B (or C).
+        return charged == (if s.spare == .Gone { 2 } else { 3 })
+    }
+    if s.denied && s.source {
+        // Pre-submit refusal may leave old storage intact. Post-copy
+        // refusal can retain the new carrier without giving Core its fd.
+        return charged <= (if s.job == .Apart { 3 } else { 2 })
+    }
+    charged == s.actual()
+}
+
+priv fn RecoveryCode.agrees(c: RecoveryCode, before: Recovery, a: RecoveryStep) -> bool {
+    if !c.rows.identities_match() || c.rows.order != before.order(a) { return false }
+    let s = before
+    s.advance(a)
+    if c.sees() != s.expected_view() { return false }
+    let h = c.rows.t.all[0]
+    let r = h.on[0]
+    let p = h.producers[0]
+    if !s.covers(c.rows.t.load(ROW_APP).1) || c.original == 0 { return false }
+    if s.copying() {
+        let action: core.RowAction = match s.phase { .Apart => .Apart, .Renew => .Renew, _ => .Write }
+        if p.asked != .Some(core.RowCopy { content: 2, action, request: c.rows.dispatched }) { return false }
+    }
+    if before.waiting() || before.pinned {
+        if a == .Taken && r.imported != c.incoming { return false }
+        if (s.waiting() || s.pinned) && r.incoming != c.incoming { return false }
+    }
+    if s.reader != .Gone && r.imported == 0 { return false }
+    if s.reader == .A && r.imported != c.original { return false }
+    if s.waiting() || s.pinned {
+        if r.imported != c.original || r.incoming == 0 || r.incoming == c.original { return false }
+        if s.source && r.incoming != p.current { return false }
+    } else if r.incoming != 0 { return false }
+    if !s.pinned && s.reader != .Gone && s.reader != .A {
+        if r.imported == c.original || s.source && r.imported != p.current { return false }
+    }
+    if s.source && !s.denied && (s.primary == .B || s.primary == .C) && p.current == c.original { return false }
+    if s.phase == .Suspect && (h.offered() != 0 || !p.suspect) { return false }
+    if s.phase == .Exported && (h.offered() == 0 || h.offered() != p.current) { return false }
+    let visible = c.rows.t.is_on(ROW_ID, row_gpu(0))
+    if s.pinned || !s.source || s.reader == .Gone || s.waiting() || s.phase == .Suspect { return !visible }
+    if s.phase is .Sampling | .PeerAsked | .PeerReady { return visible }
+    if s.phase is .Poisoned | .Exported { return !visible }
+    if s.phase == .Drain && !s.denied { return visible == (s.reader == s.primary) }
+    true
+}
+
+priv fn recovery_proof(fault: RecoveryFault) -> verify.Proof<RecoveryStep> needs { std.test.Asserts } {
+    let sp = verify.spec<RecoveryModel, Recovery, RecoveryStep>(RecoveryModel {})
+    let space = sp.explore(.{ name: "recovery" })
+    let code = RecoveryCode { fault }
+    sp.try_refine_out(space, mut code, .{ name: "recovery" }, { s: Recovery => s },
+        { s: Recovery, a: RecoveryStep, c: RecoveryCode => c.agrees(s, a) })
+}
+
+priv fn recovery_progress(stuck: bool) -> verify.Proof<RecoveryStep> needs { std.test.Asserts } {
+    let sp = verify.spec<RecoveryModel, Recovery, RecoveryStep>(RecoveryModel { stuck })
+    let props: Vec<verify.Property<RecoveryWish>> = [.LeadsTo { trigger: .Outstanding, response: .Settled }]
+    let fair: Vec<verify.Fairness<RecoveryLaw>> = [.Weak { law: .Advance }]
+    sp.try_liveness_of(sp.explore(.{ name: "recovery" }), props, fair, .{ name: "recovery" })
+}
+
+test "each possible allocation stays charged until its last owner gives it up" {
+    recovery_proof(.None).assert_proved()
+    recovery_progress(false).assert_proved()
+}
+
+test "the recovery proof detects missing ownership, misplaced answers and stalled disposal" {
+    for fault in [RecoveryFault.ForgetIdle, .Alias, .DropLate, .RebindLate, .ClearReset, .SkipRelease, .LoseRestore, .DiscardFailed] {
+        verify.breaks("$fault", recovery_proof(fault), .{}).assert_caught()
+    }
+    verify.breaks("lost release", recovery_progress(true), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+}
+
+test "a queued write restores its reservation after both reuse and loss" {
+    let c = RecoveryCode {}
+    verify.Sut.reset(mut c)
+    c.deliver(.Unused)
+    c.deliver(.Copy)
+    assert c.rows.order == .Copy(core.RowCopy { content: 2 })
+    let saved = verify.Snapshot.save(c)
+    assert c.rows.t.load(ROW_APP) == (1u32, 131072u64)
+    c.deliver(.InPlace)
+    assert c.rows.t.load(ROW_APP) == (0u32, 65536u64)
+    verify.Snapshot.restore(mut c, saved)
+    assert verify.Snapshot.save(c) == saved && c.rows.order == .Quiet
+    c.deliver(.Reset)
+    c.deliver(.Fresh)
+    assert c.rows.t.load(ROW_APP) == (0u32, 131072u64)
+    c.deliver(.Probe)
+    assert c.rows.order == .Busy
+    c.deliver(.Apart)
+    assert c.rows.order == .Copy(core.RowCopy { content: 2, action: .Apart })
+    verify.Snapshot.restore(mut c, saved)
+    assert verify.Snapshot.save(c) == saved && c.rows.order == .Quiet
+    c.deliver(.InPlace)
+    assert c.rows.t.load(ROW_APP) == (0u32, 65536u64)
+}
+
+test "a lost retired success and a real refusal preserve the same two possible orphan imports" {
+    let c = RecoveryCode {}
+    verify.Sut.reset(mut c)
+    for a in [RecoveryStep.Peer, .Ready, .LosePeer, .Unused, .Copy, .Fresh, .Replace, .Retire] { c.deliver(a) }
+    let pending = verify.Snapshot.save(c)
+    assert pending.rows.texture.on[0].imported == c.original
+    assert pending.rows.texture.on[0].incoming != 0 && pending.rows.texture.on[0].incoming != c.original
+    for outcome in [RecoveryStep.LostTaken, .LostRefusal] {
+        verify.Snapshot.restore(mut c, pending)
+        assert verify.Snapshot.save(c) == pending
+        c.deliver(outcome)
+        c.deliver(.SourceGone)
+        c.deliver(.ReplacementEmpty)
+        assert c.rows.t.load(ROW_APP) == (0u32, 131072u64)
+        assert !c.rows.t.is_on(ROW_ID, row_gpu(0))
+        c.deliver(.Released)
+        assert c.rows.t.load(ROW_APP) == (0u32, 0u64)
+    }
+}
+
+test "the recovery invariant rejects a write dispatched before the last sample ends" {
+    let c = RecoveryCode {}
+    verify.Sut.reset(mut c)
+    assert c.rows.t.is_on(ROW_ID, row_gpu(0))
+    // Plant a bad content transition in the caller, skipping Unused.
+    c.deliver(.Copy)
+    assert c.rows.order == .Copy(core.RowCopy { content: 2 })
+    let start = Recovery { phase: if c.rows.order is .Copy(rows) && rows.action == .Write { .Write } else { .Sampling } }
+    let sp = verify.spec<RecoveryModel, Recovery, RecoveryStep>(RecoveryModel { start })
+    let found = sp.try_explore(.{ name: "recovery" })
+    verify.breaks("missing finish", found.verdict, op: .Some("recovery"), kind: .Some(.Custom("active reader"))).assert_caught()
+}
+
+test "the recovery invariant rejects an incoming reference aliased to displaced storage" {
+    let c = RecoveryCode { fault: .Alias }
+    verify.Sut.reset(mut c)
+    for a in [RecoveryStep.Peer, .Ready, .LosePeer, .Unused, .Copy, .Fresh, .Replace] { c.deliver(a) }
+    let r = c.rows.t.all[0].on[0]
+    assert r.asked == 1 && r.incoming == r.imported && r.imported != 0
+    let start = Recovery { phase: .Importing, sampling: false, primary: .B, transit: if r.incoming == r.imported { .A } else { .B } }
+    let sp = verify.spec<RecoveryModel, Recovery, RecoveryStep>(RecoveryModel { start })
+    let found = sp.try_explore(.{ name: "recovery" })
+    verify.breaks("alias", found.verdict, op: .Some("recovery"), kind: .Some(.Custom("aliased replacement"))).assert_caught()
+}
+
+test "forgetting a retired importer releases both possible orphans only at its own answer" {
+    let c = RecoveryCode {}
+    verify.Sut.reset(mut c)
+    for a in [RecoveryStep.Peer, .Ready, .LosePeer, .Unused, .Copy, .Fresh, .Replace, .Retire, .LostTaken, .SourceGone] { c.deliver(a) }
+    let room = std.sync.Mutex.new(core.Room {})
+    defer { let _ = std.sync.Mutex.into_inner(move room) }
+    provide { core.RoomPainter(room) } {
+        c.rows.t.drop(ROW_ID)
+        assert c.rows.t.load(ROW_APP).1 == 131072
+        let .Some(e) = core.Painter.next() else { assert false; return }
+        assert e is .Freed { gpu, texture } && gpu == row_gpu(0) && texture == ROW_ID
+        c.rows.t.hear(e)
+        assert c.rows.t.load(ROW_APP).1 == 0 && core.Painter.next().is_none()
+    }
+}
+
+test "a replacement cannot borrow an idle import's last block of the app allowance" {
+    let room = std.sync.Mutex.new(core.Room {})
+    defer { let _ = std.sync.Mutex.into_inner(move room) }
+    for renew in [false, true] {
+        let c = RecoveryCode {}
+        verify.Sut.reset(mut c)
+        if renew { for a in [RecoveryStep.Peer, .Ready, .LosePeer] { c.deliver(a) } }
+        c.deliver(.Unused)
+        provide { core.RoomPainter(room) } {
+            // Fifteen 32 x 32 block images and one 31 x 33 use all
+            // except the block already owned by the idle import.
+            for i in 0..16u64 {
+                let w = if i == 15 { 3968u32 } else { 4096u32 }
+                let h = if i == 15 { 4224u32 } else { 4096u32 }
+                let texture = c.rows.t.add(ROW_APP, w, h)?
+                let buffer = core.DmaBuf { w, h, stride: w * 4, ..ROW_BUFFER }
+                c.rows.t.carry(texture, ROW_SOURCE, buffer, 1)?
+                c.rows.t.hear(.Carried { gpu: ROW_SOURCE, texture, buffer, fresh: true, request: core.CarryId { raw: i + 2 } })
+            }
+            assert c.rows.t.load(ROW_APP).1 == MOST_BYTES
+            let before = c.rows.t.all[0]
+            assert (try c.rows.t.carry(ROW_ID, ROW_SOURCE, ROW_BUFFER, 2)) is .Err(.TooMuchMemory)
+            assert c.rows.t.all[0] == before && c.rows.t.asked(ROW_APP) == 0
+        }
+    }
+}

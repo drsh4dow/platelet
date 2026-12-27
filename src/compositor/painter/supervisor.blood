@@ -1,0 +1,340 @@
+namespace painter
+
+/// Spawn only during serial startup, before any app can be launched. Both
+/// ends start CLOEXEC; exactly one copy survives this exec. A cold spare
+/// avoids changing inheritance or spawning from the compositor's hot path.
+priv bundle Launching = { os.Exits, os.Memory, os.Pairs, std.os.Libc, std.sys.Env, std.sys.Process }
+
+priv linear struct DrawingChild {
+    child: std.sys.IoChild
+    exit: std.os.Fd
+    port: Port
+    relay: OrderRelay = OrderRelay {}
+}
+
+/// Both incarnations look in the same directories as the startup helper.
+priv fn drawing_environment() -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = []
+    for name in ["HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"] {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { vars.push("$name=$value") }
+    }
+    move vars
+}
+
+priv fn DrawingChild.open(gpu: core.GpuId, incarnation: u32) -> DrawingChild needs { Launching } fails { std.os.Errno, std.sys.IoError } {
+    let (near, far) = os.packet_pair()?
+    defer std.os.close_quiet(move far)
+    let port = Port.open(move near, Stamp { gpu, incarnation, reply: false })?
+    errdefer port.close()
+    let raw = std.os.Libc.fcntl(far.borrow().raw_fd(), 0, 3)?
+    defer std.os.close_quiet(std.os.from_raw(raw))
+    let cmd = std.sys.command(THIS_PROGRAM)
+    cmd.args = ["--paint-process", "$raw", "${gpu.raw}", "$incarnation", "${std.sys.Process.pid()}"]
+    cmd.env = .Some(drawing_environment())
+    let child = std.sys.spawn_io(cmd, unheard())?
+    errdefer retire_child(move child)
+    let exit = os.exit_of(child.pid())?
+    DrawingChild { child, exit, port }
+}
+
+/// Teardown and partial startup have no observation from this turn.
+priv fn retire_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let status = compiler_status(try child.try_wait())
+    finish_child(move child, status)
+}
+
+/// Consume exactly the observation that ended supervision. A second wait
+/// after losing the child could refer to a recycled PID.
+priv fn finish_child(move child: std.sys.IoChild, status: CompilerState) needs { std.sys.Process } {
+    if status == .Exited { child.abort(); return }
+    let _ = signal_running(child.pid(), status)
+    detach_child(move child)
+}
+
+/// POSIX detach closes the parent handles without signalling or waiting.
+priv fn detach_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => {}
+        // Only a Windows job object can refuse detach.
+        .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; left.abort() }
+    }
+}
+
+priv fn DrawingChild.close(move d: DrawingChild, status: CompilerState) needs { os.Memory, std.os.Libc, std.sys.Process } {
+    let DrawingChild { child, exit, port, relay, .. } = move d
+    relay.discard()
+    port.close()
+    std.os.close_quiet(move exit)
+    finish_child(move child, status)
+}
+
+struct OrderRelay {
+    pending: Option<Order> = .None
+    start_by: Option<u64> = .None
+    warm_by: Option<u64> = .None
+    sent_warm: bool = false
+    send_by: Option<u64> = .None
+    sent_returns: u64 = 0
+}
+
+fn OrderRelay.discard(mut r: OrderRelay) needs { std.os.Libc } {
+    if std.mem.replace(mut r.pending, .None) is .Some(o) { o.discard() }
+}
+
+/// Orders stay on the existing bounded local line until the corresponding
+/// process has room. SCM_RIGHTS takes its own reference on success only.
+fn OrderRelay.send(mut d: OrderRelay, mut port: Port, mut reader: os.Helper, mut side: Side, now_ns: u64 = 0) needs { os.SocketSys, std.os.Libc } fails { BrokenLink } {
+    for _ in 0..os.ORDER_BATCH {
+        if d.pending.is_none() { d.pending = side.read_order(mut reader) }
+        let .Some(o) = std.mem.replace(mut d.pending, .None) else {
+            if reader.is_over() { fail .Closed }
+            return
+        }
+        let fd = o.right()
+        let packet = o.with_right(-1)
+        let sent = try side.forward(mut port, packet, fd)
+        if sent is .Ok(false) {
+            if d.send_by.is_none() { d.send_by = .Some(response_by(now_ns)) }
+            d.pending = .Some(packet.with_right(fd ?? -1))
+            return
+        }
+        if fd is .Some(raw) { std.os.close_quiet(std.os.from_raw(raw)) }
+        if sent is .Err(e) { fail e }
+        d.send_by = .None
+        if packet is .Warm { d.sent_warm = true }
+        if packet is .Regained { d.sent_returns += 1 }
+    }
+}
+
+priv fn DrawingChild.list(d: DrawingChild, reader: os.Helper, p: Painting, i: u64, stopping: bool, mut into: os.Listing) {
+    into.add("drawing process exit", d.exit.borrow().raw_fd(), 0)
+    if stopping { return }
+    d.relay.list(d.port, reader, p, i, mut into)
+}
+
+linear struct SupervisedGpu {
+    /// Active child first; at most one unused spare behind it.
+    children: Vec<DrawingChild>
+    reader: os.Helper
+    life: Lifetime = Lifetime {}
+}
+
+priv fn SupervisedGpu.open(side: Side) -> SupervisedGpu needs { Launching } fails { std.os.Errno, std.sys.IoError } {
+    let first = DrawingChild.open(side.gpu, 1)?
+    let children = Vec.new_linear<DrawingChild>()
+    children.push_linear(move first)
+    let reserve: Option<DrawingChild> = try DrawingChild.open(side.gpu, 2)
+    if move reserve is .Some(spare) { children.push_linear(move spare) }
+    SupervisedGpu { children, reader: os.Helper.of(side.helper) }
+}
+
+fn SupervisedGpu.close(move s: SupervisedGpu) needs { os.Memory, std.os.Libc, std.sys.Process } {
+    let SupervisedGpu { children, reader, .. } = move s
+    discard_orders(mut reader)
+    children.drain_with { move d =>
+        let status = compiler_status(try d.child.try_wait())
+        d.close(status)
+    }
+}
+
+/// With no producer running concurrently, the fixed local socket can only
+/// shrink. Its caller stays open until every locally queued right is back.
+fn discard_orders(mut reader: os.Helper) needs { std.os.Libc } {
+    loop {
+        let o: Option<Order> = reader.next()
+        let .Some(order) = move o else { break }
+        order.discard()
+    }
+}
+
+priv fn SupervisedGpu.list(s: SupervisedGpu, p: Painting, i: u64, mut into: os.Listing) {
+    if s.children.len_linear() > 0 { s.children.view_linear()[0].list(s.reader, p, i, !s.life.accepting, mut into) }
+    if s.children.len_linear() == 2 { into.add("reserve drawing process exit", s.children.view_linear()[1].exit.borrow().raw_fd(), 0) }
+}
+
+priv bundle Supervision = { os.Memory, os.Slots, os.SocketSys, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Process }
+
+/// Losing observation spends this child permanently. Only a confirmed
+/// exit can promote a reserve observed running during this same turn.
+fn Lifetime.lost_child(mut life: Lifetime, incarnation: u32, status: CompilerState, reserve: Option<CompilerState>, uncertain: bool) -> Decision
+requires status != .Running {
+    if status == .Unknown { return life.observe(incarnation, .Fault) }
+    life.observe(incarnation, .Reaped { reserve: reserve == .Some(.Running), uncertain })
+}
+
+priv fn SupervisedGpu.turn(mut s: SupervisedGpu, mut p: Painting, i: u64) needs { Supervision } {
+    if s.children.len_linear() == 0 { return }
+    let reserve: Option<CompilerState> = .None
+    if s.children.len_linear() == 2 {
+        let spare = compiler_status(try s.children[1].child.try_wait())
+        reserve = .Some(spare)
+        if spare != .Running {
+            if s.children.try_remove(1) is .Some(done) { done.close(spare) }
+            let why = if spare == .Exited { "exited" } else { "cannot be observed" }
+            p.report_process("card${p.sides[i].gpu.raw}: reserve drawing process $why")
+        }
+    }
+    let result = try s.children[0].child.try_wait()
+    let status = compiler_status(result)
+    let incarnation = s.children.view_linear()[0].port.stamp.incarnation
+    if status != .Running {
+        let why = match result {
+            .Ok(.Some(.Code { code })) => "exited with status $code"
+            .Ok(.Some(.Signal { number })) => "ended by signal $number"
+            _ => "cannot observe exit"
+        }
+        // Settle local orders before deciding whether this exact reap
+        // can activate the reserve. A prior channel fault already did so.
+        if s.life.observe(incarnation, .Fault).withdraw { s.stop(mut p, i, why) }
+        else { p.report_process("card${p.sides[i].gpu.raw} drawing process $why") }
+        let decision = s.life.lost_child(incarnation, status, reserve, p.sides[i].uncertain())
+        // Also remove an unobservable pidfd: it may stay readable forever.
+        if s.children.try_remove(0) is .Some(done) { done.close(status) }
+        if decision.replace {
+            let address = p.sides[i].address.clone()
+            let now = std.sys.Clock.now()
+            s.children[0].relay.start_by = .Some(response_by(now))
+            p.replace_worker(i, address, now)
+        }
+        else if reserve == .Some(.Running) {
+            if status == .Exited {
+                p.warn("card${p.sides[i].gpu.raw}: recovery withheld while texture ownership is unknown")
+            }
+            // Never dispatch to this spare. Keep only its exit watch.
+            kill(s.children[0].child)
+        }
+        return
+    }
+    if !s.life.accepting { return }
+    let reason = if p.sides[i].exhausted { "drawing queue exhausted" }
+        else if (try s.children[0].exchange(mut s.reader, mut p, i)) is .Err(e) { "drawing channel: $e" }
+        else { return }
+    if s.life.observe(incarnation, .Fault).withdraw {
+        s.stop(mut p, i, reason)
+        let _ = signal_running(s.children[0].child.pid(), status)
+    }
+}
+
+priv fn SupervisedGpu.stop(mut s: SupervisedGpu, mut p: Painting, i: u64, why: str) needs { std.os.Libc } {
+    if (try std.os.Libc.shutdown(s.children.view_linear()[0].port.number(), 2)) is .Err(e) {
+        p.report_process("drawing channel shutdown: errno ${e.code}")
+    }
+    s.children[0].relay.discard()
+    p.sides[i].discard_relay(mut s.reader)
+    p.worker_lost(i, why)
+}
+
+priv fn DrawingChild.exchange(mut d: DrawingChild, mut reader: os.Helper, mut p: Painting, i: u64) needs { os.Slots, os.SocketSys, os.Waiting, std.os.Libc, std.sys.Clock } fails { BrokenLink } {
+    d.relay.exchange(mut d.port, mut reader, mut p, i)?
+}
+
+priv linear struct Workshop { painting: Painting, gpus: Vec<SupervisedGpu> }
+
+priv fn workshop(artists: [Artist], slow: Slow, isolated: bool) -> std.sync.Mutex<Workshop> needs {
+    Launching, DrawingThread, os.Slots, os.Threads, std.sys.Clock
+} {
+    let p = Painting.new(slow)
+    let gpus = Vec.new_linear<SupervisedGpu>()
+    if isolated { p.reserve_replies(std.num.min(artists.len(), 64)) }
+    for a in artists {
+        if isolated && gpus.len_linear() == 64 {
+            p.warn("no more than 64 drawing processes can be supervised")
+            break
+        }
+        if isolated { open_side(mut p, mut gpus, a, std.sys.Clock.now()) } else { p.add(a, { helper => try helper.start(DrawingThread.body()) }) }
+    }
+    std.sync.Mutex.new(Workshop { painting: move p, gpus })
+}
+
+fn Side.for_process(a: Artist) -> Side needs { os.Memory, os.Pairs, os.Slots, std.os.Libc } fails { std.os.Errno } {
+    let side = Side.over(a.gpu, a.address, a.preflight)?
+    side.witness = a.witness
+    side.isolate()
+    side.relayed = 1 // Begin was written by Side.over.
+    side
+}
+
+fn open_side(mut p: Painting, mut gpus: Vec<SupervisedGpu>, a: Artist, now_ns: u64 = 0) needs { Launching, os.Slots } {
+    if !p.can_start(a.gpu, a.address) {
+        p.warn("card${a.gpu.raw}: duplicate drawing assignment")
+        return
+    }
+    let side = Side.for_process(a) catch {
+        e => { p.warn("card${a.gpu.raw}: cannot allocate drawing queues: ${e.message()}"); return }
+    }
+    let process = SupervisedGpu.open(side) catch {
+        std.sys.IoError { kind, .. } => {
+            side.helper.close()
+            p.warn("card${a.gpu.raw}: cannot start supervised drawing: ${kind.message()}")
+            return
+        }
+        std.os.Errno { code } => {
+            side.helper.close()
+            p.warn("card${a.gpu.raw}: cannot supervise drawing: errno $code")
+            return
+        }
+    }
+    if process.children.len_linear() == 1 { p.warn("card${a.gpu.raw}: reserve drawing process unavailable") }
+    process.children[0].relay.start_by = .Some(response_by(now_ns))
+    if a.needed { process.children[0].relay.warm_by = .Some(response_by(now_ns)) }
+    gpus.push_linear(move process)
+    p.sides.push(move side)
+    if a.needed { p.warm(a.gpu) }
+}
+
+priv fn close_workshop(move workshop: std.sync.Mutex<Workshop>) needs { os.Memory, os.Slots, std.os.Libc, std.sys.Process } {
+    let Workshop { painting, gpus } = std.sync.Mutex.into_inner(move workshop)
+    gpus.drain_with { move gpu => gpu.close() }
+    for side in painting.sides { if side.isolated { side.helper.close() } }
+    painting.close()
+}
+
+priv fn Workshop.list(w: Workshop, mut into: os.Listing) {
+    w.painting.watch(mut into)
+    for i in 0..w.gpus.len_linear() { w.gpus.view_linear()[i].list(w.painting, i, mut into) }
+}
+
+priv fn Workshop.hear(mut w: Workshop) needs { Supervision } {
+    if w.gpus.len_linear() == 0 { w.painting.listen(); return }
+    for i in 0..w.gpus.len_linear() { w.gpus[i].turn(mut w.painting, i) }
+}
+
+/// Both choices use the same Painting and Worker and independent display
+/// workers. Select before app launches. A failed launch never falls back
+/// to loading a vendor library into the compositor.
+pub layer Supervised(artists: view [Artist], slow: view Slow, isolated: bool): Reports, core.Painter, os.Sources needs {
+    DrawingThread, os.Exits, os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Sources, os.Threads, os.Waiting,
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process
+} {
+    let workers: std.sync.Mutex<Workshop> = workshop(artists, slow, isolated)
+    defer close_workshop(move workers)
+    fn withdrawals(mut out: core.Withdrawals) { workers.with { w => w.painting.withdrawals(mut out) } }
+    fn next() -> Option<core.PaintEvent> { workers.with { mut w => w.painting.next() } }
+    fn connect(output: core.OutputId, connector: str, gpu: core.GpuId, w: u32, h: u32, layouts: [u64]) { workers.with { mut shop => shop.painting.connect(output, connector, gpu, w, h, layouts) } }
+    fn route(output: core.OutputId, route: core.Route) { workers.with { mut w => w.painting.route(output, route) } }
+    fn disconnect(output: core.OutputId) { workers.with { mut w => w.painting.disconnect(output) } }
+    fn image(output: core.OutputId, slot: u32) { workers.with { mut w => w.painting.image(output, slot, admission_time(isolated)) } }
+    fn upload(gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region, load: core.LoadId) { workers.with { mut w => w.painting.upload(gpu, texture, from, areas, load, admission_time(isolated)) } }
+    fn import(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf, load: core.LoadId) { workers.with { mut w => w.painting.import(gpu, texture, buffer, load, admission_time(isolated)) } }
+    fn carry(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf, rows: core.RowCopy) { workers.with { mut w => w.painting.carry(gpu, texture, buffer, rows, admission_time(isolated)) } }
+    fn finish(gpu: core.GpuId, texture: core.TextureId, batch: core.FinishId) { workers.with { mut w => w.painting.finish(gpu, texture, batch, admission_time(isolated)) } }
+    fn forget(gpu: core.GpuId, texture: core.TextureId) { workers.with { mut w => w.painting.forget(gpu, texture, admission_time(isolated)) } }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) { workers.with { mut w => w.painting.paint(output, slot, scene, areas, admission_time(isolated)) } }
+
+    fn call() -> Option<Took> { workers.with { mut w => w.painting.call() } }
+    fn started() -> Option<u64> { workers.with { mut w => w.painting.started() } }
+    fn crew(gpu: core.GpuId) -> Crew { workers.with { mut w => w.painting.crew(gpu) } }
+    fn allocated() -> u64 { workers.with { mut w => w.painting.allocated() } }
+    fn used(gpu: core.GpuId) -> u64 { workers.with { mut w => w.painting.used(gpu) } }
+    fn trouble() -> Option<str> { workers.with { mut w => w.painting.trouble() } }
+    fn regained(gpu: core.GpuId) { workers.with { mut w => w.painting.regained(gpu, admission_time(isolated)) } }
+
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        workers.with { mut w => w.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        workers.with { mut w => w.hear() }
+    }
+}

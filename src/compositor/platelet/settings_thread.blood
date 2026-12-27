@@ -1,0 +1,155 @@
+namespace platelet
+
+/// Wait for the last close or rename of a multi-step save. An open writer
+/// cancels this deadline altogether. Only the reader thread has this timer.
+const SAVE_NS: u64 = 75_000_000
+
+@derive(Copy, Eq, Show) struct Saves {
+    revision: u64 = 0
+    due: Option<u64> = .None
+    /// A path change cannot prove a writer closed. Only a fresh close
+    /// or an editor's atomic installation releases an uncertain read.
+    blocked: bool = false
+}
+
+fn Saves.notice(mut s: Saves, change: os.Save, now: u64) -> bool {
+    if change == .Quiet { return false }
+    s.revision += 1
+    if change is .Writing | .Uncertain { s.blocked = true }
+    if change == .Closed { s.blocked = false }
+    s.due = if s.blocked { .None } else { .Some(now.saturating_add(SAVE_NS)) }
+    true
+}
+
+fn Saves.ready(mut s: Saves, now: u64) -> bool {
+    if s.due is .Some(at) && now >= at { s.due = .None; return true }
+    false
+}
+
+service SavedFile {
+    fn change() -> os.Save
+    fn rewatch() -> os.Save fails { std.os.Errno }
+    fn read(required: bool) -> Option<settings.Reading>
+}
+
+linear struct Watching { watch: os.SaveWatch, news: os.Save = .Quiet }
+
+priv fn watching(file: str) -> std.sync.Mutex<Watching> needs { os.FolderNews, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    std.sync.Mutex.new(Watching { watch: os.SaveWatch.open(file)? })
+}
+
+priv fn unwatch(move state: std.sync.Mutex<Watching>) needs { std.os.Libc } {
+    let Watching { watch, .. } = std.sync.Mutex.into_inner(move state)
+    watch.close()
+}
+
+layer SavedFile.Live(file: str): SavedFile, os.Sources needs { os.FolderNews, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let state: std.sync.Mutex<Watching> = watching(file)?
+    defer unwatch(move state)
+    fn list(mut into: os.Listing) { state.with { mut w => w.watch.list(mut into) } }
+    fn hear() { state.with { mut w => w.news = w.watch.hear() } }
+    fn change() -> os.Save { state.with { mut w => std.mem.replace(mut w.news, .Quiet) } }
+    fn rewatch() -> os.Save fails { std.os.Errno } {
+        state.with { mut w => {
+            let next = os.SaveWatch.open(file)?
+            // Overlap subscriptions. Never forget a write that arrived while
+            // following links, or let a retired target authorize a new read.
+            let old = std.mem.replace(mut w.watch, move next)
+            let tail = old.hear()
+            old.close()
+            if tail is .Writing | .Uncertain | .Lost { os.Save.Uncertain } else { os.Save.Quiet }
+        } }
+    }
+    fn read(required: bool) -> Option<settings.Reading> {
+        let checked = read_settings(file, required)
+        if !required && !checked.exists && checked.reading.problems.is_empty() { return .None }
+        .Some(checked.reading)
+    }
+}
+
+extern service SettingsThread {
+    @c_symbol("platelet_settings_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// The order is already on the line before the thread starts.
+@c_fn("platelet_settings_thread")
+pub fn settings_thread(given: u64) -> u64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, os.Slots, std.os.Libc, os.FolderNews, os.Waiting, os.Polling.Live } {
+        let helper = os.Helper.received(given)
+        let order: Option<str> = helper.next()
+        let .Some(file) = order else { helper.stop("the settings reader missed its starting order"); return 0 }
+        try {
+            provide { SavedFile.Live(file) } { follow_saves(mut helper)? }
+        } catch {
+            std.os.Errno { code } => helper.stop(std.os.Errno { code }.message())
+            events.Sleepless { reason } => helper.stop(reason)
+        }
+    }
+    0
+}
+
+priv fn changed(mut saves: Saves, mut helper: os.Helper) -> bool needs { os.Sources, SavedFile, os.Waiting, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    os.Sources.hear()
+    let change = SavedFile.change()
+    if !saves.notice(change, std.sys.Clock.now()) { return false }
+    helper.tell(EditWord.Begin(saves.revision))
+    if change is .Lost | .Uncertain {
+        let tail = SavedFile.rewatch()?
+        if saves.notice(tail, std.sys.Clock.now()) { helper.tell(EditWord.Begin(saves.revision)) }
+    }
+    true
+}
+
+/// Watch first, then reconcile with startup. Recheck the watch after reading
+/// and after sending the parts. Only the final word can publish those parts.
+fn follow_saves(mut helper: os.Helper) needs { os.Sources, SavedFile, os.Waiting, os.Polling, std.os.Libc, std.sys.Clock } fails { std.os.Errno, events.Sleepless } {
+    let listing = os.Listing.new()
+    let saves = Saves {}
+    let _ = saves.notice(.Closed, std.sys.Clock.now())
+    helper.tell(EditWord.Begin(saves.revision))
+    while true {
+        listing.clear()
+        os.Sources.list(mut listing)
+        if saves.due is .Some(at) { listing.wake_at("the last settings save", at, saves.revision) }
+        listing.rest(.None)?
+        read_if_due(mut saves, mut helper)?
+    }
+}
+
+fn read_if_due(mut saves: Saves, mut helper: os.Helper) needs { os.Sources, SavedFile, os.Waiting, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    if changed(mut saves, mut helper)? { return }
+    if !saves.ready(std.sys.Clock.now()) { return }
+    let .Some(reading) = SavedFile.read(saves.revision > 1) else { return }
+    order_settings(mut reading.settings)
+    let bytes = packed_edit(move reading)
+    if changed(mut saves, mut helper)? { return }
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let end = std.num.min(offset + EDIT_PART, bytes.len())
+        helper.tell(EditWord.Part { revision: saves.revision, offset, bytes: bytes[offset..end].to_vec() })
+        offset = end
+    }
+    if !changed(mut saves, mut helper)? { helper.tell(EditWord.End { revision: saves.revision, length: offset }) }
+}
+
+/// Declaration order has no meaning after the reader has resolved duplicates.
+/// Do this at startup and on the reader thread, never in a frame. Program
+/// arguments, unlike the names of settings, must keep their exact order.
+fn order_settings(mut s: settings.Settings) {
+    s.keys.bindings.entries.sort_by { a, b =>
+        if a.0.code == b.0.code { a.0.held.cmp(b.0.held) } else { a.0.code.cmp(b.0.code) }
+    }
+    s.monitors.entries.sort_by { a, b => by_name(a.0.name, b.0.name) }
+    for entry in mut s.monitors.entries {
+        entry.1.workspaces.entries.sort_by { a, b => a.0.get().cmp(b.0.get()) }
+    }
+    s.apps.entries.sort_by { a, b => by_name(a.0, b.0) }
+    s.terminals.apps.sort_by { a, b => by_name(a, b) }
+}
+
+priv fn by_name(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) { return a.byte(i).cmp(b.byte(i)) }
+    }
+    a.len().cmp(b.len())
+}

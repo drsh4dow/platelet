@@ -1,0 +1,187 @@
+namespace platelet
+
+/// The parent owns both guest endpoints before exec. PID and UID checks
+/// supplement the launcher's exclusive handoff; neither grants access.
+priv fn guest_parent(fd: i32, uid: u64) -> bool needs { std.os.Libc } {
+    let kind = std.os.SockValue { bytes: [0; 128] }
+    let size = std.os.SockLen { len: 4 }
+    if (try std.os.Libc.getsockopt(fd, 1, 3, mut kind, mut size)).is_err() { return false }
+    let expected: u32 = if fd == 3 { 1 } else { 5 }
+    if size.len != 4 || kind.bytes[..].load_u32_le(0) != expected { return false }
+    let who = std.os.SockValue { bytes: [0; 128] }
+    let len = std.os.SockLen { len: 12 }
+    if (try std.os.Libc.getsockopt(fd, 1, 17, mut who, mut len)).is_err() { return false }
+    len.len == 12 && who.bytes[..].load_u32_le(0) == 2 && who.bytes[..].load_u32_le(4).to_u64() == uid
+}
+
+priv fn guest_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv fn guest_image() -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 1 || args[0] != "--guest-action" || !guest_payload() { return false }
+    if guest_text("/proc/self/cmdline") != .Some("/platelet\0--guest-action\0") { return false }
+    if guest_text("/etc/passwd") != .Some("fixture:x:1000:1000::/tmp/home:/bin/sh\n") { return false }
+    if guest_text("/etc/machine-id") != .Some("12345678123456781234567812345678\n") { return false }
+    for path in ["/inside.py", "/launch", "/shell", "/actor.py", "/bus"] {
+        if !(std.sys.Fs.exists(path) ?? false) { return false }
+    }
+    for path in ["/dev/snd", "/dev/console", "/etc/shadow", "/script"] {
+        if std.sys.Fs.exists(path) ?? true { return false }
+    }
+    let .Some(gid_map) = guest_text("/proc/self/gid_map") else { return false }
+    if !guest_mapping(gid_map, 1000) { return false }
+    for fd in [3i32, GUEST_FD] {
+        if (try std.os.Libc.fcntl(fd, 2, 1)).is_err() { return false }
+    }
+    let .Some(owner) = std.os.current_euid() else { return false }
+    let uid = owner.to_u64()
+    if uid != 1000 || !guest_parent(3, uid) || !guest_parent(GUEST_FD, uid) { return false }
+    let .Some(parent) = guest_text("/proc/2/cmdline") else { return false }
+    if parent != "/usr/bin/python3\0-IBu\0/inside.py\0" { return false }
+    let .Some(status) = guest_text("/proc/self/status") else { return false }
+    let .Some(mapping) = guest_text("/proc/self/uid_map") else { return false }
+    guest_process(status) && guest_mapping(mapping, uid) &&
+        status.lines().contains("CapPrm:\t0000000000000000") &&
+        status.lines().contains("CapAmb:\t0000000000000000")
+}
+
+linear struct GuestLink {
+    line: os.Packet
+    output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(GUEST_FRAME)
+    start: GuestMessage
+    at_ns: u64
+    until_ns: u64
+    moved: u64 = 0
+    slot: Option<PrivateSlot> = .None
+    pid: i32 = 0
+    client: Option<core.ClientId> = .None
+    lost: bool = false
+}
+
+fn GuestLink.open() -> GuestLink needs { os.Memory, os.SocketSys, os.Polling, std.os.Libc } fails { Broken } {
+    let _ = std.os.Libc.fcntl(GUEST_FD, 2, 1) catch { _ => fail Broken { reason: "missing guest owner" } }
+    let line = os.Packet.adopt(std.os.from_raw(GUEST_FD), GUEST_FRAME) catch { _ => fail Broken { reason: "invalid guest socket" } }
+    errdefer line.close()
+    let .Some(.Some(start)) = guest_read(mut line) else { fail Broken { reason: "missing guest reservation" } }
+    let now = os.Polling.now()
+    if !start.starts(now) || !quiet_owner() { fail Broken { reason: "invalid guest reservation" } }
+    GuestLink { line: move line, start, at_ns: now, until_ns: start.until_ns }
+}
+
+fn GuestLink.close(move link: GuestLink) needs { os.Memory, std.os.Libc } {
+    let GuestLink { line, .. } = move link
+    line.close()
+}
+
+/// Stop-and-wait. Any additional packet, EOF, half-close, poll error or
+/// interrupted check while deciding or handing off withdraws the grant.
+priv fn quiet_owner() -> bool needs { std.os.Libc } {
+    let poll = std.os.poll_batch(GUEST_FD, std.os.POLLIN | 0x2000)
+    (try std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 0)).ok() == .Some(0)
+}
+
+priv fn GuestLink.current(mut link: GuestLink) -> bool needs { os.Polling } {
+    let now = os.Polling.now()
+    if now < link.at_ns || now >= link.until_ns { link.lost = true }
+    link.at_ns = now
+    !link.lost
+}
+
+/// The decision loop is the only writer. Never hold the command and
+/// client locks together. Check the exact connection again at each use.
+priv fn guest_peer(state: view std.sync.Mutex<GuestLink>, connections: view std.sync.Mutex<clients.Connections>) -> bool
+needs { os.Polling, std.os.Libc } {
+    let (pid, client) = state.with { mut link => (link.pid, link.client) }
+    let .Some(c) = client else { return true }
+    connections.with { mut cs => cs.process(c) == pid && cs.peer_alive(c) }
+}
+
+priv fn GuestLink.authorized(mut link: GuestLink, alive: bool) -> bool needs { os.Polling, std.os.Libc } {
+    if link.lost || link.slot.is_none() { return false }
+    if !alive || !quiet_owner() { link.lost = true }
+    link.current()
+}
+
+priv fn GuestLink.receive(mut link: GuestLink) -> Option<Option<GuestMessage>> needs { os.Polling, os.SocketSys, std.os.Libc } {
+    if !link.current() || link.moved >= 4 { return .None }
+    let m = guest_read(mut link.line)
+    if m.is_none() { link.lost = true }
+    if m is .Some(.Some(_)) { link.moved += 1 }
+    m
+}
+
+priv fn GuestLink.arm(mut link: GuestLink, m: GuestMessage) -> Option<PrivateSlot> needs { os.Polling, std.os.Libc } {
+    if link.slot.is_some() || !link.current() || !quiet_owner() { return .None }
+    let .Some(slot) = m.arm(link.start, link.at_ns) else { return .None }
+    link.slot = .Some(slot)
+    link.pid = m.first.to_i32()
+    link.until_ns = slot.until_ns
+    .Some(slot)
+}
+
+priv fn GuestLink.reserved(mut link: GuestLink, alive: bool) -> Option<core.PrivateTicket> needs { os.Polling, std.os.Libc } {
+    if !link.authorized(alive) { return .None }
+    let .Some(slot) = link.slot else { return .None }
+    .Some(slot.guest_ticket())
+}
+
+priv fn GuestLink.send(mut link: GuestLink, m: GuestMessage, alive: bool) -> bool needs { os.Polling, std.os.Libc, os.SocketSys } {
+    m.encode(mut link.output)
+    if link.client.is_none() || !link.authorized(alive) { return false }
+    if !link.line.send(link.output.view_of()) { link.lost = true; return false }
+    true
+}
+
+priv service GuestOwner {
+    fn receive() -> Option<Option<GuestMessage>>
+    fn arm(m: GuestMessage) -> Option<PrivateSlot>
+    fn pin(client: core.ClientId) -> bool
+    fn send(m: GuestMessage) -> bool
+    fn revoke()
+}
+
+priv layer GuestCommands(state: view std.sync.Mutex<GuestLink>, connections: view std.sync.Mutex<clients.Connections>):
+    GuestOwner, core.PrivateSupervisor, os.Sources, core.Seat needs { core.Seat, os.Sources, os.Polling, os.SocketSys, std.os.Libc } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        state.with { mut link =>
+            into.add("guest owner", GUEST_FD, link.moved)
+            into.wake_at("guest owner", link.until_ns, link.moved)
+        }
+    }
+    fn hear() { os.Sources.hear() }
+    // The preview is a picture sink. No checker event may operate the desktop.
+    fn next() -> Option<core.SeatEvent> {
+        if core.Seat.next().is_some() { state.with { mut link => link.lost = true } }
+        .None
+    }
+    fn light(locks: core.Locks) { let _ = locks }
+    fn switch_vt(vt: u32) { let _ = vt }
+    fn receive() -> Option<Option<GuestMessage>> {
+        state.with { mut link => link.receive() }
+    }
+    fn arm(m: GuestMessage) -> Option<PrivateSlot> {
+        state.with { mut link => link.arm(m) }
+    }
+    fn pin(client: core.ClientId) -> bool {
+        let pinned = state.with { mut link =>
+            if link.client.is_some() { return false }
+            link.client = .Some(client)
+            true
+        }
+        if !pinned { return false }
+        let alive = guest_peer(state, connections)
+        state.with { mut link => link.authorized(alive) }
+    }
+    fn reserved() -> Option<core.PrivateTicket> {
+        let alive = guest_peer(state, connections)
+        state.with { mut link => link.reserved(alive) }
+    }
+    fn send(m: GuestMessage) -> bool {
+        let alive = guest_peer(state, connections)
+        state.with { mut link => link.send(m, alive) }
+    }
+    fn revoke() { state.with { mut link => link.lost = true } }
+}

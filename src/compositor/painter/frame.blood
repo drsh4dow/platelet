@@ -5,8 +5,14 @@ namespace painter
 /// to draw from `input`: NVIDIA's driver can take 100 ms to record into commands that it has seen before,
 /// because it first waits for a thread of its own.
 pub linear struct Frame {
+    /// Set by the producer for this draw only. Zero leaves the pattern unnumbered.
+    priv witness: u64 = 0
     priv canvas: Canvas
+    /// For the first picture, when anything can be in the image, and for all after that, which leave alone what
+    /// they do not draw.
     priv commands: u64
+    priv after: u64 = 0
+    priv filled: bool = false
     priv queue: u64
     priv input: Input
     /// Copies the image to where another card can read it, if the monitor shows that copy.
@@ -22,6 +28,11 @@ pub linear struct Frame {
     priv delivery: Delivery = .Idle
     priv fence: Option<std.os.Fd>
     priv unreadable: bool = false
+    priv interruptions: u64 = 0
+    /// Which texture the shader finds in each of its places, by its `serial`.
+    priv descriptors: u64 = 0
+    priv set: u64 = 0
+    priv bound: [u64; 256] = [0; 256]
     priv fd: std.os.Fd
     pub buffer: core.DmaBuf
 }
@@ -45,23 +56,22 @@ priv const STORAGE_IMAGE_USAGE: u32 = 8
 const STORAGE_AND_COPY: u32 = STORAGE_IMAGE_USAGE | COPY_SOURCE
 priv const MEMORY_PLANE: u32 = 128
 const DMA_BUF: u32 = 512
-priv const SYNC_FILE: u32 = 8
-priv const EXPORTABLE: u32 = 2
-priv const DEVICE_LOCAL: u32 = 1
+const EXPORTABLE: u32 = 2
+const DEVICE_LOCAL: u32 = 1
 const FOREIGN: u32 = 0xffff_fffd
-/// For an image that several families share.
 const COPY_QUEUE_NAME: str = "a queue that only copies"
+/// For an image that several families share.
 priv const ANY: u32 = 0xffff_ffff
 priv const COMPUTE: u32 = 1
 const GENERAL: u32 = 1
-priv const UNIFORMS: u32 = 16
-/// Memory that this program can write, and the writes reach the GPU without a call.
-priv const WRITABLE: Room = .Shared(6)
+const RGBA: u32 = 37
+/// The shader reads it, and so does the GPU itself to know how much to draw.
+priv const PICTURE: u32 = 0x120
+const TEXTURES: u32 = 2
+priv const WRITABLE: Placement = .Shared(6)
 priv const SHADER_WRITE: u32 = 64
-priv const START: u32 = 1
-priv const SHADER: u32 = 2048
+const SHADER: u32 = 2048
 const EVERYTHING: u32 = 65536
-priv const TILE: u32 = 8
 
 /// The layouts this GPU can draw a frame of this size into, for the caller to narrow down to what
 /// a monitor accepts. Only single-plane ones, because `core.DmaBuf` describes one plane.
@@ -71,28 +81,32 @@ pub fn Gpu.modifiers(mut gpu: Gpu, w: u32, h: u32) -> Vec<u64> needs { Driver, s
 
 /// The same for any `usage` of the image.
 fn Gpu.layouts(mut gpu: Gpu, w: u32, h: u32, usage: u32) -> Vec<u64> needs { Vk, std.Unsafe } {
-    gpu.scratch.clear()
-    let space = [Modifier {}; 64]
-    let items = gpu.scratch.put_all(space)
-    let list = gpu.scratch.put(ModifierList { count: space.len().to_u32(), items })
-    let format = FormatProperties { next: list }
-    Vk.format(gpu.calls.format, gpu.connection.physical, BGRA, mut format)
-    let count = std.ffi.Ptr.from_raw<ModifierList>(list).read().count.to_u64()
-    if count > space.len() { return [] }
-    let offered = [std.ffi.Ptr.from_raw<Modifier>(items).read_at(i) for i in 0..count]
-    [m.modifier for m in offered if m.planes == 1 && gpu.can_export(m.modifier, w, h, usage)]
+    [m.modifier for m in gpu.offered(BGRA) if m.planes == 1 && gpu.can(BGRA, m.modifier, w, h, usage, EXPORTABLE)]
 }
 
-priv fn Gpu.can_export(mut gpu: Gpu, modifier: u64, w: u32, h: u32, usage: u32) -> bool needs { Vk, std.Unsafe } {
+/// Every layout that the driver knows for a format.
+fn Gpu.offered(mut gpu: Gpu, format: u32) -> Vec<Modifier> needs { Vk, std.Unsafe } {
+    gpu.scratch.clear()
+    let items = gpu.scratch.put_all([Modifier {}; 64])
+    let list = gpu.scratch.put(ModifierList { count: 64, items })
+    let properties = FormatProperties { next: list }
+    Vk.format(gpu.calls.format, gpu.connection.physical, format, mut properties)
+    let count = std.ffi.Ptr.from_raw<ModifierList>(list).read().count.to_u64()
+    if count > 64 { return [] }
+    [std.ffi.Ptr.from_raw<Modifier>(items).read_at(i) for i in 0..count]
+}
+
+/// Whether the driver can use images like this, and share their memory the way that `shares` says.
+fn Gpu.can(mut gpu: Gpu, format: u32, modifier: u64, w: u32, h: u32, usage: u32, shares: u32) -> bool needs { Vk, std.Unsafe } {
     gpu.scratch.clear()
     let external = gpu.scratch.put(Tail { kind: EXTERNAL_IMAGE_QUERY, value: DMA_BUF.to_u64() })
     let query = gpu.scratch.put(ModifierQuery { next: external, modifier })
     let result = gpu.scratch.put(ExternalProperties {})
     let limits = ImageFormatProperties { next: result }
-    let info = ImageFormatInfo { next: query, format: BGRA, tiling: BY_MODIFIER, usage }
+    let info = ImageFormatInfo { next: query, format, tiling: BY_MODIFIER, usage }
     let code = Vk.image_format(gpu.calls.image_format, gpu.connection.physical, info, mut limits)
     let external_features = std.ffi.Ptr.from_raw<ExternalProperties>(result).read().features
-    code == 0 && w <= limits.w && h <= limits.h && external_features & EXPORTABLE != 0
+    code == 0 && w > 0 && h > 0 && w <= limits.w && h <= limits.h && external_features & shares != 0
 }
 
 /// Allocates a frame that the monitor's card can read, in whichever of `modifiers` the driver prefers, or
@@ -106,25 +120,33 @@ pub fn Gpu.frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, modifiers: [u64], time
     gpu.scratch.clear()
     let canvas = if copied { gpu.private_canvas(w, h)? } else { gpu.shown_canvas(w, h, modifiers, route is .Straight(_), STORAGE_AND_COPY)? }
     errdefer gpu.scrap(canvas)
-    let shared = gpu.shared(std.mem.size_of<Constants>(), UNIFORMS, WRITABLE)?
-    errdefer gpu.unshare(move shared)
-    let commands = gpu.commands(gpu.pool)?
-    errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: commands })
-    gpu.record(commands, canvas, shared.buffer, w, h, times, if copied { ANY } else { gpu.family }, if copied { ANY } else { FOREIGN })?
+    let family = if copied { ANY } else { gpu.family }
+    let outside = if copied { ANY } else { FOREIGN }
+    let picture = gpu.shared(picture_size(), PICTURE, WRITABLE)?
+    errdefer gpu.unshare(move picture)
+    let descriptors = gpu.descriptors()?
+    errdefer Vk.destroy_child(gpu.calls.destroy_descriptors, device, descriptors, 0)
+    let set = gpu.set(descriptors, canvas.view, picture.buffer)?
+    let first = gpu.commands(gpu.pool)?
+    errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: first })
+    gpu.record(first, Barrier { from_access: 0, to_access: SHADER_WRITE, from_layout: 0, to_layout: GENERAL, from_family: family, to_family: family, image: canvas.image }, set, picture.buffer, times, outside)?
+    let after = gpu.commands(gpu.pool)?
+    errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: after })
+    gpu.record(after, Barrier { from_access: 0, to_access: SHADER_WRITE, from_layout: GENERAL, to_layout: GENERAL, from_family: outside, to_family: family, image: canvas.image }, set, picture.buffer, times, outside)?
     let fenced = gpu.connection.fenced && route == .Own
     let done = if fenced { gpu.fence()? } else { 0 }
-    errdefer Vk.destroy_child(gpu.calls.destroy_fence, device, done, 0)
+    errdefer { if fenced { Vk.destroy_child(gpu.calls.destroy_fence, device, done, 0) } }
     let queue = gpu.queue_for(lane)
     let drawn = Mark { counter: lane % gpu.lanes }
     if copied {
         let courier = gpu.courier(canvas.image, w, h)?
-        errdefer gpu.dismiss(courier)
+        errdefer gpu.retire(courier)
         let fd = gpu.handed_out(courier.memory)?
         let buffer = core.DmaBuf { fd: events.Lent.of(fd), format: FORMAT, modifier: LINEAR, w, h, stride: row(w), offset: 0 }
-        return Frame { canvas, commands, queue, input: .Pattern(move shared), courier: .Some(courier), fenced, done, drawn, fence: .None, fd, buffer }
+        return Frame { canvas, commands: first, after, descriptors, set, queue, input: .Pattern(move picture), courier: .Some(courier), fenced, done, drawn, fence: .None, fd, buffer }
     }
     let (fd, buffer) = gpu.export_canvas(canvas, w, h)?
-    Frame { canvas, commands, queue, input: .Pattern(move shared), fenced, done, drawn, fence: .None, fd, buffer }
+    Frame { canvas, commands: first, after, descriptors, set, queue, input: .Pattern(move picture), fenced, done, drawn, fence: .None, fd, buffer }
 }
 
 /// Hands an image out, with how its pixels lie in memory.
@@ -162,7 +184,7 @@ priv fn Gpu.private_canvas(mut gpu: Gpu, w: u32, h: u32) -> Canvas needs { Vk, s
     gpu.canvas(ImageInfo { next: 0, format: BGRA, w, h, tiling: 0, usage: STORAGE_AND_COPY, sharing: 1, families: 2, family }, false, .Own)?
 }
 
-priv fn Gpu.canvas(mut gpu: Gpu, info: ImageInfo, shown: bool, room: Room) -> Canvas needs { Vk, std.Unsafe } fails { DriverError } {
+priv fn Gpu.canvas(mut gpu: Gpu, info: ImageInfo, shown: bool, room: Placement) -> Canvas needs { Vk, std.Unsafe } fails { DriverError } {
     let device = gpu.device
     let image: u64 = 0
     check("vkCreateImage", Vk.create_image(gpu.calls.create_image, device, info, 0, mut image))?
@@ -186,56 +208,115 @@ fn Gpu.scrap(gpu: Gpu, c: Canvas) needs { Vk } {
 }
 
 /// A descriptor for memory, for others to read what is in it.
-priv fn Gpu.handed_out(gpu: Gpu, memory: u64) -> std.os.Fd needs { Vk } fails { DriverError } {
+fn Gpu.handed_out(gpu: Gpu, memory: u64) -> std.os.Fd needs { Vk } fails { DriverError } {
     let raw: i32 = -1
     check("vkGetMemoryFdKHR", Vk.export(gpu.calls.export_memory, gpu.device, ExportInfo { kind: MEMORY_FD, object: memory, handle: DMA_BUF }, mut raw))?
+    if raw < 0 { fail .NoUsableLayout }
     std.os.from_raw(raw)
 }
 
-/// `family` has the image, and `to` gets it afterwards.
-priv fn Gpu.record(mut gpu: Gpu, commands: u64, canvas: Canvas, buffer: u64, w: u32, h: u32, times: u32, family: u32, to: u32) needs { Vk, std.Unsafe } fails { DriverError } {
+priv fn Gpu.descriptors(mut gpu: Gpu) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+    gpu.scratch.clear()
+    let counts = gpu.scratch.put_all([DescriptorCount { descriptor: STORAGE_IMAGE, count: 1 }, DescriptorCount { descriptor: STORAGE_BUFFER, count: 1 }, DescriptorCount { descriptor: SAMPLED_IMAGE, count: core.MOST_ITEMS.to_u32() }])
+    let pool: u64 = 0
+    check("vkCreateDescriptorPool", Vk.create_descriptors(gpu.calls.create_descriptors, gpu.device, DescriptorPoolInfo { flags: UPDATE_LATER, count: 3, counts }, 0, mut pool))?
+    pool
+}
+
+/// What the shader draws into and reads. Its textures change with each picture.
+priv fn Gpu.set(mut gpu: Gpu, pool: u64, view: u64, picture: u64) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
+    let set: u64 = 0
+    check("vkAllocateDescriptorSets", Vk.allocate_set(gpu.calls.allocate_set, gpu.device, SetInfo { pool, layouts: gpu.scratch.put(gpu.set_layout) }, mut set))?
+    let images = gpu.scratch.put(ImageRef { view, layout: GENERAL })
+    Vk.update_sets(gpu.calls.update_sets, gpu.device, 1, Write { set, binding: 0, descriptor: STORAGE_IMAGE, images }, 0, 0)
+    let buffers = gpu.scratch.put(BufferRef { buffer: picture, size: picture_size() })
+    Vk.update_sets(gpu.calls.update_sets, gpu.device, 1, Write { set, binding: 1, descriptor: STORAGE_BUFFER, buffers }, 0, 0)
+    set
+}
+
+/// `begin` makes the image ours.
+priv fn Gpu.record(gpu: Gpu, commands: u64, begin: Barrier, set: u64, picture: u64, times: u32, outside: u32) needs { Vk } fails { DriverError } {
     check("vkBeginCommandBuffer", Vk.begin(gpu.calls.begin, commands, BeginInfo {}))?
-    let discard = Barrier { from_access: 0, to_access: SHADER_WRITE, from_layout: 0, to_layout: GENERAL, from_family: family, to_family: family, image: canvas.image }
-    Vk.barrier(gpu.calls.barrier, commands, START, SHADER, 0, 0, 0, 0, 0, 1, discard)
+    Vk.barrier(gpu.calls.barrier, commands, EVERYTHING, SHADER, 0, 0, 0, 0, 0, 1, begin)
     Vk.bind_pipeline(gpu.calls.bind_pipeline, commands, COMPUTE, gpu.pipeline)
-    let images = gpu.scratch.put(ImageRef { view: canvas.view, layout: GENERAL })
-    Vk.push_set(gpu.calls.push_set, commands, COMPUTE, gpu.layout, 0, 1, Write { binding: 0, descriptor: STORAGE_IMAGE, images })
-    let buffers = gpu.scratch.put(BufferRef { buffer, size: std.mem.size_of<Constants>() })
-    Vk.push_set(gpu.calls.push_set, commands, COMPUTE, gpu.layout, 0, 1, Write { binding: 1, descriptor: UNIFORM_BUFFER, buffers })
-    let again = Barrier { from_access: SHADER_WRITE, to_access: SHADER_WRITE, from_layout: GENERAL, ..discard }
+    Vk.bind_sets(gpu.calls.bind_sets, commands, COMPUTE, gpu.layout, 0, 1, One { value: set }, 0, 0)
+    let again = Barrier { from_access: SHADER_WRITE, to_access: SHADER_WRITE, from_layout: GENERAL, to_layout: GENERAL, from_family: begin.to_family, to_family: begin.to_family, image: begin.image }
     for i in 0..times {
         if i > 0 { Vk.barrier(gpu.calls.barrier, commands, SHADER, SHADER, 0, 0, 0, 0, 0, 1, again) }
-        Vk.dispatch(gpu.calls.dispatch, commands, (w + TILE - 1) / TILE, (h + TILE - 1) / TILE, 1)
+        for area in 0..MOST_AREAS {
+            Vk.push(gpu.calls.push, commands, gpu.layout, COMPUTE_STAGE, 0, 4, One { value: area })
+            Vk.dispatch(gpu.calls.dispatch, commands, picture, tiles_of(area))
+        }
     }
-    let hand_over = Barrier { from_access: SHADER_WRITE, to_access: 0, from_layout: GENERAL, to_layout: GENERAL, from_family: family, to_family: to, image: canvas.image }
-    Vk.barrier(gpu.calls.barrier, commands, SHADER, EVERYTHING, 0, 0, 0, 0, 0, 1, hand_over)
+    Vk.barrier(gpu.calls.barrier, commands, SHADER, EVERYTHING, 0, 0, 0, 0, 0, 1, Barrier { to_access: 0, to_family: outside, ..again })
     check("vkEndCommandBuffer", Vk.end(gpu.calls.end, commands))?
 }
 
-/// Starts drawing `look` and returns at once. Even after an error, check `finished`
-/// before reusing or freeing the frame. The bell rings for it if it gets no fence.
-pub fn Gpu.draw(mut gpu: Gpu, mut frame: Frame, look: Look) needs { Driver, std.Unsafe, std.os.Libc, std.sys.Fs } fails { DriverError } {
+/// Starts drawing `scene` and returns at once. The GPU must have finished with the frame.
+/// Even after an error, check `finished` before reuse or release. Outside the damaged areas
+/// the frame keeps what it shows. `name` is on the test pattern, and `textures` has all that `scene` names.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Gpu.draw(mut gpu: Gpu, mut frame: Frame, scene: core.Scene, areas: core.Region, name: [u8; 12], textures: [Texture]) needs { Driver, std.Unsafe, std.os.Libc, std.sys.Fs } fails { DriverError } {
+    let witness = frame.witness
+    frame.witness = 0
     if frame.delivery.pending() || frame.submitted || frame.unreadable { fail .InUse }
     let .Pattern(shared) = frame.input else { fail .WrongFrame }
+    let at = shared.at
     // Vulkan resets a fence only once the GPU is done with it, but gives it out at any time.
-    if frame.owes { gpu.give_out(mut frame)? }
+    if frame.owes { gpu.export_frame(mut frame)? }
     if frame.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
-    std.ffi.MutPtr.from_raw<Constants>(shared.at).write(look.constants())
+    write_picture(at, scene, areas, name, frame.buffer.w, frame.buffer.h, witness)
     gpu.scratch.clear()
-    let command = gpu.scratch.put(frame.commands)
+    // The picture's own, and two for each texture.
+    let list = gpu.scratch.put([0u64; 513])
+    let commands = std.ffi.MutPtr.from_raw<u64>(list)
+    let count: u64 = 0
+    for i in 0..scene.items.len() {
+        let .Some(k) = drawn_from(scene, i, textures) else { continue }
+        if frame.bound[i] != textures[k].serial {
+            let images = gpu.scratch.put(ImageRef { view: textures[k].view, layout: GENERAL })
+            Vk.update_sets(gpu.calls.update_sets, gpu.device, 1, Write { set: frame.set, binding: TEXTURES, element: i.to_u32(), descriptor: SAMPLED_IMAGE, images }, 0, 0)
+            frame.bound[i] = textures[k].serial
+        }
+        if textures[k].borrow is .Some(b) && scene.is_first(i) { commands.write_at(count, b.take); count += 1 }
+    }
+    commands.write_at(count, if frame.filled { frame.after } else { frame.commands })
+    count += 1
+    for i in 0..scene.items.len() {
+        let .Some(k) = drawn_from(scene, i, textures) else { continue }
+        if textures[k].borrow is .Some(b) && scene.is_first(i) { commands.write_at(count, b.give); count += 1 }
+    }
     let mark = gpu.next_mark(frame.drawn.counter)?
     if frame.courier is .Some(courier) {
         frame.drawn = mark
-        gpu.send(courier, frame.queue, command, mark, mut frame.delivery)?
+        let sent = try gpu.send(courier, frame.queue, count.to_u32(), list, mark, mut frame.delivery)
+        // Even if the copy was refused, the drawing may have changed the image layout.
+        if frame.delivery.pending() { frame.filled = true }
+        sent?
         return
     }
-    gpu.start(mut frame, command, mark)?
-    if frame.fenced { gpu.give_out(mut frame)?; frame.submitted = false }
+    gpu.submit_frame(mut frame, count.to_u32(), list, mark)?
+    frame.filled = true
+    if frame.fenced { gpu.export_frame(mut frame)?; frame.submitted = false }
+}
+
+/// Which of `textures` item `i` shows.
+fn drawn_from(scene: core.Scene, i: u64, textures: [Texture]) -> Option<u64> {
+    let .Texture { texture, .. } = scene.items[i].fill else { return .None }
+    for k in 0..textures.len() { if textures[k].id == texture { return .Some(k) } }
+    .None
+}
+
+/// Whether no item before `i` shows the same texture.
+priv fn core.Scene.is_first(s: core.Scene, i: u64) -> bool {
+    for k in 0..i { if s.items[k].fill is .Texture { texture, .. } && s.items[i].fill is .Texture { texture: ours, .. } && texture == ours { return false } }
+    true
 }
 
 /// Starts one drawing or transfer. Only accepted submissions advance their queue.
-fn Gpu.start(mut gpu: Gpu, mut frame: Frame, command: u64, mark: Mark) needs { Vk, std.Unsafe } fails { DriverError } {
+fn Gpu.submit_frame(mut gpu: Gpu, mut frame: Frame, count: u32, command: u64, mark: Mark) needs { Vk, std.Unsafe } fails { DriverError } {
     let info = gpu.counting(command, mark, .None)
+    info.commands = count
     check("vkQueueSubmit", Vk.submit(gpu.calls.submit, frame.queue, 1, info, frame.done))?
     gpu.accepted(mark)
     frame.drawn = mark
@@ -251,16 +332,26 @@ fn Gpu.await_end(mut gpu: Gpu, frame: Frame) needs { std.os.Libc } {
     }
 }
 
-/// Takes the fence of the last drawing, which resets the driver's own. If this fails, it can be tried again later.
-priv fn Gpu.give_out(gpu: Gpu, mut frame: Frame) needs { Vk, std.sys.Fs } fails { DriverError } {
-    let raw: i32 = -1
-    check("vkGetFenceFdKHR", Vk.export(gpu.calls.export_fence, gpu.device, ExportInfo { kind: FENCE_FD, object: frame.done, handle: SYNC_FILE }, mut raw))?
+/// Takes the fence of the last drawing, which resets the driver's own.
+/// Retry only when the failure leaves the original payload intact.
+fn Gpu.export_frame(gpu: Gpu, mut frame: Frame) needs { Vk, std.sys.Fs } fails { DriverError } {
+    let raw: i32 = -2
+    let code = Vk.export(gpu.calls.export_fence, gpu.device, ExportInfo { kind: FENCE_FD, object: frame.done, handle: SYNC_FILE }, mut raw)
+    if code != 0 {
+        if code != OUT_OF_HOST_MEMORY && code != OUT_OF_DEVICE_MEMORY && code != DEVICE_LOST { frame.unreadable = true }
+        fail .Refused { call: "vkGetFenceFdKHR", code }
+    }
+    // Only -1 denotes an already signalled SYNC_FD. A successful
+    // export may have reset the driver fence even with invalid output.
+    if raw < -1 { frame.unreadable = true; fail .Unwatched }
+    frame.interruptions = 0
     frame.owes = false
     if raw >= 0 && std.mem.replace(mut frame.fence, .Some(std.os.from_raw(raw))) is .Some(old) { std.sys.Fs.close_quiet(move old) }
 }
 
 /// Whether the GPU is done with the frame, including work left by a failed draw. Never waits.
 pub fn Gpu.finished(gpu: Gpu, mut frame: Frame) -> bool needs { Vk, std.os.Libc } fails { DriverError } {
+    if frame.unreadable { fail .Unwatched }
     if gpu.bell.any({ b => b.tells_loss() }) { fail .Refused { call: "vkWaitSemaphores", code: DEVICE_LOST } }
     if frame.courier.is_some() { return gpu.delivered(frame.drawn, mut frame.delivery)? }
     if frame.submitted {
@@ -273,27 +364,25 @@ pub fn Gpu.finished(gpu: Gpu, mut frame: Frame) -> bool needs { Vk, std.os.Libc 
         frame.submitted = false
         return true
     }
+    frame.exported_done()?
+}
+
+/// The display can wait on a pending fence. A readable one may have
+/// failed; never use readability alone to release the image or its reads.
+fn Frame.exported_done(mut frame: Frame) -> bool needs { std.os.Libc } fails { DriverError } {
     if frame.unreadable { fail .Unwatched }
-    if frame.fence is .Some(fd) {
-        let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
-        match try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0) {
-            .Ok(0) => return false
-            .Err(e) if e.code == std.os.EINTR => return false
-            .Ok(1) if batch.items[0].revents == std.os.POLLIN => return true
-            _ => {}
-        }
-        // A broken descriptor is permanently ready. Keep the use, but stop watching it.
-        frame.unreadable = true
-        fail .Unwatched
-    }
-    true
+    let total = frame.interruptions
+    let result = match frame.fence { .Some(fd) => try exported_end(fd, mut total), .None => return true }
+    frame.interruptions = total
+    if result.is_err() { frame.unreadable = true }
+    result?
 }
 
 /// For the kernel to wait on, if the driver gives that out.
 pub fn Frame.ready(frame: Frame) -> Option<events.Lent> { if !frame.unreadable && frame.fence is .Some(fd) { .Some(events.Lent.of(fd)) } else { .None } }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-fn Look.constants(l: Look) -> Constants {
+fn Look.constants(l: Look, count: u32 = 0) -> Top {
     let turn: u32 = match l.turn { .Upright => 0, .Quarter => 1, .Half => 2, .ThreeQuarters => 3 }
     let glyphs: [u64; 22] = [0; 22]
     for i in 0..12u64 { glyphs[i] = shape(l.sign.name[i]) }
@@ -306,8 +395,8 @@ fn Look.constants(l: Look) -> Constants {
         }
         for i in 0..32u64 { tiles[i] = l.tile(i) }
     }
-    Constants {
-        turn, bar: l.bar, sign_x: l.sign.x, sign_y: l.sign.y, dot: l.sign.dot, letters: l.sign.letters
+    Top {
+        turn, count, bar: l.bar, sign_x: l.sign.x, sign_y: l.sign.y, dot: l.sign.dot, letters: l.sign.letters
         numbered: if l.seed == 0 { 0 } else { 1 }, glyphs, tiles
     }
 }
@@ -316,9 +405,13 @@ fn Look.constants(l: Look) -> Constants {
 pub fn Gpu.free(gpu: Gpu, move frame: Frame) needs { Driver, std.sys.Fs } {
     let device = gpu.device
     Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: frame.commands })
-    Vk.destroy_child(gpu.calls.destroy_fence, device, frame.done, 0)
+    if frame.input is .Pattern(_) {
+        Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: frame.after })
+        Vk.destroy_child(gpu.calls.destroy_descriptors, device, frame.descriptors, 0)
+    }
+    if frame.fenced { Vk.destroy_child(gpu.calls.destroy_fence, device, frame.done, 0) }
     gpu.scrap(frame.canvas)
-    if frame.courier is .Some(courier) { gpu.dismiss(courier) }
+    if frame.courier is .Some(courier) { gpu.retire(courier) }
     let Frame { fence, fd, input, .. } = move frame
     match move input {
         .Pattern(shared) => gpu.unshare(move shared)
@@ -342,15 +435,8 @@ priv fn close_files(move fence: Option<std.os.Fd>, move fd: std.os.Fd) needs { s
     std.sys.Fs.close_quiet(move fd)
 }
 
-fn Gpu.fence(mut gpu: Gpu) -> u64 needs { Vk, std.Unsafe } fails { DriverError } {
-    let next = if gpu.connection.fenced { gpu.scratch.put(Tail { kind: EXPORTED_FENCE, value: SYNC_FILE.to_u64() }) } else { 0 }
-    let fence: u64 = 0
-    check("vkCreateFence", Vk.create_fence(gpu.calls.create_fence, gpu.device, Info { kind: FENCE, next }, 0, mut fence))?
-    fence
-}
-
 /// Memory with a buffer in it, for both this program and the GPU.
-fn Gpu.shared(gpu: Gpu, size: u64, usage: u32, room: Room) -> Shared needs { Vk } fails { DriverError } {
+fn Gpu.shared(gpu: Gpu, size: u64, usage: u32, room: Placement) -> Shared needs { Vk } fails { DriverError } {
     let device = gpu.device
     let buffer: u64 = 0
     check("vkCreateBuffer", Vk.create_buffer(gpu.calls.create_buffer, device, BufferInfo { size, usage }, 0, mut buffer))?
@@ -379,9 +465,9 @@ fn Gpu.commands(gpu: Gpu, pool: u64) -> u64 needs { Vk } fails { DriverError } {
 
 /// Where memory should be: in the GPU's own, in the system's, or wherever Vulkan's flags say. A GPU without
 /// memory of its own has only the system's.
-@derive(Copy, Eq) enum Room { Own, System, Shared(u32) }
+@derive(Copy, Eq) enum Placement { Own, System, Shared(u32) }
 
-fn Gpu.allocate(gpu: Gpu, requirements: Requirements, room: Room, next: u64) -> u64 needs { Vk } fails { DriverError } {
+fn Gpu.allocate(gpu: Gpu, requirements: Requirements, room: Placement, next: u64) -> u64 needs { Vk } fails { DriverError } {
     let memories = Memories { types: [MemoryType {}; 32] }
     Vk.memories(gpu.calls.memories, gpu.connection.physical, mut memories)
     if memories.count.to_u64() > memories.types.len() { fail .MissingCall { name: "a valid memory type list" } }

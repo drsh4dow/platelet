@@ -1,0 +1,87 @@
+namespace core.xclip
+
+/// Reserve at most this much in the shared XWM queue for this batch, including
+/// up to four bytes for the wire layer's automatic round trip.
+priv const BATCH: u64 = 65_536
+
+/// Queue exactly one operation in the XWM's bounded output buffer. The header promises
+/// only a lower bound of zero. Report success to the requestor after the header has been
+/// accepted by the server. Failure to queue or an asynchronous X error cancels the ticket.
+pub fn Slot.send<T: std.Copy>(mut s: Slot, t: Ticket, c: core.Core, current: Option<Approval>, now: u64, mut x: wire.x11.Connection<T>, mut out: std.bytes.Bytes) -> Option<u64> {
+    if s.ticket != t || s.phase.next(.Sent).is_none() { return .None }
+    if out.len() > BATCH - PIECE - 32 || !s.allowed(t, c, current, now) { let _ = s.cancel(t); return .None }
+    let r = s.route?
+    let q = r.request
+    let number = match s.phase {
+        .Convert => try x.tell(wire.x11.ConvertSelection { requestor: q.requestor, selection: q.selection, target: q.target, property: q.property, time: q.time }, mut out)
+        .Delete | .FinalDelete => try x.tell(wire.x11.DeleteProperty { window: q.requestor, property: q.property }, mut out)
+        .Header => try x.tell(wire.x11.ChangeProperty { mode: .Replace, window: q.requestor, property: q.property, kind: r.incr, format: 32, data: [0, 0, 0, 0] }, mut out)
+        .Publish | .Terminator => try x.tell(wire.x11.ChangeProperty { mode: .Replace, window: q.requestor, property: q.property, kind: q.target, format: 8, data: s.data.view_of() }, mut out)
+        _ => return .None
+    }
+    let .Ok(after) = number else { let _ = s.cancel(t); return .None }
+    s.after = after
+    s.erase()
+    let _ = s.advance(.Sent, now)
+    .Some(after)
+}
+
+/// SelectionNotify normally arrives through SendEvent. PropertyNotify must come from the server.
+pub fn Slot.notified(mut s: Slot, t: Ticket, e: wire.x11.SelectionNotifyEvent, after: u64, now: u64) -> bool {
+    if s.ticket != t || s.phase != .AwaitNotify || after < s.after { return false }
+    let .Some(r) = s.route else { return false }
+    let q = r.request
+    if e.requestor != q.requestor || e.time != q.time || e.selection != q.selection || e.target != q.target { return false }
+    if e.property != q.property || now >= s.until { let _ = s.cancel(t); return false }
+    s.advance(.Notified, now)
+}
+
+pub fn Slot.changed(mut s: Slot, t: Ticket, e: wire.x11.PropertyNotifyEvent, after: u64, sent_by_app: bool, now: u64) -> bool {
+    if s.ticket != t || sent_by_app || after < s.after { return false }
+    let .Some(r) = s.route else { return false }
+    if r.request.requestor != e.window || r.request.property != e.atom { return false }
+    if now >= s.until { let _ = s.cancel(t); return false }
+    s.advance(if e.state == .Delete { .Deleted } else { .Changed }, now)
+}
+
+/// Attach the ticket to the XWM's reply note. Never delete on read: a short pipe write
+/// must keep the property in place, including across multiple GetProperty replies.
+pub fn Slot.query<T: std.Copy>(mut s: Slot, t: Ticket, c: core.Core, current: Option<Approval>, now: u64, mut x: wire.x11.Connection<T>, note: T, mut out: std.bytes.Bytes) -> Option<u64> {
+    if s.ticket != t || s.pending || (s.phase != .First && s.phase != .Fetch) { return .None }
+    if out.len() > BATCH - 32 || !s.allowed(t, c, current, now) { let _ = s.cancel(t); return .None }
+    let q = s.route?.request
+    let get = wire.x11.GetProperty { window: q.requestor, property: q.property, kind: wire.x11.Atom { id: 0 }, delete: false, long_offset: s.offset, long_length: (PIECE / 4).to_u32() }
+    let .Ok(number) = try x.ask(get, note, mut out) else { let _ = s.cancel(t); return .None }
+    s.pending = true
+    .Some(number)
+}
+
+pub fn Slot.reply(mut s: Slot, t: Ticket, p: wire.x11.GetPropertyReply, now: u64) -> bool {
+    if s.ticket != t || !s.pending || (s.phase != .First && s.phase != .Fetch) { return false }
+    s.pending = false
+    if now < s.until && s.accept(p, now) { return true }
+    let _ = s.cancel(t)
+    false
+}
+
+fn Slot.accept(mut s: Slot, p: wire.x11.GetPropertyReply, now: u64) -> bool {
+    let .Some(r) = s.route else { return false }
+    let n = p.value.len()
+    if s.phase == .First && p.kind == r.incr {
+        if p.format != 32 || n != 4 || p.bytes_after != 0 { return false }
+        let words = p.numbers()
+        let .Some(minimum) = words.next() else { return false }
+        s.minimum = minimum.to_u64()
+        s.incremental = true
+        return s.advance(.Incremental, now)
+    }
+    if p.kind != r.request.target || p.format != 8 || n > PIECE { return false }
+    if s.left != 0 && s.left.to_u64() != n + p.bytes_after.to_u64() { return false }
+    if p.bytes_after != 0 && (n == 0 || n % 4 != 0) { return false }
+    if n == 0 { return s.minimum == 0 && s.advance(.Empty, now) }
+    s.minimum = s.minimum.saturating_sub(n)
+    s.left = p.bytes_after
+    s.offset = if s.left == 0 { 0 } else { s.offset + (n / 4).to_u32() }
+    for b in p.value { s.data.push(b) }
+    s.advance(.Bytes, now)
+}

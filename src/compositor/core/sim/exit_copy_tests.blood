@@ -1,0 +1,184 @@
+namespace core
+
+@derive(Copy, Eq) priv enum ExitWake { Signal, Limit, Backlog, SleepError, LoanError, Lock }
+
+priv struct ExitClock {
+    now: u64
+    wake: ExitWake
+    heard: bool = false
+    sleeps: u64 = 0
+    drain: bool = false
+    stops: Vec<Notice> = []
+}
+
+priv layer SimExit(clock: view std.sync.Mutex<ExitClock>): events.Rest, Loans, Cards, Programs, Notices, Shares {
+    fn now() -> u64 { clock.with { mut c => c.now } }
+    fn sleep(until: Option<u64>) -> events.Woke fails { events.Sleepless } {
+        let (wake, sleeps) = clock.with { mut c =>
+            c.sleeps += 1
+            if c.drain && c.sleeps > 1 {
+                // Patience ran out in the last normal turn. There is one
+                // pending flip, so only the original display grace applies.
+                assert c.sleeps == 2 && until == .Some(c.now + 100_000_000)
+                c.now += 100_000_000
+            }
+            (c.wake, c.sleeps)
+        }
+        if sleeps > 10 || wake == .SleepError { fail events.Sleepless { reason: "lost wake source" } }
+        if wake == .Limit || wake == .Lock { .Again } else { .Asked }
+    }
+    fn change() -> Option<Loan> fails { SessionError } {
+        let wake = clock.with { mut c => if std.mem.replace(mut c.heard, true) { ExitWake.Signal } else { c.wake } }
+        if wake == .LoanError { fail .TakenOver }
+        if wake == .Backlog { return .Some(.MoreLogin) }
+        if wake == .Lock { return .Some(.Sleep(.Returned)) }
+        .None
+    }
+    fn forget(card: GpuId) { let _ = card; assert false }
+    fn let_go(card: GpuId, pause: u64) { let _ = (card, pause); assert false }
+    fn lend(card: GpuId, move fd: events.Owned) { let _ = card; fd.unmake(); assert false }
+    fn pause(card: GpuId, pause: u64) { let _ = (card, pause); assert false }
+    fn regain(card: GpuId) { let _ = card; assert false }
+    fn remove(card: GpuId) { let _ = card; assert false }
+    fn news() -> Option<CardNews> { .None }
+    fn favor(client: Option<ClientId>) { let _ = client }
+    fn start(words: [str], app: str, folder: str) fails { StartError } { let _ = words; let _ = app; let _ = folder; fail .Unreachable }
+    fn tell(notice: Notice) {
+        if notice is .StoppedCopy { .. } { clock.with { mut c => c.stops.push(notice.clone()) } }
+    }
+}
+
+priv fn exit_result(mut s: Session, wake: ExitWake) -> bool needs { Outside } {
+    try {
+        if wake == .Limit { s.run(.Some(0))? == .TimeUp }
+        else { s.run(.None)? == .Asked && wake != .SleepError && wake != .LoanError }
+    } catch {
+        SessionError.TakenOver => wake == .LoanError
+        events.Sleepless { .. } => wake == .SleepError
+        SessionError.NoCardLeft | SessionError.NoScreen | SessionError.Refused { .. } => false
+    }
+}
+
+test "a silent copy cannot delay exit, lose a charge or turn a failed wait into success" {
+    for wake in [ExitWake.Signal, .Limit, .Backlog, .SleepError, .LoanError] {
+        for elapsed in [0u64, 13_999_999_999, 14_000_000_000] {
+            let source = site([1], false)
+            assert source.does(.Draw) && source.does(.Drawn) && source.core.is_still()
+            let task = source.yard.engines[0].tasks[0]
+            let .Some(.Copy { rows, .. }) = task.transfer else { assert false; return }
+            let (gpu, texture, request) = (yard_gpu(0), task.texture, rows.request)
+            let .Some((commit, _)) = source.core.pictures.pending_carry(gpu, texture, request) else { assert false; return }
+            let now = source.now + elapsed
+            let clock = std.sync.Mutex.new(ExitClock { now, wake, drain: true })
+            let yard = std.sync.Mutex.new(std.mem.replace(mut source.yard, Yard {}))
+            let street = std.sync.Mutex.new(std.mem.replace(mut source.street, Street {}))
+            let Site { core, .. } = move source
+            let s = Session.new(move core, [gpu])
+            provide { SimExit(clock), YardPainter(yard), YardScreens(yard), YardSharing(yard, street), StreetClients(street), NoKeys(), NoChecks() } {
+                assert exit_result(mut s, wake)
+            }
+            let cause: CopyStop = if elapsed == 14_000_000_000 { .Deadline } else { .Shutdown }
+            let result = std.sync.Mutex.into_inner(move clock)
+            assert result.stops == [Notice.StoppedCopy { gpu, texture, request, cause }]
+            let flip = elapsed != 0 && (wake == .Signal || wake == .Limit)
+            assert result.sleeps == (if flip { 2 } else { 1 })
+            assert result.now == now + (if flip { 100_000_000 } else { 0 })
+            assert s.core.pictures.pending_carry(gpu, texture, request) == .Some((commit, 0))
+            assert s.core.pictures.copy_deadline().is_none() && s.core.buffers.copy_holds(commit) == 3
+            assert s.core.textures.pending_rows(gpu, texture) == .Some(rows)
+            assert s.core.textures.load(ACTOR) == (1u32, 524288u64)
+            assert s.core.textures.copy_trial(texture, gpu) == .Some((request.raw, true, true, false))
+            let y = std.sync.Mutex.into_inner(move yard)
+            assert y.engines[0].tasks == [task] && !y.canvases[0].free && y.fault.is_none()
+            let _ = std.sync.Mutex.into_inner(move street)
+        }
+    }
+}
+
+priv fn exit_step(mut s: Session, expected: Option<Ending>) -> bool needs { Outside } {
+    let result: Option<Option<Ending>> = try s.next()
+    result == .Some(expected)
+}
+
+/// A real lock picture is on its way. Hold its flip until the grace
+/// period ends; the source copy may reconcile in the meantime.
+test "a final lock frame gives late evidence no authority to show rows or retry" {
+    for lost in [false, true] {
+        let source = site([1], false)
+        assert source.does(.Draw) && source.does(.Drawn)
+        let task = source.yard.engines[0].tasks[0]
+        let .Some(.Copy { rows, .. }) = task.transfer else { assert false; return }
+        let (gpu, texture, request) = (yard_gpu(0), task.texture, rows.request)
+        let .Some((commit, _)) = source.core.pictures.pending_carry(gpu, texture, request) else { assert false; return }
+        let now = source.now
+        if lost { source.yard.loses_answer(0, 0) }
+        let clock = std.sync.Mutex.new(ExitClock { now, wake: .Lock })
+        let yard = std.sync.Mutex.new(std.mem.replace(mut source.yard, Yard {}))
+        let street = std.sync.Mutex.new(std.mem.replace(mut source.street, Street {}))
+        let Site { core, .. } = move source
+        let s = Session.new(move core, [gpu])
+        provide { SimExit(clock), YardPainter(yard), YardScreens(yard), YardSharing(yard, street), StreetClients(street), NoKeys(), NoChecks() } {
+            // A fresh slot may still need Made and Imported. Give the
+            // lock those turns before asking to end the session.
+            for _ in 0..4u64 {
+                assert exit_step(mut s, .None) && s.is_locked() && !s.is_covered()
+                if !s.core.is_still() { break }
+            }
+            assert !s.core.is_still() && s.ended_ns().is_none()
+            clock.with { mut c => c.wake = .Signal }
+            assert exit_step(mut s, .None)
+            assert s.ended_ns() == .Some(now) && s.lifetime.deadline() == .Some(now + 100_000_000)
+            assert s.core.pictures.pending_carry(gpu, texture, request) == .Some((commit, 0))
+            let version = s.core.pictures.version()
+            yard.with { mut y =>
+                y.answers.push(.CarryClosed { gpu, texture, request: CarryId { raw: request.raw + 1 } })
+                if lost { y.answers.push(.NotCarried { gpu, texture, request, error: .DeviceLost, end: .Disposed }) }
+            }
+            clock.with { mut c => c.now += 1 }
+            assert exit_step(mut s, .None) && s.core.buffers.copy_holds(commit) == 3
+            yard.with { mut y => y.ends(0, 0) }
+            clock.with { mut c => c.now = now + 99_999_999 }
+            assert exit_step(mut s, .None) && s.core.buffers.copy_holds(commit) == 2
+            assert s.core.pictures.carry_count() == 0 && s.core.textures.pending_rows(gpu, texture).is_none()
+            yard.with { mut y => y.answers.push(.CarryClosed { gpu, texture, request }) }
+            clock.with { mut c => c.now += 1 }
+            assert exit_step(mut s, .Some(.Asked)) && s.core.buffers.copy_holds(commit) == 2
+            assert s.core.pictures.version() == version && s.is_locked() && !s.is_covered()
+        }
+        let cause: CopyStop = if lost { .Uncertain(.DeviceLost) } else { .Shutdown }
+        assert std.sync.Mutex.into_inner(move clock).stops == [Notice.StoppedCopy { gpu, texture, request, cause }]
+        let y = std.sync.Mutex.into_inner(move yard)
+        assert y.fault.is_none() && y.engines[0].tasks.is_empty() && y.engines[1].tasks.is_empty()
+        assert y.displays[0].next.is_some() && !y.canvases[0].free
+        let _ = std.sync.Mutex.into_inner(move street)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn withdraw_copy(mut c: Core, now: u64) needs { Notices } {
+    c.pictures.withdraw(mut c.textures, now)
+}
+
+test "withdrawal identifies a departed app's transfer even when only the GPU still holds it" {
+    let source = site([1], false)
+    assert source.does(.Draw) && source.does(.Drawn)
+    let task = source.yard.engines[0].tasks[0]
+    let .Some(.Copy { rows, .. }) = task.transfer else { assert false; return }
+    let (gpu, texture, request) = (yard_gpu(0), task.texture, rows.request)
+    let .Some((commit, due)) = source.core.pictures.pending_carry(gpu, texture, request) else { assert false; return }
+    assert source.does(.Hide) && source.does(.Crash)
+    let held = source.core.buffers.copy_holds(commit)
+    assert held > 0
+    let clock = std.sync.Mutex.new(ExitClock { now: source.now, wake: .Signal, stops: Vec.with_capacity<Notice>(2) })
+    provide { SimExit(clock) } {
+        withdraw_copy(mut source.core, due - 1)
+        withdraw_copy(mut source.core, due)
+    }
+    assert std.sync.Mutex.into_inner(move clock).stops == [Notice.StoppedCopy { gpu, texture, request, cause: .Shutdown }]
+    assert source.core.buffers.copy_holds(commit) == held && source.core.textures.pending_rows(gpu, texture) == .Some(rows)
+    source.now = due
+    source.goes_on()
+    assert source.core.pictures.pending_carry(gpu, texture, request) == .Some((commit, 0))
+    assert source.does(.First(0))
+    assert source.core.pictures.carry_count() == 0 && source.yard.fault.is_none()
+}

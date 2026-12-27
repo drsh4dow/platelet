@@ -1,0 +1,108 @@
+namespace core.frame
+
+/// Has a GPU take `areas` of an app's memory. The first time it takes all of it.
+pub fn Textures.upload(mut t: Textures, id: core.TextureId, gpu: core.GpuId, from: core.Pixels, areas: core.Region, now: u64 = 0) needs { core.Painter } fails { TextureError } {
+    let copy = t.upload_areas(id, gpu, from, areas)
+    let load = t.reserve_upload(id, gpu, from, copy, now)?
+    core.Painter.upload(gpu, id, from, copy, load)
+}
+
+/// Reserve the destination and identity before the source owner posts
+/// the order. Include every region the painter may copy on retry.
+/// Only a successful reservation consumes a number.
+pub fn Textures.reserve_upload(mut t: Textures, id: core.TextureId, gpu: core.GpuId, from: core.Pixels, areas: core.Region, now: u64 = 0, share: u32 = MOST_ASKED) -> core.LoadId fails { TextureError } {
+    t.ask(id, gpu, from.w, from.h, .Memory, is_quick(areas.cut(from.all())), now, share)?
+}
+
+/// Has a GPU draw straight from an app's own GPU buffer.
+pub fn Textures.import(mut t: Textures, id: core.TextureId, gpu: core.GpuId, buffer: core.DmaBuf, now: u64 = 0) needs { core.Painter } fails { TextureError } {
+    let load = t.reserve_import(id, gpu, buffer, false, now)?
+    core.Painter.import(gpu, id, buffer, load)
+}
+
+/// A producer that lost its previous rows can provide new ones for the same texture.
+pub fn Textures.import_rows(mut t: Textures, id: core.TextureId, gpu: core.GpuId, buffer: core.DmaBuf, now: u64 = 0) needs { core.Painter } fails { TextureError } {
+    let load = t.reserve_import(id, gpu, buffer, true, now)?
+    core.Painter.import(gpu, id, buffer, load)
+}
+
+pub fn Textures.reserve_import(mut t: Textures, id: core.TextureId, gpu: core.GpuId, buffer: core.DmaBuf, rows: bool, now: u64 = 0) -> core.LoadId fails { TextureError } {
+    t.ask(id, gpu, buffer.w, buffer.h, if rows { .Rows } else { .Own }, !rows, now)?
+}
+
+/// Retiring a texture, losing its cache or ending the wait cannot
+/// authorize reuse of this number or the storage that it names.
+pub fn Textures.pending_load(t: Textures, id: core.TextureId, gpu: core.GpuId) -> Option<core.LoadId> {
+    let i = t.of(id)?
+    for c in t.all[i].on {
+        if c.gpu == .Some(gpu) && c.asked != 0 && c.load.raw != 0 { return .Some(c.load) }
+    }
+    .None
+}
+
+pub fn Textures.retained(t: Textures, id: core.TextureId, gpu: core.GpuId) -> bool {
+    t.of(id) is .Some(i) && t.all[i].on.any({ c => c.gpu == .Some(gpu) && c.uncertain })
+}
+
+@derive(Copy, Eq) priv enum Source { Memory, Own, Rows }
+
+priv fn Textures.ask(mut t: Textures, id: core.TextureId, gpu: core.GpuId, w: u32, h: u32, source: Source, quick: bool, now: u64, share: u32 = MOST_ASKED) -> core.LoadId fails { TextureError } {
+    let .Some(i) = t.of(id) else { fail .NoSuchTexture }
+    if t.all[i].ends || t.withdrawing { fail .NoSuchTexture }
+    if t.all[i].w != w || t.all[i].h != h { fail .WrongSize }
+    let client = t.all[i].client
+    let (asked, bytes) = t.load(client, t.all[i].theme, true)
+    let at = t.all[i].on.find_index { c => c.gpu == .Some(gpu) }
+    if at.is_none() { at = t.all[i].on.find_index { c => c.gpu.is_none() } }
+    let .Some(at) = at else { fail .TooMany }
+    let copy = t.all[i].on[at]
+    if copy.asked > 0 || asked >= MOST_ASKED { fail .Busy }
+    if t.blocked(id, gpu) || !t.load_room(i, gpu, share) { fail .Busy }
+    if copy.there {
+        let replacing = source == .Memory && copy.bytes > 0 || source == .Rows && copy.rows != .None
+        if !replacing && !(copy.repair && copy.bytes == 0 && source != .Memory) { fail .WrongKind }
+    }
+    let needs = if source == .Memory { copy_bytes(w, h) ?? { fail .TooMuchMemory } } else { 0 }
+    if bytes - copy.bytes + needs > MOST_BYTES { fail .TooMuchMemory }
+    let incoming = if source == .Rows { t.all[i].offered() } else { 0 }
+    if source == .Rows && (incoming == 0 || t.all[i].withheld(t.losses, incoming)) { fail .Busy }
+    if t.last_load.raw == std.u64.MAX { fail .TooMany }
+    let .Some(due) = load_due(now) else { fail .TooMany }
+    // The worker can expand a sparse retry after a partial write.
+    // Preserve damage on the wire for an atomic painter.
+    let small = if source == .Memory && (!copy.there || copy.repair || copy.may_read_all) {
+        is_quick(core.Region.of(core.Rect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }))
+    } else { quick }
+    t.last_load.raw += 1
+    t.all[i].on[at] = OnGpu { gpu: .Some(gpu), asked: 1, load: t.last_load, load_by_ns: due, quick: small, incoming, rows: if source == .Rows { .Stale } else { .None }, bytes: needs, ..copy }
+    t.last_load
+}
+
+fn Textures.answered(mut t: Textures, gpu: core.GpuId, texture: core.TextureId, load: core.LoadId, taken: bool) {
+    let .Some(i) = t.of(texture) else { return }
+    for c in 0..4u64 {
+        if t.all[i].on[c].gpu != .Some(gpu) { continue }
+        if load.raw == 0 || t.all[i].on[c].load != load || t.all[i].on[c].asked == 0 { return }
+        t.all[i].on[c].asked = 0
+        t.all[i].on[c].load = core.LoadId {}
+        t.all[i].on[c].load_by_ns = 0
+        // A late answer can settle residence, never validity.
+        let late = std.mem.replace(mut t.all[i].on[c].uncertain, false)
+        if late {
+            t.all[i].close_late(c, taken)
+            return
+        }
+        if !taken && t.all[i].on[c].cache != .Active { return }
+        let incoming = std.mem.replace(mut t.all[i].on[c].incoming, 0)
+        t.all[i].on[c].may_read_all = !taken && t.all[i].on[c].bytes != 0
+        if taken {
+            t.all[i].on[c].repair = false
+            t.all[i].on[c].there = true
+            t.all[i].on[c].imported = incoming
+            t.all[i].on[c].sampling = .Possible
+            if incoming != 0 && incoming == t.all[i].offered() { t.all[i].on[c].rows = .Current }
+        }
+        // A GPU that refused the first picture has nothing.
+        if !t.all[i].on[c].there && !t.all[i].on[c].freeing && t.all[i].on[c].cache == .Active { t.all[i].on[c] = OnGpu {} }
+    }
+}

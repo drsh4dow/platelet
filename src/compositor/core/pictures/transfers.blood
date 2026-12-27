@@ -1,0 +1,347 @@
+namespace core.pictures
+
+/// An import or copy holds one use until the GPU answers.
+@derive(Copy, Eq, Show) struct Work {
+    kind: Kind
+    gpu: core.GpuId
+    texture: core.TextureId
+    commit: core.Key
+    load: core.LoadId = core.LoadId {}
+    retained: bool = false
+    request: core.CarryId = core.CarryId {}
+    /// Zero outside a carry and after its one terminal outcome.
+    carry_due_ns: u64 = 0
+    /// Once the worker too has answered Unknown, only CarryClosed can settle it.
+    worker_unknown: bool = false
+}
+
+@derive(Copy, Eq, Show) enum Kind { TakesIn, Carries }
+
+priv const REST_NS: u64 = 250_000_000
+
+/// All pieces of a new picture are collected before the first texture is
+/// assigned. An earlier piece can have named this GPU buffer in the meantime.
+fn Piece.name_texture(mut piece: Piece, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, client: core.ClientId) -> bool {
+    if piece.front.texture != NO_TEXTURE { return true }
+    if !piece.is_shared() {
+        let .Some(b) = buffers.shown(piece.shows) else { return false }
+        if b.texture is .Some(id) { piece.front.texture = id; return true }
+    }
+    let .Ok(id) = try textures.add(client, piece.content.w.to_u32(), piece.content.h.to_u32()) else { return false }
+    piece.front.texture = id
+    if !piece.is_shared() { buffers.set_texture(buffers.shown_key(piece.shows), id) }
+    true
+}
+
+/// Notes all copies that it takes to have `next` on every GPU, and `send` starts them. False if that can't be.
+fn Pictures.book(mut p: Pictures, surfaces: core.surfaces.Surfaces, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, mut changes: core.frame.Changes, machine: core.gpus.Gpus, client: core.ClientId, gpus: Gpus, mut next: Look, now: u64 = 0, earlier: bool = false, picture: Option<PictureId> = .None, keep: bool = false) -> bool needs { core.Painter } {
+    for piece in mut next.pieces {
+        if !piece.name_texture(mut buffers, mut textures, client) { return false }
+    }
+    for i in 0..next.pieces.len() {
+        if !next.pieces[i].is_shared() {
+            if !p.take_in(mut buffers, mut textures, machine, mut next.pieces[i], gpus, now) { return false }
+            continue
+        }
+        let .Some(owner) = picture else { return false }
+        let .Some(piece) = next.pieces.get_view(i) else { return false }
+        let buffer = if earlier {
+            let .Some(saved) = surfaces.saved(piece.surface) else { return false }
+            saved.buffer
+        } else {
+            let .Some(surface) = surfaces.get(piece.surface) else { return false }
+            surface.now.buffer
+        }
+        let before = p.copies.len()
+        if !p.queue_piece(mut buffers, textures, mut changes, client, gpus, owner, i, piece, buffer) { return false }
+        if keep {
+            if surfaces.get(piece.surface) is .Some(s) && s.now.buffer == buffer {
+                next.pieces[i].source = .Current(buffer)
+            } else if p.copies.len() > before {
+                next.pieces[i].source = .Ordered(buffer)
+            } else {
+                buffers.hold(buffer)
+                next.pieces[i].source = .Held(buffer)
+            }
+        }
+    }
+    true
+}
+
+fn Pictures.queue_piece(mut p: Pictures, mut buffers: core.buffers.Buffers, textures: core.frame.Textures, mut changes: core.frame.Changes, client: core.ClientId, gpus: Gpus, owner: PictureId, i: u64, piece: Piece, buffer: core.Key) -> bool {
+    if i > std.u32.MAX.to_u64() { return false }
+    for gpu in gpus.all {
+        let .Some(gpu) = gpu else { continue }
+        if textures.blocked(piece.front.texture, gpu) { continue }
+        let whole = !textures.is_on(piece.front.texture, gpu)
+        let areas = piece.lacks_on(gpu, !whole)
+        if areas.is_empty() { continue }
+        if p.copies.len() == UPLOADS { return false }
+        buffers.hold(buffer)
+        p.copies.push(Copying { client, gpu, texture: piece.front.texture, buffer, picture: owner, at: i.to_u32(), whole, busy: piece.busy.has(p.rooms, gpu) })
+        changes.touch(piece.front.texture, areas)
+    }
+    true
+}
+
+/// Revisit a committed GPU buffer after an acquire point, a move or a GPU loss.
+fn Pictures.resume_gpu(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, machine: core.gpus.Gpus, id: PictureId, now: u64 = 0) needs { core.Painter } {
+    let .Some(q) = p.all.get(id.key) else { return }
+    let (gpus, waits) = (q.gpus, q.waits)
+    if q.newer().commit == q.refused { return }
+    let look = Look {}
+    let _ = p.all.change(id.key) { mut q =>
+        q.rests_until = 0
+        if waits { std.mem.swap(mut look, mut q.coming) } else { std.mem.swap(mut look, mut q.shown) }
+    }
+    let taken = true
+    for piece in mut look.pieces {
+        if piece.is_shared() { continue }
+        piece.ready = buffers.is_ready(piece.shows)
+        if !p.take_in(mut buffers, mut textures, machine, mut piece, gpus, now) { taken = false; break }
+    }
+    let _ = p.all.change(id.key) { mut q =>
+        if !taken { q.refused = look.commit }
+        if !waits { std.mem.swap(mut look, mut q.shown) } else if taken { std.mem.swap(mut look, mut q.coming) } else { q.waits = false }
+    }
+    if !taken && waits { p.discard(mut buffers, mut textures, id, move look) }
+}
+
+/// Has GPUs draw a GPU buffer from where it is. Those that can't read it get a copy from one that can, as soon as the
+/// app is done drawing.
+fn Pictures.take_in(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, machine: core.gpus.Gpus, mut piece: Piece, gpus: Gpus, now: u64 = 0) -> bool needs { core.Painter } {
+    // Only a metadata binding can precede acquire. Even then, the
+    // picture stays pending and a copy must wait for the actual pixels.
+    if !piece.ready && !core.Painter.imports_without_reading() { return true }
+    let .Some(buffer) = buffers.shown(piece.shows) else { return true }
+    let .Gpu(from) = buffer.source else { return true }
+    let (refused, content, format, needs_copy) = (buffer.refused, buffer.content, core.gpus.Format { code: from.format, modifier: from.modifier }, false)
+    let id = piece.front.texture
+    // Only acquired pieces hold the pixels fixed. A metadata import
+    // while waiting must not inherit the previous drawing's rows.
+    if piece.ready {
+        assert content != 0
+        if p.is_carried(id) { piece.carried = true }
+    } else { piece.carried = false }
+    let carrying = p.works.any { w => w.texture == id && w.kind == .Carries }
+    for gpu in gpus.all {
+        let .Some(gpu) = gpu else { continue }
+        if !machine.may_read(gpu, format) || refused.has(gpu) { piece.far.add(gpu) }
+        if piece.busy.has(p.rooms, gpu) || textures.blocked(id, gpu) { continue }
+        if !buffers.drawing_room(id, gpu, { => textures.gpus(id) }) { continue }
+        let there = textures.is_on(id, gpu)
+        if piece.far.has(gpu) {
+            if !piece.carried || !there {
+                let .Ok(ready) = try textures.can_load(id, gpu, now) else { return false }
+                if ready { needs_copy = true }
+            }
+            continue
+        }
+        if there || carrying || p.is_asked(.TakesIn, gpu, id) { continue }
+        match try textures.reserve_import(id, gpu, from, false, now) {
+            .Ok(load) => p.start_import(mut buffers, gpu, id, piece.shows, from, load)
+            .Err(.Busy) => {}
+            .Err(_) => return false
+        }
+    }
+    if !piece.ready || !needs_copy || carrying { return true }
+    let .Some(first) = producer(machine, textures.producer(id), format, refused) else { return false }
+    if p.works.any({ w => w.texture == id && w.kind == .TakesIn && !w.retained }) { return true }
+    let .Some(carrier) = piece.carrier(p.rooms, machine, textures, first, format, refused) else { return true }
+    if now > std.u64.MAX - CARRY_LIMIT_NS { return false }
+    let rows = textures.reserve_carry(id, carrier, from, content) catch {
+        e => {
+            if e != .Busy { return false }
+            for waiting in textures.readers(id, carrier, content).all {
+                if waiting is .Some(reader) && !buffers.drawing_pending(reader, id) {
+                    finish(mut buffers, mut textures, reader, id, piece.shows)
+                }
+            }
+            return true
+        }
+    }
+    buffers.hold(piece.shows)
+    p.works.push(Work { kind: .Carries, gpu: carrier, texture: id, commit: piece.shows, request: rows.request, carry_due_ns: now + CARRY_LIMIT_NS })
+    core.Painter.carry(carrier, id, from, rows)
+    piece.carried = true
+    true
+}
+
+/// When a complete batch has gone unanswered, leave the last place
+/// for work that cannot go elsewhere. Closure reopens the ordinary route.
+priv fn Piece.carrier(piece: Piece, rooms: Rooms, machine: core.gpus.Gpus, textures: core.frame.Textures, first: core.GpuId, format: core.gpus.Format, refused: Gpus) -> Option<core.GpuId> {
+    let id = piece.front.texture
+    for use_last in [false, true] {
+        if !piece.busy.has(rooms, first) && !textures.blocked(id, first) && textures.carry_room(id, first, use_last) { return .Some(first) }
+        let other = machine.available(format, refused, { gpu =>
+            gpu != first && !piece.busy.has(rooms, gpu) && !textures.blocked(id, gpu) && textures.carry_room(id, gpu, use_last)
+        })
+        if other.is_some() { return other }
+    }
+    .None
+}
+
+/// Reuse rows on their producer even if another capable GPU comes first now.
+priv fn producer(machine: core.gpus.Gpus, previous: Option<core.GpuId>, format: core.gpus.Format, refused: Gpus) -> Option<core.GpuId> {
+    if previous is .Some(gpu) && !refused.has(gpu) && machine.all().any({ g => g.id == gpu }) && machine.may_read(gpu, format) { return previous }
+    machine.carrier(format, refused)
+}
+
+/// Whether any picture shows this texture, with rows of it for other GPUs.
+priv fn Pictures.is_carried(p: Pictures, texture: core.TextureId) -> bool { p.all.all().any { q => q.shown.has_rows(texture) || q.waits && q.coming.has_rows(texture) } }
+
+fn Pictures.is_asked(p: Pictures, kind: Kind, gpu: core.GpuId, texture: core.TextureId) -> bool { p.works.any { w => w.kind == kind && w.gpu == gpu && w.texture == texture } }
+
+/// A GPU reads what a commit shows until it answers.
+priv fn Pictures.start_import(mut p: Pictures, mut buffers: core.buffers.Buffers, gpu: core.GpuId, texture: core.TextureId, commit: core.Key, from: core.DmaBuf, load: core.LoadId) needs { core.Painter } {
+    buffers.hold(commit)
+    p.works.push(Work { kind: .TakesIn, gpu, texture, commit, load })
+    core.Painter.import(gpu, texture, from, load)
+}
+
+/// Lets go of the GPU buffers that no picture shows any more, once every drawing that was asked for is done with them.
+pub fn Pictures.clean(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, mut changes: core.frame.Changes) needs { core.Painter } {
+    for s in p.swaps { changes.replace(s.old, s.new, s.areas) }
+    p.swaps.clear()
+    let order = p.departures
+    if order.depth > 0 {
+        let left = p.left.len()
+        for q in p.all.all() {
+            if left == 0 { break }
+            q.shown.keep_uses(buffers, mut p.left, mut left)
+            if q.waits && left > 0 { q.coming.keep_uses(buffers, mut p.left, mut left) }
+        }
+    }
+    // The next copy stays put across intervening GPU groups. Only
+    // resolve its name again when we reach its depth.
+    let copies = textures.has_detached()
+    let next = if copies { order.depth } else { 0u64 }
+    while order.depth != 0 {
+        if next == order.depth { next = p.drop_copies(mut textures, order.depth) }
+        order.pay(mut p.left, mut buffers, mut textures)
+    }
+    assert order.top == Position {} && p.left.is_empty()
+    if copies { let _ = p.drop_copies(mut textures, 0) }
+    p.departures = order
+    textures.forget_spent(mut buffers)
+}
+
+priv fn Pictures.drop_copies(p: Pictures, mut textures: core.frame.Textures, after: u64) -> u64 needs { core.Painter } {
+    textures.drop_detached(after) { key, texture =>
+        p.all.get(key) is .Some(q) && (q.shown.uses(texture) || q.waits && q.coming.uses(texture))
+    }
+}
+
+/// Take this once per scene. Renewal ran before the old picture advanced.
+pub fn Pictures.another_commit(mut p: Pictures) -> bool { std.mem.replace(mut p.behind, false) }
+
+/// Returning a texture can unblock a carry if the app already reused it.
+pub fn Pictures.needs_refresh(p: Pictures, e: core.PaintEvent) -> bool {
+    match e {
+        .Drawn { .. } => false
+        .Unused { texture, .. } => p.throttled || p.all.all().any { q => q.shown.uses(texture) || q.waits && q.coming.uses(texture) }
+        _ => true
+    }
+}
+
+/// Takes in what a GPU answered. The result is an app whose memory can't be read, and the buffer.
+pub fn Pictures.hear(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, e: core.PaintEvent, now: u64) -> Option<core.Key> needs { core.Painter } {
+    if p.close_load(mut buffers, e) { return .None }
+    if p.throttled { p.retry(e) }
+    if e is .Unused { gpu, texture, batch } { unused(mut buffers, mut textures, gpu, texture, batch); return .None }
+    if p.hear_gpu(mut buffers, mut textures, e, now) { return .None }
+    let (gpu, texture, load) = e.loaded()?
+    if load.raw == 0 { return .None }
+    let i = p.copies.find_index { c => c.sent && c.gpu == gpu && c.texture == texture && c.load == load }?
+    if e is .Refused { error: .Busy, .. } {
+        let id = p.copies[i].picture
+        if p.copies[i].superseded {
+            let .Some(old) = p.copies.try_remove(i) else { assert false; return .None }
+            p.end_upload(mut buffers, old)
+        } else {
+            p.copies[i].sent = false
+            p.copies[i].load = core.LoadId {}
+            p.copies[i].busy = true
+        }
+        let bit = p.busy_slot(gpu)
+        // The other GPU may have advanced to the back texture
+        // before this refusal. The same surface still needs Room.
+        let _ = p.all.change(id.key) { mut q =>
+            q.shown.wait_for_room(texture, bit)
+            q.coming.wait_for_room(texture, bit)
+        }
+        p.throttled = true
+        return .None
+    }
+    let copy = p.copies.try_remove(i) ?? { return .None }
+    p.end_upload(mut buffers, copy)
+    let .Refused { error, .. } = e else {
+        p.copied(copy, textures)
+        return .None
+    }
+    let blocked = textures.blocked(texture, gpu)
+    p.all.each { move _key, mut q =>
+        if !q.shown.uses(texture) && !q.coming.uses(texture) { return }
+        if !blocked { q.rest_upload(gpu, now.saturating_add(REST_NS)) }
+        q.lose(texture, gpu)
+    }
+    if error == .BadMemory { .Some(buffers.shown_key(copy.buffer)) } else { .None }
+}
+
+priv fn Pictures.hear_gpu(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, e: core.PaintEvent, now: u64) -> bool needs { core.Painter } {
+    let (gpu, texture) = match e {
+        .Taken { gpu, texture, .. } | .Refused { gpu, texture, .. } | .Carried { gpu, texture, .. } | .NotCarried { gpu, texture, .. } | .CarryClosed { gpu, texture, .. } => (gpu, texture)
+        _ => return false
+    }
+    let .Some(i) = p.works.find_index { w => w.gpu == gpu && w.texture == texture && w.is_told_by(e) } else { return false }
+    let .Some(work) = p.works.try_remove(i) else { return false }
+    let buffer = buffers.shown_key(work.commit)
+    if e is .Carried { buffer: rows, .. } { p.pass_on(mut buffers, mut textures, work, rows, now) }
+    buffers.let_go(work.commit)
+    let error = match e { .Refused { error, .. } | .NotCarried { error, .. } => error, _ => return true }
+    // That GPU will never read it. Whoever wants the picture next finds another way.
+    let never = error == .Unsupported || error == .BadMemory
+    if never { buffers.refuse(buffer, gpu) }
+    let bit = if error == .Busy { p.throttled = true; p.busy_slot(gpu) } else { 0 }
+    let rest = !never && error != .Busy && !textures.blocked(texture, gpu)
+    p.all.each { move _key, mut q =>
+        if !q.shown.uses(texture) && !(q.waits && q.coming.uses(texture)) { return }
+        // It can't even read the copy.
+        if never && work.kind == .TakesIn && q.newer().is_far(texture, gpu) { q.refused = q.newer().commit }
+        if rest && q.newer().uses(texture) && q.refused != q.newer().commit { q.rests_until = now.saturating_add(REST_NS) }
+        for piece in mut q.shown.pieces { if piece.front.texture == texture { piece.carried = false; if error == .Busy { piece.busy.add(bit) } } }
+        for piece in mut q.coming.pieces { if piece.front.texture == texture { piece.carried = false; if error == .Busy { piece.busy.add(bit) } } }
+    }
+    true
+}
+
+/// The GPUs that can't read a buffer take in the rows that another one copied it into.
+fn Pictures.pass_on(mut p: Pictures, mut buffers: core.buffers.Buffers, mut textures: core.frame.Textures, done: Work, rows: core.DmaBuf, now: u64 = 0) needs { core.Painter } {
+    let wanted = NO_GPU
+    for q in p.all.all() { for g in q.gpus.all { if g is .Some(gpu) && (q.shown.wants_rows(p.rooms, done.texture, gpu) || q.waits && q.coming.wants_rows(p.rooms, done.texture, gpu)) { wanted.add(gpu) } } }
+    for gpu in wanted.all {
+        let .Some(gpu) = gpu else { continue }
+        if textures.blocked(done.texture, gpu) || textures.is_on(done.texture, gpu) || p.is_asked(.TakesIn, gpu, done.texture) { continue }
+        if !buffers.drawing_room(done.texture, gpu, { => textures.gpus(done.texture) }) { continue }
+        // Capacity can change during the copy. A fresh attempt must
+        // pass can_load after a real vacancy before exporting again.
+        match try textures.reserve_import(done.texture, gpu, rows, true, now) {
+            .Ok(load) => p.start_import(mut buffers, gpu, done.texture, done.commit, rows, load)
+            .Err(error) => if error != .Busy {
+                p.all.each { move _key, mut q =>
+                    if q.gpus.has(gpu) && q.newer().is_far(done.texture, gpu) { q.refused = q.newer().commit }
+                }
+            }
+        }
+    }
+}
+
+/// Whether it holds that use of a GPU buffer.
+fn Look.shows(l: Look, commit: core.Key) -> bool { l.pieces.any { q => q.shows == commit } }
+
+priv fn Look.has_rows(l: Look, texture: core.TextureId) -> bool { l.pieces.any { q => q.front.texture == texture && q.ready && q.carried } }
+
+/// Whether that GPU can't read the buffer of the texture.
+priv fn Look.is_far(l: Look, texture: core.TextureId, gpu: core.GpuId) -> bool { l.pieces.any { q => q.front.texture == texture && q.far.has(gpu) } }
+
+priv fn Look.wants_rows(l: Look, rooms: Rooms, texture: core.TextureId, gpu: core.GpuId) -> bool { l.pieces.any { q => q.front.texture == texture && q.far.has(gpu) && !q.busy.has(rooms, gpu) } }

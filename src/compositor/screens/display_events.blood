@@ -1,0 +1,148 @@
+namespace screens
+
+fn Displays.next(mut d: Displays) -> Option<core.ScreenEvent> { d.events.pop_front() }
+
+/// The last report about the frame on this card and connector. A new
+/// submission or connection starts with no such report.
+fn Displays.waiting_for_connector(d: Displays, connector: core.Connector) -> bool {
+    for side in d.sides {
+        for p in side.pictures {
+            if p.connector == .Some(connector) { return p.pending is .Some(q) && q.waiting_for_connector }
+        }
+    }
+    false
+}
+
+/// Only this worker's exact ticket ends the read, including an unread
+/// order recovered after the thread stopped.
+fn CardSide.finish_cursor(mut s: CardSide, output: core.OutputId, ticket: u64) -> bool {
+    let .Some(at) = s.cursors.find_index({ c => c == (output, ticket) }) else { return false }
+    s.cursors.try_remove(at).is_some()
+}
+
+fn Displays.cursor_read(mut d: Displays, i: u64, output: core.OutputId, ticket: u64, result: core.CursorResult) {
+    if d.sides[i].finish_cursor(output, ticket) { d.events.push_back(.Cursor { output, ticket, result }) }
+}
+
+/// One validated report whose worker already owns the connector. Until it
+/// has a desktop slot it has no ledger entry, picture or public identity.
+struct WaitingMonitor {
+    order: u64
+    picture: Presentation
+    event: core.ScreenEvent
+}
+
+/// The worker can have at most eight live heads. An extra report beyond
+/// that bound cannot reserve anything, even when the desktop is full.
+priv fn Displays.wait_for_room(mut d: Displays, i: u64, move e: core.ScreenEvent) {
+    if d.sides[i].pictures.len() + d.sides[i].waiting.len() >= core.MONITOR_ROOM { return }
+    let .Connected { output, gpu, connector, w, h, .. } = e else { return }
+    let .Ok(key) = try core.Connector.named(gpu, connector) else { return }
+    let picture = Presentation { output, w, h, connector: .Some(key) }
+    d.sides[i].reserved_until = output.raw + 1
+    // Strictly increasing, non-repeating u32 output numbers bound this counter.
+    d.offers += 1
+    d.sides[i].waiting.push(WaitingMonitor { order: d.offers, picture, event: move e })
+}
+
+/// One withdrawal frees one place. Publish the oldest surviving offer
+/// after Gone, using the original number, layouts and display parameters.
+priv fn Displays.fill_place(mut d: Displays) {
+    let oldest: u64 = std.u64.MAX
+    let side: Option<u64> = .None
+    for i in 0..d.sides.len() {
+        if d.sides[i].waiting.is_empty() { continue }
+        let order = d.sides[i].waiting[0].order
+        if order < oldest { oldest = order; side = .Some(i) }
+    }
+    let .Some(i) = side else { return }
+    let .Some(waiting) = d.sides[i].waiting.try_remove(0) else { return }
+    let WaitingMonitor { picture, event, .. } = move waiting
+    d.sides[i].next_output = picture.output.raw + 1
+    d.sides[i].pictures.push(picture)
+    note(mut d.sides[i].ledger, event)
+    d.events.push_back(move event)
+}
+
+/// Validate the worker report before the ledger, the counter or Core
+/// sees it. The limit is for the entire desktop, across all workers.
+priv fn Displays.connect(mut d: Displays, i: u64, id: core.OutputId, gpu: core.GpuId, name: str, w: i32, h: i32, layouts: u64) fails { core.ConnectionError } {
+    let next = d.sides[i].next_output
+    if gpu.raw != d.sides[i].card.minor || id.raw >> PLACE != next >> PLACE { fail .WrongCard }
+    id.check(std.num.max(next, d.sides[i].reserved_until))?
+    let connector = core.Connector.check(gpu, name, w, h, layouts)?
+    let count: u64 = 0
+    for side in d.sides {
+        count += side.pictures.len()
+        if side.pictures.any({ p => p.connector == .Some(connector) }) || side.waiting.any({ w => w.picture.connector == .Some(connector) }) { fail .Duplicate }
+    }
+    if count >= core.MONITOR_ROOM { fail .Full }
+    d.sides[i].next_output = id.raw + 1
+    d.sides[i].pictures.push(Presentation { output: id, w, h, connector: .Some(connector) })
+}
+
+/// Check the worker's identity and proposal before answering the ledger or
+/// passing anything to the counter and Core.
+fn Displays.event(mut d: Displays, i: u64, move e: core.ScreenEvent) {
+    if d.sides[i].life != .Serving { return }
+    let id = match e {
+        .Cursor { output, ticket, result } => {
+            let current = d.sides[i].ledger.knows(output.raw)
+            d.cursor_read(i, output, ticket, if current { result } else { .Uncertain })
+            return
+        }
+        .Connected { output, .. } | .Gone { output } | .Flipped { output, .. } | .Cleared { output, .. }
+        | .Unknown { output, .. } | .Imported { output, .. } | .Failed { output, .. } => output
+    }
+    if e is .Connected { connector, gpu, w, h, layouts, refresh, .. } {
+        // Flight only proves retirement at fixed refresh. A worker cannot
+        // authorize longer reads, even on a connector advertising VRR.
+        if refresh.qualified.is_some() || refresh.tearing || refresh.minimum_millihertz != 0 { return }
+        if (try d.connect(i, id, gpu, connector, w, h, layouts.len())) is .Err(error) {
+            let name = if (try core.Connector.named(gpu, connector)).is_ok() { connector.clone() } else { "unknown" }
+            d.rejected = .Some(.Monitor { connector: name, reason: error.reason() })
+            if error == .Full { d.wait_for_room(i, move e) }
+            return
+        }
+    } else {
+        let .Some(at) = d.sides[i].pictures.find_index({ p => p.output == id }) else {
+            if e is .Gone { .. } { d.sides[i].waiting.retain { w => w.picture.output != id } }
+            return
+        }
+        match e {
+            .Gone { .. } => {
+                if d.panel_hold is .Some(h) && h.trial.panel.output == id { d.revoke_panel(i) }
+                // Losing the output also loses the chance to observe its clear.
+                // Cancel held release orders before discarding this last record.
+                let last = d.sides[i].pictures[at]
+                d.sides[i].spent.retain { o => !(o is .Release { output, fb } && output == id && last.holds(fb)) }
+                if d.sides[i].pictures[at].unknown() is .Some(lost) { d.events.push_back(lost) }
+                let _ = d.sides[i].pictures.try_remove(at)
+            }
+            .Flipped { submission, .. } => if !d.sides[i].pictures[at].report(submission, true) { return }
+            .Cleared { submission, .. } => if !d.sides[i].pictures[at].clear(submission) { return }
+            .Failed { submission: .Some(submission), .. } => if !d.sides[i].pictures[at].report(submission, false) { return }
+            .Imported { .. } | .Failed { submission: .None, .. } => if d.sides[i].pictures[at].pending.is_some() { return }
+            .Unknown { submission, .. } => {
+                if d.sides[i].pictures[at].last != .Some(submission) { return }
+                if d.sides[i].pictures[at].unknown().is_none() { return }
+                if d.panel_hold is .Some(h) && h.trial.panel.output == id { d.revoke_panel(i) }
+            }
+            .Cursor { .. } | .Connected { .. } => return
+        }
+    }
+    let withdrawn = e is .Gone { .. }
+    note(mut d.sides[i].ledger, e)
+    d.events.push_back(move e)
+    if withdrawn { d.fill_place() }
+}
+
+/// Notes what a card's thread said about a monitor.
+fn note(mut l: os.Ledger, e: core.ScreenEvent) {
+    match e {
+        .Connected { output, .. } => l.add(output.raw)
+        .Gone { output } => l.drop(output.raw)
+        .Flipped { output, .. } | .Failed { output, .. } | .Imported { output, .. } => l.answered(output.raw)
+        .Cursor { .. } | .Unknown { .. } | .Cleared { .. } => {}
+    }
+}

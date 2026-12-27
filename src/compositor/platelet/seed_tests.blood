@@ -9,9 +9,9 @@ priv const LEAVE_NS: u64 = RECOVERY_NS + 16 * REFRESH
 
 priv fn Scenario.split_ns(s: Scenario) -> u64 { if s == .Overlap { FLOOD_NS + 4 * MS } else { RECOVERY_NS } }
 
-priv struct Trial { scenario: Scenario, frozen_card: u32 = 0, cards: Vec<core.GpuId>, backdrop: core.Backdrop, faults: u64, first: core.Route, script: Vec<(u64, Happening)> }
+priv struct Trial { scenario: Scenario, frozen_card: u32 = 0, cards: Vec<core.GpuId>, backdrop: core.frame.Backdrop, faults: u64, first: core.Route, script: Vec<(u64, Happening)> }
 
-priv fn Trial.of(seed: u64, backdrop: core.Backdrop, scenario: Scenario) -> Trial {
+priv fn Trial.of(seed: u64, backdrop: core.frame.Backdrop, scenario: Scenario) -> Trial {
     if scenario == .Overlap {
         // Offset the third monitor's submission numbers from the first.
         return Trial {
@@ -78,6 +78,7 @@ priv fn Trial.of(seed: u64, backdrop: core.Backdrop, scenario: Scenario) -> Tria
 
 @derive(Eq, Show) priv struct History {
     events: Vec<(u64, Happening)>
+    previews: Vec<SeedPreview>
     visible: Vec<(u32, u64)>
     turns: u64
     elapsed_ns: u64
@@ -92,6 +93,7 @@ priv fn Trial.play(t: Trial, ending: Ending, reports: UnknownReports, m: view st
     m.with { mut machine =>
         machine = Sim.new(t.script)
         machine.recording = true
+        machine.previews = Vec.with_capacity<SeedPreview>(SEED_PREVIEWS)
         for card in t.cards {
             let period_ns = if t.scenario == .Rebuild || card.raw != t.frozen_card && card.raw < 2 { REFRESH / 2 } else { REFRESH }
             machine.samples.push(Samples {})
@@ -111,8 +113,12 @@ priv fn Trial.play(t: Trial, ending: Ending, reports: UnknownReports, m: view st
         machine.at(LEAVE_NS, .Press(46))
     }
     record.with { mut r => r = Record.new() }
-    let c = core.Core.new(settings.Settings {}, t.backdrop)
-    c.detour(core.Detour { connector: SEED_CONNECTORS[0].clone(), route: t.first })
+    let chosen = settings.read("[monitors.DP-1]\nturn = \"quarter\"").settings
+    let c = core.Core.new(move chosen, t.backdrop)
+    // The burst starts with every sender already connected. Joining during
+    // the burst would consume the same 64 slots as the requests under test.
+    for raw in 1..=REQUESTS { c.apps.join(core.ClientId { raw }, .App) }
+    c.monitors.detour(core.Detour { connector: SEED_CONNECTORS[0].clone(), route: t.first })
     let session = core.Session.new(move c, t.cards)
     let result: Option<core.Ending> = try session.run(.Some(LEAVE_NS + REFRESH))
     ended(session, record)
@@ -133,8 +139,9 @@ priv fn Trial.check(t: Trial, after: Sim, counts: Record, result: Option<core.En
     assert after.let_go.len() == pauses * t.cards.len() && after.late.is_empty() && counts.switches == pauses
     assert counts.runs.len() == t.cards.len()
     for run in counts.runs {
-        let id = run.output.raw
-        assert run.gpu.raw == id && run.connector == SEED_CONNECTORS[id.to_u64()]
+        let id = run.gpu.raw
+        assert run.output == sim_output(id)
+        assert run.connector == SEED_CONNECTORS[id.to_u64()]
         let actual = after.frames.count { f => f.0 == id }
         assert run.frames == actual
         after.check_unknowns(run, reports)
@@ -145,25 +152,17 @@ priv fn Trial.check(t: Trial, after: Sim, counts: Record, result: Option<core.En
         let completed = after.history.count { e => e.1 is .Observed(.Copied(ticket, true)) && ticket.output == run.output }
         assert run.copies == completed && (completed == 0 || run.copiers.len() == 1 && run.copiers[0] == gpu_id(id))
         assert run.gone == panel.disconnected
+        // Unplug retires the images without inventing a presentation report.
+        // The recorder and the simulated card must still name the same order.
+        if panel.pending is .Some(submission) {
+            assert run.flying is .Some(f) && f.submission == submission && run.submission == submission
+        } else { assert run.flying.is_none() }
         if run.gone { continue }
         if t.scenario == .Refusal && id == 0 {
             assert run.refused == 1
             assert after.frames.any({ f => f.0 == 0 && f.1 > 176 * MS && f.1 <= 208 * MS })
         }
-        if panel.pressure {
-            let routes: Vec<core.Route> = []
-            for (_, what) in after.history {
-                if what is .Observed(.Route(output, route)) && output == run.output { routes.push(route) }
-            }
-            let g = gpu_id(1)
-            let expected: Vec<core.Route> = [core.Route.Straight(g), .Copied(g), .Pulled(g), .Own, .Straight(g)]
-            if t.backdrop == .Moving { expected.push(.Copied(g)) }
-            assert routes == expected
-            if t.backdrop == .Moving {
-                assert after.frames.any({ f => f.0 == 0 && f.1 > 180 * MS && f.1 < RECOVERY_NS })
-            }
-            assert panel.full && panel.retry.is_none() && run.copy_failures == 1
-        }
+        if panel.pressure { t.check_pressure(after, run, panel) }
         if frozen && id == t.frozen_card && t.backdrop == .Moving {
             let .Some(loss) = panel.loss else { assert false; continue }
             assert run.commits == run.frames + 1 && panel.unknown == panel.pending && panel.pending.is_some()
@@ -186,13 +185,29 @@ priv fn Trial.check(t: Trial, after: Sim, counts: Record, result: Option<core.En
             assert after.frames.contains((id, RECOVERY_NS + tick * period)) == !(frozen && id == t.frozen_card)
         }
     }
-    History { events: after.history.clone(), visible: after.frames.clone(), turns: after.sleeps, elapsed_ns: after.now }
+    after.check_previews()
+    History { previews: after.previews.clone(), events: after.history.clone(), visible: after.frames.clone(), turns: after.sleeps, elapsed_ns: after.now }
+}
+
+priv fn Trial.check_pressure(t: Trial, after: Sim, run: Run, panel: Panel) {
+    let routes: Vec<core.Route> = []
+    for (_, what) in after.history {
+        if what is .Observed(.Route(output, route)) && output == run.output { routes.push(route) }
+    }
+    let g = gpu_id(1)
+    let expected: Vec<core.Route> = [core.Route.Straight(g), .Copied(g), .Pulled(g), .Own, .Straight(g)]
+    if t.backdrop == .Moving { expected.push(.Copied(g)) }
+    assert routes == expected
+    if t.backdrop == .Moving {
+        assert after.frames.any({ f => f.0 == 0 && f.1 > 180 * MS && f.1 < RECOVERY_NS })
+    }
+    assert panel.full && panel.retry.is_none() && run.copy_failures == 1
 }
 
 /// No further resume comes to restart the output. Loss costs a 10 ms
 /// backoff, the refused import a further 20 ms, then two imports and a draw.
 priv fn Sim.rebuilt(m: Sim, wait: bool) {
-    let output = core.OutputId { raw: 2 }
+    let output = sim_output(2)
     let panel = m.panels[2]
     let .Some(lost) = m.history.find_index({ e => e.1 == .Observed(.Lost(output)) }) else { assert false; return }
     let .Some(refused) = m.history.find_index({ e => e.1 == .Observed(.RefusedReplacement(output)) }) else { assert false; return }
@@ -213,7 +228,7 @@ priv fn Sim.rebuilt(m: Sim, wait: bool) {
 /// burst. The first one may already be in flight, so also follow the drawings
 /// started under load to their own refreshes.
 priv fn Sim.burst(m: Sim) {
-    assert m.flushed == REQUESTS
+    assert m.flushed == REQUESTS && m.offered == 2 * REQUESTS
     // The client also lists itself. Inspect the session's own wake before
     // that independent source can hide a forgotten runnable batch.
     let batches: u32 = 0
@@ -261,9 +276,9 @@ priv fn Sim.burst(m: Sim) {
 priv fn Sim.submitted(m: Sim, id: u32, at: u64, drained: u64, next: u64) {
     for (now, action) in m.history {
         if now < at || now >= next { continue }
-        if action is .Observed(.Commit(output, fb, submission, .None)) && output.raw == id {
+        if action is .Observed(.Commit(output, fb, submission, .None)) && output == sim_output(id) {
             assert now < drained
-            assert m.history.contains((next, Happening.Shows { output: id, submission }))
+            assert m.history.contains((next, Happening.Shows { output, submission }))
             assert m.history.any({ e => e.0 == next && e.1 is .Observed(.Visible(o, shown, _)) && o == output && shown == fb })
             return
         }
@@ -283,7 +298,7 @@ priv fn Sim.fresh_picture(m: Sim, id: u32, at: u64, drained: u64, due: u64) {
     for (now, action) in m.history {
         if now < at || now > due { continue }
         match action {
-            .Observed(.Request(job)) if job.step.is_some() && job.ticket.output.raw == id && asked.is_none() => {
+            .Observed(.Request(job)) if job.step.is_some() && job.ticket.output == sim_output(id) && asked.is_none() => {
                 assert now < drained && now < at + period
                 asked = .Some(job)
             }
@@ -295,11 +310,11 @@ priv fn Sim.fresh_picture(m: Sim, id: u32, at: u64, drained: u64, due: u64) {
                 assert now < drained && now < at + period
                 heard = true
             }
-            .Observed(.Commit(output, fb, _, .None)) if output.raw == id && finished == .Some(fb) => {
+            .Observed(.Commit(output, fb, _, .None)) if output == sim_output(id) && finished == .Some(fb) => {
                 assert heard && now < due
                 committed = true
             }
-            .Observed(.Visible(output, fb, step)) if output.raw == id && committed && finished == .Some(fb) => {
+            .Observed(.Visible(output, fb, step)) if output == sim_output(id) && committed && finished == .Some(fb) => {
                 assert now == due && asked is .Some(job) && job.step == .Some(step)
                 visible = true
             }
@@ -328,12 +343,12 @@ test "fixed seeds: a frozen display leaves the other monitors and keyboard respo
             let record = std.sync.Mutex.new(Record.new())
             provide {
                 std.sys.Clock.Test, SimKernel(m), SimTime, SimSignals(m), SimLogin(m), SimCards(m), SimDrawing(m)
-                SimNotices(m), SimPainters(m), SimDisplays(m), SeedClients(m), NotedCalls(record), SeedScreens(m)
+                SimNotices(m), SimPainters(m), SimDisplays(m), NoChecks, NoSharing(), SeedClients(m), NotedCalls(record), SeedScreens(m)
                 SeedDrawing(m), SeedEchoes(m), NotedScreens(record), SeedUnknowns(m, record), NotedSeat(record), SeedInput(m), NotedPainter(record), SimRest(listing), SeedRest(m)
             } {
                 for scenario in [Scenario.Normal, .Reverse, .Pressure, .Refusal, .Rebuild, .Overlap] {
                     if seed != 0 && scenario != .Normal { continue }
-                    for backdrop in [core.Backdrop.Moving, .Still] {
+                    for backdrop in [core.frame.Backdrop.Moving, .Still] {
                         if (scenario == .Refusal || scenario == .Rebuild || scenario == .Overlap) && backdrop == .Still { continue }
                         provide { std.sys.Host } {
                             std.sys.Stdio.eprintln("seed $seed $backdrop $scenario build $build $reports: PLATELET_REPLAY_SEED=$seed BLOOD_NO_VERDICT_CACHE=1 blood test src/compositor/platelet/seed_tests.blood --show-output")
@@ -351,6 +366,7 @@ test "fixed seeds: a frozen display leaves the other monitors and keyboard respo
                             assert after == partial && after == Trial.of(seed, backdrop, scenario).play(.After, reports, m, record, listing)
                         }
                         let split = scenario.split_ns()
+                        assert full.previews.filter({ p => p.now < split }) == partial.previews.filter({ p => p.now < split })
                         assert full.events.filter({ e => e.0 < split }) == partial.events.filter({ e => e.0 < split })
                     }
                 }
@@ -370,39 +386,60 @@ test "fixed seeds: a frozen display leaves the other monitors and keyboard respo
     }
 }
 
-/// M1 rejects every client message. Keep the source runnable through several
+/// Each app asks about an object it never made. Keep the source runnable through several
 /// refreshes and check one refusal per sender while the other sources run.
 priv const FLOOD_NS: u64 = 300 * MS
 priv const REQUESTS: u32 = 64 * 200 + 1
 
+priv fn finish_seed_errors(move pending: std.sync.Mutex<bool>) {
+    assert !std.sync.Mutex.into_inner(move pending)
+}
+
 priv layer SeedClients(m: view std.sync.Mutex<Sim>): core.Clients, os.Sources needs { os.Sources } {
+    let pending: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    defer finish_seed_errors(move pending)
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
         m.with { mut s =>
-            if s.dropped < REQUESTS { into.wake_at("clients", FLOOD_NS, s.dropped.to_u64()) }
+            if s.offered < 2 * REQUESTS { into.wake_at("clients", FLOOD_NS, s.offered.to_u64()) }
         }
     }
     fn hear() { os.Sources.hear() }
-    fn next(mut message: core.Message) -> bool {
-        m.with { mut s =>
+    fn next(mut message: core.Message) -> Option<core.ClientEvent> {
+        let raw = m.with { mut s =>
             assert s.input_flushed && s.typed.is_empty()
-            if s.now < FLOOD_NS || s.offered == REQUESTS { return false }
-            assert s.offered == s.dropped
+            if s.now < FLOOD_NS || s.offered == 2 * REQUESTS { return Option<u32>.None }
+            assert s.dropped == std.num.min(s.offered, REQUESTS)
             s.offered += 1
-            message.client = core.ClientId { raw: s.offered }
-            message.object = 1
-            true
+            .Some(s.offered)
+        }?
+        // Drain the departures after the requests. Each dropped app leaves
+        // once, with no further request, in the order of swap removal.
+        if raw > REQUESTS {
+            let id = if raw == REQUESTS + 1 { 1u32 } else { 2 * REQUESTS - raw + 2 }
+            return .Some(.Left { client: core.ClientId { raw: id }, reason: .Dropped })
         }
+        message.object = std.u32.MAX
+        message.opcode = std.u16.MAX
+        message.body.clear()
+        message.descriptors = 0
+        .Some(.Request { client: core.ClientId { raw } })
     }
-    fn drop(client: core.ClientId, code: u32, reason: str) {
+    fn send(client: core.ClientId, event: [u8], fds: [events.Lent]) {
+        assert fds.is_empty() && event.len() >= 8 && event.load_u32_le(0) == 1
+        assert event.load_u32_le(4).to_u64() == event.len() * 65536
+        let raw = wire.wl.Raw { opcode: 0, body: event[8..], descriptors: 0 }
+        let reply = try wire.wl_display.Event.decode(raw, 1) { _, _ => false }
+        assert reply is .Ok(.Error { object_id, code, message }) && object_id == 1 && code == wire.wl_display.Error.InvalidObject.to_raw() && !message.bytes().is_empty()
+        m.with { mut s => assert client.raw == s.dropped + 1 && client.raw == s.offered }
+        pending.with { mut p => assert !std.mem.replace(mut p, true) }
+    }
+    fn drop(client: core.ClientId) {
+        pending.with { mut p => assert std.mem.replace(mut p, false) }
         m.with { mut s =>
-            assert client.raw == s.dropped + 1 && client.raw == s.offered && code == 0 && !reason.is_empty()
+            assert client.raw == s.dropped + 1 && client.raw == s.offered
             s.dropped += 1
         }
-    }
-    fn send(client: core.ClientId, object: u32, opcode: u16, words: [u32], fds: [events.Lent]) {
-        let _ = (client, object, opcode, words.len(), fds.len())
-        assert false
     }
     fn flush() {
         m.with { mut s =>
@@ -412,6 +449,14 @@ priv layer SeedClients(m: view std.sync.Mutex<Sim>): core.Clients, os.Sources ne
             s.flushed = s.dropped
         }
     }
+    fn take(client: core.ClientId) -> Option<events.Owned> { let _ = client; .None }
+    fn close(move fd: events.Owned) { fd.unmake(); assert false }
+    fn keep(move fd: events.Owned) -> events.Lent { let lent = fd.lend(); fd.unmake(); assert false; lent }
+    fn let_go(fd: events.Lent) { let _ = fd; assert false }
+    fn publish(bytes: [u8]) -> Option<events.Lent> { let _ = bytes; assert false; .None }
+    fn reserve(client: core.ClientId, bytes: u64) -> bool { let _ = client; let _ = bytes; true }
+    fn handoff(client: core.ClientId, event: [u8], pipe: events.Lent) -> bool { let _ = client; let _ = event; let _ = pipe; false }
+    fn is_behind(client: core.ClientId) -> bool { let _ = client; false }
 }
 
 /// Count exercised boundaries, including ordered pairs, only after the observed

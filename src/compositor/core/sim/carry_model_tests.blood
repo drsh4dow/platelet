@@ -1,0 +1,124 @@
+namespace core
+
+/// One visible drawing, a fixed route and three attempts. Stop at
+/// the first import or exhaustion. An expired use can still get its
+/// first worker answer. After Unknown only positive closure suffices.
+@derive(Copy, Eq, Hash, Show) enum CopyPhase { Waiting, Expired, Unresolved, Rest, Stopped, Imported }
+@derive(Copy, Eq, Hash, Show) struct CopyTrial {
+    phase: CopyPhase = .Waiting
+    attempt: u64 = 1
+    left_ns: u64 = 14_000_000_000
+    suspect: bool = false
+}
+
+@derive(Copy, Eq, Show) enum CopyInput {
+    Idle, Room, Before, Due, Later, Finish, FinishAtLimit, Lose, LoseAtLimit,
+    Refuse, FailedHandoff, PrematureClose, Duplicate, OldClose, OldDelivery, OldFailure
+}
+
+fn CopyTrial.held(s: CopyTrial) -> bool { s.phase == .Unresolved || s.phase == .Expired }
+fn CopyTrial.active(s: CopyTrial) -> bool { s.phase == .Waiting || s.held() }
+
+priv fn CopyTrial.retry(s: CopyTrial) -> CopyTrial {
+    if s.attempt == 3 { return CopyTrial { phase: .Stopped, left_ns: 0, ..s } }
+    CopyTrial { attempt: s.attempt + 1, suspect: s.suspect }
+}
+
+fn CopyTrial.after(s: CopyTrial, a: CopyInput) -> CopyTrial {
+    if a == .Before { return CopyTrial { left_ns: 1, ..s } }
+    if s.phase == .Rest && (a == .Due || a == .Later) { return s.retry() }
+    if !s.active() { return s }
+    let lost = CopyTrial { phase: .Unresolved, left_ns: 0, suspect: true, ..s }
+    if a == .Lose || a == .LoseAtLimit { return lost }
+    if a == .FinishAtLimit { return lost.retry() }
+    if s.held() {
+        if a == .Finish || a == .FailedHandoff || a == .Refuse && s.phase == .Expired { return lost.retry() }
+        return s
+    }
+    match a {
+        .Due | .Later => CopyTrial { phase: .Expired, ..lost }
+        .Finish => CopyTrial { phase: .Imported, attempt: s.attempt, left_ns: 0 }
+        .Refuse => if s.attempt == 3 { s.retry() } else { CopyTrial { phase: .Rest, left_ns: 250_000_000, ..s } }
+        _ => s
+    }
+}
+
+fn CopyTrial.stop(s: CopyTrial, a: CopyInput) -> Option<CopyStop> {
+    if s.phase != .Waiting { return .None }
+    match a {
+        .Due | .Later | .FinishAtLimit | .LoseAtLimit => .Some(.Deadline)
+        .Lose => .Some(.Uncertain(.DeviceLost))
+        .Refuse if s.attempt == 3 => .Some(.Exhausted(.OutOfMemory))
+        _ => .None
+    }
+}
+
+@derive(Copy) struct CopyTrialModel { sleeps: bool = false }
+
+impl verify.Model<CopyTrial, CopyInput> for CopyTrialModel {
+    fn init(_m: Self, mut out: Vec<CopyTrial>) { out.push(CopyTrial {}) }
+    fn actions(_m: Self, s: CopyTrial, mut out: Vec<CopyInput>) {
+        // Try refusal even on an empty queue and after Unknown.
+        // Observe false and the resulting state on those edges too.
+        for a in [CopyInput.Idle, .Room, .Later, .Refuse, .OldClose, .OldDelivery, .OldFailure] { out.push(a) }
+        if s.left_ns > 1 { out.push(.Before) }
+        if s.left_ns > 0 { out.push(.Due) }
+        out.push(.Finish)
+        if s.phase == .Waiting || s.phase == .Expired { out.push(.Lose); out.push(.PrematureClose) }
+        if s.phase == .Waiting { out.push(.FinishAtLimit); out.push(.LoseAtLimit) }
+        if s.phase == .Expired { out.push(.FailedHandoff) }
+        if s.phase == .Unresolved { out.push(.Duplicate) }
+    }
+    fn step(m: Self, s: CopyTrial, a: CopyInput) -> Option<CopyTrial> {
+        if a == .Finish && !s.active() { return .None }
+        if m.sleeps && a == .Due { return .Some(s) }
+        .Some(s.after(a))
+    }
+    fn check(_m: Self, s: CopyTrial, mut broken: Vec<verify.FailureId>) {
+        if s.attempt == 0 || s.attempt > 3 || s.phase == .Rest && s.attempt == 3 ||
+            (s.left_ns != 0) != (s.phase == .Waiting || s.phase == .Rest) || s.held() && !s.suspect {
+            broken.push(verify.FailureId.invariant("copy", .Custom("request lifetime")))
+        }
+    }
+}
+
+impl verify.Named<CopyInput> for CopyTrialModel {
+    fn action_name(_m: Self, a: CopyInput) -> str { "$a" }
+}
+
+@derive(Copy, Eq) priv enum CopyWish { Armed, Disarmed, Open, Settled }
+@derive(Copy, Eq) priv enum CopyLaw { Clock, Worker }
+
+impl verify.Temporal<CopyTrial, CopyInput, CopyWish, CopyLaw> for CopyTrialModel {
+    fn holds(_m: Self, w: CopyWish, s: CopyTrial) -> bool {
+        let done = s.phase == .Stopped || s.phase == .Imported
+        match w {
+            .Armed => s.left_ns > 0
+            .Disarmed => s.left_ns == 0
+            .Open => !done
+            .Settled => done
+        }
+    }
+    fn law(_m: Self, a: CopyInput) -> Option<CopyLaw> {
+        match a { .Due => .Some(.Clock), .Finish => .Some(.Worker), _ => .None }
+    }
+    fn law_bit(_m: Self, law: CopyLaw) -> u8 { if law == .Clock { 0 } else { 1 } }
+}
+
+/// Assume time advances and due turns run. Require eventual positive
+/// worker evidence separately, only for settlement of retained uses.
+priv fn copy_progress(sleeps: bool, settle: bool, worker: bool) -> verify.Proof<CopyInput> needs { std.test.Asserts } {
+    let sp = verify.spec<CopyTrialModel, CopyTrial, CopyInput>(CopyTrialModel { sleeps })
+    let props: Vec<verify.Property<CopyWish>> = [.LeadsTo { trigger: .Armed, response: .Disarmed }]
+    if settle { props.push(.LeadsTo { trigger: .Open, response: .Settled }) }
+    let fair: Vec<verify.Fairness<CopyLaw>> = [.Weak { law: .Clock }]
+    if worker { fair.push(.Weak { law: .Worker }) }
+    sp.try_liveness_of(sp.explore(.{ name: "copy" }), props, fair, .{ name: "copy" })
+}
+
+test "a deadline ends the request but cannot guarantee the end of a read" {
+    copy_progress(false, false, false).assert_proved()
+    copy_progress(false, true, true).assert_proved()
+    verify.breaks("missed timer", copy_progress(true, false, false), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+    verify.breaks("silent worker", copy_progress(false, true, false), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+}

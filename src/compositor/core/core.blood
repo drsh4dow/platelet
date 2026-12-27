@@ -1,218 +1,453 @@
 namespace core
 
-/// Every decision the compositor makes. It reaches the world only through the four services
+/// Every decision the compositor makes. It reaches the world only through the services
 /// in `services/`, so a test can run a whole session without a GPU, a monitor or a clock.
+///
+/// Each part owns its state: only the folder that declares it can change what is inside. `turn` says who
+/// hears what in which order, and `settle` how the others find out.
 pub struct Core {
+    pub apps: core.apps.Apps
+    pub x11: core.x11.Bridge
+    pub gpus: core.gpus.Gpus
+    pub buffers: core.buffers.Buffers
+    pub surfaces: core.surfaces.Surfaces
+    pub toplevels: core.toplevels.Toplevels
+    pub pictures: core.pictures.Pictures
+    priv captures: core.captures.Captures
+    pub lock: core.lock.Lock
+    pub prompt: core.lock.Prompt
+    priv controls: Controls = Controls {}
+    priv shell: Feed
+    priv lock_feed: LockFeed
+    priv early: EarlyKeys = EarlyKeys {}
+    priv terminal: Terminal = .Unsupported
+    priv order: AppOrder = AppOrder {}
+    pub panels: core.panels.Panels
+    pub desk: core.desk.Desk
+    pub data: core.data_device.Data
+    pub input: core.input.Input
+    pub activation: core.xdg_activation.Activation = core.xdg_activation.Activation.unavailable()
+    pub monitors: core.frame.Monitors
+    pub outputs: core.outputs.Outputs
+    pub advice: core.advice.Advice
+    pub pointer: core.pointer.Pointer
+    priv cursors: Cursors = Cursors {}
+    pub textures: core.frame.Textures
     priv settings: settings.Settings
-    priv outputs: Vec<Output>
-    /// Back to front. The last one has keyboard focus.
-    priv windows: Vec<Window>
-    priv lock: Lock
-    priv held: Held
-    priv backdrop: Backdrop
-    priv detour: Detour
-    /// Another virtual terminal has the displays.
-    priv paused: bool
-    priv leaving: bool
-    priv finishing: bool
-    priv serial: u32
+    priv control: CommandSlot = CommandSlot {}
+    priv settings_version: u64 = 0
+    priv request: FocusRequest = .Unused
+    priv agency: Agency = Agency {}
     priv message: Message
-    priv scratch: Scratch
     /// An exhausted batch still needs a chance to see the end of the queue.
     priv more: bool = false
 }
 
-/// Shared with the scene: every window may need one quad.
-const WINDOW_ROOM: u64 = 256
-
 /// Requests handled per turn, so one busy app cannot starve input or frames.
-priv const MESSAGES_PER_TURN: u64 = 64
-priv const MESSAGE_WORDS: u64 = 1024
-priv const MESSAGE_FDS: u64 = 32
+const MESSAGES_PER_TURN: u64 = 64
 /// One read and a full set of lost releases from each of 64 keyboards, plus terminal changes.
 priv const INPUTS_PER_TURN: u64 = 64 * (64 + 768 + 1)
-/// Separate allowances for display reports and drawings, up to 64 workers with 64 answers each.
+/// Separate allowances for password checks, display reports, sharing and drawings, up to 64 workers with 64 answers each.
 priv const RESULTS_PER_TURN: u64 = 64 * 64
 
-/// What monitors show behind windows. The moving one asks for a new frame at every refresh.
-@derive(Copy, Eq, Show) pub enum Backdrop { Still, Moving }
-
-pub fn Core.new(move settings: settings.Settings, backdrop: Backdrop) -> Core {
+pub fn Core.new(move settings: settings.Settings, backdrop: core.frame.Backdrop, clipboard: bool = true) -> Core {
     Core {
+        apps: core.apps.Apps.new()
+        x11: core.x11.Bridge.new()
+        gpus: core.gpus.Gpus.new([])
+        buffers: core.buffers.Buffers.new()
+        surfaces: core.surfaces.Surfaces.new()
+        toplevels: core.toplevels.Toplevels.new()
+        pictures: core.pictures.Pictures.new()
+        captures: core.captures.Captures.new()
+        lock: core.lock.Lock.new()
+        prompt: core.lock.Prompt.new()
+        shell: Feed {}
+        lock_feed: LockFeed {}
+        panels: core.panels.Panels.new()
+        desk: core.desk.Desk.new()
+        data: core.data_device.Data.new(clipboard)
+        input: core.input.Input.new(settings.touchpad.natural_scrolling)
+        monitors: core.frame.Monitors.new(backdrop)
+        outputs: core.outputs.Outputs.new()
+        advice: core.advice.Advice.new()
+        pointer: core.pointer.Pointer.new()
+        textures: core.frame.Textures.new()
         settings
-        outputs: Vec.with_capacity<Output>(8)
-        windows: Vec.with_capacity<Window>(WINDOW_ROOM)
-        lock: Lock {}
-        held: Held {}
-        backdrop
-        detour: Detour {}
-        paused: false
-        leaving: false
-        finishing: false
-        serial: 0
-        message: Message { client: ClientId { raw: 0 }, object: 0, opcode: 0, words: Vec.with_capacity<u32>(MESSAGE_WORDS), fds: Vec.with_capacity<events.Lent>(MESSAGE_FDS) }
-        scratch: Scratch.new()
+        message: Message { object: 0, opcode: 0, body: std.bytes.Bytes.with_capacity(wire.wl.MAX_MESSAGE) }
     }
 }
 
-/// Has another GPU draw a monitor's pictures. Call it before the first turn.
-pub fn Core.detour(mut c: Core, move d: Detour) { c.detour = d }
+/// All GPUs that the machine has, and the kernel's number for each. Without any, apps only share plain memory.
+pub fn Core.on(move c: Core, gpus: [(GpuId, u64)]) -> Core {
+    if !gpus.is_empty() {
+        c.buffers.reserve_drawings()
+        c.pictures.reserve_reads()
+    }
+    c.gpus = core.gpus.Gpus.new(gpus)
+    c
+}
 
 /// Takes one batch from each source in order, then shows what changed.
 /// Never waits. The caller sleeps until the next event or `wake`.
-pub fn Core.turn(mut c: Core, now: u64) needs { Clients, Painter, Screens, Seat } {
+pub fn Core.turn(mut c: Core, now: u64) needs { Checks, Clients, Notices, Painter, Programs, Screens, Seat, Shares, Sharing } {
+    let private_step = c.control.private_order.is_some()
+    c.hear_turn(now, private_step)
+    c.finish_turn(now, now)
+}
+
+/// The private supervisor reads its clock after ready work and before the decision.
+fn Core.hear_turn(mut c: Core, now: u64, private_step: bool) needs { Checks, Clients, Notices, Painter, Programs, Screens, Seat, Sharing } {
     c.more = false
-    for i in 0..INPUTS_PER_TURN {
-        let .Some(e) = Seat.next() else { break }
-        c.on_seat(e)
-        if i + 1 == INPUTS_PER_TURN { c.more = true }
-    }
-    // Even a flip report can submit the next frame. Flush before taking it.
-    Clients.flush()
+    c.begin_changes()
+    c.review_focus(now)
+    if c.activation.advance(now) || c.lock.locked || c.monitors.are_paused() { c.input.forget_press(); c.activation.cancel() }
+    c.guard_transfers()
+    c.hear_people()
+    if c.controls.keys.repeat(now) is .Some(action) && c.controls.active.is_none() && c.controls.waiting.is_empty() { c.adjust(action, now) }
+    c.hear_checks()
     for i in 0..RESULTS_PER_TURN {
         let .Some(e) = Screens.next() else { break }
-        c.on_screen(e, now)
+        c.on_screen(move e, now)
         if i + 1 == RESULTS_PER_TURN { c.more = true }
     }
-    for i in 0..MESSAGES_PER_TURN {
-        if !Clients.next(mut c.message) { break }
-        let large = c.message.words.len() > MESSAGE_WORDS || c.message.fds.len() > MESSAGE_FDS
-        Clients.drop(c.message.client, 0, if large { "request too large" } else { "no protocol is implemented yet" })
-        if i + 1 == MESSAGES_PER_TURN { c.more = true }
-    }
-    Clients.flush()
-    c.present(now)
     for i in 0..RESULTS_PER_TURN {
-        let .Some(e) = Painter.next() else { break }
-        c.on_paint(e, now)
-        c.present(now)
+        let .Some(e) = Sharing.next() else { break }
+        c.on_sharing(e)
         if i + 1 == RESULTS_PER_TURN { c.more = true }
+    }
+    if c.data.active() { c.point() }
+    c.hear_apps(private_step)
+    if private_step || c.control.pending.is_some() || c.agency.writer.is_some() && c.request is .Waiting(_) { c.hear_people() }
+    // The second seat drain flushes clients. Only an empty first batch can
+    // still dispatch, so a late request uses the same message allowance.
+    if private_step && !c.control.interrupted && !c.more { c.hear_apps(true) }
+    c.dispatch_focus(now)
+}
+
+fn Core.finish_turn(mut c: Core, now: u64, decision_ns: u64) needs { Checks, Clients, Notices, Painter, Programs, Screens, Seat, Shares, Sharing } {
+    c.decide(decision_ns)
+    c.captures.before_frame(c.apps, c.lock, c.monitors, now)
+    Clients.flush()
+    c.pictures.expire_copies(mut c.textures, now)
+    c.pictures.finish_expired(mut c.buffers, mut c.textures)
+    c.paint_answers(now)
+    if c.early.pass(now) { c.order.leave(); c.point() }
+    let version = c.settings_version()
+    c.shell.publish(mut c.apps, c.desk, c.outputs, c.lock.locked, now, version, c.settings)
+    if c.order.active() && c.shell.client.is_none() { c.order.leave() }
+    c.lock_feed.publish(mut c.apps, c.prompt, c.input.has_caps())
+    // An app that waits for its memory or its next size sends nothing that would start another turn.
+    Clients.flush()
+    c.review_focus(now)
+    c.finish_handoff()
+    c.captures.turn(c.apps, c.lock, c.monitors, c.outputs, c.desk, c.pictures, c.surfaces, c.textures, now)
+    Shares.favor(c.game(c.settings.favor_games))
+    c.publish_changes()
+}
+
+priv fn Core.paint_answers(mut c: Core, now: u64) needs { Checks, Clients, Notices, Painter, Programs, Screens, Seat, Sharing } {
+    // What can be answered at once is, and all answers together cost one look at the windows.
+    let left = RESULTS_PER_TURN
+    let waiting = c.show(now, true)
+    while left > 0 {
+        let behind = c.pictures.another_commit()
+        let .Some(first) = Painter.next() else {
+            if behind { c.more = true }
+            if waiting { waiting = false; c.present(now); continue }
+            break
+        }
+        let pixels = waiting && c.pictures.just_pixels(first, c.surfaces, c.textures, c.desk)
+        let drawn = first is .Drawn { .. }
+        let refresh = c.paint_news(first, now) && !pixels || behind
+        left -= 1
+        while left > 0 {
+            let .Some(e) = Painter.next() else { break }
+            drawn = drawn || e is .Drawn { .. }
+            refresh = c.paint_news(e, now) || refresh
+            left -= 1
+        }
+        // A draw or retirement of a former texture leaves the scene in place.
+        // Reuse, refused submissions and work ahead still need presentation.
+        if !refresh && (!drawn || !c.monitors.all().any({ o => o.wants_frame() })) {
+            c.buffers.settle(mut c.apps)
+            c.pictures.clean(mut c.buffers, mut c.textures, mut c.monitors.changes)
+            if waiting { waiting = false; c.present(now) }
+            else { c.surfaces.report(mut c.apps, .None); c.clear_ended() }
+        } else { waiting = c.show(now) }
+    }
+    if waiting { c.present(now) }
+    if left == 0 { c.more = true }
+}
+
+/// Handles all that people did. It leaves for the apps before anything else starts.
+fn Core.hear_people(mut c: Core, after_settle: bool = false) needs { Checks, Clients, Notices, Programs, Seat, Sharing } {
+    for i in 0..INPUTS_PER_TURN {
+        let .Some(e) = Seat.next() else {
+            if i == 0 { Clients.flush(); return }
+            break
+        }
+        let locked = c.lock.locked
+        c.on_seat(e)
+        if e is .Paused || !locked && c.lock.locked || c.leaving() { c.revoke_changes(); c.cancel_launches() }
+        if i + 1 == INPUTS_PER_TURN { c.more = true }
+    }
+    c.input.follow_drag(mut c.desk, c.pointer, c.toplevels)
+    c.point()
+    // A late release can end a resize without changing the layout or
+    // scheduling another frame. show chooses the refresh after overlays.
+    if after_settle {
+        c.toplevels.settle(mut c.apps, c.desk, c.settings, c.input.resizing(c.desk))
+    } else { c.choose_refresh() }
+    // A flip can submit another frame before any other source gets a turn.
+    Clients.flush()
+}
+
+/// Handles what became of password checks. Nothing else opens the lock.
+fn Core.hear_checks(mut c: Core) needs { Checks, Clients, Sharing } {
+    c.prompt.settle(mut c.lock)
+    let was = c.lock.locked
+    for i in 0..RESULTS_PER_TURN {
+        let .Some(e) = Checks.next() else { break }
+        c.changed_focus()
+        c.prompt.hear(mut c.lock, e)
+        if i + 1 == RESULTS_PER_TURN { c.more = true }
+    }
+    if c.lock.locked != was { c.settle(); c.point() }
+}
+
+/// Whether the session is locked, and no monitor shows a window any more or has one on its way.
+pub fn Core.is_covered(c: Core) -> bool { c.lock.locked && c.monitors.are_covered() }
+
+/// Brings what apps drew to the monitors. Windows that change their sizes together appear together, and so does a
+/// bar that they make room for.
+priv fn Core.show(mut c: Core, now: u64, late_input: bool = false) -> bool needs { Checks, Clients, Notices, Painter, Programs, Screens, Seat, Sharing } {
+    // Place the drag icon from the same input batch as the cursor.
+    let late = late_input && !c.more && (!c.cursors.themes.is_empty() || c.input.cursor() is .Surface { .. })
+    let dragging = c.data.dragging()
+    if late && dragging { c.hear_people() }
+    c.textures.preview_losses()
+    let (icon, layers) = prepare_scene(mut c, now, late && !dragging)
+    // Any new panel reservation was settled at take_in. Advancing pictures
+    // changes visible content and buffer ownership, never the available room.
+    c.settle_parts(false, false)
+    // At most one late batch per turn, regardless of how many answers the
+    // painter makes available synchronously.
+    if late && !dragging {
+        let before = c.desk.changes()
+        c.hear_people(true)
+        // A key in the final batch can switch workspaces. Resolve
+        // the new stack and monitor demand before this drawing.
+        if c.desk.changes() != before {
+            let (new_icon, new_layers) = prepare_scene(mut c, now, false)
+            icon = new_icon
+            layers = layers || new_layers
+            c.settle_parts(false, false)
+        }
+    }
+    c.desk.effects(c.settings, c.toplevels)
+    if layers { c.desk.with_x11(c.x11, c.pictures, c.textures, c.monitors) }
+    c.point()
+    place_overlays(mut c, now, icon)
+    c.choose_refresh()
+    c.pictures.settle_feedback(mut c.surfaces)
+    if !c.lock.locked && c.pictures.editing() { return true }
+    c.present(now)
+    false
+}
+
+priv fn Core.present(mut c: Core, now: u64) needs { Clients, Painter, Screens, Sharing } {
+    c.monitors.present(c.lock, c.desk, c.panels, c.prompt.cover(c.input.has_caps()), c.pictures, mut c.textures, mut c.surfaces, mut c.buffers, now)
+    c.pictures.after_frame(c.monitors, now)
+    c.surfaces.report(mut c.apps, .None)
+    c.clear_ended()
+    c.textures.forget_spent(mut c.buffers)
+}
+
+priv fn Core.choose_refresh(mut c: Core) {
+    c.monitors.choose_refresh(c.desk, c.toplevels, c.surfaces, c.pictures, c.textures, c.settings, c.panels, c.lock)
+}
+
+/// Handles what apps ask. After each request every part knows what came of it, so nothing that an app
+/// hears can overtake that.
+fn Core.hear_apps(mut c: Core, private_step: bool = false) needs { Clients, Sharing } {
+    let guarded = private_step || c.control.private_order.is_some()
+    for i in 0..MESSAGES_PER_TURN {
+        let event = Clients.next(mut c.message)
+        // A popup can open and close within one batch. The final route alone
+        // cannot tell us whether the observed recipient stayed the same.
+        if guarded && (event.is_some() || c.message.delivery.is_some()) { c.control.interrupted = true }
+        if std.mem.replace(mut c.message.delivery, .None) is .Some(delivery) {
+            c.changed_focus()
+            core.xdg_activation.deliver(mut c, event, delivery)
+        }
+        let .Some(e) = event else { return }
+        c.changed_focus()
+        let windows = c.desk.changes()
+        if apply_client_event(mut c, e) {
+            // Still retire any objects left by earlier events before reading again.
+            if i == 0 { c.clear_ended() }
+            continue
+        }
+        c.settle_parts(false)
+        // An app that closes a window hears that its keys are up as long as the surface is there.
+        if c.desk.changes() != windows || c.data.dragging() { c.point() }
+    }
+    c.more = true
+}
+
+/// Has each part take in what became of the ones above it, after everything that happens. Each line
+/// changes one part, and doing it again changes nothing.
+fn Core.settle(mut c: Core) needs { Clients, Sharing } { c.settle_parts(true) }
+
+/// Panel requests can change how much space windows have even when the monitors stay put.
+/// Only changes to monitor geometry need another look at output bindings and the pointer.
+priv fn Core.settle_parts(mut c: Core, check_layout: bool, check_panels: bool = true) needs { Clients, Sharing } {
+    c.clear_ended()
+    c.buffers.settle(mut c.apps)
+    if check_layout || check_panels {
+        c.panels.settle(mut c.apps, mut c.pictures, mut c.surfaces, c.monitors.all(), c.lock.locked)
+        c.desk.settle(c.monitors.all(), c.monitors.names(), c.panels)
+    }
+    c.x11.settle(mut c.surfaces, mut c.pictures, mut c.toplevels)
+    if c.lock.locked || c.monitors.are_paused() { c.toplevels.decline_fullscreen() }
+    let keep = c.activation.keep_focus(c.desk)
+    c.desk.admit(mut c.pictures, mut c.surfaces, c.settings, c.toplevels)
+    c.x11.arrange(c.surfaces, mut c.toplevels, mut c.desk, c.monitors, !c.lock.locked && !c.monitors.are_paused())
+    if keep is .Some(from) && c.desk.focus() is .Some(next) && next.client != from.client && c.desk.window(from.window).is_some() {
+        let _ = c.desk.focus_on(from.window)
+    }
+    c.input.check_drag(c.desk, c.lock.locked || c.monitors.are_paused())
+    c.toplevels.settle(mut c.apps, c.desk, c.settings, c.input.resizing(c.desk))
+    c.monitors.settle(c.lock)
+    c.captures.settle(c.apps, c.lock, c.monitors)
+    if check_layout { c.outputs.settle(mut c.apps, c.monitors.all()) }
+    c.advice.settle(mut c.apps, c.surfaces, c.gpus, c.outputs)
+    if check_layout { c.pointer.settle(c.monitors.all()) }
+    c.clear_ended()
+    if c.order.active() && !c.can_launch() { c.order.leave() }
+    if c.lock.locked || c.monitors.are_paused() { c.input.forget_press() }
+    core.xdg_activation.settle(mut c)
+    c.guard_transfers()
+}
+
+/// Notify recipients in order. Resolving focus looks at every window, so
+/// do this at input boundaries and after a change that can move focus.
+fn Core.point(mut c: Core) needs { Clients } {
+    let recipient = c.recipients()
+    c.x11.tell(c.desk, c.monitors, c.settings, recipient.keys)
+    c.input.settle(mut c.apps, c.surfaces, recipient)
+    c.activation.focus(recipient.keys)
+    // Focus and key events may issue new serials even in a preview.
+    if !c.data.enabled { c.input.revoke_selection() }
+}
+
+priv fn Core.guard_transfers(mut c: Core) needs { Clients } {
+    let blocked = !c.data.enabled || c.lock.locked || c.monitors.are_paused()
+    if blocked { c.input.revoke_selection() }
+    c.data.guard(mut c.apps, c.surfaces, c.input.typed_to(), blocked)
+}
+
+/// Tells the folder of each object that ended.
+priv fn Core.clear_ended(mut c: Core) needs { Clients, Sharing } {
+    let .Some(e) = c.apps.next_ended() else { return }
+    let detached = false
+    loop {
+        if e.object.interface == .WlSubsurface { detached = true }
+        if e.object.interface == .WlSurface {
+            let id = core.surfaces.SurfaceId { key: e.key }
+            if c.surfaces.get(id) is .Some(s) && (!s.now.stack.is_empty() || c.surfaces.root(id) != id) { detached = true }
+            c.x11.gone(e.key)
+        }
+        gone(mut c, e.client, e.object, e.key)
+        if e.object.interface == .WlSurface && e.key != Key.NONE { c.data.retire_target(mut c.apps, core.surfaces.SurfaceId { key: e.key }) }
+        c.apps.release(e)
+        let .Some(next) = c.apps.next_ended() else { break }
+        e = next
+    }
+    if detached {
+        c.monitors.detach(c.pictures, mut c.surfaces)
+        c.pictures.detach(mut c.surfaces, mut c.buffers, mut c.textures)
+        c.point()
     }
 }
 
 /// Whether someone asked to end the session.
-pub fn Core.leaving(c: Core) -> bool { c.leaving }
+pub fn Core.leaving(c: Core) -> bool { c.input.leaving }
 
 /// Asks for no new picture from now on. What was sent still goes on screen, so call `turn` until `is_still`.
-pub fn Core.finish(mut c: Core) { c.finishing = true }
+pub fn Core.finish(mut c: Core) { c.revoke_changes(); c.interrupt_focus(.Disconnected); c.cancel_launches(); c.captures.finish(); c.monitors.finish() }
 
-/// Whether no frame still awaits an answer. An unknown result keeps its images pinned.
-pub fn Core.is_still(c: Core) -> bool { !c.outputs.any { o => o.card == .Flipping } }
+/// Whether the last display and capture uses have both retired.
+pub fn Core.is_still(c: Core) -> bool { c.monitors.are_still() && c.captures.pending().is_none() }
 
-/// Whether nothing may be shown now.
-fn Core.holds_back(c: Core) -> bool { c.paused || c.finishing }
-
-/// When `turn` is due again without an event: a monitor could not take its frame and gets another try.
+/// When `turn` is due again without an event.
 pub fn Core.wake(c: Core) -> Option<u64> {
+    sooner(c.ordinary_wake(), sooner(c.pictures.copy_deadline(), c.textures.load_deadline()))
+}
+
+fn Core.ordinary_wake(c: Core) -> Option<u64> {
     if c.more { return .Some(0) }
-    if c.holds_back() { return .None }
-    let first: Option<u64> = .None
-    for o in c.outputs {
-        if o.due() is .Some(at) && !(first is .Some(f) && f <= at) { first = .Some(at) }
-    }
-    first
+    let shell = sooner(c.shell.deadline, c.early.wake())
+    let display = sooner(c.monitors.wake(), sooner(c.desk.wake(), c.pictures.wake()))
+    let input = sooner(c.focus_wake(), c.controls.keys.wake())
+    let capture = sooner(c.captures.deadline(), c.cursors.hide_at)
+    sooner(sooner(input, capture), sooner(shell, display))
 }
 
-fn Core.on_seat(mut c: Core, e: SeatEvent) needs { Clients, Seat } {
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else { if a.is_some() { a } else { b } } }
+
+fn Core.on_screen(mut c: Core, move e: ScreenEvent, now: u64) needs { Clients, Painter, Screens, Sharing } {
+    c.changed_focus()
+    if e is .Cursor { output, ticket, result } {
+        let answered = c.monitors.cursor_answer(output, ticket, result, mut c.buffers)
+        if !c.lock.locked && !c.monitors.are_paused() && answered is .Some((id, version)) && c.cursors.picture == .Some(id) {
+            // Cursor completion can pace a drawing. The ioctl has no presentation time.
+            c.pictures.done(mut c.surfaces, mut c.apps, id, version, (now / 1_000_000 % 4_294_967_296).to_u32())
+        }
+        c.buffers.settle(mut c.apps)
+        c.clear_ended()
+        return
+    }
+    // A stale answer must not retire a newer picture. Clears name the displacing
+    // submission instead, which the images check even after another frame starts.
     match e {
-        .Key { code, down, at_ns } => {
-            match c.held.action(code, down, c.lock, c.windows) {
-                .Some(.SwitchTerminal(vt)) => { Seat.switch_vt(vt); return }
-                .Some(.Leave) => { c.leaving = true }
-                .None => {}
-            }
-            if !c.lock.locked && c.windows.len() > 0 {
-                c.serial = if c.serial == std.u32.MAX { 1 } else { c.serial + 1 }
-                c.send_key(code, down, at_ns)
-            }
+        .Failed { output, submission: .Some(id), .. } | .Unknown { output, submission: id } => {
+            if c.monitors.flying(output, id).is_none() { return }
         }
-        .Paused => {
-            c.paused = true
-            // Their release goes to the other terminal.
-            c.held = Held {}
+        .Failed { output, submission: .None, .. } => {
+            if !c.monitors.all().any({ o => o.id == output && o.card is .Importing(_) }) { return }
         }
-        .Resumed => {
-            c.paused = false
-            for o in mut c.outputs { o.regained() }
-        }
-        .Move { .. } => {}
+        _ => {}
     }
-}
-
-fn Core.on_screen(mut c: Core, e: ScreenEvent, now: u64) needs { Painter, Screens } {
-    match e {
-        .Connected { output, connector, gpu, w, h, layouts, reads_on, .. } => {
-            let route: Route = if c.detour.connector == connector { c.detour.route } else { .Own }
-            if !c.place(output, c.settings.turn(connector), w, h, reads_on, route) { return }
-            Painter.connect(output, connector, gpu, w.to_u32(), h.to_u32(), layouts)
-            if route != .Own { Painter.route(output, route) }
-        }
-        .Gone { output } => {
-            c.outputs.retain { o => o.id != output }
-            Painter.disconnect(output)
-        }
-        .Flipped { output, .. } | .Cleared { output, .. } | .Unknown { output, .. } | .Imported { output, .. } | .Failed { output, .. } => {
-            let .Some(i) = c.outputs.find_index { o => o.id == output } else { return }
-            let at = c.moment(now)
-            let step = c.outputs[i].on_screen(e, at)
-            c.follow(i, step, now)
-        }
+    if e is .Flipped { output, submission, at_ns, sequence } {
+        if !report_flip(mut c, output, submission, at_ns, sequence, now) { return }
     }
-}
-
-/// What all monitors go by now.
-priv fn Core.moment(c: Core, now: u64) -> Moment { Moment { now, held_back: c.holds_back(), locked: c.lock.locked, backdrop: c.backdrop } }
-
-/// Does `step` for a monitor, and what comes of it: a card that refuses can make it `Reroute`, and that is the
-/// end. Images that nothing needs any more go back first.
-fn Core.follow(mut c: Core, output: u64, step: Step, now: u64) needs { Painter, Screens } {
-    let o = c.outputs[output]
-    while o.images.spent() is .Some(fb) { Screens.release(o.id, fb) }
-    let next: Step = match step {
-        .Nothing => .Nothing
-        .Reroute => { Painter.route(o.id, o.route); .Nothing }
-        .Import { slot, buffer } => match try Screens.import(o.id, buffer) { .Ok(_) => { o.took(slot); .Nothing }, .Err(error) => o.spurned(error, now) }
-        .Show { slot, ready } => match try c.scratch.painted(mut o, slot, ready) { .Ok(_) => { o.sent(slot, c.backdrop); .Nothing }, .Err(error) => o.spurned(error, now) }
+    if !c.monitors.hear(c.settings, e, mut c.buffers, now) { return }
+    match e { .Failed { output, .. } | .Gone { output } | .Flipped { output, .. } => c.surfaces.unsent(c.monitors, output), _ => {} }
+    // A flip or a clear can drop the last display read of an app's buffer.
+    // Return it and retire callbacks before handling another request.
+    if e is .Flipped { .. } | .Cleared { .. } {
+        c.clear_ended()
+        c.buffers.settle(mut c.apps)
+        c.clear_ended()
+        return
     }
-    c.outputs[output] = o
-    if !(next is .Nothing) { c.follow(output, next, now) }
+    let layout = e is .Connected { .. } || e is .Gone { .. }
+    if layout { c.surfaces.allow_outputs(c.monitors.all().len()) }
+    c.outputs.hear(mut c.apps, c.monitors, move e)
+    c.settle_parts(layout)
+    if layout { c.choose_refresh() }
 }
 
-/// Puts a new monitor to the right of all others.
-priv fn Core.place(mut c: Core, id: OutputId, turn: settings.Turn, w: i32, h: i32, reads_on: bool, route: Route) -> bool {
-    if w <= 0 || h <= 0 || c.outputs.any({ o => o.id == id }) { return false }
-    let x: i32 = 0
-    for o in c.outputs { x = std.num.max(x, o.area.x + o.area.w) }
-    let area = if turn.sideways() { Rect { x, y: 0, w: h, h: w } } else { Rect { x, y: 0, w, h } }
-    if x > std.i32.MAX - area.w { return false }
-    c.outputs.push(Output { id, area, turn, images: Images { reads_on, ahead: route.ahead() }, route, best: route })
-    true
-}
-
-priv fn Core.present(mut c: Core, now: u64) needs { Painter, Screens } {
-    if c.holds_back() { return }
-    for i in 0..c.outputs.len() { if c.outputs[i].due() is .Some(at) && at <= now { c.frame(i, now) } }
-}
-
-/// Gets one monitor's next frame on its way.
-priv fn Core.frame(mut c: Core, output: u64, now: u64) needs { Painter, Screens } {
-    if c.outputs[output].tries_again() { c.follow(output, .Reroute, now) }
-    let o = c.outputs[output]
-    // Locked monitors show no windows.
-    let count = if c.lock.locked { 0 } else { c.windows.len() }
-    let windows = c.windows.view_of()[0..count]
-    assert !c.lock.locked || windows.is_empty()
-    match try c.scratch.direct(mut o, windows) {
-        .Ok(shown) => if shown { o.shows_window() } else if o.images.next() is .Some(slot) { o.asks(slot, c.lock.locked); c.scratch.ask(o, slot, windows) }
-        .Err(_) => o.refused(now)
+/// Delivery reports affect only release accounting and the next signal.
+fn Core.on_sharing(mut c: Core, e: SharingEvent) needs { Clients, Sharing } {
+    if e is .Released { .. } | .SignalRoom(_) | .CleanupUnknown {
+        let _ = c.buffers.hear(e)
+        return
     }
-    c.outputs[output] = o
-}
-
-fn Core.on_paint(mut c: Core, e: PaintEvent, now: u64) needs { Painter, Screens } {
-    let id = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output }
-    let .Some(i) = c.outputs.find_index { o => o.id == id } else { return }
-    let at = c.moment(now)
-    let step = c.outputs[i].on_paint(e, at)
-    c.follow(i, step, now)
+    c.changed_focus()
+    if e == .Capture { c.captures.announced(); return }
+    if c.buffers.hear(e) is .Some(client) { c.apps.expel(client, Fault { object: core.apps.DISPLAY, code: wire.wl_display.Error.NoMemory.to_raw(), why: "a timeline has too much on it" }) }
+    c.settle()
 }

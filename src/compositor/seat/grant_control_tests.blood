@@ -1,0 +1,322 @@
+namespace seat
+
+test "a replacement for the last card needs a fresh loan even with the same number" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say(mut peer, paused("gone"), [])?
+        assert (try c.next(0)) is .Err(.TakenOver(_))
+        say_with_descriptor(mut peer, resumed(OWNER))?.close()
+        assert c.next(0)?.is_none()
+        c.discover(core.GpuId { raw: CARD.minor }, .Some("0000:00:02.0"))
+        assert c.next(0)?.is_none()
+        let bytes = heard(mut peer) ?? std.bytes.Bytes.new()
+        let calls = calls_in(bytes)?
+        assert calls.len() == 1 && calls[0].member == "TakeDevice"
+        lend(mut peer, calls[0].serial, false)?.close()
+        assert c.next(0)? is .Some(.Lent { card, paused: false }) && card == CARD
+    }
+}
+
+test "an early arrival survives delayed withdrawal, refusal and a paused replacement" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let gpu = core.GpuId { raw: CARD.minor }
+        c.discover(gpu, .None)
+        c.discover(gpu, .Some("second"))
+        assert c.next(0)?.is_none() && !listed(c, 0)
+        say(mut peer, paused("gone"), [])?
+        assert (try c.next(0)) is .Err(.TakenOver(_))
+        assert c.next(0)?.is_none()
+        let first = asked(mut peer)?
+        assert first.len() == 1 && first[0].member == "TakeDevice"
+        say(mut peer, refused(first[0].serial), [])?
+        assert c.next(0)?.is_none() && !listed(c, 0) && c.arrivals.newcomer.is_none()
+        for _ in 0..3u8 { c.discover(gpu, .Some("third")) }
+        assert c.next(0)?.is_none()
+        let again = asked(mut peer)?
+        assert again.len() == 1 && again[0].member == "TakeDevice"
+        lend(mut peer, again[0].serial, true)?.close()
+        assert c.next(0)? is .Some(.Lent { card, paused: true }) && card == CARD
+        assert c.arrivals.newcomer == .Some((gpu, "third")) && c.event() is .Some(.Paused)
+        say_with_descriptor(mut peer, resumed(OWNER))?.close()
+        assert c.next(0)? is .Some(.Returned { card }) && card == CARD
+        assert c.event() is .Some(.Resumed) && !listed(c, 0)
+    }
+}
+
+test "a withdrawn request's descriptor closes before the next loan of that number" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let gpu = core.GpuId { raw: OTHER_CARD.minor }
+        c.discover(gpu, .Some("early"))
+        assert c.next(0)?.is_none()
+        let first = asked(mut peer)?
+        c.discover(gpu, .None)
+        c.discover(gpu, .Some("later"))
+        say(mut peer, device_paused(OTHER_CARD, "gone"), [])?
+        assert c.next(0)?.is_none() && !listed(c, 0)
+        let stale = lend(mut peer, first[0].serial, false)?
+        defer stale.close()
+        assert c.next(0)?.is_none() && is_closed(mut stale)
+        let again = asked(mut peer)?
+        assert again.len() == 1 && again[0].member == "TakeDevice"
+        lend(mut peer, again[0].serial, false)?.close()
+        assert c.next(0)? is .Some(.Lent { card, .. }) && card == OTHER_CARD
+        assert c.arrivals.newcomer == .Some((gpu, "later"))
+    }
+}
+
+test "a resume before the startup grant cannot give a worker a file" {
+    provide { Host, os.Waiting } {
+        let (c, peer) = asked_for([CARD])?
+        defer c.close()
+        defer peer.close()
+        let premature = say_with_descriptor(mut peer, resumed(OWNER))?
+        defer premature.close()
+        assert observe_loan(c.live_change(0)?).is_none()
+        assert is_closed(mut premature) && c.logind.requested(CARD)
+        let fresh = lend(mut peer, FIRST + 3, false)?
+        defer fresh.close()
+        assert observe_loan(c.live_change(1)?) == .Some(.Given(core.GpuId { raw: CARD.minor }, false))
+        assert is_closed(mut fresh) && c.live_event().is_none() && !listed(c, 1)
+    }
+}
+
+/// The application test starts with a healthy neighbour. Its worker has
+/// already consumed the first descriptor. All later loans cross this bus.
+pub fn grant_session() -> (Control, os.UnixStream, os.UnixStream) needs { Host } fails { core.SessionError } {
+    let (c, peer, keys) = in_control([OTHER_CARD]) catch { _ => fail .Refused { reason: "setting up the login peer" } }
+    std.os.close_quiet(c.received().take())
+    (move c, move peer, move keys)
+}
+
+/// Keep the peer read separate from the reply send: only the former
+/// can witness a missing request.
+pub fn grant_bytes(mut peer: os.UnixStream) -> std.bytes.Bytes needs { Host } fails { std.os.Errno } {
+    heard(mut peer)?
+}
+
+priv fn grant_call(bytes: [u8], member: str) -> u32 fails { wire.dbus.Fault } {
+    let calls = calls_in(bytes)?
+    assert calls.len() == 1 && calls[0].member == member
+    device_call(calls[0], member)?
+}
+
+priv fn device_call(m: wire.dbus.Message, member: str) -> u32 fails { wire.dbus.Fault } {
+    assert m.kind == .Call && m.member == member && m.serial != 0
+    assert m.destination == LOGIND && m.path == SESSION_PATH && m.interface == SESSION
+    assert m.descriptors == 0 && m.payload.len() == 8
+    let args = m.arguments("uu")?
+    assert args.u32()? == CARD.major && args.u32()? == CARD.minor
+    m.serial
+}
+
+pub fn grant_file(mut peer: os.UnixStream) -> os.UnixStream needs { Host } fails { std.os.Errno, wire.dbus.Fault } {
+    let bytes = heard(mut peer)?
+    retry_file(mut peer, bytes)?
+}
+
+pub fn retry_file(mut peer: os.UnixStream, bytes: [u8]) -> os.UnixStream needs { Host } fails { std.os.Errno, wire.dbus.Fault } {
+    let serial = grant_call(bytes, "TakeDevice")?
+    lend(mut peer, serial, false)?
+}
+
+pub fn returned_file(bytes: [u8]) fails { wire.dbus.Fault } {
+    let _ = grant_call(bytes, "ReleaseDevice")?
+}
+
+pub fn grant_closed(mut end: os.UnixStream) -> bool needs { Host } {
+    let .Ok(bytes) = try heard(mut end) else { return false }
+    bytes.is_empty()
+}
+
+pub fn grant_quiet(mut peer: os.UnixStream) needs { Host } {
+    assert (try heard(mut peer)) is .Err(e) && e.code == std.os.EAGAIN
+}
+
+test "identity: loss behind an inspection preempts both the ready answer and raw input" {
+    provide { Host, os.Waiting } {
+        for pending in [false, true] {
+            let (c, peer, keys) = in_control([OTHER_CARD])?
+            defer c.close()
+            defer peer.close()
+            defer keys.close()
+            std.os.close_quiet(c.received().take())
+            let gpu = core.GpuId { raw: CARD.minor }
+            c.discover(gpu, .Some("first"))
+            assert c.next(0)?.is_none()
+            let end = grant_file(mut peer)?
+            defer end.close()
+            if pending {
+                provide { Answering(.Grant(false)) } {
+                    assert observe_loan(c.approved(0, [])?).is_none()
+                }
+                assert c.checking(CARD) && !is_closed(mut end)
+            }
+            collect_key(mut c, mut keys, 42, 1)?
+            say(mut peer, paused("gone"), [])?
+            provide { Answering(.Complete(.Some(false))) } {
+                let change = c.approved(1, [])?
+                assert observe_loan(move change) == .Some(.Lost(gpu))
+                assert c.checking(CARD) && !is_closed(mut end)
+                assert observe_loan(c.approved(1, [])?).is_none()
+            }
+            assert is_closed(mut end) && !c.checking(CARD) && c.cards == [OTHER_CARD]
+            assert c.live_event() is .Some(.Paused) && c.live_event() is .Some(.Resumed)
+            assert c.live_event().is_none() && c.input_due.is_none()
+            assert listed(c, 1)
+            assert c.arrivals.recheck(c.cards, false) == (1u64 << CARD.minor.to_u64())
+            assert !listed(c, 1)
+            grant_quiet(mut peer)
+        }
+    }
+}
+
+test "a paused grant crossing withdrawal is returned before another worker can take it" {
+    provide { Host } {
+        let (c, peer, keys) = grant_session()?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let gpu = core.GpuId { raw: CARD.minor }
+        let i = CARD.minor.to_u64()
+        c.discover(gpu, .Some("first"))
+        assert c.logind.requested(CARD)
+        assert c.next(0)?.is_none()
+        let first = grant_call(heard(mut peer)?, "TakeDevice")?
+        c.discover(gpu, .None)
+        c.discover(gpu, .Some("second"))
+        let stale = lend(mut peer, first, true)?
+        defer stale.close()
+        assert c.next(0)?.is_none()
+        assert grant_closed(mut stale)
+        assert c.cards == [OTHER_CARD] && c.arrivals.newcomer.is_none()
+        let calls = asked(mut peer)?
+        assert calls.len() == 2
+        let release = device_call(calls[0], "ReleaseDevice")?
+        let retry = device_call(calls[1], "TakeDevice")?
+        assert release != retry && c.logind.requested(CARD)
+        // A late error for the release cannot answer the new request.
+        say(mut peer, refused(release), [])?
+        assert c.next(0)?.is_none() && c.logind.requested(CARD)
+        grant_quiet(mut peer)
+        say(mut peer, paused("gone"), [])?
+        assert c.next(0)?.is_none()
+        assert c.arrivals.slots[i].state == .Withdrawing
+        grant_quiet(mut peer)
+        let crossed = lend(mut peer, retry, false)?
+        defer crossed.close()
+        assert c.next(0)?.is_none()
+        assert grant_closed(mut crossed) && c.cards == [OTHER_CARD]
+        let again = asked(mut peer)?
+        assert again.len() == 2
+        let returned = device_call(again[0], "ReleaseDevice")?
+        let last = device_call(again[1], "TakeDevice")?
+        assert returned != last && last != retry
+        let fresh = lend(mut peer, last, true)?
+        defer fresh.close()
+        assert c.next(0)? is .Some(.Lent { card, paused: true }) && card == CARD
+        let held = c.received().take()
+        defer std.os.close_quiet(move held)
+        assert c.arrivals.newcomer == .Some((gpu, "second"))
+        assert c.arrivals.slots[i].state == .Held && !c.arrivals.slots[i].returning
+        assert c.cards == [OTHER_CARD, CARD] && !c.logind.requested(CARD)
+        grant_quiet(mut fresh)
+        grant_quiet(mut peer)
+    }
+}
+
+test "a worker can keep its file after failure and only withdrawal allows a fresh request" {
+    provide { Host } {
+        let (c, peer, keys) = grant_session()?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let gpu = core.GpuId { raw: CARD.minor }
+        c.discover(gpu, .Some("first"))
+        assert c.next(0)?.is_none()
+        let end = grant_file(mut peer)?
+        defer end.close()
+        assert c.next(0)? is .Some(.Lent { card, paused: false }) && card == CARD
+        let held = c.received().take()
+        defer std.os.close_quiet(move held)
+        c.abandon(CARD)
+        assert c.cards == [OTHER_CARD] && c.arrivals.slots[CARD.minor.to_u64()].state == .Held
+        c.discover(gpu, .Some("second"))
+        assert c.next(0)?.is_none() && !c.logind.requested(CARD)
+        grant_quiet(mut peer)
+        grant_quiet(mut end)
+        say(mut peer, paused("gone"), [])?
+        assert c.next(0)?.is_none()
+        assert c.arrivals.slots[CARD.minor.to_u64()].state == .Free
+        grant_quiet(mut peer)
+        c.discover(gpu, .Some("second"))
+        assert c.next(0)?.is_none() && c.logind.requested(CARD)
+        let serial = grant_call(heard(mut peer)?, "TakeDevice")?
+        say(mut peer, refused(serial), [])?
+        assert c.next(0)?.is_none() && !c.logind.requested(CARD)
+        grant_quiet(mut peer)
+        grant_quiet(mut end)
+    }
+}
+
+test "a release that cannot fit ends the session before any queued calls escape" {
+    provide { Host } {
+        let (l, peer) = in_session()?
+        defer l.close()
+        defer peer.close()
+        let pending = l.talk.pending.len()
+        let size = l.release_call.len()
+        assert size > 0 && size <= 256
+        let count = 32768u64 / size
+        for _ in 0..count { l.return_unused(CARD) }
+        assert !l.overloaded && l.bus.waiting().len() == count * size
+        l.return_unused(CARD)
+        assert l.overloaded
+        assert l.bus.waiting().len() == count * size && l.talk.pending.len() == pending
+        assert (try l.next()) is .Err(.Overloaded)
+        grant_quiet(mut peer)
+    }
+}
+
+test "a refused paused file releases precisely its inspected grant and no neighbour" {
+    provide { Host } {
+        let (c, peer, keys) = grant_session()?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let gpu = core.GpuId { raw: CARD.minor }
+        c.discover(gpu, .Some("first"))
+        assert c.next(0)?.is_none()
+        let serial = grant_call(heard(mut peer)?, "TakeDevice")?
+        let end = lend(mut peer, serial, true)?
+        defer end.close()
+        provide { Answering(.Grant(true)) } { no_grant(mut c, [])? }
+        assert c.checks.len() == 1 && c.checking(CARD) && c.offered.is_none()
+        let inspected = events.Lent.over(c.checks[0].fd)
+        grant_quiet(mut end)
+        let change = provide { Answering(.Complete(.Some(true))) } { c.verified(0, [])? }
+        assert observe_loan(move change) == .Some(.Given(gpu, true))
+        assert grant_closed(mut end)
+        assert c.offered == .Some((gpu, inspected))
+        assert c.arrivals.newcomer == .Some((gpu, "second"))
+        c.decline(gpu, inspected)
+        assert c.offered.is_none() && c.cards == [OTHER_CARD] && c.away.is_empty()
+        assert c.arrivals.slots[CARD.minor.to_u64()] == Slot { returning: true }
+        assert c.next(0)?.is_none()
+        let release = grant_call(heard(mut peer)?, "ReleaseDevice")?
+        assert !c.logind.requested(CARD)
+        say(mut peer, refused(release), [])?
+        assert c.next(0)?.is_none() && c.cards == [OTHER_CARD]
+        grant_quiet(mut peer)
+    }
+}

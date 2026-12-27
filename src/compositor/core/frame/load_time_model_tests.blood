@@ -1,0 +1,151 @@
+namespace core.frame
+
+/// A, B, then A again: both orders relative to storage, equal times,
+/// and a reused slot. A single clock reads only its own due time. The
+/// shared results are the earliest wake and the ordered list of stops.
+/// Answers here are definite refusals so that both kinds of answer
+/// (before and after expiry) leave no allocation behind.
+const WAIT_NS: u64 = 15_000_000_000
+@derive(Copy, Eq, Hash, Show) enum LoadWait { Gone, Armed(u64), Kept }
+
+@derive(Copy, Eq, Hash, Show) struct LoadTimes {
+    issued: u64 = 0
+    leaving: bool = false
+    slots: [LoadWait; 2] = [LoadWait.Gone; 2]
+}
+
+@derive(Copy, Eq, Show) enum LoadTick {
+    Idle, Admit, Before, Due, Later, Leave, DueLeave, Answer(u64), DueAnswer(u64)
+}
+
+@derive(Copy, Eq, Show) struct LoadStop {
+    gpu: core.GpuId
+    texture: core.TextureId
+    load: core.LoadId
+    cause: core.CopyStop
+}
+
+fn LoadTimes.first(s: LoadTimes) -> Option<u64> {
+    let first: Option<u64> = .None
+    for slot in s.slots {
+        if slot is .Armed(ns) { first = .Some(std.num.min(first ?? ns, ns)) }
+    }
+    first
+}
+
+fn LoadTimes.delay(s: LoadTimes, a: LoadTick) -> u64 {
+    let ns = s.first() ?? 0
+    match a {
+        .Before if ns > 0 => ns - 1
+        .Due | .DueLeave | .DueAnswer(_) => ns
+        .Later => 60_000_000_000
+        _ => 0
+    }
+}
+
+fn LoadTimes.number(s: LoadTimes, i: u64) -> core.LoadId {
+    core.LoadId { raw: if i == 0 && s.issued == 3 { 3 } else { i + 1 } }
+}
+
+fn LoadTimes.advance(mut s: LoadTimes, a: LoadTick, mut stops: Vec<LoadStop>) -> bool {
+    if a == .Admit {
+        let i = s.issued % 2
+        if s.leaving || s.slots[i] != .Gone { return false }
+        s.slots[i] = .Armed(WAIT_NS)
+        s.issued += 1
+        return true
+    }
+    let dt = s.delay(a)
+    if a is .Leave | .DueLeave { s.leaving = true }
+    for i in 0..2u64 {
+        let .Armed(ns) = s.slots[i] else { continue }
+        if ns > dt && !s.leaving { s.slots[i] = .Armed(ns - dt); continue }
+        stops.push(LoadStop {
+            gpu: row_gpu(0), texture: core.TextureId { raw: i + 1 }, load: s.number(i)
+            cause: if ns <= dt { .Deadline } else { .Shutdown }
+        })
+        s.slots[i] = .Kept
+    }
+    match a {
+        .Answer(i) | .DueAnswer(i) => s.slots[i] = .Gone
+        _ => {}
+    }
+    true
+}
+
+@derive(Copy) struct LoadTimer {}
+
+impl verify.Model<LoadTimes, LoadTick> for LoadTimer {
+    fn init(_m: Self, mut out: Vec<LoadTimes>) { out.push(LoadTimes {}) }
+
+    fn actions(_m: Self, s: LoadTimes, mut out: Vec<LoadTick>) {
+        for a in [LoadTick.Idle, .Before, .Due, .Later, .Leave, .DueLeave, .Answer(0), .Answer(1), .DueAnswer(0), .DueAnswer(1)] {
+            out.push(a)
+        }
+        if s.issued < 3 { out.push(.Admit) }
+    }
+
+    fn step(_m: Self, s: LoadTimes, a: LoadTick) -> Option<LoadTimes> {
+        let next = s
+        let stops: Vec<LoadStop> = []
+        if next.advance(a, mut stops) { .Some(next) } else { .None }
+    }
+
+    fn check(_m: Self, s: LoadTimes, mut broken: Vec<verify.FailureId>) {
+        for i in 0..2u64 {
+            if s.slots[i] is .Armed(ns) && (s.leaving || ns == 0 || ns > WAIT_NS) {
+                broken.push(verify.FailureId.invariant("load time", .Custom("invalid wait")))
+            }
+        }
+    }
+}
+
+impl verify.Named<LoadTick> for LoadTimer {
+    fn action_name(_m: Self, a: LoadTick) -> str { "$a" }
+}
+
+@derive(Copy, Eq) priv enum LoadWish { Armed(u64), Ended(u64), Kept(u64), Gone(u64) }
+@derive(Copy, Eq) priv enum LoadLaw { Wake, Reply(u64) }
+
+impl verify.Temporal<LoadTimes, LoadTick, LoadWish, LoadLaw> for LoadTimer {
+    fn holds(_m: Self, w: LoadWish, s: LoadTimes) -> bool {
+        match w {
+            .Armed(i) => s.slots[i] is .Armed(_)
+            .Ended(i) => !(s.slots[i] is .Armed(_))
+            .Kept(i) => s.slots[i] == .Kept
+            .Gone(i) => s.slots[i] == .Gone
+        }
+    }
+    fn law(_m: Self, a: LoadTick) -> Option<LoadLaw> {
+        match a {
+            .Due => .Some(.Wake)
+            .Answer(i) => .Some(.Reply(i))
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, law: LoadLaw) -> u8 {
+        match law { .Wake => 0, .Reply(i) => (i + 1).to_u8() }
+    }
+}
+
+test "a fair wake ends the wait but only a worker answer can settle the read" {
+    let sp = verify.spec<LoadTimer, LoadTimes, LoadTick>(LoadTimer {})
+    let space = sp.explore(.{ name: "load time", max_states: .Some(64) })
+    for i in 0..2u64 {
+        for kept in [false, true] {
+            let props: Vec<verify.Property<LoadWish>> = []
+            let fair: Vec<verify.Fairness<LoadLaw>> = []
+            if kept {
+                props.push(.LeadsTo { trigger: .Kept(i), response: .Gone(i) })
+                fair.push(.Weak { law: .Wake })
+            } else {
+                props.push(.LeadsTo { trigger: .Armed(i), response: .Ended(i) })
+            }
+            let stuck = sp.try_liveness_of(space, props, fair, .{ name: "load time" })
+            verify.breaks("no delivery", stuck, op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+            if kept { fair.push(.Weak { law: .Reply(i) }) }
+            else { fair.push(.Weak { law: .Wake }) }
+            sp.try_liveness_of(space, props, fair, .{ name: "load time" }).assert_proved()
+        }
+    }
+}

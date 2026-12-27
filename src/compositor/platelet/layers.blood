@@ -11,7 +11,7 @@ layer NotedPart(record: view std.sync.Mutex<Record>, part: Part): os.Sources nee
 
 priv fn tracing_frames(record: view std.sync.Mutex<Record>) -> bool { record.with { mut r => r.trace.enabled() } }
 
-/// Notes what the drivers were busy with.
+/// A turn with both workers hears both sets of reports before the core sees replies.
 layer NotedCalls(record: view std.sync.Mutex<Record>): os.Sources needs { os.Sources, painter.Reports, screens.Reports } {
     let tracing: bool = tracing_frames(record)
     fn hear() {
@@ -22,6 +22,24 @@ layer NotedCalls(record: view std.sync.Mutex<Record>): os.Sources needs { os.Sou
             if watch is .Some(output) { screens.Reports.witness(output) }
         }
         note_calls(record)
+    }
+    ..
+}
+
+/// Notes what the cards' drivers were busy with.
+layer NotedDisplays(record: view std.sync.Mutex<Record>): os.Sources needs { os.Sources, screens.Reports } {
+    fn hear() {
+        os.Sources.hear()
+        while screens.Reports.call() is .Some(call) { record.with { mut r => r.on_display(call) } }
+    }
+    ..
+}
+
+/// Notes what the GPUs' drivers were busy with.
+layer NotedDrawing(record: view std.sync.Mutex<Record>): os.Sources needs { os.Sources, painter.Reports } {
+    fn hear() {
+        os.Sources.hear()
+        while painter.Reports.call() is .Some(call) { record.with { mut r => r.on_drawing(call) } }
     }
     ..
 }
@@ -55,6 +73,84 @@ layer SpokenRest: events.Rest needs { events.Rest, os.Stalls, std.sys.Stdio } {
         woke
     }
     ..
+}
+
+/// Notes what passes between the core and the monitors, and changes nothing.
+layer NotedScreens(record: view std.sync.Mutex<Record>): core.Screens needs { core.Screens, std.sys.Clock } {
+    fn next() -> Option<core.ScreenEvent> {
+        let event = core.Screens.next()
+        let now = std.sys.Clock.now()
+        record.with { mut r => r.hears(now) }
+        if event is .Some(e) {
+            record.with { mut r =>
+                r.received(e, now)
+                if e is .Connected { output, .. } { r.reached(output, FOUND, now) }
+                if e is .Imported { output, fb } { r.reached(output, READY, now); r.on_import(output, fb) }
+            }
+        }
+        event
+    }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) fails { core.ScreenError } { core.Screens.import(output, buffer)? }
+    fn release(output: core.OutputId, fb: core.FbId) { core.Screens.release(output, fb) }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { core.Screens.accepts(output, plan) }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        let start = std.sys.Clock.now()
+        if plan.cursor is .Some(cursor) {
+            let result = try core.Screens.commit(output, plan)
+            let end = std.sys.Clock.now()
+            record.with { mut r => for run in mut r.runs {
+                if run.gone || run.output != output { continue }
+                if result.is_err() { run.cursor_refusals += 1; continue }
+                run.cursor_orders += 1
+                run.cursor_last = cursor.ticket
+                if cursor.motion_ns is .Some(at) && at <= end { run.cursor_peak_ns = std.num.max(run.cursor_peak_ns, end - at) }
+            } }
+            result?
+            return
+        }
+        let sent = try core.Screens.commit(output, plan)
+        let end = std.sys.Clock.now()
+        let refused = sent.err()
+        record.with { mut r => {
+            if !r.inventory.is_empty() { r.verify_plan(output, plan) }
+            if refused.is_none() { r.on_sent(output, plan) }
+            r.submitted(output, plan.submission, refused, start, end)
+        } }
+        if sent is .Err(e) { fail e }
+    }
+}
+
+/// Notes which way each monitor's pictures take, and whether each one is new.
+layer NotedPainter(record: view std.sync.Mutex<Record>): core.Painter needs { core.Painter } {
+    fn next() -> Option<core.PaintEvent> {
+        let event = core.Painter.next()
+        if event is .Some(e) { record.with { mut r => r.on_paint(e) } }
+        event
+    }
+    fn image(output: core.OutputId, slot: u32) {
+        core.Painter.image(output, slot)
+        record.with { mut r => r.on_image(output, slot) }
+    }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) {
+        core.Painter.paint(output, slot, scene, areas)
+        for item in scene.items { if item.fill is .Pattern { step } { record.with { mut r => r.on_ask(output, step, slot) }; return } }
+        record.with { mut r => r.asks_for_picture(output, .None, slot) }
+    }
+    fn route(output: core.OutputId, route: core.Route) {
+        core.Painter.route(output, route)
+        record.with { mut r => r.on_route(output, route) }
+    }
+    ..
+}
+
+layer NotedSeat(record: view std.sync.Mutex<Record>): core.Seat needs { core.Seat, std.sys.Clock } {
+    fn next() -> Option<core.SeatEvent> {
+        let event = core.Seat.next()
+        if event is .Some(e) { let now = std.sys.Clock.now(); record.with { mut r => { r.hears(now); r.on_seat(e) } } }
+        event
+    }
+    fn switch_vt(vt: u32) { core.Seat.switch_vt(vt) }
+    fn light(locks: core.Locks) { core.Seat.light(locks) }
 }
 
 /// Notes what news of the login session allocated.
@@ -118,32 +214,203 @@ layer Ahead(move start: Priority): os.Sources needs { os.Sources, os.Polling, pa
 fn put_ahead() -> Priority needs { os.Threads, seat.Host, os.Polling } {
     // Without it frames can be late on a busy machine, and nothing else changes.
     let _ = try os.run_soon()
-    let p = Priority.open(seat.SYSTEM_BUS)
+    let p = Priority.open(bus.SYSTEM_BUS)
     p.ask(os.thread_number(), os.Polling.now())
     move p
 }
 
 priv fn put_back(move priority: std.sync.Mutex<Priority>) needs { seat.Host } { std.sync.Mutex.into_inner(move priority).close() }
 
+/// The CPU answers synchronously. There is no drawing thread to collect reports from.
+layer PixelNotices(copies: view std.sync.Mutex<CopyNotices>): core.Notices needs { std.sys.Stdio } {
+    // Keep at most the seven distinct refusals until the rehearsal ends.
+    // A burst of key presses must never wait on the diagnostics pipe.
+    let failures: std.sync.Mutex<Vec<core.ActionResult>> = std.sync.Mutex.new(Vec.with_capacity<core.ActionResult>(7))
+    defer finish_reports(move failures)
+    fn tell(notice: core.Notice) {
+        if notice is .Action(result) {
+            if result is .Locked | .Paused | .Done | .Queued { return }
+            failures.with { mut pending => if !pending.contains(result) { pending.push(result) } }
+            return
+        }
+        if notice is .StoppedMonitor { connector, cause } {
+            let line = std.bytes.Bytes.with_capacity(256)
+            display_stopped(mut line, connector, cause, false)
+            return
+        }
+        if notice is .StoppedCopy { gpu, texture, request, cause } {
+            copies.with { mut log => log.keep(gpu, texture, .Carry(request), cause) }
+            return
+        }
+        if notice is .StoppedLoad { gpu, texture, load, cause } {
+            copies.with { mut log => log.keep(gpu, texture, .Load(load), cause) }
+            return
+        }
+        if notice is .DarkMonitor { connector, reason } { std.sys.Stdio.eprintln("platelet: the monitor on $connector: $reason"); return }
+        std.sys.Stdio.eprintln("platelet: the virtual session reported trouble")
+    }
+}
+
 /// Tells people on standard error what goes wrong with `cards`.
-layer Spoken(cards: view [Card]): core.Notices, os.Sources needs { os.Sources, painter.Reports, screens.Reports, std.sys.Stdio } {
+layer Spoken(cards: view [Card], copies: view std.sync.Mutex<CopyNotices>): core.Notices, os.Sources needs { os.Sources, painter.Reports, std.sys.Stdio } {
+    // Between turns keep one of each possible refusal.
+    let failures: std.sync.Mutex<Vec<core.ActionResult>> = std.sync.Mutex.new(Vec.with_capacity<core.ActionResult>(7))
+    defer finish_reports(move failures)
     fn tell(notice: core.Notice) {
         let text = match notice {
+            .ProgramFailed { reason } => match reason {
+                .Refused => "the manager refused to start a program"
+                .NoAnswer => "the manager did not answer a launch request"
+                .LaunchFailed => "a program failed to start"
+            }
+            .Action(result) => {
+                if result is .Locked | .Paused | .Done | .Queued { return }
+                failures.with { mut pending => if !pending.contains(result) { pending.push(result) } }
+                return
+            }
             .WithoutCard { card, reason } => "going on without the graphics card at ${place(cards, card)}: $reason"
             .SilentCard { card } => "the graphics card at ${place(cards, card)} does not answer. Its monitors stand still until it does"
+            .StoppedMonitor { connector, cause } => {
+                let line = std.bytes.Bytes.with_capacity(256)
+                display_stopped(mut line, connector, cause, false)
+                return
+            }
+            .StoppedCopy { gpu, texture, request, cause } => {
+                copies.with { mut log => log.keep(gpu, texture, .Carry(request), cause) }
+                return
+            }
+            .StoppedLoad { gpu, texture, load, cause } => {
+                copies.with { mut log => log.keep(gpu, texture, .Load(load), cause) }
+                return
+            }
+            .Sleep(news) => sleep_warning(news)
             .DarkMonitor { connector, reason } => "the monitor on $connector: $reason"
         }
         std.sys.Stdio.eprintln("platelet: $text")
     }
-    fn list(mut into: os.Listing) { os.Sources.list(mut into) }
+    fn list(mut into: os.Listing) {
+        failures.with { mut pending =>
+            for result in pending { report_action(result) }
+            pending.clear()
+        }
+        os.Sources.list(mut into)
+    }
     fn hear() {
         os.Sources.hear()
         while painter.Reports.trouble() is .Some(reason) { std.sys.Stdio.eprintln("platelet: $reason") }
+    }
+}
+
+/// Only a session driving real monitors has display threads.
+layer SpokenDisplays: os.Sources needs { os.Sources, screens.Reports, std.sys.Stdio } {
+    fn list(mut into: os.Listing) { os.Sources.list(mut into) }
+    fn hear() {
+        os.Sources.hear()
         while screens.Reports.trouble() is .Some(reason) { std.sys.Stdio.eprintln("platelet: $reason") }
     }
+}
+
+/// A worker can distinguish an unsent frame from an unknown display result.
+layer GrantReports(labels: view std.sync.Mutex<CardLabels>, line: view std.sync.Mutex<std.bytes.Bytes>): core.Notices needs { core.Notices, screens.Reports, std.sys.Stdio } {
+    fn tell(notice: core.Notice) {
+        match notice {
+            .StoppedMonitor { connector, cause } => {
+                let waiting = cause == .Pending && screens.Reports.waiting_for_connector(connector)
+                line.with { mut text => display_stopped(mut text, connector, cause, waiting) }
+            }
+            .WithoutCard { card, .. } | .SilentCard { card } => {
+                let label = labels.with { mut names => names.label(card, notice is .WithoutCard { .. }) }
+                line.with { mut text => card_warning(mut text, card, label, notice) }
+            }
+            _ => core.Notices.tell(notice)
+        }
+    }
+}
+
+/// One line, including the longest connector (23 bytes) and card number (10 digits).
+fn display_stopped(mut line: std.bytes.Bytes, connector: core.Connector, cause: core.DisplayStop, waiting_for_connector: bool) needs { std.sys.Stdio } {
+    line.clear()
+    line.push_str("platelet: ")
+    connector.describe(mut line)
+    match cause {
+        .Pending if waiting_for_connector => line.push_str(": the last check could not confirm the connector. The frame was still unsent. Waiting for the card to report again.\n")
+        .Pending => line.push_str(": display result unknown. Both pictures may still be in use. Waiting for the card to answer; switching terminals cannot settle this change.\n")
+        .Refused(error) => {
+            line.push_str(": updates stopped after repeated refusals, including: ")
+            line.push_str(match error {
+                .NoMemory => "out of memory"
+                .NoSpace => "no display space left"
+                .Busy => "display busy"
+                .Refused => "card rejected the picture"
+                .Paused => "display access paused"
+                .Gone => "display unavailable"
+            })
+            line.push_str(". Switch to another terminal and back or reconnect the monitor to retry.\n")
+        }
+    }
+    // If standard error is closed there is no other recipient. Never queue a retry.
+    std.sys.Stdio.write_err_bytes(line.view_of()) catch { std.sys.IoError { .. } => return }
 }
 
 fn place(cards: [Card], gpu: core.GpuId) -> str {
     for card in cards { if card.gpu == gpu { return card.pci.clone() } }
     "card${gpu.raw}"
+}
+
+/// A script has no systemd of its own. It must not start or change anything beside the desktop that a person uses.
+layer NoGroups: core.Programs, core.Shares {
+    fn favor(client: Option<core.ClientId>) { let _ = client }
+    fn start(words: [str], app: str, folder: str) fails { core.StartError } { let _ = words; let _ = app; let _ = folder; fail .Unreachable }
+}
+
+pub fn report_action(result: core.ActionResult) needs { std.sys.Stdio } {
+    let reason = match result {
+        .Refused(.NoProgram) => "no program was found"
+        .Refused(.NoFolder) => "the folder to start the program in is not an absolute path"
+        .Refused(.TooLong) => "the program or its arguments are too long"
+        .Refused(.Busy) => "the program queue is full"
+        .Refused(.Unreachable) => "the program manager is unavailable"
+        .NothingToDo => "there is nothing to do for that action"
+        .Unavailable => "that action is unavailable"
+        .Locked | .Paused | .Done | .Queued => return
+    }
+    std.sys.Stdio.eprintln("platelet: $reason")
+}
+
+priv fn finish_reports(move failures: std.sync.Mutex<Vec<core.ActionResult>>) needs { std.sys.Stdio } {
+    for result in std.sync.Mutex.into_inner(move failures) { report_action(result) }
+}
+
+/// The reference painter accepts shared memory only. Consume a refused timeline descriptor
+/// exactly once, and never report a fence as signalled without a device to check it.
+layer WithoutGpu: core.Sharing needs { core.Clients } {
+    fn choose(question: core.captures.Question) -> Option<core.ClientId> { let _ = question; .None }
+    fn capture() -> Option<core.captures.Event> { .None }
+    fn deliver(move transfer: core.captures.Transfer) -> core.captures.Submission { transfer.decline() }
+    fn next() -> Option<core.SharingEvent> { .None }
+    fn size(fd: events.Lent) -> Option<u64> { let _ = fd; .None }
+    fn open(move fd: events.Owned) -> Option<core.TimelineId> { core.Clients.close(move fd); .None }
+    fn close(timeline: core.TimelineId) { let _ = timeline }
+    fn wait(wait: core.WaitId, timeline: core.TimelineId, point: u64) -> bool fails { core.NoFence } {
+        let _ = (wait, timeline, point)
+        fail core.NoFence {}
+    }
+    fn wait_for(wait: core.WaitId, fd: events.Lent) -> bool fails { core.NoFence } {
+        let _ = (wait, fd)
+        fail core.NoFence {}
+    }
+    fn forget(wait: core.WaitId) { let _ = wait }
+    fn signal(timeline: core.TimelineId, point: u64) -> bool { let _ = (timeline, point); false }
+}
+
+priv fn sleep_warning(news: core.SleepNews) -> str {
+    match news {
+        .Preparing { held, limit_us } => {
+            let delay = if !held { "no confirmed delay inhibitor" } else if limit_us is .Some(us) { "last reported maximum $us µs; remaining time unknown" } else { "unknown delay" }
+            "external sleep: $delay. Input locked; private pictures may still be visible. Unlock is unverified"
+        }
+        .Returned => "sleep ended or failed. First light unverified; input stays locked. Unlock is unverified"
+        .Unclear => "invalid sleep notification. Input locked; display coverage unverified. Unlock is unverified"
+        .Unprotected => "external sleep protection is unavailable or uncertain"
+    }
 }

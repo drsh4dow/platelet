@@ -1,0 +1,160 @@
+namespace painter
+
+/// The first version with load identities. Old packets put a variant tag here.
+priv const DRAWING_VERSION: u32 = 0x504C54FF
+
+/// Each incarnation uses a new, connected SOCK_SEQPACKET socket. The stamp
+/// also prevents a packet for another device or direction from being used.
+@derive(Copy, Eq, bind.Pack) struct Stamp { gpu: core.GpuId, incarnation: u32, reply: bool }
+
+@derive(bind.Pack) enum DrawingReply {
+    Started(u64)
+    Said(Word)
+    Call(Took)
+    Allocations(u64)
+}
+
+@derive(Copy, Eq, Show) enum BrokenLink { Closed, Malformed, Transport, Backlog, TimedOut, WorkerStopped }
+
+linear struct Port {
+    socket: os.UnixStream
+    stamp: Stamp
+    letter: Vec<u8>
+    inbox: std.bytes.Bytes
+    right: Option<std.os.Fd> = .None
+    moved: u64 = 0
+}
+
+/// Leave room for the stamp and envelope. The socket rejects truncation.
+const PACKET_BYTES: u64 = os.LONGEST + 64
+
+fn Port.open(move fd: std.os.Fd, stamp: Stamp) -> Port needs { os.Memory, std.os.Libc } fails { std.os.Errno } {
+    let socket = os.UnixStream.over(move fd)?
+    Port { socket, stamp, letter: Vec.with_capacity<u8>(PACKET_BYTES), inbox: std.bytes.Bytes.with_capacity(PACKET_BYTES) }
+}
+
+fn Port.close(move p: Port) needs { os.Memory, std.os.Libc } {
+    let Port { socket, right, .. } = move p
+    if move right is .Some(fd) { std.os.close_quiet(move fd) }
+    socket.close()
+}
+
+fn Port.number(p: Port) -> i32 { p.socket.fd().raw_fd() }
+
+/// False leaves the complete packet and any descriptor with the sender.
+fn Port.send<T: bind.Pack>(mut p: Port, value: T, fd: Option<i32>) -> bool needs { os.SocketSys } fails { BrokenLink } {
+    p.letter.clear()
+    p.stamp.pack(mut p.letter.items)
+    bind.Pack.pack(DRAWING_VERSION, mut p.letter.items)
+    value.pack(mut p.letter.items)
+    if p.letter.len() > PACKET_BYTES { fail .Malformed }
+    let sent = if fd is .Some(raw) { try p.socket.send(p.letter, [raw]) } else { try p.socket.send(p.letter, []) }
+    match sent {
+        .Ok(n) => if n == p.letter.len() { p.moved += 1; true } else { fail .Transport }
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { false } else { fail .Transport }
+    }
+}
+
+priv fn Port.read<T: bind.Pack>(mut p: Port) -> Option<T> needs { os.SocketSys, std.os.Libc } fails { BrokenLink } {
+    let right = p.socket.packet(PACKET_BYTES, mut p.inbox) catch {
+        e => {
+            if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return .None }
+            fail .Transport
+        }
+    }
+    if std.mem.replace(mut p.right, move right) is .Some(old) { std.os.close_quiet(move old); fail .Malformed }
+    let n = p.inbox.len()
+    if n == 0 { fail .Closed }
+    let bytes = p.inbox.view_of()
+    let r = bind.reader(bytes) catch { _ => fail .Malformed }
+    let tag: Stamp = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Malformed }
+    let expected = Stamp { reply: !p.stamp.reply, ..p.stamp }
+    let version: u32 = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Malformed }
+    if tag != expected || version != DRAWING_VERSION { fail .Malformed }
+    let value: T = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Malformed }
+    if r.at != n { fail .Malformed }
+    p.moved += 1
+    .Some(move value)
+}
+
+/// A number in a message has no authority. Require the placeholder and
+/// exactly one received right together. On failure Port.close owns them all.
+priv fn Port.take_right(mut p: Port, marker: Option<i32>) -> i32 needs { std.os.Libc } fails { BrokenLink } {
+    if marker.is_none() && p.right is .None { return -1 }
+    if marker != .Some(-1) { fail .Malformed }
+    let .Some(fd) = p.right.take() else { fail .Malformed }
+    std.os.into_raw(move fd)
+}
+
+priv fn Port.discard_right(mut p: Port) needs { std.os.Libc } {
+    if p.right.take() is .Some(fd) { std.os.close_quiet(move fd) }
+}
+
+fn Port.order(mut p: Port) -> Option<Order> needs { os.SocketSys, std.os.Libc } fails { BrokenLink } {
+    errdefer p.discard_right()
+    let o: Option<Order> = p.read()?
+    let .Some(value) = move o else { return .None }
+    if !value.valid_load() { fail .Malformed }
+    if value is .Finish { batch, .. } && batch.raw == 0 { fail .Malformed }
+    if value is .Carry { rows, .. } && rows.request.raw == 0 { fail .Malformed }
+    let fd = p.take_right(value.right())?
+    .Some(value.with_right(fd))
+}
+
+fn Port.dispatch(mut p: Port) -> Option<DrawingReply> needs { os.SocketSys, std.os.Libc } fails { BrokenLink } {
+    errdefer p.discard_right()
+    let d: Option<DrawingReply> = p.read()?
+    let .Some(value) = move d else { return .None }
+    match value {
+        .Said(.News { event, .. }) | .Said(.Answer { event, .. }) => if !event.valid_load() { fail .Malformed }
+        _ => {}
+    }
+    let fd = p.take_right(value.right())?
+    .Some(value.with_right(fd))
+}
+
+fn Order.right(o: Order) -> Option<i32> {
+    match o {
+        .Upload { from, .. } => .Some(from.fd)
+        .Bind { buffer, .. } | .Import { buffer, .. } | .Carry { buffer, .. } => .Some(buffer.fd)
+        _ => .None
+    }
+}
+
+fn Order.with_right(move o: Order, fd: i32) -> Order {
+    match move o {
+        .Upload { texture, from, areas, load } => .Upload { texture, from: SentPixels { fd, ..from }, areas, load }
+        .Bind { ticket, buffer } => .Bind { ticket, buffer: SentBuffer { fd, ..buffer } }
+        .Import { texture, buffer, load } => .Import { texture, buffer: SentBuffer { fd, ..buffer }, load }
+        .Carry { texture, buffer, rows } => .Carry { texture, rows, buffer: SentBuffer { fd, ..buffer } }
+        other => move other
+    }
+}
+
+fn DrawingReply.right(d: DrawingReply) -> Option<i32> {
+    match d {
+        .Said(.Answer { event, .. }) | .Said(.News { event, .. }) => match event {
+            .Made { buffer, .. } | .Carried { buffer, .. } => .Some(buffer.fd)
+            .Drawn { ready, .. } => ready
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn SentEvent.with_right(e: SentEvent, fd: i32) -> SentEvent {
+    match e {
+        .Made { output, slot, buffer } => .Made { output, slot, buffer: SentBuffer { fd, ..buffer } }
+        .Carried { gpu, texture, buffer, fresh, request } => .Carried { gpu, texture, request, buffer: SentBuffer { fd, ..buffer }, fresh }
+        .Drawn { output, slot, ready: .Some(_) } => .Drawn { output, slot, ready: .Some(fd) }
+        _ => e
+    }
+}
+
+fn DrawingReply.with_right(move d: DrawingReply, fd: i32) -> DrawingReply {
+    match move d {
+        .Said(.Answer { ticket, event, took, through, transfer, spent }) => .Said(.Answer { ticket, event: event.with_right(fd), took, through, transfer, spent })
+        .Said(.News { event, through, transfer }) => .Said(.News { event: event.with_right(fd), through, transfer })
+        other => move other
+    }
+}

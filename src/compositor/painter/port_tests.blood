@@ -1,0 +1,214 @@
+namespace painter
+
+priv bundle Passage = { os.Memory, os.Pairs, os.SocketSys, std.os.Libc }
+
+priv fn ports() -> (Port, Port) needs { Passage } fails { std.os.Errno } {
+    let (a, b) = os.packet_pair()?
+    let tag = Stamp { gpu: NVIDIA, incarnation: 1, reply: false }
+    let near = Port.open(move a, tag) catch { e => { std.os.close_quiet(move b); fail e } }
+    errdefer near.close()
+    let far = Port.open(move b, Stamp { reply: true, ..tag })?
+    (move near, move far)
+}
+
+priv fn upload_record(fd: i32, raw: u64) -> Order {
+    let from = SentPixels { fd, offset: 128, stride: 512, w: 32, h: 16, format: 7 }
+    .Upload { load: core.LoadId { raw }, texture: PICTURE_OF, from, areas: core.Region.NONE }
+}
+
+priv fn drawn_record(fd: i32, ticket: Ticket) -> DrawingReply {
+    let event = SentEvent.Drawn { output: ticket.output, slot: ticket.slot, ready: .Some(fd) }
+    let took = Took { gpu: NVIDIA, work: .Finished { output: ticket.output, drawn: true }, request: ticket.request, from_ns: 4, until_ns: 7 }
+    .Said(.Answer { ticket, event, took, through: 0, transfer: 1 })
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn round_trip(mut near: Port, mut far: Port, raw: i32, serial: u64) needs { os.SocketSys, std.os.Libc } fails { BrokenLink, std.os.Errno } {
+    if !near.send(upload_record(-1, serial), .Some(raw))? { fail .Transport }
+    let .Some(order) = far.order()? else { fail .Malformed }
+    defer order.discard()
+    let .Upload { load, from, .. } = order else { fail .Malformed }
+    if load.raw != serial || from.fd == raw || from.offset != 128 || std.os.Libc.fcntl(from.fd, 1, 0)? != 1 { fail .Malformed }
+    let ticket = Ticket { output: monitor(2), epoch: 8, slot: 1, request: 19 }
+    if !far.send(drawn_record(-1, ticket), .Some(from.fd))? { fail .Transport }
+    let .Some(reply) = near.dispatch()? else { fail .Malformed }
+    let .Some(received) = reply.right() else { fail .Malformed }
+    defer std.os.close_quiet(std.os.from_raw(received))
+    if received == from.fd || received == raw || std.os.Libc.fcntl(received, 1, 0)? != 1 { fail .Malformed }
+    if !(reply is .Said(.Answer { ticket: got, .. }) && got == ticket) { fail .Malformed }
+}
+
+test "a drawing socket moves an upload and a fence with private close-on-exec numbers" {
+    provide { os.Memory, os.Pairs, os.SocketSys, std.os.Libc } {
+        let line = os.Line.open()?
+        defer line.close()
+        let (near, far) = ports()?
+        defer near.close()
+        defer far.close()
+        let before = open_now()
+        for i in 0..4u64 { round_trip(mut near, mut far, line.fd(), i + 1)? }
+        assert open_now() == before && is_open(line.fd())
+    }
+}
+
+test "untrusted descriptor numbers, stale incarnations and truncated packets cannot transfer ownership" {
+    provide { os.Memory, os.Pairs, os.SocketSys, std.os.Libc } {
+        let line = os.Line.open()?
+        defer line.close()
+        let before = open_now()
+        for defect in 0..8u64 {
+            let (near, far) = ports()?
+            defer near.close()
+            defer far.close()
+            let fd = line.fd()
+            match defect {
+                0 => { assert near.send(upload_record(fd, defect + 1), .Some(fd))? }
+                1 => { assert near.send(upload_record(-1, defect + 1), .None)? }
+                2 => { assert near.send(Order.Warm, .Some(fd))? }
+                3 => { near.stamp.incarnation = 2; assert near.send(upload_record(-1, defect + 1), .Some(fd))? }
+                4 => { near.stamp.gpu = INTEL; assert near.send(Order.Warm, .None)? }
+                5 => { near.stamp.reply = true; assert near.send(Order.Warm, .None)? }
+                6 => { let _ = near.socket.send([1], [fd, fd])? }
+                _ => { let _ = near.socket.send(Vec.filled<u8>(PACKET_BYTES + 1, 0), [fd])? }
+            }
+            assert (try far.order()).is_err()
+            assert is_open(fd)
+        }
+        assert open_now() == before
+    }
+}
+
+test "a closed drawing socket cannot signal the sender or consume a refused descriptor" {
+    provide { os.Memory, os.Pairs, os.SocketSys, std.os.Libc } {
+        let line = os.Line.open()?
+        defer line.close()
+        let (near, far) = ports()?
+        defer near.close()
+        far.close()
+        assert (try near.order()) is .Err(.Closed)
+        assert (try near.send(upload_record(-1, 1), .Some(line.fd()))) is .Err(.Transport)
+        assert is_open(line.fd())
+    }
+}
+
+test "a drawing process loss preserves texture users and withdraws only dependent routes" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.SocketSys, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        errdefer end(move p, move w)
+        let line = os.Line.open()?
+        defer line.close()
+        p.sides[0].isolate()
+        let pixels = core.Pixels { fd: events.Lent.over(line.fd()), offset: 0, stride: 256, w: 64, h: 64, format: 7 }
+        p.upload(NVIDIA, PICTURE_OF, pixels, core.Region.NONE, core.LoadId { raw: 1 })
+        p.image(monitor(0), 0)
+        p.image(monitor(1), 0)
+        send_fixture(mut p.sides[0], mut w[0].helper)?
+        p.worker_lost(0, "channel closed")
+        p.worker_lost(0, "exit")
+        p.finish(NVIDIA, PICTURE_OF, core.FinishId { raw: 71 })
+        p.forget(NVIDIA, PICTURE_OF)
+        assert p.sides[0].may_use(PICTURE_OF) && p.sides[0].owes_answer()
+        assert what(p.next()) == "0 failed: PaintError.Unsupported"
+        assert p.next() is .Some(.Invalidated { gpu: on, texture: .Some(id) }) && on == NVIDIA && id == PICTURE_OF
+        assert p.next().is_none()
+        w[1].turn()
+        p.listen()
+        assert what(p.next()) == "1 has an image" && p.next().is_none()
+        assert is_open(line.fd())
+        end(move p, move w)
+    } }
+}
+
+test "a clean replacement gets a fresh epoch and rejects a replayed descriptor" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        errdefer end(move p, move w)
+        let line = os.Line.open()?
+        defer line.close()
+        p.sides[0].isolate()
+        p.image(monitor(0), 0)
+        let .Making(old) = p.monitors[0].phase else { fail std.os.Errno { code: 5 } }
+        discard_orders(mut w[0].helper)
+        p.worker_lost(0, "exit")
+        p.replace_worker(0, NVIDIA_AT)
+        assert what(p.next()) == "0 failed: PaintError.Unsupported"
+        p.image(monitor(0), 0)
+        let .Making(current) = p.monitors[0].phase else { fail std.os.Errno { code: 5 } }
+        assert old.epoch != current.epoch && old.request != current.request
+        let stale = std.os.into_raw(os.keep(events.Lent.over(line.fd()))?)
+        p.receive(0, drawn_record(stale, old))?
+        assert !is_open(stale) && p.next().is_none()
+        let replay = std.os.into_raw(os.keep(events.Lent.over(line.fd()))?)
+        assert (try p.receive(0, drawn_record(replay, old))) is .Err(.Malformed)
+        assert !is_open(replay) && is_open(line.fd())
+        assert p.sides[0].ledger.waiting() == .Some(monitor(0).raw)
+        end(move p, move w)
+    } }
+}
+
+test "an unanswered cross-device copy cannot revive the source or answer a frame twice" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let (p, w) = both_sides()?
+        errdefer end(move p, move w)
+        let output = monitor(1)
+        p.sides[1].isolate()
+        p.route(output, .Pulled(NVIDIA))
+        p.paint(output, 0, STILL, core.Region.of(ALL))
+        let .Drawing(ticket) = p.monitors[1].phase else { fail std.os.Errno { code: 5 } }
+        let event = SentEvent.Drawn { output, slot: 0, ready: .None }
+        let took = Took { gpu: NVIDIA, work: .Finished { output, drawn: true }, from_ns: 0, until_ns: 1, request: ticket.request }
+        p.receive(0, .Said(.Answer { ticket, event, took, through: 0, transfer: 1 }))?
+        assert p.monitors[1].phase == .Reading(ticket) && p.sides[1].ledger.waiting() == .Some(output.raw)
+        discard_orders(mut w[1].helper)
+        p.worker_lost(1, "no result")
+        assert p.monitors[1].path == .Missing && p.monitors[1].phase == .Idle
+        assert p.sides[1].ledger.waiting().is_none()
+        assert what(p.next()) == "1 failed: PaintError.Unsupported" && p.next().is_none()
+        p.worker_lost(1, "reaped")
+        assert p.next().is_none()
+        end(move p, move w)
+    } }
+}
+
+test "a refused upload frees admission space and a taken texture needs an explicit release" {
+    provide { os.Memory, os.Pairs, os.SocketSys, os.Slots, std.os.Libc } {
+        let side = Side.over(NVIDIA, NVIDIA_AT)?
+        side.isolate()
+        let p = Painting.new(Slow {})
+        p.sides.push(move side)
+        defer p.close()
+        let reader = os.Helper.of(p.sides[0].helper)
+        defer { discard_orders(mut reader); p.sides[0].helper.close() }
+        let begin: Option<Order> = reader.next()
+        assert begin is .Some(.Begin { .. })
+        let line = os.Line.open()?
+        defer line.close()
+        let gpu = NVIDIA
+        let texture = PICTURE_OF
+        let pixels = core.Pixels { fd: events.Lent.over(line.fd()), offset: 0, stride: 256, w: 64, h: 64, format: 7 }
+        p.upload(gpu, texture, pixels, core.Region.NONE, core.LoadId { raw: 1 })
+        assert p.sides[0].may_use(texture)
+        send_fixture(mut p.sides[0], mut reader)?
+        p.receive(0, .Said(.News { event: .Refused { load: core.LoadId { raw: 1 }, gpu, texture, error: .Busy }, through: 0, transfer: 1 }))?
+        assert !p.sides[0].may_use(texture)
+        assert p.next() is .Some(.Refused { load, gpu: on, texture: id, error: .Busy }) && load.raw == 1 && on == gpu && id == texture
+        p.upload(gpu, texture, pixels, core.Region.NONE, core.LoadId { raw: 2 })
+        send_fixture(mut p.sides[0], mut reader)?
+        p.receive(0, .Said(.News { event: .Taken { load: core.LoadId { raw: 2 }, gpu, texture }, through: 0, transfer: 2 }))?
+        assert p.next() is .Some(.Taken { load, gpu: on, texture: id }) && load.raw == 2 && on == gpu && id == texture
+        p.finish(gpu, texture, core.FinishId { raw: 72 })
+        send_fixture(mut p.sides[0], mut reader)?
+        p.receive(0, .Said(.News { event: .Unused { batch: core.FinishId { raw: 72 }, gpu, texture }, through: 0, transfer: 3 }))?
+        assert p.sides[0].may_use(texture)
+        p.forget(gpu, texture)
+        send_fixture(mut p.sides[0], mut reader)?
+        p.receive(0, .Said(.News { event: .Freed { gpu, texture }, through: 0, transfer: 4 }))?
+        assert !p.sides[0].may_use(texture)
+    }
+}

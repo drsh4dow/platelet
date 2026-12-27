@@ -1,0 +1,243 @@
+namespace core
+
+/// Count the painter boundary independently of the session simulator.
+@derive(Copy, Eq) priv struct CableCalls { connected: u64 = 0, disconnected: u64 = 0, routed: u64 = 0 }
+
+priv layer CablePainter(calls: view std.sync.Mutex<CableCalls>): Painter needs { Painter } {
+    fn connect(output: OutputId, connector: str, gpu: GpuId, w: u32, h: u32, layouts: [u64]) {
+        calls.with { mut n => n.connected += 1 }
+        Painter.connect(output, connector, gpu, w, h, layouts)
+    }
+    fn disconnect(output: OutputId) {
+        calls.with { mut n => n.disconnected += 1 }
+        Painter.disconnect(output)
+    }
+    fn route(output: OutputId, route: Route) {
+        calls.with { mut n => n.routed += 1 }
+        Painter.route(output, route)
+    }
+    ..
+}
+
+/// A paused cable cannot have a frame in flight. Deliver the whole u32
+/// identity without indexing the simulator's small array of submissions.
+priv layer CableEvents(tape: view std.sync.Mutex<Tape>): Screens needs { Screens } {
+    fn next() -> Option<ScreenEvent> {
+        let gone = tape.with { mut t =>
+            let n = t.screens.len()
+            if n > 0 && t.screens[n - 1] is .Gone { output } && output.raw.to_u64() >= t.pending.len() {
+                return (try t.screens.pop()).ok()
+            }
+            .None
+        }
+        if gone.is_some() { return gone }
+        Screens.next()
+    }
+    ..
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn cable_turn(mut c: Core, tape: view std.sync.Mutex<Tape>, calls: view std.sync.Mutex<CableCalls>) {
+    provide { SimScreens(tape), SimPainter(tape), NoKeys(), NoApps(), NoSharing(), NoActions(), NoChecks() } {
+        provide { CableEvents(tape), CablePainter(calls) } {
+            c.turn(0)
+            while tape.with({ mut t => t.screens.any({ e => e is .Imported { .. } }) }) { c.turn(0) }
+        }
+    }
+}
+
+/// Follow the last usable number of one source and the first of its
+/// replacement on the same connector. Earlier numbers compare as old.
+/// Pausing leaves only the cable events and their painter effects.
+@derive(Copy, Eq, Hash, Show) priv enum Cable { Empty, Last, Gone, Back }
+@derive(Copy, Eq, Show) priv enum PlugEvent { Last, Reserved, Remove, Fresh, Late, Idle }
+@derive(Copy, Eq) priv enum CableBug { None, Forget, Detach, Miss }
+@derive(Copy) priv struct Cables { bug: CableBug = .None }
+
+priv const FINAL_ID: u32 = (1 << OUTPUT_BITS) - 2
+priv const FRESH_ID: u32 = 1 << OUTPUT_BITS
+
+priv fn Cable.after(s: Cable, a: PlugEvent) -> Cable {
+    match a {
+        .Last if s == .Empty => .Last
+        .Remove if s == .Last => .Gone
+        .Fresh if s == .Gone => .Back
+        _ => s
+    }
+}
+
+impl verify.Model<Cable, PlugEvent> for Cables {
+    fn init(_m: Self, mut out: Vec<Cable>) { out.push(.Empty) }
+    fn actions(_m: Self, s: Cable, mut out: Vec<PlugEvent>) {
+        for a in [PlugEvent.Last, .Reserved, .Remove, .Idle] { out.push(a) }
+        if s != .Empty { out.push(.Late); out.push(.Fresh) }
+    }
+    fn step(m: Self, s: Cable, a: PlugEvent) -> Option<Cable> {
+        .Some(if a == .Fresh && m.bug == .Miss { s } else { s.after(a) })
+    }
+}
+
+impl verify.Named<PlugEvent> for Cables { fn action_name(_m: Self, a: PlugEvent) -> str { "$a" } }
+
+/// Assuming the old worker reports removal and the new one offers a
+/// connection after that, the exhausted source cannot keep it dark.
+impl verify.Temporal<Cable, PlugEvent, Cable, PlugEvent> for Cables {
+    fn holds(_m: Self, w: Cable, s: Cable) -> bool { s == w }
+    fn law(_m: Self, a: PlugEvent) -> Option<PlugEvent> {
+        if a == .Fresh || a == .Remove { .Some(a) } else { .None }
+    }
+    fn law_bit(_m: Self, a: PlugEvent) -> u8 { if a == .Fresh { 0 } else { 1 } }
+}
+
+priv fn cable_progress(bug: CableBug) -> verify.Proof<PlugEvent> needs { std.test.Asserts } {
+    let sp = verify.spec<Cables, Cable, PlugEvent>(Cables { bug })
+    let props: Vec<verify.Property<Cable>> = [.LeadsTo { trigger: .Last, response: .Back }]
+    let fair: Vec<verify.Fairness<PlugEvent>> = [.Weak { law: .Remove }, .Weak { law: .Fresh }]
+    sp.try_liveness_of(sp.explore(.{ name: "cable" }), props, fair, .{ name: "cable" })
+}
+
+@derive(Copy, Eq) priv struct CableSave { output: Option<core.frame.Output> = .None, first: u32 = 0, second: u32 = 0 }
+priv struct CableTurns { c: Core, bug: CableBug, safe: bool = true }
+
+impl verify.Snapshot<CableSave> for CableTurns {
+    fn save(t: Self) -> CableSave {
+        CableSave { output: if t.c.monitors.all.is_empty() { .None } else { .Some(t.c.monitors.all[0]) }, first: t.c.monitors.next_output[0], second: t.c.monitors.next_output[1] }
+    }
+    fn restore(mut t: Self, move saved: CableSave) {
+        t.c.outputs = core.outputs.Outputs.new()
+        t.c.monitors.restore_cable(saved.output, saved.first, saved.second)
+        t.safe = true
+    }
+}
+
+impl verify.Sut<Cable, PlugEvent> for CableTurns {
+    fn reset(mut t: Self) {
+        t.c.monitors.pause()
+        verify.Snapshot.restore(mut t, CableSave {})
+    }
+    fn observe(t: Self) -> Cable {
+        if t.c.monitors.all.is_empty() { return if t.c.monitors.next_output[0] == 0 { .Empty } else { .Gone } }
+        if t.c.monitors.all[0].id.raw == FINAL_ID { .Last } else { .Back }
+    }
+    fn apply(mut t: Self, a: PlugEvent) fails { verify.Refused } {
+        let before: Cable = verify.Sut.observe(t)
+        let after = before.after(a)
+        let log = Tape.new(false)
+        match a {
+            .Last => log.screens.push(plug(FINAL_ID, "DP-3", LEFT))
+            .Reserved => log.screens.push(plug(FINAL_ID + 1, "DP-3", LEFT))
+            .Remove => log.screens.push(.Gone { output: OutputId { raw: FINAL_ID } })
+            .Late => log.screens.push(plug(FINAL_ID - 1, "DP-3", LEFT))
+            .Fresh => log.screens.push(plug(FRESH_ID, "DP-3", LEFT))
+            .Idle => {}
+        }
+        let tape = std.sync.Mutex.new(move log)
+        let calls = std.sync.Mutex.new(CableCalls {})
+        cable_turn(mut t.c, tape, calls)
+        let counts = std.sync.Mutex.into_inner(move calls)
+        let end = std.sync.Mutex.into_inner(move tape)
+        if t.bug == .Forget && a == .Remove { t.c.monitors.forget_source() }
+        if t.bug == .Detach && a == .Remove { counts.disconnected += 1 }
+        let refused: Option<ConnectionError> = match a {
+            .Reserved => .Some(.Exhausted)
+            .Last if before != .Empty => .Some(.Reused)
+            .Late => .Some(.Reused)
+            .Fresh if before == .Last => .Some(.Duplicate)
+            .Fresh if before == .Back => .Some(.Reused)
+            _ => .None
+        }
+        let reason = t.c.refused_monitor().map { move r => r.error }
+        t.safe = refused == reason && counts.connected == (if before != after && after != .Gone { 1 } else { 0 })
+            && counts.disconnected == (if before == .Last && after == .Gone { 1 } else { 0 })
+            && end.tries == 0 && end.setups == 0 && end.released.is_empty() && t.c.wake().is_none()
+            && t.c.monitors.next_output[0] == (if after == .Empty { 0 } else { FINAL_ID + 1 })
+            && t.c.monitors.next_output[1] == (if after == .Back { FRESH_ID + 1 } else { 0 })
+        if after == .Last || after == .Back {
+            t.safe = t.safe && t.c.monitors.all.len() == 1 && t.c.monitors.all[0].id.raw == (if after == .Back { FRESH_ID } else { FINAL_ID })
+        } else { t.safe = t.safe && t.c.monitors.all.is_empty() }
+    }
+}
+
+priv fn cable_turns(bug: CableBug) -> verify.Proof<PlugEvent> needs { std.test.Asserts } {
+    let sp = verify.spec<Cables, Cable, PlugEvent>(Cables {})
+    let code = CableTurns { c: Core.new(settings.Settings {}, .Still), bug }
+    sp.try_refine_out(sp.explore(.{ name: "cable" }), mut code, .{ name: "cable" }, { s: Cable => s }, { _s: Cable, _a: PlugEvent, t: CableTurns => t.safe })
+}
+
+test "a replacement worker can reconnect after exhaustion and late cables never detach it" {
+    assert verify.spec<Cables, Cable, PlugEvent>(Cables {}).explore(.{ name: "cable" }).states_len() == 4
+    cable_turns(.None).assert_proved()
+    cable_progress(.None).assert_proved()
+    for bug in [CableBug.Forget, .Detach] { verify.breaks("cable", cable_turns(bug), .{}).assert_caught() }
+    verify.breaks("cable", cable_progress(.Miss), op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+}
+
+priv fn offer(mut c: Core, tape: view std.sync.Mutex<Tape>, calls: view std.sync.Mutex<CableCalls>, move e: ScreenEvent) -> Option<ConnectionError> {
+    tape.with { mut t => t.screens.push(move e) }
+    cable_turn(mut c, tape, calls)
+    if c.refused_monitor() is .Some(r) { .Some(r.error) } else { .None }
+}
+
+test "a rejected connection never starts painting or disturbs a pending picture" {
+    let c = Core.new(settings.Settings {}, .Still)
+    let tape = std.sync.Mutex.new(Tape.new(false))
+    let calls = std.sync.Mutex.new(CableCalls {})
+    c.monitors.detour(Detour { connector: "DP-2", route: .Straight(GpuId { raw: 2 }) })
+    c.opens(game(1))
+    for area in [Rect { w: -1, ..LEFT }, Rect { w: 0, ..LEFT }, Rect { h: 0, ..LEFT }, Rect { h: -1, ..LEFT },
+                 Rect { w: MAX_SIDE_PX + 1, ..LEFT }, Rect { h: std.i32.MAX, ..LEFT }] {
+        assert offer(mut c, tape, calls, plug(0, "DP-2", area)) == .Some(.Size)
+    }
+    for count in [0u64, MOST_LAYOUTS + 1] {
+        let bad = ScreenEvent.Connected { output: OutputId { raw: 0 }, connector: "DP-2", gpu: GpuId { raw: 0 }, w: 1, h: 1, millihertz: 1, layouts: Vec.filled<u64>(count, 0), reads_on: false }
+        assert offer(mut c, tape, calls, move bad) == .Some(.Layouts)
+    }
+    assert offer(mut c, tape, calls, plug(0, "x".repeat(24), LEFT)) == .Some(.Name)
+    assert c.desk.windows().len() == 1 && c.monitors.all.is_empty() && c.wake().is_none()
+    assert calls.with { n => n == CableCalls {} }
+    assert tape.with { t => t.setups == 0 && t.tries == 0 }
+    assert offer(mut c, tape, calls, plug(0, "eDP-1", LEFT)).is_none()
+    let before = c.monitors.all[0]
+    assert before.card == .Flipping
+    assert offer(mut c, tape, calls, plug(0, "DP-2", RIGHT)) == .Some(.Reused)
+    assert offer(mut c, tape, calls, plug(1, "eDP-1", RIGHT)) == .Some(.Duplicate)
+    assert offer(mut c, tape, calls, .Gone { output: OutputId { raw: 1 } }).is_none()
+    assert c.monitors.all.len() == 1 && c.monitors.all[0] == before && c.monitors.next_output[0] == 1
+    let counts = std.sync.Mutex.into_inner(move calls)
+    let t = std.sync.Mutex.into_inner(move tape)
+    assert counts.connected == 1 && counts.disconnected == 0 && counts.routed == 0
+    assert t.tries == 1 && t.painted == 1 && t.released.is_empty()
+}
+
+test "the last monitor fits, a ninth waits for room and a sideways desktop cannot overflow" {
+    let c = Core.new(turned(), .Still)
+    c.monitors.pause()
+    let tape = std.sync.Mutex.new(Tape.new(false))
+    let calls = std.sync.Mutex.new(CableCalls {})
+    for i in 0..MONITOR_ROOM.to_u32() {
+        assert offer(mut c, tape, calls, plug(i, "old-$i", Rect { w: MAX_SIDE_PX, h: 1, ..LEFT })).is_none()
+    }
+    let next = MONITOR_ROOM.to_u32()
+    assert offer(mut c, tape, calls, plug(next, "new", LEFT)) == .Some(.Full)
+    assert offer(mut c, tape, calls, .Gone { output: OutputId { raw: 1 } }).is_none()
+    // With 1,200 pixels left, only the turned picture fits. One pixel
+    // less must refuse even a narrow portrait mode when turned.
+    // Names.line_up sums widths. Keep the synthetic wide area local to
+    // admission, away from desktop layout and protocol coordinates.
+    let actual = c.monitors.all[0].area
+    c.monitors.each { mut o => if o.id.raw == 0 { o.area.w = std.i32.MAX - 1200 - 6 * MAX_SIDE_PX } }
+    provide { SimScreens(tape), SimPainter(tape) } {
+        provide { CablePainter(calls) } {
+            assert !c.monitors.hear(turned(), plug(next, "DP-1", Rect { w: 1, h: 1201, ..LEFT }), mut c.buffers, 0)
+            assert c.refused_monitor() is .Some(r) && r.error == .Outside
+            assert c.monitors.hear(turned(), plug(next, "DP-1", LEFT), mut c.buffers, 0)
+        }
+    }
+    assert c.monitors.all[MONITOR_ROOM - 1].area == Rect { x: std.i32.MAX - 1200, y: 0, w: 1200, h: 1920 }
+    c.monitors.each { mut o => if o.id.raw == 0 { o.area = actual } }
+    assert offer(mut c, tape, calls, .Gone { output: OutputId { raw: 0 } }).is_none()
+    assert c.monitors.all.len() == MONITOR_ROOM - 1
+    let counts = std.sync.Mutex.into_inner(move calls)
+    let t = std.sync.Mutex.into_inner(move tape)
+    assert counts.connected == MONITOR_ROOM + 1 && counts.disconnected == 2 && t.setups == 0 && t.tries == 0
+}

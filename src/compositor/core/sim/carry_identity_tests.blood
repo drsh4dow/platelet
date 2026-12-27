@@ -1,0 +1,129 @@
+namespace core
+
+/// All paths, including cycles and arrivals at already numbered rows.
+/// A wait advances 300 ms. Even adding a timer-only probe, six drain
+/// advances and exit must leave the very first possible request unexpired.
+/// The same strict 14 s bound also rules out expiry of every 15 s load.
+fn Maze.before_carry_timeout(m: Maze, deeds: [Act]) -> bool {
+    let waits = false
+    for a in deeds { if a == .Wait { waits = true } }
+    if !waits { return true }
+    let ticks = Vec.filled<u64>(m.led.len(), 0)
+    let todo = std.VecDeque.new<u64>()
+    for i in 0..m.led.len() { todo.push_back(i) }
+    // A row can increase at most 38 times. A positive cycle fails.
+    while todo.pop_front() is .Some(i) {
+        for a in 0..deeds.len() {
+            let .Some(j) = m.led[i][a] else { continue }
+            let age = ticks[i] + (if deeds[a] == .Wait { 1 } else { 0 })
+            if age <= ticks[j] { continue }
+            if (age + 8) * 300_000_000 >= 14_000_000_000 { return false }
+            ticks[j] = age
+            todo.push_back(j)
+        }
+    }
+    true
+}
+
+test "a repeatable historical wait cannot be hidden by a first visit" {
+    let graph = Maze { names: ["wait", "back"], faults: [.None, .None], led: [[.Some(1), .None], [.None, .Some(0)]] }
+    assert !graph.before_carry_timeout([Act.Wait, .Draw])
+    graph.led[1][1] = .Some(1)
+    assert graph.before_carry_timeout([Act.Wait, .Draw])
+}
+
+/// Yard enqueues every carry, including exports and rejections. Only an
+/// explicit deed between turns can answer it. Preserve the admission time
+/// across repeated turns, reordered queues and restored branches.
+@derive(Copy, Eq) struct WitnessedCarry {
+    gpu: GpuId
+    texture: TextureId
+    request: CarryId
+    commit: Key
+    due_ns: u64
+}
+
+struct CarryHistory {
+    last: u64 = 0
+    live: Vec<WitnessedCarry> = []
+    last_import: u64 = 0
+    imports: Vec<WitnessedImport> = []
+}
+
+priv fn YardTransfer.identity(t: YardTransfer) -> CarryId {
+    match t {
+        .Copy { rows, .. } | .Unresolved { rows, .. } => rows.request
+        .Export(_, id) | .Reject(_, id) => id
+    }
+}
+
+fn CarryHistory.check_answers(h: CarryHistory, mut y: Yard) {
+    h.check_import_replies(mut y)
+    let answered: Vec<CarryId> = []
+    for e in y.answers {
+        let (gpu, texture, request) = match e {
+            .NotCarried { end: .Unknown, .. } => { y.wrong("unexpected unresolved carry"); return }
+            .CarryClosed { .. } => { y.wrong("unexpected late closure"); return }
+            .Carried { gpu, texture, request, .. } | .NotCarried { gpu, texture, request, .. } => (gpu, texture, request)
+            _ => continue
+        }
+        if answered.contains(request) || !h.live.any({ w => w.request == request && w.gpu == gpu && w.texture == texture }) {
+            y.wrong("wrong carry reply")
+            return
+        }
+        answered.push(request)
+    }
+    for w in h.live {
+        let pending = false
+        for i in 0..2u64 {
+            if yard_gpu(i) != w.gpu { continue }
+            pending = y.engines[i].tasks.any { t => t.texture == w.texture && t.transfer is .Some(q) && q.identity() == w.request }
+        }
+        if pending == answered.contains(w.request) { y.wrong("lost or duplicated carry"); return }
+    }
+}
+
+fn CarryHistory.after_turn(h: CarryHistory, mut y: Yard, c: Core, now: u64) -> CarryHistory {
+    let next = CarryHistory { last: h.last }
+    let wake = c.ordinary_wake()
+    for i in 0..2u64 {
+        let gpu = yard_gpu(i)
+        for t in y.engines[i].tasks {
+            if t.what != .Carries { continue }
+            let .Some(q) = t.transfer else { y.wrong("carry without an order"); return next }
+            let request = q.identity()
+            let .Some(rows) = c.textures.pending_rows(gpu, t.texture) else { y.wrong("missing carry producer"); return next }
+            if request.raw == 0 || rows.request != request || next.live.any({ w => w.request == request }) ||
+                (q is .Copy { rows: sent, .. } && sent != rows) {
+                y.wrong("carry order changed")
+                return next
+            }
+            let .Some((commit, due)) = c.pictures.pending_carry(gpu, t.texture, request) else { y.wrong("missing carry work"); return next }
+            let .Some(b) = c.buffers.shown(commit) else { y.wrong("lost carry source"); return next }
+            if b.texture != .Some(t.texture) || b.content != rows.content { y.wrong("wrong carry source"); return next }
+            let w = WitnessedCarry { gpu, texture: t.texture, request, commit, due_ns: due }
+            if request.raw <= h.last {
+                if !h.live.contains(w) { y.wrong("rebound or renewed carry"); return next }
+            } else {
+                if now > std.u64.MAX - 14_000_000_000 || due != now + 14_000_000_000 {
+                    y.wrong("wrong carry deadline")
+                    return next
+                }
+                next.last += 1
+            }
+            if due <= now { y.wrong("expired carry in historical graph"); return next }
+            if wake.is_none() || (wake is .Some(at) && at > due) { wake = .Some(due) }
+            next.live.push(w)
+        }
+    }
+    // Distinct new IDs, each in (last, last + births], exhaust that range
+    // even when the two engines' queues have a different iteration order.
+    if next.live.any({ w => w.request.raw > next.last }) ||
+        !c.textures.carry_count_matches(next.last, next.live.len()) || c.pictures.carry_count() != next.live.len() {
+        y.wrong("carry count differs from dispatch")
+    }
+    let load = h.check_imports(mut next, mut y, c, now)
+    if load is .Some(at) && !(wake is .Some(earlier) && earlier <= at) { wake = load }
+    if c.wake() != wake { y.wrong("wrong carry wake") }
+    next
+}

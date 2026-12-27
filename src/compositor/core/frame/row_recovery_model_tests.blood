@@ -1,0 +1,164 @@
+namespace core.frame
+
+/// GPU 0 samples allocation A. Loss of GPU 1 can poison A.
+/// B is a replacement; C is independent recovery after a reset left B
+/// suspect. A descriptor in transit also owns its underlying allocation.
+@derive(Copy, Eq, Hash, Show) enum RecoverySet { Gone, A, B, C }
+@derive(Copy, Eq, Hash, Show) enum RecoveryPhase {
+    Sampling, PeerAsked, PeerReady, Poisoned, Idle
+    Write, Renew, Reset, Suspect, Apart, Exported
+    Importing, Retiring, Drain
+}
+@derive(Copy, Eq, Hash, Show) struct Recovery {
+    phase: RecoveryPhase = .Sampling
+    primary: RecoverySet = .A
+    spare: RecoverySet = .Gone
+    reader: RecoverySet = .A
+    transit: RecoverySet = .Gone
+    sampling: bool = true
+    poisoned: bool = false
+    pinned: bool = false
+    source: bool = true
+    denied: bool = false
+    copied: bool = false
+    job: RecoveryPhase = .Idle
+}
+
+@derive(Copy, Eq, Show) enum RecoveryStep {
+    Idle, Peer, Ready, LosePeer, Unused, Copy, Duplicate, Reset
+    InPlace, Fresh, BeforeSubmit, AfterCopy, Probe, Apart
+    Replace, Taken, Refused, Retire, LostTaken, LostRefusal
+    SourceGone, ReaderGone, ReplacementEmpty, Released
+}
+
+fn Recovery.actual(s: Recovery) -> u64 {
+    let count = 0u64
+    for id in [RecoverySet.A, .B, .C] {
+        if id == s.primary || id == s.spare || id == s.reader || id == s.transit { count += 1 }
+    }
+    count
+}
+
+fn Recovery.copying(s: Recovery) -> bool { s.phase is .Write | .Renew | .Reset | .Apart }
+fn Recovery.waiting(s: Recovery) -> bool { s.phase is .Importing | .Retiring }
+fn Recovery.done(s: Recovery) -> bool { s.phase == .Drain && !s.source && s.reader == .Gone }
+
+/// A blocked request remains observable even though its state does not change.
+fn Recovery.order(s: Recovery, a: RecoveryStep) -> RowOrder {
+    match a {
+        .Peer => .Import(1)
+        .Copy => .Copy(core.RowCopy { content: 2, action: if s.poisoned { .Renew } else { .Write } })
+        .Apart => .Copy(core.RowCopy { content: 2, action: .Apart })
+        .Duplicate | .Probe => .Busy
+        .Replace => .Import(0)
+        _ => .Quiet
+    }
+}
+
+priv fn Recovery.complete(mut s: Recovery, a: RecoveryStep) {
+    let job = s.phase
+    s.job = job
+    s.copied = a == .AfterCopy
+    s.phase = .Drain
+    // The worker never sees a local descriptor refusal. An outgoing
+    // refusal follows a completed copy. Both return OutOfMemory to Core.
+    s.denied = a is .BeforeSubmit | .AfterCopy
+    if a == .BeforeSubmit { return }
+    if job == .Apart {
+        s.spare = s.primary
+        s.primary = .C
+    } else if job != .Write || a == .Fresh {
+        s.primary = .B
+    }
+    if s.denied || a == .InPlace { return }
+    s.phase = if job == .Reset { .Suspect } else { .Exported }
+}
+
+fn Recovery.advance(mut s: Recovery, a: RecoveryStep) {
+    match a {
+        .Idle | .Duplicate | .Probe | .ReplacementEmpty => {}
+        .Peer => s.phase = .PeerAsked
+        .Ready => s.phase = .PeerReady
+        .LosePeer => { s.poisoned = true; s.phase = .Poisoned }
+        .Unused => { s.sampling = false; s.phase = .Idle }
+        .Copy => s.phase = if s.poisoned { .Renew } else { .Write }
+        .Reset => { s.primary = .Gone; s.phase = .Reset }
+        .InPlace | .Fresh | .BeforeSubmit | .AfterCopy => s.complete(a)
+        .Apart => s.phase = .Apart
+        .Replace => { s.transit = s.primary; s.phase = .Importing }
+        .Retire => { s.pinned = true; s.phase = .Retiring }
+        .Taken | .Refused | .LostTaken | .LostRefusal => {
+            if a is .Taken | .LostTaken { s.reader = s.transit }
+            s.sampling = a == .Taken && s.primary != .Gone
+            s.transit = .Gone
+            s.phase = .Drain
+        }
+        .SourceGone => { s.source = false; s.primary = .Gone; s.spare = .Gone }
+        .ReaderGone | .Released => { s.reader = .Gone; s.sampling = false; s.pinned = false }
+    }
+}
+
+@derive(Copy) struct RecoveryModel { start: Recovery = Recovery {}, stuck: bool = false }
+
+impl verify.Model<Recovery, RecoveryStep> for RecoveryModel {
+    fn init(m: Self, mut out: Vec<Recovery>) { out.push(m.start) }
+
+    /// One replacement suffices to separate a cache reference from a read.
+    /// During import either card can disappear first. Repeated waits include
+    /// indefinite non-delivery; progress requires the fairness premise below.
+    fn actions(_m: Self, s: Recovery, mut out: Vec<RecoveryStep>) {
+        out.push(.Idle)
+        if s.copying() { out.push(.Duplicate); out.push(.BeforeSubmit); out.push(.AfterCopy); out.push(.Fresh) }
+        if s.source && (s.waiting() || s.phase == .Drain) { out.push(.SourceGone) }
+        if s.pinned { out.push(.ReplacementEmpty) }
+        match s.phase {
+            .Sampling => { out.push(.Peer); out.push(.Unused) }
+            .PeerAsked => out.push(.Ready)
+            .PeerReady => out.push(.LosePeer)
+            .Poisoned => out.push(.Unused)
+            .Idle => out.push(.Copy)
+            .Write => { out.push(.Reset); out.push(.InPlace) }
+            .Renew | .Reset | .Apart => {}
+            .Suspect => { out.push(.Probe); out.push(.Apart) }
+            .Exported => out.push(.Replace)
+            .Importing => { out.push(.Taken); out.push(.Refused); out.push(.Retire) }
+            .Retiring => { out.push(.LostTaken); out.push(.LostRefusal) }
+            .Drain => if s.reader != .Gone { out.push(if s.pinned { .Released } else { .ReaderGone }) }
+        }
+    }
+
+    fn step(m: Self, s: Recovery, a: RecoveryStep) -> Option<Recovery> {
+        let next = s
+        if !m.stuck || a != .Released { next.advance(a) }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Recovery, mut broken: Vec<verify.FailureId>) {
+        if s.sampling && ((s.copying() && s.phase != .Apart) || s.reader == .Gone) {
+            broken.push(verify.FailureId.invariant("recovery", .Custom("active reader")))
+        }
+        if s.waiting() && (s.transit == .Gone || s.transit == s.reader) {
+            broken.push(verify.FailureId.invariant("recovery", .Custom("aliased replacement")))
+        }
+        if s.done() && s.actual() != 0 {
+            broken.push(verify.FailureId.invariant("recovery", .Custom("unsettled storage")))
+        }
+    }
+}
+
+impl verify.Named<RecoveryStep> for RecoveryModel {
+    fn action_name(_m: Self, a: RecoveryStep) -> str { "$a" }
+}
+
+@derive(Copy, Eq) enum RecoveryWish { Outstanding, Settled }
+@derive(Copy, Eq) enum RecoveryLaw { Advance }
+
+/// Every non-stuttering step advances this finite episode. This assumes
+/// eventual replies and positive disposal; safety uses no such assumption.
+impl verify.Temporal<Recovery, RecoveryStep, RecoveryWish, RecoveryLaw> for RecoveryModel {
+    fn holds(_m: Self, w: RecoveryWish, s: Recovery) -> bool { if w == .Settled { s.done() } else { !s.done() } }
+    fn law(_m: Self, a: RecoveryStep) -> Option<RecoveryLaw> {
+        if a is .Idle | .Duplicate | .Probe | .ReplacementEmpty { .None } else { .Some(.Advance) }
+    }
+    fn law_bit(_m: Self, _law: RecoveryLaw) -> u8 { 0 }
+}

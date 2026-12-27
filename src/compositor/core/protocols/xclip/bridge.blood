@@ -1,0 +1,135 @@
+namespace core.xclip
+
+pub const PIECE: u64 = 16_384
+priv const IDLE_NS: u64 = 5_000_000_000
+priv const TOTAL_NS: u64 = 120_000_000_000
+
+/// One pipe and one property at a time in each direction, including work past cancellation.
+pub struct Bridge { pub to_x: Slot, pub from_x: Slot }
+
+pub fn Bridge.new() -> Bridge { Bridge { to_x: Slot.new(.ToX), from_x: Slot.new(.FromX) } }
+
+@derive(Copy, Eq) pub struct Ticket { priv server: u64, priv direction: Direction, priv serial: u64 }
+
+pub struct Slot {
+    priv ticket: Ticket
+    priv phase: Phase = .Free
+    priv route: Option<Route> = .None
+    priv until: u64 = 0
+    priv stop: u64 = 0
+    priv after: u64 = 0
+    priv pending: bool = false
+    priv incremental: bool = false
+    priv offset: u32 = 0
+    priv left: u32 = 0
+    priv minimum: u64 = 0
+    priv data: Vec<u8>
+    priv written: u64 = 0
+}
+
+fn Slot.new(direction: Direction) -> Slot {
+    Slot { ticket: Ticket { server: 0, direction, serial: 0 }, data: Vec.with_capacity<u8>(PIECE) }
+}
+
+pub fn Slot.phase(s: Slot) -> Phase { s.phase }
+
+pub fn Slot.wake(s: Slot) -> Option<u64> {
+    if s.phase == .Free || s.phase == .Closing { .None } else { .Some(s.until) }
+}
+
+fn Slot.advance(mut s: Slot, signal: Signal, now: u64) -> bool {
+    let .Some(next) = s.phase.next(signal) else { return false }
+    s.phase = next
+    s.until = std.num.min(s.stop, now.saturating_add(IDLE_NS))
+    true
+}
+
+fn Slot.erase(mut s: Slot) {
+    let bytes: [u8] = s.data.items.slice_mut(0, s.data.len())
+    std.mem.volatile_zero(mut bytes)
+    s.data.clear()
+    s.written = 0
+}
+
+pub fn Slot.start(mut s: Slot, c: core.Core, route: Route, current: Option<Approval>, now: u64) -> Option<Ticket> {
+    let a = route.approval
+    if s.phase != .Free || s.ticket.direction != a.direction || s.ticket.serial == std.u64.MAX || now == std.u64.MAX { return .None }
+    if current != .Some(a) || !a.live(c) { return .None }
+    s.ticket = Ticket { server: a.server, direction: a.direction, serial: s.ticket.serial + 1 }
+    s.route = .Some(route)
+    s.stop = now.saturating_add(TOTAL_NS)
+    let _ = s.advance(if a.direction == .ToX { .Export } else { .Import }, now)
+    .Some(s.ticket)
+}
+
+pub fn Slot.cancel(mut s: Slot, t: Ticket) -> bool {
+    if s.ticket != t || !s.advance(.Cancel, 0) { return false }
+    s.erase()
+    true
+}
+
+/// Only after the fd, outstanding replies and subscriptions have been retired or the server lost.
+pub fn Slot.disposed(mut s: Slot, t: Ticket) -> bool {
+    if s.ticket != t || !s.advance(.Disposed, 0) { return false }
+    s.erase()
+    s.route = .None
+    s.pending = false
+    s.incremental = false
+    s.minimum = 0
+    s.offset = 0
+    s.left = 0
+    s.after = 0
+    true
+}
+
+/// Run on every authority change and deadline, even without pipe or X11 activity. Pass None
+/// on loss of either endpoint. The caller closes both ends it holds on entering Closing.
+pub fn Slot.settle(mut s: Slot, c: core.Core, current: Option<Approval>, now: u64) -> Option<Ticket> {
+    if s.phase == .Free || s.phase == .Closing { return .None }
+    if s.route is .Some(r) && current == .Some(r.approval) && now < s.until && r.approval.live(c) { return .None }
+    let t = s.ticket
+    let _ = s.cancel(t)
+    .Some(t)
+}
+
+fn Slot.allowed(s: Slot, t: Ticket, c: core.Core, current: Option<Approval>, now: u64) -> bool {
+    s.ticket == t && s.phase != .Closing && now < s.until && s.route is .Some(r) && current == .Some(r.approval) && r.approval.live(c)
+}
+
+/// Only a successful read may pass an empty slice (EOF). EAGAIN leaves the slot untouched.
+pub fn Slot.read_pipe(mut s: Slot, t: Ticket, bytes: [u8], now: u64) -> bool {
+    if s.ticket != t || s.phase != .ReadPipe { return false }
+    if bytes.len() > PIECE || now >= s.until { let _ = s.cancel(t); return false }
+    for b in bytes { s.data.push(b) }
+    s.advance(if bytes.is_empty() { .End } else { .Bytes }, now)
+}
+
+/// Borrow for exactly one nonblocking write to the approved offer's fd. No deferred sends.
+pub fn Slot.output(s: Slot, t: Ticket, c: core.Core, current: Option<Approval>, now: u64) -> [u8] from { s } {
+    if s.phase != .WritePipe || !s.allowed(t, c, current, now) { return s.data[..0] }
+    s.data[s.written..]
+}
+
+pub fn Slot.wrote(mut s: Slot, t: Ticket, count: u64, now: u64) -> bool {
+    if s.ticket != t || s.phase != .WritePipe || count == 0 { return false }
+    if count > s.data.len() - s.written || now >= s.until { let _ = s.cancel(t); return false }
+    s.written += count
+    if s.written < s.data.len() { s.until = std.num.min(s.stop, now.saturating_add(IDLE_NS)); return true }
+    s.erase()
+    if s.left != 0 { return s.advance(.More, now) }
+    s.advance(if s.incremental { .Drained } else { .Last }, now)
+}
+
+/// Include this deadline in the XWM loop's next wake, even when no descriptors are ready.
+pub fn Bridge.wake(b: Bridge) -> Option<u64> {
+    let .Some(a) = b.to_x.wake() else { return b.from_x.wake() }
+    .Some(std.num.min(a, b.from_x.wake() ?? a))
+}
+
+/// Run immediately on lock intent, Xwayland exit or loss of the seat. Disposal stays
+/// separate so an old descriptor or reply cannot be mistaken for a new transfer.
+pub fn Bridge.revoke(mut b: Bridge, c: core.Core, now: u64) -> (Option<Ticket>, Option<Ticket>) {
+    let to_x = b.to_x.settle(c, .None, now)
+    let from_x = b.from_x.settle(c, .None, now)
+    (to_x, from_x)
+}

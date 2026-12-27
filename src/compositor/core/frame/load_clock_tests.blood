@@ -1,0 +1,265 @@
+namespace core.frame
+
+@derive(Copy, Eq, Show) priv enum TimeFault {
+    None, Strict, Shutdown, Repeat, Reverse, SplitTie, IssueOrder, Renew, Peer, NoWake, OldWake, Release, Restore
+}
+
+priv struct TimerCode {
+    t: Textures = Textures { all: [] }
+    now: u64 = 0
+    prior: Option<TimerSave> = .None
+    sent: Option<core.LoadId> = .None
+    stops: Vec<LoadStop> = []
+    fault: TimeFault = .None
+    relative: bool = false
+}
+
+@derive(Copy, Eq, Show) priv struct TimerSave {
+    now: u64
+    a: Held
+    b: Held
+    last: core.LoadId
+    leaving: bool
+}
+
+priv fn TimerCode.saved(c: TimerCode) -> TimerSave {
+    TimerSave { now: c.now, a: c.t.all[0], b: c.t.all[1], last: c.t.last_load, leaving: c.t.withdrawing }
+}
+
+/// A Later step can repeat forever. Translate every live date by
+/// exactly the change in origin. Keep zero and every other field.
+/// Raw visits below repeat each action near both ends of the clock.
+priv fn TimerSave.at(mut v: TimerSave, origin: u64) {
+    for r in mut v.a.on { r.translate_date(v.now, origin) }
+    for r in mut v.b.on { r.translate_date(v.now, origin) }
+    v.now = origin
+}
+
+priv fn OnGpu.translate_date(mut r: OnGpu, now: u64, origin: u64) {
+    if r.load_by_ns == 0 { return }
+    assert r.load_by_ns > now
+    r.load_by_ns = origin + (r.load_by_ns - now)
+}
+
+impl verify.Snapshot<TimerSave> for TimerCode {
+    fn save(c: Self) -> TimerSave {
+        let raw = c.saved()
+        if !c.relative { return raw }
+        let folded = raw
+        folded.at(WAIT_NS)
+        let lifted = folded
+        lifted.at(c.now)
+        assert lifted == raw
+        folded
+    }
+    fn restore(mut c: Self, move v: TimerSave) {
+        c.now = v.now
+        c.t.all[0] = v.a
+        c.t.all[1] = v.b
+        c.t.last_load = v.last
+        c.t.withdrawing = v.leaving
+        c.prior = .None
+        c.sent = .None
+        c.stops.clear()
+        if c.fault == .Restore { c.t.all[0].on[0].load_by_ns = 0 }
+    }
+}
+
+priv fn TimerCode.advance(mut c: TimerCode, a: LoadTick) {
+    let due = c.t.load_deadline() ?? c.now
+    let leaving = a is .Leave | .DueLeave
+    match a {
+        .Before if due > c.now => c.now = due - 1
+        .Due | .DueLeave | .DueAnswer(_) => c.now = due
+        .Later => c.now += 60_000_000_000
+        _ => {}
+    }
+    let at = if c.fault == .Strict && c.now > 0 { c.now - 1 } else { c.now }
+    let stops: Vec<LoadStop> = []
+    c.t.stop_loads(at, leaving) { gpu, texture, load, cause =>
+        stops.push(LoadStop { gpu, texture, load, cause })
+    }
+    if c.fault == .Shutdown && leaving && c.now == due {
+        for r in mut stops { r.cause = .Shutdown }
+    }
+    if c.fault == .Repeat && stops.len() == 1 { let r = stops[0]; stops.push(r) }
+    if c.fault == .SplitTie && stops.len() == 2 && a == .Due { let _ = try stops.pop() }
+    if stops.len() == 2 && (c.fault == .Reverse || c.fault == .IssueOrder && stops[0].load.raw > stops[1].load.raw) {
+        let first = stops[0]
+        let second = stops[1]
+        stops[0] = second
+        stops[1] = first
+    }
+    if c.fault == .Release && c.t.all[0].on[0].uncertain { c.t.all[0].on[0] = OnGpu {} }
+    c.stops = std.mem.take(mut stops)
+}
+
+priv fn TimerCode.renew(mut c: TimerCode, i: u64) {
+    if c.t.all[i].on[0].load_by_ns != 0 { c.t.all[i].on[0].load_by_ns = c.now + WAIT_NS }
+}
+
+impl verify.Sut<LoadTimes, LoadTick> for TimerCode {
+    fn reset(mut c: Self) {
+        c.t = Textures { all: [] }
+        for _ in 0..2u64 { let _ = try c.t.add(ROW_APP, 10, 10) }
+        c.now = WAIT_NS
+        c.stops.clear()
+        c.prior = .None
+        c.sent = .None
+    }
+
+    fn apply(mut c: Self, a: LoadTick) fails { verify.Refused } {
+        c.prior = .None
+        c.sent = .None
+        c.stops.clear()
+        let gpu = row_gpu(0)
+        if a == .Admit {
+            let i = c.t.last_load.raw % 2
+            let texture = core.TextureId { raw: i + 1 }
+            let result: Result<core.LoadId, TextureError> = try c.t.reserve_upload(texture, gpu, GPU_PIXELS, core.Region.NONE, c.now)
+            let .Ok(load) = result else {
+                if c.t.withdrawing { assert result is .Err(.NoSuchTexture) }
+                else { assert result is .Err(.Busy) }
+                fail verify.Refused {}
+            }
+            c.sent = .Some(load)
+            if c.fault == .Renew { c.renew(1 - i) }
+            return
+        }
+        c.advance(a)
+        match a {
+            .Answer(i) | .DueAnswer(i) => {
+                c.prior = .Some(c.saved())
+                let texture = core.TextureId { raw: i + 1 }
+                let load = c.t.pending_load(texture, gpu) ?? core.LoadId {}
+                c.t.hear(.Refused { gpu, texture, load, error: .Busy })
+                if c.fault == .Peer && load.raw != 0 { c.renew(1 - i) }
+            }
+            _ => {}
+        }
+    }
+
+    fn observe(c: Self) -> LoadTimes {
+        let s = LoadTimes { issued: c.t.last_load.raw, leaving: c.t.withdrawing }
+        for i in 0..2u64 {
+            let r = c.t.all[i].on[0]
+            if r.uncertain { s.slots[i] = .Kept }
+            else if r.asked != 0 { s.slots[i] = .Armed(if r.load_by_ns > c.now { r.load_by_ns - c.now } else { 0 }) }
+        }
+        s
+    }
+}
+
+/// Independent reconstruction for definite refusals. Compare the entire
+/// texture, including unchanged slots, before and after the answer.
+priv fn LoadTimes.held(s: LoadTimes, i: u64, now: u64) -> Held {
+    let h = Held { id: core.TextureId { raw: i + 1 }, client: ROW_APP, w: 10, h: 10 }
+    if s.slots[i] != .Gone {
+        let r = OnGpu { gpu: .Some(row_gpu(0)), asked: 1, quick: true, load: s.number(i), bytes: 65536 }
+        if s.slots[i] is .Armed(ns) { r.load_by_ns = now + ns }
+        else { r.uncertain = true }
+        h.on[0] = r
+    }
+    h
+}
+
+priv fn TimerCode.matches(c: TimerCode, s: LoadTimes) -> bool {
+    let wake = c.t.load_deadline()
+    let (reads, active) = (0u64, 0u64)
+    for i in 0..2u64 {
+        let h = s.held(i, c.now)
+        if h != c.t.all[i] { return false }
+        let pending = c.t.pending_load(h.id, row_gpu(0))
+        if s.slots[i] != .Gone {
+            if pending != .Some(s.number(i)) { return false }
+            reads += 1
+        } else if pending.is_some() { return false }
+        if c.t.retained(h.id, row_gpu(0)) != (s.slots[i] == .Kept) { return false }
+        if s.slots[i] is .Armed(_) { active += 1 }
+        if c.fault == .OldWake && s.slots[i] == .Kept { wake = .Some(c.now) }
+    }
+    if c.fault == .NoWake { wake = .None }
+    let expected: Option<u64> = .None
+    if s.first() is .Some(ns) { expected = .Some(c.now + ns) }
+    wake == expected && c.t.asked(ROW_APP) == reads && c.t.active_requests(ROW_APP) == active
+}
+
+priv fn TimerCode.agrees(c: TimerCode, before: LoadTimes, a: LoadTick) -> bool {
+    if a is .Answer(_) | .DueAnswer(_) {
+        let prior = before
+        let notices: Vec<LoadStop> = []
+        let tick: LoadTick = if a is .DueAnswer(_) { .Due } else { .Idle }
+        if !prior.advance(tick, mut notices) { return false }
+        let .Some(v) = c.prior else { return false }
+        if v.now != c.now || v.leaving != prior.leaving || v.last.raw != prior.issued { return false }
+        if v.a != prior.held(0, c.now) || v.b != prior.held(1, c.now) { return false }
+    } else if c.prior.is_some() { return false }
+    let s = before
+    let stops: Vec<LoadStop> = []
+    if !s.advance(a, mut stops) { return false }
+    if c.stops != stops || !c.matches(s) { return false }
+    if a == .Admit { return c.sent == .Some(core.LoadId { raw: s.issued }) }
+    c.sent.is_none()
+}
+
+test "loads expire once in storage order even when an answer or shutdown arrives at the limit" {
+    let sp = verify.spec<LoadTimer, LoadTimes, LoadTick>(LoadTimer {})
+    let space = sp.explore(.{ name: "load time", max_states: .Some(64) })
+    assert space.states_len() == 50
+    for fault in [TimeFault.None, .Strict, .Shutdown, .Repeat, .Reverse, .SplitTie, .IssueOrder, .Renew, .Peer, .NoWake, .OldWake, .Release, .Restore] {
+        let code = TimerCode { fault, relative: true }
+        let proof = sp.try_refine_out(space, mut code, .{ name: "load time" }, { s: LoadTimes => s },
+            { s: LoadTimes, a: LoadTick, c: TimerCode => c.agrees(s, a) })
+        if fault == .None { proof.assert_proved() } else { verify.breaks("$fault", proof, .{}).assert_caught() }
+    }
+}
+
+/// Revisit every edge at two absolute times. The first visit uses a
+/// fresh reconstruction, the second restores over unrelated contents.
+priv fn TimerCode.visit(mut c: TimerCode, s: LoadTimes, a: LoadTick, now: u64) -> bool {
+    let v = TimerSave { now, a: s.held(0, now), b: s.held(1, now), last: core.LoadId { raw: s.issued }, leaving: s.leaving }
+    if now == WAIT_NS {
+        verify.Sut.reset(mut c)
+        c.t.all[0] = v.a
+        c.t.all[1] = v.b
+        c.t.last_load = v.last
+        c.t.withdrawing = v.leaving
+    } else { verify.Snapshot.restore(mut c, v) }
+    assert verify.Snapshot.save(c) == v && c.stops.is_empty() && c.sent.is_none() && c.prior.is_none()
+    assert verify.Sut.observe(c) == s && c.matches(s)
+    let result = try verify.Sut.apply(mut c, a)
+    if result.is_err() {
+        assert a == .Admit && verify.Snapshot.save(c) == v && c.stops.is_empty() && c.sent.is_none() && c.prior.is_none()
+        assert c.matches(s)
+        return false
+    }
+    assert c.now == now + s.delay(a) && c.agrees(s, a)
+    true
+}
+
+test "the same waits at different absolute times give the same stops and refusals" {
+    let m = LoadTimer {}
+    let sp = verify.spec<LoadTimer, LoadTimes, LoadTick>(m)
+    let space = sp.explore(.{ name: "load time", max_states: .Some(64) })
+    let (accepted, refused, changed, tied, older, newer) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let c = TimerCode {}
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { assert false; return }
+        if s.slots[0] is .Armed(x) && s.slots[1] is .Armed(y) {
+            if x == y { tied += 1 } else if x < y { older += 1 } else { newer += 1 }
+        }
+        let actions: Vec<LoadTick> = []
+        verify.Model.actions(m, s, mut actions)
+        for a in actions {
+            let next = verify.Model.step(m, s, a)
+            for now in [WAIT_NS, std.u64.MAX - 6 * WAIT_NS] {
+                assert c.visit(s, a, now) == next.is_some()
+                assert verify.Sut.observe(c) == (next ?? s)
+            }
+            if next.is_some() { accepted += 1 } else { refused += 1 }
+            if next is .Some(after) && after != s { changed += 1 }
+        }
+    }
+    assert accepted == 510 && refused == 17 && changed == 294
+    assert tied == 4 && older == 1 && newer == 3
+}

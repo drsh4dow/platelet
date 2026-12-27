@@ -1,0 +1,99 @@
+namespace painter
+
+/// One absolute limit per admission, including time queued locally.
+/// Neither compiler retries nor the worker's own timings can extend it.
+priv const RESPONSE_NS: u64 = 15_000_000_000
+
+priv fn admission_time(isolated: bool) -> u64 needs { std.sys.Clock } {
+    if isolated { std.sys.Clock.now() } else { 0 }
+}
+
+priv fn response_by(now_ns: u64) -> u64 { now_ns.saturating_add(RESPONSE_NS) }
+
+priv fn first_limit(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(at) = b else { return a }
+    earlier(a, at)
+}
+
+/// A terminal Unknown leaves a charge but no unanswered question.
+priv fn texture_limit(asked: [Asked]) -> Option<u64> {
+    let limit: Option<u64> = .None
+    for a in asked {
+        if !a.closing { limit = earlier(limit, a.reply_by_ns) }
+    }
+    limit
+}
+
+/// Follow the original ticket across a handoff. Only the worker currently
+/// responsible for this leg should be stopped if the answer never arrives.
+fn Wired.waiting_on(m: Wired, i: u64) -> bool {
+    match m.phase {
+        .Idle => false
+        .Making(_) | .Drawing(_) => m.path.first() == .Some(i)
+        .Binding(_) | .Reading(_) => m.path is .Pair { display, .. } && display == i
+    }
+}
+
+fn OrderRelay.limit(r: OrderRelay, p: Painting, i: u64) -> Option<u64> {
+    let at = first_limit(r.start_by, r.warm_by)
+    at = first_limit(at, r.send_by)
+    for m in p.monitors {
+        if m.waiting_on(i) { at = earlier(at, m.reply_by_ns) }
+    }
+    first_limit(at, texture_limit(p.sides[i].asked))
+}
+
+fn OrderRelay.list(r: OrderRelay, port: Port, reader: os.Helper, p: Painting, i: u64, mut into: os.Listing) {
+    if r.pending.is_some() { into.add_both_ways("drawing process", port.number(), port.moved) }
+    else {
+        into.add("drawing process", port.number(), port.moved)
+        reader.list("orders for the drawing process", mut into)
+    }
+    if r.limit(p, i) is .Some(at) { into.wake_at("drawing process response", at, 0) }
+    if p.sides[i].return_by is .Some(at) { into.wake_at("drawing process card return", at, 0) }
+}
+
+priv fn expired(limit: Option<u64>, now_ns: u64) -> bool {
+    limit is .Some(at) && now_ns >= at
+}
+
+fn Side.update_return(mut s: Side, now_ns: u64) {
+    s.return_by = s.return_deadline(s.return_by, now_ns)
+}
+
+/// A receive batch can remove waits or hand off to another GPU. Rescan
+/// a reached minimum in case it already retired. Check returns separately.
+priv fn OrderRelay.late(r: OrderRelay, p: Painting, i: u64, mut limit: Option<u64>, now_ns: u64) -> bool {
+    if expired(limit, now_ns) { limit = r.limit(p, i) }
+    expired(limit, now_ns) || expired(p.sides[i].return_by, now_ns)
+}
+
+/// Sample the parent's clock after decoding, before accepting a transfer
+/// or passing on its right. A timeout follows the ordinary channel fault
+/// path; only successful observation of exit can admit a reserve.
+fn OrderRelay.exchange(mut r: OrderRelay, mut port: Port, mut reader: os.Helper, mut p: Painting, i: u64) needs { os.Slots, os.SocketSys, os.Waiting, std.os.Libc, std.sys.Clock } fails { BrokenLink } {
+    let limit = r.limit(p, i)
+    for _ in 0..os.LINE_BATCH {
+        let .Some(reply) = port.dispatch()? else { break }
+        let now = std.sys.Clock.now()
+        let late = r.late(p, i, mut limit, now)
+        let starting = reply is .Started(_)
+        if late || starting != r.start_by.is_some() {
+            if reply.right() is .Some(raw) { std.os.close_quiet(std.os.from_raw(raw)) }
+            if late { fail .TimedOut }
+            fail .Malformed
+        }
+        let warmed = reply is .Said(.Watching) | .Said(.Trouble { .. })
+        p.receive_from(i, port.stamp, move reply, r.sent_returns)?
+        if starting { r.start_by = .None }
+        if warmed && r.sent_warm { r.warm_by = .None }
+        p.sides[i].update_return(now)
+    }
+    let now = std.sys.Clock.now()
+    if r.late(p, i, mut limit, now) { fail .TimedOut }
+    p.queue_more(i, now)
+    if r.late(p, i, mut limit, std.sys.Clock.now()) { fail .TimedOut }
+    r.send(mut port, mut reader, mut p.sides[i], now)?
+    let checked = std.sys.Clock.now()
+    if expired(r.limit(p, i), checked) || expired(p.sides[i].return_by, checked) { fail .TimedOut }
+}

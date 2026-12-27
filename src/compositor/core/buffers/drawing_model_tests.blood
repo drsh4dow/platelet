@@ -1,0 +1,139 @@
+namespace core.buffers
+
+/// One GPU buffer. Index zero is a discarded wait whose use place A
+/// has taken. A acquired immediately. B and C can continue the current
+/// drawing or acquire another after a gap. The producer must keep
+/// overlapping reads immutable. A wake does not imply a write.
+@derive(Copy, Eq, Hash, Show) struct DrawingState {
+    holds: [u32; 4] = [0, 2, 1, 1]
+    phase: [Acquisition; 4] = [.Pending, .Reached, .Pending, .Pending]
+    first: u64 = 1
+    /// At most one final drop awaiting settlement. Zero means none.
+    dropped: u64 = 0
+    /// Confirmed prefix of A, B, C. The discarded use was paid at setup.
+    paid: u64 = 0
+    invalid: bool = false
+}
+
+@derive(Copy, Eq, Show) enum DrawingStep {
+    Reach(u64), Lose(u64), Leave, Stale, Drop(u64), Settle, Confirm, Idle
+}
+
+fn DrawingState.live(s: DrawingState, i: u64) -> bool { i != 0 && (s.holds[i] != 0 || s.dropped == i) }
+
+fn DrawingState.waits(s: DrawingState, i: u64) -> bool { s.phase[i] is .Pending | .Unknown }
+
+fn DrawingState.readers(s: DrawingState) -> u32 {
+    let count = 0u32
+    for i in 1..4u64 { if s.live(i) && s.phase[i] == .Reached { count += 1 } }
+    count
+}
+
+/// One reliable signal can be outstanding. Points are 2, 3, 4.
+fn DrawingState.flight(s: DrawingState) -> u64 {
+    if s.paid < 3 && !s.live(s.paid + 1) { s.paid + 2 } else { 0 }
+}
+
+priv fn DrawingState.after(s: DrawingState, a: DrawingStep) -> DrawingState {
+    let next = s
+    match a {
+        .Reach(i) if s.phase[i] == .Pending => {
+            next.phase[i] = .Reached
+            if s.live(i) && s.readers() == 0 { next.first = i }
+        }
+        .Lose(i) if s.phase[i] == .Pending => { next.phase[i] = .Unknown }
+        .Leave => { for i in 0..4u64 { if s.waits(i) { next.phase[i] = .Forgotten } } }
+        .Drop(i) => {
+            next.holds[i] -= 1
+            if next.holds[i] == 0 { next.dropped = i }
+        }
+        .Settle => { next.dropped = 0 }
+        .Confirm => { next.paid += 1 }
+        _ => {}
+    }
+    // Without a use or a wait there is no remaining permission to test.
+    for i in 0..4u64 { if !next.live(i) && !next.waits(i) { next.phase[i] = .Reached } }
+    if next.readers() == 0 { next.first = 0 }
+    next
+}
+
+fn DrawingState.effects(s: DrawingState, a: DrawingStep) -> Vec<ReleaseCall> {
+    let out: Vec<ReleaseCall> = []
+    // Original wait order 0,2,3. Removing the first moves the last
+    // into its place. This order also covers every surviving subset.
+    if a == .Leave {
+        for i in [0u64, 3, 2] { if s.waits(i) { out.push(.Forget(i + 1)) } }
+    }
+    let next = s.after(a)
+    if s.phase.any({ p => p is .Pending | .Unknown }) && !next.phase.any({ p => p is .Pending | .Unknown }) {
+        out.push(.Close(2))
+    }
+    if a == .Confirm { out.push(.News(report_event(1, s.flight(), true))) }
+    if next.flight() != 0 && next.flight() != s.flight() {
+        out.push(.Room(1, true))
+        out.push(.Signal(1, next.flight()))
+    }
+    out
+}
+
+@derive(Copy) struct DrawingModel { stuck: bool = false }
+
+impl verify.Model<DrawingState, DrawingStep> for DrawingModel {
+    fn init(_m: Self, mut out: Vec<DrawingState>) { out.push(DrawingState {}) }
+
+    fn actions(_m: Self, s: DrawingState, mut out: Vec<DrawingStep>) {
+        for a in [DrawingStep.Idle, .Leave, .Stale, .Reach(0), .Reach(2), .Reach(3), .Lose(2), .Lose(3)] { out.push(a) }
+        if s.dropped != 0 { out.push(.Settle) } else {
+            for i in 1..4u64 { if s.holds[i] != 0 { out.push(.Drop(i)) } }
+        }
+        if s.flight() != 0 { out.push(.Confirm) }
+    }
+
+    fn step(m: Self, s: DrawingState, a: DrawingStep) -> Option<DrawingState> {
+        // Refinement also tries each action outside its enabled states.
+        match a {
+            .Drop(i) if s.dropped != 0 || s.holds[i] == 0 => return .None
+            .Settle if s.dropped == 0 => return .None
+            .Confirm if s.flight() == 0 => return .None
+            _ => {}
+        }
+        if m.stuck && a == .Settle { return .Some(s) }
+        .Some(s.after(a))
+    }
+
+    fn check(_m: Self, s: DrawingState, mut broken: Vec<verify.FailureId>) {
+        if s.invalid || (s.first == 0) != (s.readers() == 0) || s.first != 0 && s.phase[s.first] != .Reached {
+            broken.push(verify.FailureId.invariant("drawing", .Custom("wrong reader interval")))
+        }
+        for i in 1..4u64 {
+            if s.live(i) && i <= s.paid { broken.push(verify.FailureId.invariant("release", .Custom("paid live use"))) }
+        }
+    }
+}
+
+impl verify.Named<DrawingStep> for DrawingModel {
+    fn action_name(_m: Self, a: DrawingStep) -> str { "$a" }
+}
+
+/// Finite work: four drops, three settlements and three receipts.
+/// Assume weak fairness for their union. Every such step consumes one
+/// obligation. No assumption that any acquire wakes or the client leaves.
+@derive(Copy, Eq) enum DrawingGoal { Outstanding, Paid }
+@derive(Copy, Eq) enum DrawingLaw { Drain }
+
+impl verify.Temporal<DrawingState, DrawingStep, DrawingGoal, DrawingLaw> for DrawingModel {
+    fn holds(_m: Self, goal: DrawingGoal, s: DrawingState) -> bool {
+        if goal == .Paid { s.paid == 3 } else { s.paid < 3 }
+    }
+    fn law(_m: Self, a: DrawingStep) -> Option<DrawingLaw> {
+        match a { .Drop(_) | .Settle | .Confirm => .Some(.Drain), _ => .None }
+    }
+    fn law_bit(_m: Self, _law: DrawingLaw) -> u8 { 0 }
+}
+
+fn drawing_progress(stuck: bool) -> verify.Proof<DrawingStep> needs { std.test.Asserts } {
+    let sp = verify.spec<DrawingModel, DrawingState, DrawingStep>(DrawingModel { stuck })
+    let props: Vec<verify.Property<DrawingGoal>> = [.LeadsTo { trigger: .Outstanding, response: .Paid }]
+    let fair: Vec<verify.Fairness<DrawingLaw>> = [.Weak { law: .Drain }]
+    sp.try_liveness_of(sp.explore(.{ name: "drawing progress" }), props, fair, .{ name: "drawing progress" })
+}

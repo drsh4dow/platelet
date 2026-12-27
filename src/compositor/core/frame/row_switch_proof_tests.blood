@@ -1,0 +1,178 @@
+namespace core.frame
+
+@derive(Copy, Eq, Show) priv enum SwitchFault { None, DropIncoming, GlobalBlock, LoseRestore }
+
+priv struct SwitchCode {
+    rows: RowCode = RowCode {}
+    fault: SwitchFault = .None
+    // Fixed by the common prefix on every reset.
+    first: u64 = 0
+    second: u64 = 0
+}
+
+impl verify.Snapshot<RowSaved> for SwitchCode {
+    fn save(c: Self) -> RowSaved { verify.Snapshot.save(c.rows) }
+    fn restore(mut c: Self, move saved: RowSaved) {
+        verify.Snapshot.restore(mut c.rows, saved)
+        if c.fault == .LoseRestore { c.rows.t.all[0].on[0].incoming = 0 }
+    }
+}
+
+impl verify.Sut<RowSwitch, SwitchStep> for SwitchCode {
+    fn reset(mut c: Self) {
+        // Keep B at producer index zero for RowCode's dispatch oracle.
+        verify.Sut.reset(mut c.rows)
+        c.rows.request(.Carry)
+        c.rows.answer(.Copied)
+        let gpu = row_gpu(3)
+        let .Ok(plan) = try c.rows.t.reserve_carry(ROW_ID, gpu, ROW_BUFFER, 1) else { assert false; return }
+        c.rows.dispatched = plan.request
+        c.rows.t.hear(.Carried { gpu, texture: ROW_ID, request: plan.request, buffer: ROW_EXPORT, fresh: true })
+        c.rows.request(.Import(0))
+        c.rows.answer(.Taken(0))
+        c.rows.answer(.Invalidate(3))
+        c.rows.request(.Carry)
+        c.rows.answer(.LostExport)
+        c.rows.request(.Carry)
+        c.rows.answer(.Copied)
+        c.rows.request(.Import(1))
+        c.rows.answer(.Taken(1))
+        c.rows.order = .Quiet
+        let issued = c.rows.t.last_load
+        c.rows.keep_imports(issued)
+        c.first = c.rows.t.all[0].producers[1].current
+        c.second = c.rows.t.all[0].producers[0].current
+    }
+
+    fn apply(mut c: Self, a: SwitchStep) fails { verify.Refused } {
+        let before = c.rows.t.last_load
+        c.rows.order = .Quiet
+        match a {
+            .Idle => {}
+            .Replace => c.rows.request(.Import(0))
+            .Taken => c.rows.answer(.Taken(0))
+            .Refused => {
+                c.rows.answer(.Refused(0))
+                if c.fault == .DropIncoming { c.rows.t.all[0].on[0].incoming = 0 }
+            }
+            .Invalidate => c.rows.answer(.Invalidate(0))
+            .EmptyPeer => c.rows.answer(.Empty(1))
+            .EmptyReplacement => c.rows.answer(.Empty(0))
+            .ReleaseA => c.rows.answer(.Release(3))
+            .ReleaseReader => c.rows.answer(.Release(0))
+            .Renew => {
+                if c.fault == .GlobalBlock && c.rows.t.blocked(ROW_ID, row_gpu(0)) {
+                    c.rows.order = .Busy
+                } else { c.rows.request(.Carry) }
+            }
+            .Copied => c.rows.answer(.Copied)
+        }
+        c.rows.keep_imports(before)
+    }
+
+    fn observe(c: Self) -> RowSwitch {
+        let h = c.rows.t.all[0]
+        let r = h.on[0]
+        let p = h.producers[0]
+        let reader: SwitchImport = if r.asked > 0 { .Pending } else if r.incoming != 0 { .Both } else if r.imported == c.first { .A } else if r.imported == c.second { .B } else { .Gone }
+        RowSwitch {
+            reader, missing: r.cache != .Active, source_a: h.producers[1].gpu.is_some(), peer_b: h.on[1].gpu.is_some()
+            copy: if p.asked.is_some() { .Renewing } else if p.spare == 0 { .Done } else { .Ready }
+        }
+    }
+}
+
+priv fn SwitchCode.agrees(c: SwitchCode, before: RowSwitch, a: SwitchStep) -> bool {
+    let s = before
+    if c.rows.order != s.advance(a) || !c.rows.identities_match() { return false }
+    let h = c.rows.t.all[0]
+    let r = h.on[0]
+    let p = h.producers[0]
+    if c.first == 0 || c.second == 0 || c.first == c.second { return false }
+    if s.source_a && h.producers[1].current != c.first { return false }
+    if s.copy == .Ready && p.current != c.second { return false }
+    if s.peer_b && h.on[1].imported != c.second { return false }
+    let old = s.reader is .A | .Pending | .Both
+    let imported = if old { c.first } else if s.reader == .B { c.second } else { 0u64 }
+    let incoming = if s.reader is .Pending | .Both { c.second } else { 0u64 }
+    if r.imported != imported || r.incoming != incoming { return false }
+    if s.copy != .Ready && old && p.current == c.first { return false }
+    let sets = if s.copy == .Done { 1u64 } else { 2u64 }
+    if s.source_a || old { sets += 1 }
+    let asks = if s.reader == .Pending || s.copy == .Renewing { 1u32 } else { 0u32 }
+    let finish = c.rows.t.readers(ROW_ID, ROW_SOURCE, 1)
+    if finish.has(row_gpu(0)) != (!s.peer_b && s.reader == .B && !s.missing) { return false }
+    c.rows.t.load(ROW_APP) == (asks, sets * 65536)
+}
+
+test "a missing reader blocks only the producer sets it could still hold" {
+    let sp = verify.spec<SwitchModel, RowSwitch, SwitchStep>(SwitchModel {})
+    let space = sp.explore(.{ name: "switch" })
+    for fault in [SwitchFault.None, .DropIncoming, .GlobalBlock, .LoseRestore] {
+        let c = SwitchCode { fault }
+        let proof = sp.try_refine_out(space, mut c, .{ name: "switch" }, { s: RowSwitch => s },
+            { s: RowSwitch, a: SwitchStep, code: SwitchCode => code.agrees(s, a) })
+        if fault == .None { proof.assert_proved() } else { verify.breaks("$fault", proof, .{}).assert_caught() }
+    }
+}
+
+test "restoring a replacement preserves both possible orphan imports through retirement" {
+    let c = SwitchCode {}
+    verify.Sut.reset(mut c)
+    assert (try verify.Sut.apply(mut c, SwitchStep.Replace)).is_ok()
+    assert (try verify.Sut.apply(mut c, SwitchStep.Invalidate)).is_ok()
+    let pending = verify.Snapshot.save(c)
+    assert pending.texture.on[0].imported == c.first && pending.texture.on[0].incoming == c.second
+    for error in [core.PaintError.Busy, .DeviceLost, .OutOfMemory] {
+        verify.Snapshot.restore(mut c, pending)
+        assert verify.Snapshot.save(c) == pending && c.rows.t.asked(ROW_APP) == 1
+        c.rows.t.refuse_load(ROW_ID, row_gpu(0), error)
+        let pinned = verify.Snapshot.save(c)
+        assert pinned.texture.on[0].incoming == c.second && c.rows.t.asked(ROW_APP) == 0
+        for first in [true, false] {
+            c.rows.answer(.Empty(1))
+            c.rows.answer(.Empty(0))
+            c.rows.request(.Carry)
+            assert c.rows.order == .Busy && c.rows.t.load(ROW_APP).1 == 196608
+            c.rows.answer(if first { .Release(3) } else { .Empty(2) })
+            c.rows.answer(if first { .Empty(2) } else { .Release(3) })
+            assert c.rows.t.load(ROW_APP).1 == 131072
+            c.rows.answer(.Release(0))
+            assert c.rows.t.load(ROW_APP).1 == 0
+            c.rows.request(.Carry)
+            c.rows.answer(.Copied)
+            c.rows.request(.Import(0))
+            c.rows.answer(.Taken(0))
+            assert c.rows.t.is_on(ROW_ID, row_gpu(0))
+            verify.Snapshot.restore(mut c, pinned)
+            assert verify.Snapshot.save(c) == pinned && c.rows.order == .Quiet
+        }
+    }
+}
+
+test "a missing reader still pins the spare after Unused or a refused first import" {
+    for installed in [true, false] {
+        let c = RowCode {}
+        verify.Sut.reset(mut c)
+        c.request(.Carry)
+        c.answer(.Copied)
+        c.request(.Import(0))
+        if installed {
+            c.answer(.Taken(0))
+            c.t.finish_reader(row_gpu(0), ROW_ID)
+        }
+        c.answer(.Invalidate(0))
+        if !installed { c.answer(.Refused(0)) }
+        c.request(.Carry)
+        assert c.order == .Copy(core.RowCopy { content: 1, action: .Apart })
+        c.answer(.Copied)
+        c.request(.Import(1))
+        c.answer(.Taken(1))
+        c.answer(.Empty(1))
+        c.request(.Carry)
+        assert c.order == .Busy && !c.t.readers(ROW_ID, ROW_SOURCE, 1).has(row_gpu(0))
+        c.answer(.Release(0))
+        c.request(.Carry)
+        assert c.order == .Copy(core.RowCopy { content: 1, action: .Renew })
+    }
+}

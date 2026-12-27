@@ -1,0 +1,287 @@
+namespace platelet
+
+/// systemd, when it started us. True means queued; delivery remains unknown.
+service Manager { fn tell(news: str) -> bool }
+
+/// `address` is where it listens, or empty.
+layer Manager.Live(address: str): Manager needs { os.Datagrams, std.os.Libc } {
+    fn tell(news: str) -> bool { os.notify(address, news) }
+}
+
+/// Apps may come: their socket is open and a primary picture was reported.
+const RUNNING: str = "READY=1\nSTATUS=The desktop is running"
+const STOPPING: str = "STOPPING=1\nSTATUS=The desktop is ending"
+/// Nothing to hear from us is fine from now on.
+const UNGUARDED: str = "WATCHDOG_USEC=0"
+
+/// What we have queued for systemd. A long idle wait pauses the guard once.
+/// We require a successful rearm before returning to the source handlers.
+@derive(Copy, Eq, Hash, Show) enum Told {
+    /// It wants to hear nothing, or no more.
+    Enough
+    /// No current display has reported a picture yet.
+    Nothing
+    /// A display reported a picture, but systemd has not heard of that.
+    Owing
+    /// It ends us unless it hears from us in time, counted from `since`.
+    Guarded { since: u64 }
+    /// Only inside the blocking poll, or on the error path out of the loop.
+    Unguarded
+}
+
+/// How long systemd waits for news before it ends us, and how it is told to begin again.
+struct Guard { priv limit_ns: u64, priv news: str }
+
+/// `limit_us` as systemd gives it. Without one nobody guards us.
+fn Guard.of(limit_us: Option<str>) -> Guard {
+    let us = std.num.parse_u64(limit_us ?? "") ?? 0
+    Guard { limit_ns: us.saturating_mul(1000), news: "WATCHDOG_USEC=$us" }
+}
+
+/// How long the loop may go on until it says something. A turn may take the rest of the limit.
+priv fn Guard.share(g: Guard) -> u64 { g.limit_ns / 3 }
+
+/// How long to wait before systemd is told again what it did not hear.
+priv const AGAIN_NS: u64 = 1_000_000_000
+
+fn Told.gets_display(mut t: Told) { if t == .Nothing { t = .Owing } }
+
+/// A failed READY stays eligible only while the picture is current.
+fn Told.ready(mut t: Told, guard: Guard) -> Option<u64> needs { os.Polling, Manager } {
+    if t != .Owing { return .None }
+    let since = os.Polling.now()
+    if !Manager.tell(RUNNING) { return .Some(since.saturating_add(AGAIN_NS)) }
+    t = if guard.limit_ns == 0 { .Enough } else { .Guarded { since } }
+    .None
+}
+
+priv const EXPIRED_GUARD: str = "the desktop missed the watchdog deadline"
+priv const LOST_GUARD: str = "could not restart the desktop watchdog"
+priv const KEEP_RUNNING: str = "WATCHDOG=1"
+
+/// Never use a late wake as evidence of a healthy turn, even if systemd
+/// has yet to act. Elapsed time avoids overflowing an absolute deadline.
+priv fn Guard.elapsed(g: Guard, since: u64, now: u64) -> u64 fails { os.WaitError } {
+    if now < since || now - since >= g.limit_ns { fail .Failed(EXPIRED_GUARD) }
+    now - since
+}
+
+priv fn Told.renew(mut t: Told, guard: Guard, since: u64) needs { Manager, os.Polling } fails { os.WaitError } {
+    let before = os.Polling.now()
+    let _ = guard.elapsed(since, before)?
+    if !Manager.tell(KEEP_RUNNING) { fail .Failed(LOST_GUARD) }
+    let _ = guard.elapsed(since, os.Polling.now())?
+    t = .Guarded { since: before }
+}
+
+priv fn remaining_wait(start: u64, limit_ns: Option<u64>, now: u64) -> Option<u64> {
+    let .Some(limit) = limit_ns else { return .None }
+    .Some(limit.saturating_sub(now.saturating_sub(start)))
+}
+
+/// Even an interruption can lead straight to dispatch in Listing.rest.
+/// Try to restore the guard before passing any poll result to the listing.
+priv fn Told.paused_wait(mut t: Told, guard: Guard, since: u64, start: u64, mut fds: [std.os.PollFd], limit_ns: Option<u64>)
+needs { Manager, os.Polling } fails { os.WaitError } {
+    t = .Unguarded
+    let paused = os.Polling.now()
+    let _ = guard.elapsed(since, paused)?
+    let slept = try os.Polling.poll(mut fds, remaining_wait(start, limit_ns, paused))
+    let resumed = os.Polling.now()
+    if resumed < paused || !Manager.tell(guard.news) { fail .Failed(LOST_GUARD) }
+    t = .Guarded { since: resumed }
+    let _ = guard.elapsed(resumed, os.Polling.now())?
+    if slept is .Err(e) { fail e }
+}
+
+/// Only an empty poll at our own earlier deadline permits a second wait.
+/// Keep the same descriptors, including the edge queue, until poll returns.
+/// Never take a loan, signal or timer away from the turn that woke for it.
+fn Told.poll(mut t: Told, guard: Guard, mut fds: [std.os.PollFd], limit_ns: Option<u64>)
+needs { Manager, os.Polling } fails { os.WaitError } {
+    if t == .Unguarded { fail .Failed(LOST_GUARD) }
+    let .Guarded { since } = t else { os.Polling.poll(mut fds, limit_ns)?; return }
+    let start = os.Polling.now()
+    // A refused pause gets one bounded retry while still guarded.
+    for attempt in 0..2 {
+        let before = if attempt == 0 { start } else { os.Polling.now() }
+        let age = guard.elapsed(since, before)?
+        let cap = if attempt == 0 { guard.share().saturating_sub(age) } else { std.num.min(AGAIN_NS, guard.share()) }
+        if age >= guard.limit_ns - cap { fail .Failed(LOST_GUARD) }
+        let wait = events.sooner(remaining_wait(start, limit_ns, before), .Some(cap))
+        let result = try os.Polling.poll(mut fds, wait)
+        let now = os.Polling.now()
+        let elapsed = guard.elapsed(since, now)?
+        if result is .Err(e) {
+            if e == .Interrupted && elapsed >= guard.share() { t.renew(guard, since)? }
+            fail e
+        }
+        if elapsed < guard.share() { return }
+        if fds.find_index({ f => f.revents != 0 }).is_some() || remaining_wait(start, limit_ns, now) == .Some(0) {
+            t.renew(guard, since)?
+            return
+        }
+        if Manager.tell(UNGUARDED) {
+            t.paused_wait(guard, since, start, mut fds, limit_ns)?
+            return
+        }
+    }
+    fail .Failed("could not pause the desktop watchdog")
+}
+
+/// One record per connected output and loan. Only arrival grows the lists;
+/// removals free slots and the unit's startup deadline bounds the wait.
+/// A driver report does not establish first light or secure coverage.
+@derive(Copy) struct StartupOutput {
+    id: core.OutputId
+    card: core.GpuId
+    pending: Option<core.Submission> = .None
+    shown: bool = false
+}
+
+@derive(Copy) struct StartupLoan { card: core.GpuId, lent: bool = false, paused: bool = false }
+
+struct Announcement {
+    told: Told
+    loans: Vec<StartupLoan> = []
+    outputs: Vec<StartupOutput> = []
+}
+
+fn Announcement.starting(a: Announcement) -> bool { a.told == .Nothing || a.told == .Owing }
+
+fn Announcement.lend(mut a: Announcement, card: core.GpuId) {
+    if !a.starting() { return }
+    if a.loans.find_index({ l => l.card == card }) is .Some(i) { a.loans[i].lent = true }
+    else { a.loans.push(StartupLoan { card, lent: true }) }
+}
+
+fn Announcement.regain(mut a: Announcement, card: core.GpuId) {
+    if a.starting() && a.loans.find_index({ l => l.card == card }) is .Some(i) { a.loans[i].paused = false }
+}
+
+/// A pause can precede lend. Ignore reports for old submissions even after
+/// return, and cancel retries if the last reported picture went away.
+fn Announcement.withdraw(mut a: Announcement, card: core.GpuId, removed: bool) {
+    if !a.starting() { return }
+    if removed {
+        a.loans.retain { l => l.card != card }
+        a.outputs.retain { o => o.card != card }
+    } else {
+        if a.loans.find_index({ l => l.card == card }) is .Some(i) { a.loans[i].paused = true }
+        else { a.loans.push(StartupLoan { card, paused: true }) }
+        for o in mut a.outputs {
+            if o.card == card { o.pending = .None; o.shown = false }
+        }
+    }
+    a.reconsider()
+}
+
+priv fn Announcement.reconsider(mut a: Announcement) {
+    if a.outputs.any({ o => o.shown }) { a.told.gets_display() }
+    else { a.told = .Nothing }
+}
+
+fn Announcement.sent(mut a: Announcement, output: core.OutputId, submission: core.Submission) {
+    if !a.starting() { return }
+    let .Some(i) = a.outputs.find_index({ o => o.id == output }) else { return }
+    let card = a.outputs[i].card
+    if a.loans.any({ l => l.card == card && l.lent && !l.paused }) { a.outputs[i].pending = .Some(submission) }
+}
+
+fn Announcement.screen(mut a: Announcement, e: core.ScreenEvent) {
+    if !a.starting() { return }
+    match e {
+        .Connected { output, gpu, .. } => {
+            if !a.outputs.any({ o => o.id == output }) { a.outputs.push(StartupOutput { id: output, card: gpu }) }
+        }
+        .Gone { output } => { a.outputs.retain { o => o.id != output }; a.reconsider() }
+        .Flipped { output, submission, .. } | .Failed { output, submission: .Some(submission), .. } => {
+            let .Some(i) = a.outputs.find_index({ o => o.id == output }) else { return }
+            if a.outputs[i].pending != .Some(submission) { return }
+            a.outputs[i].pending = .None
+            if e is .Flipped { .. } { a.outputs[i].shown = true; a.reconsider() }
+        }
+        _ => {}
+    }
+}
+
+priv fn announcement(first: Told) -> std.sync.Mutex<Announcement> {
+    std.sync.Mutex.new(Announcement { told: first })
+}
+
+/// The desktop thread is the sole writer. Copy only the notification state:
+/// neither an external call nor a borrowed poll slice belongs inside the lock.
+priv fn last_report(state: view std.sync.Mutex<Announcement>) -> Told {
+    state.with { mut a => a.told }
+}
+
+priv fn store_report(state: view std.sync.Mutex<Announcement>, before: Told, after: Told) {
+    if before == after { return }
+    state.with { mut a => {
+        assert a.told == before
+        a.told = after
+    } }
+}
+
+/// All device and source layers are already in place. Readiness uses the
+/// underlying clock; the polling wrapper below is private to the event loop.
+layer Announced(guard: view Guard, state: view std.sync.Mutex<Announcement>): core.Cards, core.Screens, os.Sources needs { core.Cards, core.Screens, os.Sources, os.Polling, Manager } {
+    let first: Told = last_report(state)
+    fn lend(card: core.GpuId, move fd: events.Owned) {
+        core.Cards.lend(card, move fd)
+        state.with { mut a => a.lend(card) }
+    }
+    fn pause(card: core.GpuId, pause: u64) { core.Cards.pause(card, pause); state.with { mut a => a.withdraw(card, false) } }
+    fn regain(card: core.GpuId) { core.Cards.regain(card); state.with { mut a => a.regain(card) } }
+    fn remove(card: core.GpuId) { core.Cards.remove(card); state.with { mut a => a.withdraw(card, true) } }
+    fn news() -> Option<core.CardNews> {
+        let news = core.Cards.news()
+        if news is .Some(.Broken { card, .. }) { state.with { mut a => a.withdraw(card, true) } }
+        news
+    }
+    fn next() -> Option<core.ScreenEvent> {
+        let event = core.Screens.next()
+        if first != .Enough && event is .Some(e) { state.with { mut a => a.screen(e) } }
+        event
+    }
+    fn import(output: core.OutputId, buffer: core.DmaBuf) fails { core.ScreenError } { core.Screens.import(output, buffer)? }
+    fn release(output: core.OutputId, fb: core.FbId) { core.Screens.release(output, fb) }
+    fn accepts(output: core.OutputId, plan: core.Plan) -> bool { core.Screens.accepts(output, plan) }
+    fn commit(output: core.OutputId, plan: core.Plan) fails { core.ScreenError } {
+        core.Screens.commit(output, plan)?
+        if first != .Enough && plan.cursor.is_none() { state.with { mut a => a.sent(output, plan.submission) } }
+    }
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        if first == .Enough { return }
+        let before = last_report(state)
+        if before != .Owing { return }
+        let told = before
+        let retry = told.ready(guard)
+        store_report(state, before, told)
+        if retry is .Some(at) { into.wake_at("desktop readiness", at, 0) }
+    }
+    fn hear() { os.Sources.hear() }
+}
+
+/// Install after the sources and before os.Poll. Only the listing's waits
+/// are guarded. The manager and the sources keep their own underlying clock.
+layer ManagerPoll(guard: view Guard, state: view std.sync.Mutex<Announcement>): os.Polling needs { os.Polling, Manager } {
+    let first: Told = last_report(state)
+    fn now() -> u64 { os.Polling.now() }
+    fn edge(unread: [std.os.PollFd]) -> Option<i32> { os.Polling.edge(unread) }
+    fn poll(mut fds: [std.os.PollFd], limit_ns: Option<u64>) fails { os.WaitError } {
+        if first == .Enough { os.Polling.poll(mut fds, limit_ns)?; return }
+        let before = last_report(state)
+        let told = before
+        let result = try told.poll(guard, mut fds, limit_ns)
+        // Publish even on EINTR or a refused rearm before returning to Listing.
+        store_report(state, before, told)
+        if result is .Err(e) { fail e }
+    }
+}
+
+/// systemd then ends us if letting go of the machine takes too long.
+priv fn farewell(move state: std.sync.Mutex<Announcement>) needs { Manager } {
+    if std.sync.Mutex.into_inner(move state).told != .Enough { let _ = Manager.tell(STOPPING) }
+}

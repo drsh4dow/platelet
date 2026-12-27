@@ -1,0 +1,300 @@
+namespace seat
+
+test "losing a card preempts ordinary input read on that wake" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say_bytes(mut keys, input(1, 30, 1))?
+        c.listen()
+        assert c.untold.events.len() == 1
+        say(mut peer, paused("force"), [])?
+        assert c.next(0)? is .Some(.Stopped { .. })
+        assert c.event() is .Some(.Paused) && c.event().is_none()
+    }
+}
+
+test "removing one of two cards preempts an input batch without leaving the surviving card paused" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say_bytes(mut keys, input(1, 30, 1))?
+        c.listen()
+        assert c.untold.events.len() == 1
+        say(mut peer, paused("gone"), [])?
+        assert c.next(0)? is .Some(.Lost { card, .. }) && card == CARD
+        assert c.event() is .Some(.Paused) && c.event() is .Some(.Resumed) && c.event().is_none()
+        assert c.away.is_empty() && c.cards == [OTHER_CARD]
+    }
+}
+
+@derive(Copy, Eq) priv enum LoanStep { Pause, Replace, Lose, Give, More, Quiet }
+
+/// Observe the desktop path, including ownership of each replacement.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn loan_step(mut c: Control, now: u64) -> LoanStep needs { os.SocketSys, std.os.Libc } fails { core.SessionError } {
+    match move c.live_change(now)? {
+        .Some(.Stopped { card, .. }) => { assert card.raw == CARD.minor; .Pause }
+        .Some(.Replaced { card, fd }) => { std.os.close_quiet(fd.take()); assert card.raw == CARD.minor; .Replace }
+        .Some(.Given { card, fd, paused }) => { std.os.close_quiet(fd.take()); assert card.raw == CARD.minor && !paused; .Give }
+        .Some(.Lost { card, .. }) => { assert card.raw == CARD.minor; .Lose }
+        .Some(.MoreLogin) => .More
+        .None => .Quiet
+        .Some(.Sleep(_)) | .Some(.Returned { .. }) => fail .TakenOver
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_wake(mut c: Control, now: u64) needs { std.os.Libc } { c.collect_wake(now) }
+
+priv fn collect_key(mut c: Control, mut keys: os.UnixStream, code: u32, now: u64) needs { os.SocketSys, std.os.Libc } fails { std.os.Errno } {
+    say_bytes(mut keys, input(1, code, 1))?
+    read_wake(mut c, now)
+    assert c.input_due == .Some(now) && !c.inputs[0].batch.is_judged()
+}
+
+test "a raw key and an earlier wake's buffered key cannot follow the terminal back" {
+    provide { Host, os.Waiting } {
+        for twice in [false, true] {
+            let (c, peer, keys) = in_control([CARD])?
+            defer c.close()
+            defer peer.close()
+            defer keys.close()
+            if twice { collect_key(mut c, mut keys, 29, 1)? }
+            collect_key(mut c, mut keys, 30, 2)?
+            assert c.untold.events.is_empty() != twice
+            say(mut peer, paused("force"), [])?
+            say_with_descriptor(mut peer, resumed(OWNER))?.close()
+            assert loan_step(mut c, 2)? == .Pause
+            assert c.input_due.is_none() && c.inputs[0].batch.is_judged()
+            assert loan_step(mut c, 2)? == .Replace
+            assert loan_step(mut c, 2)? == .Quiet
+            assert c.live_event() is .Some(.Paused) && c.live_event() is .Some(.Resumed)
+            assert c.live_event().is_none() && !listed(c, std.u64.MAX)
+            say_bytes(mut keys, input(1, 29, 0))?
+            say_bytes(mut keys, input(1, 30, 0))?
+            collect_key(mut c, mut keys, 29, 3)?
+            assert c.live_event() is .Some(.Key { code: 29, down: true, at_ns: 2_000_007_000 })
+            assert c.live_event().is_none() && !listed(c, std.u64.MAX)
+        }
+    }
+}
+
+test "a card loss behind MoreLogin preempts raw input and a fresh loan admits only new keys" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        collect_key(mut c, mut keys, 42, 1)?
+        for _ in 0..LOGIN_BATCH { say(mut peer, device_paused(OTHER_KEYBOARD, "force"), [])? }
+        say(mut peer, paused("gone"), [])?
+        assert loan_step(mut c, 1)? == .More && listed(c, 1)
+        c.collect_wake(2)
+        assert c.live_event().is_none() && c.input_due == .Some(1)
+        assert loan_step(mut c, 2)? == .Lose
+        assert loan_step(mut c, 2)? == .Quiet && c.cards == [OTHER_CARD]
+        assert c.input_due.is_none() && c.away.is_empty()
+        assert c.live_event() is .Some(.Paused) && c.live_event() is .Some(.Resumed)
+        assert c.live_event().is_none() && !listed(c, std.u64.MAX)
+        let gpu = core.GpuId { raw: CARD.minor }
+        c.discover(gpu, .Some("new"))
+        assert loan_step(mut c, 3)? == .Quiet
+        let calls = asked(mut peer)?
+        assert calls.len() == 1 && wanted(calls[0])? == ("TakeDevice", CARD.minor)
+        lend(mut peer, calls[0].serial, false)?.close()
+        assert loan_step(mut c, 4)? == .Give && c.cards == [OTHER_CARD, CARD]
+        collect_key(mut c, mut keys, 42, 5)?
+        assert loan_step(mut c, 5)? == .Quiet
+        assert c.live_event() is .Some(.Key { code: 42, down: true, .. })
+        assert c.live_event().is_none() && !listed(c, std.u64.MAX)
+    }
+}
+
+test "an idle loss adds no terminal changes; every actual pause and return survives a later loss" {
+    provide { Host, os.Waiting } {
+        for buffered in [false, true] {
+            let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+            defer c.close()
+            defer peer.close()
+            defer keys.close()
+            for now in 1..=2u64 {
+                say(mut peer, paused("force"), [])?
+                assert loan_step(mut c, now)? == .Pause
+                collect_key(mut c, mut keys, 29, now)?
+                say_with_descriptor(mut peer, resumed(OWNER))?.close()
+                assert loan_step(mut c, now)? == .Replace
+                assert c.input_due.is_none()
+            }
+            if buffered { collect_key(mut c, mut keys, 30, 3)? }
+            c.collect_wake(4)
+            say(mut peer, paused("gone"), [])?
+            assert loan_step(mut c, 4)? == .Lose && loan_step(mut c, 4)? == .Quiet
+            let pairs = if buffered { 3u64 } else { 2u64 }
+            for _ in 0..pairs {
+                assert c.live_event() is .Some(.Paused) && listed(c, 4)
+                assert c.live_event() is .Some(.Resumed)
+            }
+            assert c.live_event().is_none() && !listed(c, std.u64.MAX)
+        }
+    }
+}
+
+test "a held modifier and an unfinished mouse packet cannot cross a card loss" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD, OTHER_CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        say_bytes(mut keys, input(1, 29, 1))?
+        say_bytes(mut keys, input(2, 0, 25))?
+        say_bytes(mut keys, input(1, 272, 1))?
+        listen(mut c)
+        assert c.event() is .Some(.Key { code: 29, down: true, .. }) && c.event().is_none()
+        say(mut peer, paused("gone"), [])?
+        assert loan_step(mut c, 1)? == .Lose
+        assert c.live_event() is .Some(.Paused) && c.live_event() is .Some(.Resumed)
+        say_bytes(mut keys, input(0, 0, 0))?
+        say_bytes(mut keys, input(1, 29, 0))?
+        say_bytes(mut keys, input(1, 272, 0))?
+        say_bytes(mut keys, input(0, 0, 0))?
+        listen(mut c)
+        assert c.event().is_none() && !listed(c, std.u64.MAX)
+        collect_key(mut c, mut keys, 29, 2)?
+        assert c.live_event() is .Some(.Key { code: 29, down: true, .. })
+        assert c.live_event().is_none()
+    }
+}
+
+test "a pause cancels the touchpad's pending drag and its release deadline" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys, pad) = with_pad(true)?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        defer pad.close()
+        say_bytes(mut pad, packet(1000, landed(0, 1, 2000, 1000)))?
+        say_bytes(mut pad, packet(1080, [(3, 57, -1)]))?
+        listen(mut c)
+        assert c.event() is .Some(.Button { code: 272, down: true, .. }) && !c.between_gestures()
+        assert listed(c, std.u64.MAX)
+        say(mut peer, paused("force"), [])?
+        assert loan_step(mut c, 1)? == .Pause
+        assert c.live_event() is .Some(.Paused) && c.between_gestures()
+        assert !listed(c, std.u64.MAX)
+        say_with_descriptor(mut peer, resumed(OWNER))?.close()
+        assert loan_step(mut c, 2)? == .Replace
+        c.tick(KEY_NS + 5_000_000_000)
+        assert c.live_event() is .Some(.Resumed) && c.live_event().is_none()
+        assert !listed(c, std.u64.MAX)
+    }
+}
+
+test "a full input queue on a second wake leaves room for the terminal to revoke it" {
+    provide { Host, os.Waiting } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        let room = c.untold.events.capacity()
+        let flood = std.bytes.Bytes.new()
+        for i in 0..256u32 { flood.push_bytes(input(1, 46, 1 - i % 2)) }
+        for now in 0..5u64 {
+            say_bytes(mut keys, flood)?
+            read_wake(mut c, now)
+        }
+        read_wake(mut c, 5)
+        assert c.untold.is_full() && !c.inputs[0].batch.is_judged()
+        say(mut peer, paused("force"), [])?
+        assert loan_step(mut c, 6)? == .Pause
+        assert c.live_event() is .Some(.Paused) && c.live_event().is_none()
+        assert !listed(c, std.u64.MAX) && c.untold.events.capacity() == room
+    }
+}
+
+priv fn lent_keyboards() -> (Control, os.UnixStream, os.UnixStream, os.UnixStream) needs { Host } fails { std.os.Errno, bus.BusError, ControlError, wire.dbus.Fault, std.Malformed } {
+    let (c, peer, keys) = in_control([CARD])?
+    errdefer c.close()
+    errdefer peer.close()
+    errdefer keys.close()
+    c.found(Found { device: OTHER_KEYBOARD, dpi: USUAL_DPI })
+    assert c.next(0)?.is_none()
+    let calls = asked(mut peer)?
+    let other = lend(mut peer, calls[0].serial, false)?
+    errdefer other.close()
+    assert c.next(0)?.is_none()
+    let _ = lights(mut keys)?
+    let _ = lights(mut other)?
+    (move c, move peer, move keys, move other)
+}
+
+test "a terminal switch clears both keyboards' modifier counts and preserves lock lights" {
+    provide { Host, std.sys.Clock.Fixed } {
+        let (c, peer, keys, other) = lent_keyboards()?
+        defer peer.close()
+        defer keys.close()
+        defer other.close()
+        let roster: Vec<(core.GpuId, str)> = []
+        provide { SimSources, Answering(.Idle), Live(move c, roster.view_of()) } {
+            core.Seat.light(core.Locks { caps: true })
+            for code in HELD {
+                say_bytes(mut keys, input(1, code, 1))?
+                say_bytes(mut other, input(1, code, 1))?
+            }
+            os.Sources.hear()
+            for code in HELD { expect_change(code, true) }
+            assert core.Seat.next().is_none()
+            say_bytes(mut keys, input(1, 30, 1))?
+            os.Sources.hear()
+            say_bytes(mut other, input(1, 31, 1))?
+            os.Sources.hear()
+            say(mut peer, paused("force"), [])?
+            stops(1)?
+            assert core.Seat.next() is .Some(.Paused) && core.Seat.next().is_none()
+            say_with_descriptor(mut peer, resumed(OWNER))?.close()
+            returns()?
+            assert core.Seat.next() is .Some(.Resumed) && core.Seat.next().is_none()
+            for code in HELD {
+                say_bytes(mut keys, input(1, code, 0))?
+                say_bytes(mut other, input(1, code, 0))?
+                say_bytes(mut other, input(1, code, 1))?
+            }
+            os.Sources.hear()
+            for code in HELD { expect_change(code, true) }
+            assert core.Seat.next().is_none()
+            let again = say_with_descriptor(mut peer, device_resumed(KEYBOARD))?
+            defer again.close()
+            pump_bus()?
+            assert lights(mut again)? == [(0, 0), (1, 1), (2, 0)]
+        }
+    }
+}
+
+test "sleep preparation keeps the key for the lock until an actual pause revokes it" {
+    provide { Host } {
+        let (c, peer, keys) = in_control([CARD])?
+        defer c.close()
+        defer peer.close()
+        defer keys.close()
+        c.watch_sleep(0)
+        assert sleep_news(mut c, 0)?.is_none()
+        let _ = asked(mut peer)?
+        collect_key(mut c, mut keys, 30, 1)?
+        say(mut peer, sleep_signal(true), [])?
+        say(mut peer, paused("force"), [])?
+        assert sleep_news(mut c, 1)? == .Some(.Preparing { held: false, limit_us: .None })
+        assert c.input_due == .Some(1) && !c.inputs[0].batch.is_judged()
+        assert loan_step(mut c, 1)? == .Pause
+        assert c.live_event() is .Some(.Paused) && c.live_event().is_none()
+        say(mut peer, sleep_signal(false), [])?
+        assert sleep_news(mut c, 2)? == .Some(.Returned)
+        say_with_descriptor(mut peer, resumed(OWNER))?.close()
+        assert loan_step(mut c, 2)? == .Replace
+        assert c.live_event() is .Some(.Resumed) && c.live_event().is_none()
+        collect_key(mut c, mut keys, 30, 3)?
+        assert c.live_event() is .Some(.Key { code: 30, down: true, .. }) && c.live_event().is_none()
+    }
+}

@@ -1,0 +1,190 @@
+namespace core.surfaces
+
+/// Reserve at request time, even for synchronized commits. No allocation,
+/// expulsion or eviction is needed when a surface subsequently goes away.
+const FEEDBACK_LIMIT: u64 = 8192
+const PER_CLIENT: u64 = 512
+
+/// A reconnect shares the place's guarantee and ceiling with old debt.
+priv const GUARANTEE: u64 = 16
+priv const SHARED: u64 = FEEDBACK_LIMIT - core.CLIENT_PLACES * GUARANTEE
+
+@derive(Eq, Show) struct FeedbackRoom {
+    store: FeedbackStore = FeedbackStore {}
+    priv total: u64 = 0
+    priv borrowed: u64 = 0
+    priv places: Vec<Allowance> = Vec.with_capacity<Allowance>(core.CLIENT_PLACES)
+    priv clients: Vec<Charge> = Vec.with_capacity<Charge>(FEEDBACK_LIMIT)
+    interest: Interest = Interest {}
+    detached: Vec<Detached> = Vec.with_capacity<Detached>(FEEDBACK_LIMIT)
+}
+
+/// One chain per place, normally one generation, at most PER_CLIENT.
+/// FEEDBACK_LIMIT is past every possible index.
+@derive(Copy, Eq, Show) priv struct Allowance { used: u64 = 0, first: u64 = FEEDBACK_LIMIT }
+@derive(Copy, Eq, Show) priv struct Charge { client: core.ClientId, count: u64, next: u64, witness: u64 = FEEDBACK_LIMIT }
+
+@derive(Copy, Eq, Show) struct Detached {
+    client: core.ClientId
+    life: core.apps.Life
+    waiting: Feedback
+}
+
+priv fn place(client: core.ClientId) -> u64 { client.raw.to_u64() % core.CLIENT_PLACES }
+
+priv fn FeedbackRoom.find(r: FeedbackRoom, client: core.ClientId) -> (u64, u64) {
+    let previous = FEEDBACK_LIMIT
+    let i = r.places[place(client)].first
+    while i != FEEDBACK_LIMIT && r.clients[i].client != client {
+        previous = i
+        i = r.clients[i].next
+    }
+    (previous, i)
+}
+
+fn FeedbackRoom.reserve(mut r: FeedbackRoom, client: core.ClientId, count: u64) -> bool requires count > 0 {
+    let p = place(client)
+    let before = r.places.get_cloned(p) ?? Allowance {}
+    if count > PER_CLIENT - before.used || count > FEEDBACK_LIMIT - r.total { return false }
+    let extra = count.saturating_sub(GUARANTEE.saturating_sub(before.used))
+    if extra > SHARED - r.borrowed { return false }
+
+    while r.places.len() <= p { r.places.push(Allowance {}) }
+    let (_, i) = r.find(client)
+    if i == FEEDBACK_LIMIT {
+        r.places[p].first = r.clients.len()
+        r.clients.push(Charge { client, count, next: before.first })
+    } else { r.clients[i].count += count }
+    r.places[p].used += count
+    r.borrowed += extra
+    r.total += count
+    true
+}
+
+priv fn FeedbackRoom.link(mut r: FeedbackRoom, client: core.ClientId, previous: u64, next: u64) {
+    if previous == FEEDBACK_LIMIT { r.places[place(client)].first = next }
+    else { r.clients[previous].next = next }
+}
+
+fn FeedbackRoom.release(mut r: FeedbackRoom, client: core.ClientId, count: u64) {
+    if count == 0 { return }
+    let (previous, i) = r.find(client)
+    let p = place(client)
+    assert i != FEEDBACK_LIMIT && count <= r.clients[i].count
+    assert count <= r.places[p].used && count <= r.total
+    r.borrowed -= std.num.min(count, r.places[p].used.saturating_sub(GUARANTEE))
+    r.places[p].used -= count
+    r.total -= count
+    r.clients[i].count -= count
+    if r.clients[i].count != 0 { return }
+
+    let next = r.clients[i].next
+    r.link(client, previous, next)
+    let last = r.clients.len() - 1
+    if i != last {
+        let moved = r.clients[last].client
+        let (prior, at) = r.find(moved)
+        assert at == last
+        r.link(moved, prior, i)
+    }
+    let _ = try r.clients.swap_remove(i)
+}
+
+fn FeedbackRoom.detach(mut r: FeedbackRoom, mut apps: core.apps.Apps, gone: Surface) needs { core.Clients } {
+    let client = gone.client
+    let finished = 0u64
+    let active = gone.now.feedback
+    while r.store.take(mut active) is .Some(answer) {
+        let f = answer
+        f.status = f.status.newer()
+        let life = apps.life(client, f.id.object())
+        if !apps.listens(client) || !apps.is(life, f.id.object()) || f.finish(mut apps, client) {
+            finished += 1
+            continue
+        }
+        assert r.detached.len() < r.total && r.total <= FEEDBACK_LIMIT
+        let at = r.detached.len()
+        r.watch(client, at, f)
+        r.detached.push(Detached { client, life, waiting: f })
+    }
+    for k in gone.kept { finished += r.discard(mut apps, client, k.feedback) }
+    finished += r.discard(mut apps, client, gone.next.feedback)
+    r.release(client, finished)
+}
+
+priv fn FeedbackRoom.discard(mut r: FeedbackRoom, mut apps: core.apps.Apps, client: core.ClientId, list: FeedbackList) -> u64 needs { core.Clients } {
+    let pending = list
+    while r.store.take(mut pending) is .Some(f) { apps.send(client, f.id.event(.Discarded), []) }
+    list.count
+}
+
+/// Feedback has no client destructor. One outstanding Life per owner
+/// detects departure, expulsion and replacement of a whole connection.
+/// Still validate every individual Life before answering.
+priv fn FeedbackRoom.watch(mut r: FeedbackRoom, client: core.ClientId, at: u64, f: Feedback) {
+    let (_, i) = r.find(client)
+    assert i != FEEDBACK_LIMIT
+    if r.clients[i].witness == FEEDBACK_LIMIT { r.clients[i].witness = at }
+    r.interest.add(f.interest())
+}
+
+@derive(Copy, Eq, Show) struct FeedbackWork {
+    owners: u64 = 0
+    detached: u64 = 0
+    writes: u64 = 0
+    active: u64 = 0
+}
+
+priv fn FeedbackRoom.departure(r: FeedbackRoom, apps: core.apps.Apps, mut work: FeedbackWork) -> bool {
+    for c in r.clients {
+        if c.witness == FEEDBACK_LIMIT { continue }
+        work.owners += 1
+        let d = r.detached[c.witness]
+        assert d.client == c.client
+        if !apps.listens(c.client) || !apps.is(d.life, d.waiting.id.object()) { return true }
+    }
+    false
+}
+
+fn FeedbackRoom.withdraw(mut r: FeedbackRoom, attempts: Attempts, ended: u64, lost: u64) -> u64 {
+    if r.interest.possible & ended == 0 { return 0 }
+    let visits = 0u64
+    let interest = Interest {}
+    for d in mut r.detached {
+        visits += 1
+        d.waiting.retire(attempts, ended, lost)
+        interest.add(d.waiting.interest())
+    }
+    r.interest = interest
+    visits
+}
+
+/// Stable compaction preserves protocol order. Check owners before any
+/// refund can move a charge, then rebuild witnesses at their new indices.
+fn FeedbackRoom.report(mut r: FeedbackRoom, mut apps: core.apps.Apps, bit: u64, refresh: Option<Refresh>) -> FeedbackWork needs { core.Clients } {
+    let work = FeedbackWork {}
+    if r.detached.is_empty() || !r.interest.hears(bit) && !r.departure(apps, mut work) { return work }
+    for c in mut r.clients { c.witness = FEEDBACK_LIMIT }
+    r.interest = Interest {}
+    let keep: u64 = 0
+    for i in 0..r.detached.len() {
+        work.detached += 1
+        let item = r.detached[i]
+        let client = item.client
+        if apps.listens(client) && apps.is(item.life, item.waiting.id.object()) {
+            item.waiting.observe(bit, refresh)
+            if !item.waiting.finish(mut apps, client) {
+                if keep != i || item.waiting != r.detached[i].waiting {
+                    r.detached[keep] = item
+                    work.writes += 1
+                }
+                r.watch(client, keep, item.waiting)
+                keep += 1
+                continue
+            }
+        }
+        r.release(client, 1)
+    }
+    r.detached.truncate(keep)
+    work
+}

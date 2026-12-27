@@ -1,0 +1,152 @@
+namespace core.pictures
+
+@derive(Copy, Eq, Show) priv struct ImportOrder { gpu: core.GpuId, texture: core.TextureId, load: core.LoadId, fd: events.Lent }
+
+priv layer SimImports(orders: view std.sync.Mutex<Vec<ImportOrder>>): core.Painter needs { core.Painter } {
+    fn import(gpu: core.GpuId, texture: core.TextureId, buffer: core.DmaBuf, load: core.LoadId) {
+        orders.with { mut sent => sent.push(ImportOrder { gpu, texture, load, fd: buffer.fd }) }
+        core.Painter.import(gpu, texture, buffer, load)
+    }
+    ..
+}
+
+priv fn renew_import(mut c: core.Core, id: PictureId, gpu: core.GpuId, now: u64) needs { core.Painter } {
+    let wanted = NO_GPU
+    wanted.add(gpu)
+    c.pictures.place(mut c.textures, id, wanted)
+    c.pictures.renew(mut c.surfaces, mut c.buffers, mut c.textures, mut c.monitors.changes, c.gpus, id, .Some(TREE_AREA), now)
+}
+
+priv fn attach_import(mut c: core.Core, id: PictureId, raw: u32, gpu: core.GpuId, now: u64) -> core.Key needs { core.Painter, core.Sharing, std.test.Asserts } {
+    let root = c.pictures.root(id)
+    let key = tree_image(mut c.buffers, c.apps, raw)
+    assert (try c.surfaces.prepare(root) { mut n => n.buffer = .Some(key); n.damage = core.Region.of(TREE_AREA) }).is_ok()
+    let changed = c.pictures.before_commit(mut c.surfaces, mut c.buffers, c.apps, c.toplevels, root)
+    assert (try c.surfaces.commit(mut c.buffers, c.apps, root)).is_ok()
+    c.pictures.after_commit(mut c.surfaces, mut c.buffers, changed)
+    renew_import(mut c, id, gpu, now)
+    key
+}
+
+test "a named loss frees the window to show its next GPU buffer elsewhere while the first read stays charged" {
+    let (a, b) = (core.yard_gpu(0), core.yard_gpu(1))
+    let c = core.Core.new(settings.Settings {}, .Still).on([(a, 1), (b, 2)])
+    let root = c.surfaces.add(core.ACTOR, wire.wl_surface.Id { raw: 4 })
+    let id = c.pictures.add(core.ACTOR, root)
+    let room = std.sync.Mutex.new(core.Room {})
+    let orders = std.sync.Mutex.new(Vec.new<ImportOrder>())
+    let log = std.sync.Mutex.new(Vec.new<core.Notice>())
+    provide { core.RoomScreens(room), core.RoomPainter(room), core.NoSharing(), core.NoApps(), SimImportNews(log) } {
+        provide { SimImports(orders) } {
+            let old = attach_import(mut c, id, 7, a, IMPORT_AT_NS)
+            assert c.pictures.works.len() == 1
+            let w = c.pictures.works[0]
+            assert w.kind == .TakesIn && w.gpu == a && c.buffers.shown_key(w.commit) == old
+            assert c.textures.load_deadline() == .Some(IMPORT_DUE_NS)
+            let holds = c.buffers.copy_holds(w.commit)
+            let loss = core.PaintEvent.Invalidated { gpu: a, texture: .Some(w.texture) }
+            let _ = c.paint_news(loss, IMPORT_AT_NS + 1)
+            let _ = c.paint_news(loss, IMPORT_AT_NS + 2)
+            assert c.buffers.copy_holds(w.commit) == holds && c.textures.retained(w.texture, a)
+            assert c.textures.asked(core.ACTOR) == 1 && c.textures.active_requests(core.ACTOR) == 0
+            assert c.textures.load_deadline().is_none()
+            let next = attach_import(mut c, id, 8, b, IMPORT_AT_NS + 71)
+            assert next != old
+            // A move may also have asked B about the previous picture. Only answer the new one.
+            let at = c.pictures.works.find_index { work => c.buffers.shown_key(work.commit) == next && work.gpu == b }
+            assert at.is_some()
+            let fresh = c.pictures.works[at ?? 0]
+            assert fresh.kind == .TakesIn && fresh.texture != w.texture && fresh.load != w.load
+            let order = ImportOrder { gpu: b, texture: fresh.texture, load: fresh.load, fd: events.Lent.made_up(8) }
+            assert orders.with({ sent => sent.contains(order) })
+            assert c.textures.load_deadline() == .Some(IMPORT_DUE_NS + 71)
+            let _ = c.paint_news(imported_gpu(fresh), IMPORT_AT_NS + 72)
+            c.pictures.advance(mut c.surfaces, mut c.buffers, mut c.textures, id)
+            assert c.pictures.shows(id, fresh.texture) && c.textures.is_on(fresh.texture, b)
+            assert c.pictures.has(c.textures, id, c.surfaces.newest(root))
+            let before = c.buffers.copy_holds(w.commit)
+            let version = c.pictures.version()
+            c.pictures.expire_copies(mut c.textures, IMPORT_DUE_NS)
+            assert before > 0 && c.textures.pending_load(w.texture, a) == .Some(w.load)
+            for e in [denied_gpu(w), imported_gpu(w), denied_gpu(w)] { let _ = c.paint_news(e, IMPORT_DUE_NS) }
+            assert c.buffers.copy_holds(w.commit) + 1 == before && c.textures.pending_load(w.texture, a).is_none()
+            assert c.buffers.get(old) is .Some(source) && !source.refused.has(a)
+            assert c.pictures.version() == version && c.pictures.shows(id, fresh.texture) && c.textures.is_on(fresh.texture, b)
+            assert log.with({ seen => seen == [import_stop(w, .Uncertain(.DeviceLost))] })
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move orders)
+    let _ = std.sync.Mutex.into_inner(move log)
+    let _ = std.sync.Mutex.into_inner(move room)
+}
+
+test "withdrawal stops an import once and a late Busy and Room cannot restart the window" {
+    for now in [IMPORT_DUE_NS - 1, IMPORT_DUE_NS, IMPORT_DUE_NS + 1] {
+        let a = core.yard_gpu(0)
+        let c = core.Core.new(settings.Settings {}, .Still).on([(a, 1)])
+        let root = c.surfaces.add(core.ACTOR, wire.wl_surface.Id { raw: 4 })
+        let id = c.pictures.add(core.ACTOR, root)
+        let room = std.sync.Mutex.new(core.Room {})
+        let orders = std.sync.Mutex.new(Vec.new<ImportOrder>())
+        let log = std.sync.Mutex.new(Vec.new<core.Notice>())
+        provide { core.RoomScreens(room), core.RoomPainter(room), core.NoSharing(), core.NoApps(), SimImportNews(log), core.NoChecks(), core.NoKeys() } {
+            provide { SimImports(orders) } {
+                let _ = attach_import(mut c, id, 7, a, IMPORT_AT_NS)
+                assert c.pictures.works.len() == 1
+                let w = c.pictures.works[0]
+                let holds = c.buffers.copy_holds(w.commit)
+                queue_copy(room, denied_gpu(w, .Busy))
+                queue_copy(room, .Room { gpu: a })
+                c.pictures.withdraw(mut c.textures, now)
+                c.pictures.withdraw(mut c.textures, now)
+                assert c.textures.load_deadline().is_none() && c.textures.retained(w.texture, a)
+                assert c.buffers.copy_holds(w.commit) == holds && c.textures.asked(core.ACTOR) == 1
+                let cause: core.CopyStop = if now < IMPORT_DUE_NS { .Shutdown } else { .Deadline }
+                assert log.with({ seen => seen == [import_stop(w, cause)] })
+                c.turn(now)
+                assert c.buffers.copy_holds(w.commit) + 1 == holds
+                renew_import(mut c, id, a, now + 1)
+                let _ = attach_import(mut c, id, 8, a, now + 2)
+                c.pictures.expire_copies(mut c.textures, now + 3)
+                c.pictures.withdraw(mut c.textures, now + 3)
+                assert orders.with({ sent => sent.len() }) == 1 && c.pictures.works.is_empty()
+                assert c.textures.asked(core.ACTOR) == 0 && c.textures.load_deadline().is_none()
+                assert log.with({ seen => seen == [import_stop(w, cause)] })
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move orders)
+        let _ = std.sync.Mutex.into_inner(move log)
+        let _ = std.sync.Mutex.into_inner(move room)
+    }
+}
+
+test "the destination import gets its own fifteen seconds starting when the producer supplies rows" {
+    let (a, b) = (core.yard_gpu(0), core.yard_gpu(1))
+    let c = core.Core.new(settings.Settings {}, .Still).on([(a, 1), (b, 2)])
+    c.gpus.hear(.Reads { gpu: b, format: 2, modifier: 1, more: 0 })
+    let root = c.surfaces.add(core.ACTOR, wire.wl_surface.Id { raw: 4 })
+    let id = c.pictures.add(core.ACTOR, root)
+    let room = std.sync.Mutex.new(core.Room {})
+    let log = std.sync.Mutex.new(Vec.new<core.Notice>())
+    provide { core.RoomScreens(room), core.RoomPainter(room), core.NoSharing(), core.NoApps(), SimImportNews(log) } {
+        let _ = attach_import(mut c, id, 7, b, IMPORT_AT_NS)
+        assert c.pictures.works.len() == 1 && c.textures.load_deadline().is_none()
+        let producer = c.pictures.works[0]
+        assert producer.kind == .Carries && producer.gpu == a
+        let _ = c.paint_news(copied(producer), IMPORT_AT_NS + 11_000_000_000)
+        assert c.pictures.works.len() == 1 && c.pictures.copy_deadline().is_none()
+        let w = c.pictures.works[0]
+        assert w.kind == .TakesIn && w.gpu == b && w.commit == producer.commit && w.load.raw != 0
+        let due = IMPORT_DUE_NS + 11_000_000_000
+        let holds = c.buffers.copy_holds(w.commit)
+        c.pictures.expire_copies(mut c.textures, due - 1)
+        assert c.textures.load_deadline() == .Some(due) && c.wake() == .Some(due)
+        c.pictures.expire_copies(mut c.textures, due)
+        assert c.textures.load_deadline().is_none() && c.buffers.copy_holds(w.commit) == holds
+        let _ = c.paint_news(imported_gpu(w), due)
+        assert !c.textures.is_on(w.texture, b) && c.buffers.copy_holds(w.commit) + 1 == holds
+        assert log.with({ seen => seen == [import_stop(w, .Deadline)] })
+    }
+    let _ = std.sync.Mutex.into_inner(move log)
+    let _ = std.sync.Mutex.into_inner(move room)
+}

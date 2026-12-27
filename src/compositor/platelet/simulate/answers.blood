@@ -1,0 +1,173 @@
+namespace platelet.simulate
+
+/// Recorded at the service boundary, separately from the queues that perform the work.
+/// A submission identifies each flip and the reader it displaced, even on a repeated image.
+@derive(Copy, Eq, Show) enum Due {
+    Make(u32, u32)
+    Draw(u32, u32)
+    Copy(core.GpuId, core.TextureId, core.LoadId)
+    Carry(core.GpuId, core.TextureId, core.CarryId)
+    /// An unresolved read occupies the same slot after its terminal.
+    CloseCarry(core.GpuId, core.TextureId, core.CarryId)
+    Finish(core.GpuId, core.TextureId, core.FinishId)
+    Forget(core.GpuId, core.TextureId)
+    Import(u32, u32)
+    Flip(u32, core.Submission)
+    Clear(u32, core.Submission, Option<u32>)
+}
+
+priv fn Due.output(d: Due) -> Option<u32> {
+    match d {
+        .Make(o, _) | .Draw(o, _) | .Import(o, _) | .Flip(o, _) | .Clear(o, _, _) => .Some(o)
+        _ => .None
+    }
+}
+
+fn World.expect(mut w: World, d: Due) {
+    if d is .Carry(_, _, request) {
+        if request.raw <= w.last_carry.raw { w.must(false, .AsksTwice) { => "repeated or unbound $d" }; return }
+        w.last_carry = request
+    }
+    if d is .Copy(gpu, texture, load) {
+        let waiting = w.due.any { q => q is .Copy(g, t, _) && g == gpu && t == texture }
+        if waiting || load.raw <= w.last_load.raw {
+            w.must(false, .AsksTwice) { => "overlapping, repeated or unbound $d" }
+            return
+        }
+        w.last_load = load
+    }
+    if d is .Finish(gpu, texture, batch) {
+        let waiting = w.due.any { q => q is .Finish(g, t, _) && g == gpu && t == texture }
+        if waiting || batch.raw <= w.last_finish.raw {
+            w.must(false, .AsksTwice) { => "overlapping, repeated or unbound $d" }
+            return
+        }
+        w.last_finish = batch
+    }
+    let room = w.due.len() < MAX_TASKS * w.gpus.len() + 4 * w.monitors.len()
+    w.must(room, .Limit) { => "too many outstanding requests" }
+    if room { w.due.push(d) }
+}
+
+priv fn World.answer(mut w: World, d: Due) {
+    // The simulated GPU processes tasks in order. Another GPU may finish first.
+    let index = if d is .Finish(gpu, _, _) {
+        w.due.find_index { q => q is .Finish(g, _, _) && g == gpu }
+    } else { w.due.find_index { q => q == d } }
+    let .Some(i) = index else { w.must(false, .MissingAnswer) { => "unexpected $d" }; return }
+    if w.due[i] != d { w.must(false, .MissingAnswer) { => "unexpected $d" }; return }
+    let _ = w.due.try_remove(i)
+}
+
+fn World.heard_painter(mut w: World, e: core.PaintEvent) {
+    w.pointer_paint(e)
+    match e {
+        .Made { output, slot, .. } => w.answer(.Make(output.raw, slot))
+        .Drawn { output, slot, .. } => w.answer(.Draw(output.raw, slot))
+        .Failed { output, .. } => w.failed(output.raw, true)
+        .Taken { gpu, texture, load } | .Refused { gpu, texture, load, .. } => w.answer(.Copy(gpu, texture, load))
+        .NotCarried { gpu, texture, request, end: .Unknown, .. } => {
+            let d = Due.Carry(gpu, texture, request)
+            let .Some(i) = w.due.find_index({ q => q == d }) else { w.must(false, .MissingAnswer) { => "unexpected $d" }; return }
+            w.due[i] = .CloseCarry(gpu, texture, request)
+        }
+        .Carried { gpu, texture, request, .. } | .NotCarried { gpu, texture, request, .. } => w.answer(.Carry(gpu, texture, request))
+        .CarryClosed { gpu, texture, request } => w.answer(.CloseCarry(gpu, texture, request))
+        .Unused { gpu, texture, batch } => w.answer(.Finish(gpu, texture, batch))
+        .Freed { gpu, texture } => w.answer(.Forget(gpu, texture))
+        .Room { .. } | .OpeningReady { .. } | .Reads { .. } | .Sealed { .. } | .Emptied { .. } | .Invalidated { .. } | .Released { .. } => {}
+    }
+}
+
+priv fn World.failed(mut w: World, output: u32, paint: bool) {
+    for i in 0..w.due.len() {
+        let d = w.due[i]
+        if d.output() != .Some(output) { continue }
+        if paint && (d is .Make(_, _) || d is .Draw(_, _)) || !paint && d is .Import(_, _) {
+            w.answer(d)
+            return
+        }
+    }
+    w.must(false, .MissingAnswer) { => "unmatched failure on $output" }
+}
+
+fn World.heard_card(mut w: World, e: core.ScreenEvent) {
+    match e {
+        .Cursor { .. } => {}
+        .Connected { .. } => {}
+        .Gone { output } => {
+            if w.monitor(output.raw) is .Some(i) && w.monitors[i].place == 0 { w.pointed(.Withdraw) }
+            w.due.retain { q => q.output() != .Some(output.raw) }
+        }
+        .Flipped { output, submission, .. } => {
+            let pending = w.due.any { d => d is .Clear(o, _, _) && o == output.raw }
+            w.must(!pending, .MissingAnswer) { => "new flip before previous clear on $output" }
+            let flip = Due.Flip(output.raw, submission)
+            let expected = w.due.contains(flip)
+            w.answer(flip)
+            if !expected { return }
+            let old: Option<u32> = if w.monitor(output.raw) is .Some(i) { w.monitors[i].old } else { .None }
+            w.expect(.Clear(output.raw, submission, old))
+        }
+        .Cleared { output, submission } => w.retired(output.raw, submission)
+        .Unknown { output, submission } => {
+            let pending = w.due.contains(.Flip(output.raw, submission))
+            w.must(pending, .MissingAnswer) { => "unknown submission $submission on $output" }
+        }
+        .Imported { output, fb } => w.answer(.Import(output.raw, fb.raw))
+        .Failed { output, submission, .. } => {
+            if w.monitor(output.raw) is .Some(i) && w.monitors[i].waiting.is_some() {
+                w.must(false, .MissingAnswer) { => "paused frame answered as failed on $output" }
+            }
+            if submission is .Some(id) { w.answer(.Flip(output.raw, id)) } else { w.failed(output.raw, false) }
+        }
+    }
+}
+
+fn World.answered(mut w: World) {
+    let silent = w.monitors.find_index { m => m.silent.is_some() }
+    // An unknown has answered. Its use remains charged through cleanup.
+    let count: u64 = 0
+    let last: Option<Due> = .None
+    for d in w.due {
+        if d is .CloseCarry(_, _, _) { continue }
+        count += 1
+        last = .Some(d)
+    }
+    let done = if silent is .Some(i) && w.monitors[i].silent is .Some((_, submission)) {
+        count == 1 && last == .Some(.Flip(w.monitors[i].output, submission))
+    } else { count == 0 }
+    if !done {
+        let left = w.due.clone()
+        w.must(false, .MissingAnswer) { => "still waiting for $left" }
+    }
+}
+
+/// A clear belongs to the *previous* flip, even when a new report arrives
+/// on the same wake. Judge it against the device reader, before Core can reuse it.
+priv fn World.retired(mut w: World, output: u32, submission: core.Submission) {
+    let .Some(q) = w.due.find_index({ d => d is .Clear(o, id, _) && o == output && id == submission }) else {
+        w.must(false, .MissingAnswer) { => "unexpected clear on $output" }
+        return
+    }
+    let due = w.due[q]
+    w.answer(due)
+    let .Clear(_, _, .Some(number)) = due else { return }
+    let .Some(i) = w.monitor(output) else { return }
+    let reading = w.monitors[i].old == .Some(number)
+    w.must(!reading, .FreesAPicture) { => "monitor $output still reads image $number at clear" }
+    if !reading && w.plan.full_refresh && w.monitors[i].images.any({ x => x.number == number && is_window(x.points[0]) }) {
+        w.hit(if w.monitors[i].old.is_some() { .Replace } else { .Gap })
+        w.note("retired", output.to_u64(), number.to_u64())
+    }
+}
+
+fn World.check_retirements(mut w: World) {
+    for q in 0..w.due.len() {
+        let d = w.due[q]
+        if d is .Clear(output, _, _) && w.monitor(output) is .Some(i) && w.monitors[i].clear_ns.is_none() {
+            w.must(false, .MissingAnswer) { => "missing retirement for $output" }
+            return
+        }
+    }
+}

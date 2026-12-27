@@ -9,8 +9,7 @@ pub linear struct Original {
     priv h: u32
 }
 
-priv const READABLE: Room = .Shared(14)
-const COPY_SOURCE: u32 = 1
+priv const READABLE: Placement = .Shared(14)
 const COPY_READ: u32 = 2048
 const COPY_WRITE: u32 = 4096
 priv const HOST_READ: u32 = 8192
@@ -25,9 +24,20 @@ priv fn plausible(b: core.DmaBuf) -> bool {
     b.format == FORMAT && b.w > 0 && b.h > 0 && rows
 }
 
+/// Linux sets the inode size to the dma-buf extent. For pictures from our other GPU
+/// and readback tools, check that extent without changing the shared file offset.
+priv fn extent_bytes(fd: events.Lent) -> u64 needs { std.os.Libc } fails { DriverError } {
+    let stat = std.sys.CStat { words: [0; 18] }
+    let result = std.os.Libc.fstat(fd.raw(), mut stat) catch { std.os.Errno { code } => fail inspection_error(code) }
+    let size = std.sys.stat_size(stat)
+    if result != 0 || size <= 0 { fail .BadMemory }
+    size.to_u64()
+}
+
 /// Takes in an image in `FORMAT`. Its descriptor stays the caller's.
 fn Gpu.receive(mut gpu: Gpu, from: core.DmaBuf) -> Imported needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
     if !plausible(from) { fail .NoUsableLayout }
+    let size = extent_bytes(from.fd)?
     let device = gpu.device
     gpu.scratch.clear()
     let plane = gpu.scratch.put(PlaneLayout { offset: from.offset.to_u64(), stride: from.stride.to_u64() })
@@ -36,7 +46,7 @@ fn Gpu.receive(mut gpu: Gpu, from: core.DmaBuf) -> Imported needs { Driver, std.
     let image: u64 = 0
     check("vkCreateImage", Vk.create_image(gpu.calls.create_image, device, ImageInfo { next: external, format: BGRA, w: from.w, h: from.h, tiling: BY_MODIFIER, usage: COPY_SOURCE }, 0, mut image))?
     errdefer Vk.destroy_child(gpu.calls.destroy_image, device, image, 0)
-    let memory = gpu.taken_in(image, from.fd)?
+    let memory = gpu.taken_in(image, from.fd, size)?
     errdefer Vk.destroy_child(gpu.calls.free, device, memory, 0)
     check("vkBindImageMemory", Vk.bind(gpu.calls.bind_image, device, image, memory, 0))?
     Imported { image, memory }
@@ -50,7 +60,9 @@ fn Gpu.release(gpu: Gpu, move source: Imported) needs { Vk } {
 
 /// Takes in an image in `FORMAT`.
 pub fn Gpu.original(mut gpu: Gpu, from: core.DmaBuf) -> Original needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
-    let source = gpu.receive(from)?
+    if !plausible(from) { fail .NoUsableLayout }
+    let (image, memory) = gpu.foreign(from, BGRA, COPY_SOURCE, extent_bytes(from.fd)?)?
+    let source = Imported { image, memory }
     errdefer gpu.release(move source)
     let device = gpu.device
     let size = from.w.to_u64() * from.h.to_u64() * 4
@@ -67,10 +79,38 @@ pub fn Gpu.original(mut gpu: Gpu, from: core.DmaBuf) -> Original needs { Driver,
     Original { source: move source, copied: move copied, commands, w: from.w, h: from.h }
 }
 
+/// An image without memory, for other GPUs or programs too, whose pixels are exactly where `plane` says.
+fn Gpu.laid_out(mut gpu: Gpu, format: u32, modifier: u64, plane: PlaneLayout, w: u32, h: u32, usage: u32, size: u64) -> u64 needs { Driver, std.Unsafe } fails { DriverError } {
+    gpu.scratch.clear()
+    let layout = gpu.scratch.put(ModifierGiven { next: 0, modifier, plane: gpu.scratch.put(plane) })
+    let external = gpu.scratch.put(Tail { kind: EXTERNAL_IMAGE, next: layout, value: DMA_BUF.to_u64() })
+    let image: u64 = 0
+    check("vkCreateImage", Vk.create_image(gpu.calls.create_image, gpu.device, ImageInfo { next: external, format, w, h, tiling: BY_MODIFIER, usage }, 0, mut image))?
+    errdefer Vk.destroy_child(gpu.calls.destroy_image, gpu.device, image, 0)
+    let taken = PlaneLayout {}
+    Vk.plane(gpu.calls.image_plane, gpu.device, image, Subresource { aspect: MEMORY_PLANE }, mut taken)
+    if taken.stride != plane.stride || taken.offset != plane.offset { fail .NoUsableLayout }
+    if taken.offset > size || taken.size > size - taken.offset { fail .BadMemory }
+    image
+}
+
+/// An image over memory of `size` bytes that someone else made, and that memory. `from.fd` stays the caller's.
+fn Gpu.foreign(mut gpu: Gpu, from: core.DmaBuf, format: u32, usage: u32, size: u64) -> (u64, u64) needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
+    let device = gpu.device
+    let image = gpu.laid_out(format, from.modifier, PlaneLayout { offset: from.offset.to_u64(), stride: from.stride.to_u64() }, from.w, from.h, usage, size)?
+    errdefer Vk.destroy_child(gpu.calls.destroy_image, device, image, 0)
+    let memory = gpu.taken_in(image, from.fd, size)?
+    errdefer Vk.destroy_child(gpu.calls.free, device, memory, 0)
+    check("vkBindImageMemory", Vk.bind(gpu.calls.bind_image, device, image, memory, 0))?
+    (image, memory)
+}
+
 /// The memory behind `fd`, which stays the caller's.
-priv fn Gpu.taken_in(mut gpu: Gpu, image: u64, fd: events.Lent) -> u64 needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
+priv fn Gpu.taken_in(mut gpu: Gpu, image: u64, fd: events.Lent, size_bytes: u64) -> u64 needs { Driver, std.Unsafe, std.os.Libc } fails { DriverError } {
     let needs_memory = Requirements {}
     Vk.requirements(gpu.calls.image_requirements, gpu.device, image, mut needs_memory)
+    // Binding starts at byte zero. The requirement already includes the plane offset and padding.
+    if needs_memory.size == 0 || needs_memory.size > size_bytes { fail .NoUsableLayout }
     let found = FdProperties {}
     check("vkGetMemoryFdPropertiesKHR", Vk.fd_properties(gpu.calls.fd_properties, gpu.device, DMA_BUF, fd.raw(), mut found))?
     needs_memory.types = needs_memory.types & found.types
@@ -121,7 +161,7 @@ priv fn Gpu.fill_from(mut gpu: Gpu, buffer: u64, image: u64, w: u32, h: u32) nee
     let commands = gpu.commands(gpu.pool)?
     check("vkBeginCommandBuffer", Vk.begin(gpu.calls.begin, commands, BeginInfo {}))?
     gpu.acquire(commands, image, COPY_WRITE, 0)
-    Vk.copy_in(gpu.calls.copy_in, commands, buffer, image, GENERAL, 1, Part { w, h })
+    Vk.copy_buffer(gpu.calls.copy_buffer, commands, buffer, image, GENERAL, 1, Part { w, h })
     gpu.return_image(commands, image, COPY_WRITE)
     check("vkEndCommandBuffer", Vk.end(gpu.calls.end, commands))?
     gpu.scratch.clear()

@@ -1,0 +1,150 @@
+namespace platelet.simulate
+
+/// A writable socket, all 96 syncs and the bad header already supplied.
+/// Fair service can always complete one more sync or process the final header.
+/// Idle is time outside a runnable turn. Zero service inside one is a refusal.
+@derive(Copy, Eq, Show) priv enum Batch { Idle, Serve(u64), Short, Leave, Finish }
+@derive(Copy, Eq) priv enum Goal { Pending, Gone }
+@derive(Copy, Eq) priv enum Opportunity { Sync, Header }
+@derive(Copy) priv struct Stream { stuck: bool = false }
+
+impl verify.Model<u64, Batch> for Stream {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, _s: u64, mut out: Vec<Batch>) {
+        for a in [Batch.Idle, .Short, .Leave, .Finish] { out.push(a) }
+        for n in 0..=33u64 { out.push(.Serve(n)) }
+    }
+    fn step(m: Self, s: u64, a: Batch) -> Option<u64> {
+        match a {
+            .Idle => .Some(s)
+            .Leave if s == 96 => .Some(if m.stuck { 96 } else { 97 })
+            .Finish if s == 95 => .Some(97)
+            .Serve(n) if n >= 1 && n <= 32 && s + n <= 96 => .Some(s + n)
+            _ => .None
+        }
+    }
+    fn check(_m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if s > 97 { broken.push(verify.FailureId.invariant("sync", .Custom("extra reply"))) }
+    }
+}
+
+impl verify.Named<Batch> for Stream { fn action_name(_m: Self, a: Batch) -> str { "$a" } }
+
+impl verify.Temporal<u64, Batch, Goal, Opportunity> for Stream {
+    fn holds(_m: Self, g: Goal, s: u64) -> bool { if g == .Gone { s == 97 } else { s < 97 } }
+    fn law(_m: Self, a: Batch) -> Option<Opportunity> { match a { .Serve(1) => .Some(.Sync), .Leave => .Some(.Header), _ => .None } }
+    fn law_bit(_m: Self, t: Opportunity) -> u8 { if t == .Sync { 0 } else { 1 } }
+}
+
+@derive(Copy, Eq, Show) priv enum Mistake { None, TrustQueue, EarlyExit, Extra, IdleResets }
+@derive(Copy) priv struct Listener { progress: Progress = Progress {}, bug: Mistake }
+
+impl verify.Snapshot<Progress> for Listener {
+    fn save(c: Self) -> Progress { c.progress }
+    fn restore(mut c: Self, move saved: Progress) { c.progress = saved }
+}
+
+impl verify.Sut<u64, Batch> for Listener {
+    fn reset(mut c: Self) { c.progress = Progress {} }
+    fn apply(mut c: Self, a: Batch) fails { verify.Refused } {
+        if a == .Idle { if c.bug == .IdleResets { c.progress = Progress {} }; return }
+        if a == .Leave && c.bug == .EarlyExit { c.progress.ended = true; return }
+        let n = match a { .Serve(n) => n, .Leave => 0, _ => 1 }
+        if n == 33 && c.bug == .Extra { return }
+        let missing = if a == .Short && c.bug != .TrustQueue { 1u64 } else { 0 }
+        let sent = 24 * (c.progress.answered + n) - missing
+        let .Some(p) = c.progress.advance(n, sent, a == .Leave || a == .Finish) else { fail verify.Refused {} }
+        c.progress = p
+    }
+    fn observe(c: Self) -> u64 { if c.progress.ended { 97 } else { c.progress.answered } }
+}
+
+test "every burst makes progress until exactly the last reply and departure" {
+    let props: Vec<verify.Property<Goal>> = [verify.Property.LeadsTo { trigger: Goal.Pending, response: Goal.Gone }]
+    let fair: Vec<verify.Fairness<Opportunity>> = [.Weak { law: .Sync }, .Weak { law: .Header }]
+    for stuck in [false, true] {
+        let sp = verify.spec<Stream, u64, Batch>(Stream { stuck })
+        let space = sp.explore(.{ name: "sync" })
+        let live = sp.try_liveness_of(space, props, fair, .{ name: "sync" })
+        if stuck {
+            verify.breaks("stuck", live, op: .Some("~>"), kind: .Some(.Liveness)).assert_caught()
+            continue
+        }
+        assert space.states_len() == 98
+        live.assert_proved()
+        for bug in [Mistake.None, .TrustQueue, .EarlyExit, .Extra, .IdleResets] {
+            let c = Listener { bug }
+            let proof = sp.try_refine(space, mut c, .{ name: "sync" }) { s: u64 => s }
+            if bug == .None { proof.assert_proved() } else { verify.breaks("$bug", proof, .{}).assert_caught() }
+        }
+    }
+}
+
+test "restoring a peer restores both delivery and departure" {
+    for n in 0..=97u64 {
+        let p = Progress { answered: std.num.min(n, 96), ended: n == 97 }
+        let c = Listener { progress: p, bug: .None }
+        let saved = verify.Snapshot.save(c)
+        for previous in [Progress {}, Progress { answered: 96, ended: true }] {
+            c.progress = previous
+            verify.Snapshot.restore(mut c, saved)
+            assert c.progress == p
+        }
+    }
+}
+
+test "one full turn counts each client separately and charges only requests for their bytes" {
+    let w = World.empty()
+    for i in 0..2u32 {
+        w.street.connect(i + 1)
+        w.street.lines[i.to_u64()].key = .Some(i.to_u64())
+    }
+    for _ in 0..32u64 {
+        for raw in 0..2u32 { w.served(.Request { client: core.ClientId { raw } }, 4088) }
+    }
+    assert w.broken.is_none() && w.traffic.cost_ns() == 1_912_144
+    w.start_turn(w.now)
+    let client = core.ClientId { raw: 0 }
+    w.served(.Left { client, reason: .Closed }, 4088)
+    assert w.traffic.cost_ns() == 75_000
+    w.street.lines[0].left = true
+    w.served(.Request { client }, 4)
+    assert w.broken is .Some(b) && b.rule == .UnfairTurn
+}
+
+test "an oversized message, an extra share and a skipped deadline each fail on their own" {
+    for size in [4089u64, 4] {
+        let w = World.empty()
+        w.street.connect(1)
+        w.street.lines[0].key = .Some(0)
+        let request = core.ClientEvent.Request { client: core.ClientId { raw: 0 } }
+        if size == 4 { for _ in 0..32u8 { w.served(request, size) } }
+        assert w.broken.is_none()
+        w.served(request, size)
+        assert w.broken is .Some(b) && b.rule == .UnfairTurn
+    }
+    let w = World.empty()
+    w.peer(.Burst)
+    w.start_turn(w.now - 50_001)
+    assert w.broken is .Some(b) && b.rule == .UnfairTurn
+}
+
+test "joins and exits share the same turn and stopping cannot erase unfinished work" {
+    let w = World.empty()
+    for raw in 0..32u32 {
+        let client = core.ClientId { raw }
+        w.served(.Joined { client, link: .App }, 0)
+        w.served(.Left { client, reason: .Closed }, 0)
+    }
+    assert w.broken.is_none() && w.traffic.cost_ns() == 1_650_000
+    w.served(.Joined { client: core.ClientId { raw: 32 }, link: .App }, 0)
+    assert w.broken is .Some(b) && b.rule == .UnfairTurn
+
+    let stopped = World.empty()
+    stopped.peer(.Burst)
+    stopped.street.lines[0].requests = 1
+    stopped.street.lines[0].sent = 24
+    stopped.phase = .Over
+    stopped.check_service()
+    assert stopped.broken is .Some(b) && b.rule == .UnfairTurn
+}

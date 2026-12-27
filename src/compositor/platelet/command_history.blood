@@ -1,0 +1,129 @@
+namespace platelet
+
+/// The supervisor supplies these identities from the confined channel, never
+/// from a request. Equality correlates work. Check permission and lock state
+/// separately at dispatch and again at export.
+@derive(Copy, Eq, Show) struct CommandScope {
+    run: u64
+    actor: u64
+    grant: u64
+    until_ns: u64
+}
+
+/// One serialized owner per admitted private run. Each logical channel holds
+/// one action and its reply place. The next consecutive ID retires the pair.
+/// Socket loss cannot reset the sequence. Revocation stays charged until teardown.
+const COMMAND_CHANNELS: u64 = 8
+struct CommandHistory {
+    priv run: u64
+    priv channels: Vec<ActionChannel>
+}
+
+@derive(Copy, Eq, Show) enum ActionPhase { Empty, Reserved, Answered, Unknown, Revoked }
+
+struct ActionChannel {
+    scope: CommandScope
+    phase: ActionPhase = .Empty
+    request: wire.control.Request = wire.control.Request { version: wire.control.VERSION, id: 0, until_ns: 0, ask: .Query { list: .All } }
+    reply: wire.control.Reply = wire.control.Reply { id: 0 }
+}
+
+/// Only Forward may cross into Commands.take. Unknown includes an unanswered
+/// reservation. Neither it nor an expired ID permits a blind retry.
+@derive(Eq, Show) enum Reservation {
+    Forward, Original(wire.control.Reply), Unknown, Conflict, Expired, Gap, Busy, Invalid, Denied
+}
+
+fn CommandHistory.new(run: u64) -> CommandHistory {
+    CommandHistory { run, channels: Vec.with_capacity<ActionChannel>(COMMAND_CHANNELS) }
+}
+
+/// Bind once at setup. Reconnecting peers use the existing binding. A changed
+/// deadline cannot create a second history for the same grant.
+fn CommandHistory.bind(mut h: CommandHistory, scope: CommandScope, now_ns: u64) -> bool ensures { _ => h.channels.len() <= COMMAND_CHANNELS } {
+    if scope.run == 0 || scope.run != h.run || scope.actor == 0 || scope.grant == 0 || scope.until_ns <= now_ns { return false }
+    if h.channels.len() >= COMMAND_CHANNELS { return false }
+    for c in h.channels {
+        if c.scope.actor == scope.actor && c.scope.grant == scope.grant { return false }
+    }
+    h.channels.push(ActionChannel { scope })
+    assert h.channels.len() <= COMMAND_CHANNELS
+    true
+}
+
+priv fn CommandHistory.channel(h: CommandHistory, scope: CommandScope) -> Option<u64> {
+    for i in 0..h.channels.len() {
+        if h.channels[i].scope == scope && h.channels[i].phase != .Revoked { return .Some(i) }
+    }
+    .None
+}
+
+fn CommandHistory.revoke(mut h: CommandHistory, scope: CommandScope) {
+    if h.channel(scope) is .Some(i) { h.channels[i] = ActionChannel { scope, phase: .Revoked } }
+}
+
+/// Request.read bounds the original line. Bound decoded storage independently
+/// before retaining it. Queries use the separate snapshot path.
+priv fn bounded_action(q: wire.control.Request) -> bool {
+    if q.id == 0 || q.version != wire.control.VERSION || q.until_ns == 0 { return false }
+    let .Action { words, .. } = q.ask else { return false }
+    if words.is_empty() || words.len() > 65 || words[0].is_empty() || words[0].len() > 64 { return false }
+    let left = wire.control.REQUEST_BYTES
+    for word in words {
+        if word.len() >= left { return false }
+        left -= word.len()
+    }
+    true
+}
+
+/// Recheck time even for a completed action. The transport owns parsing and
+/// the cold copy for a duplicate. Only the latest ID can recover its reply.
+fn CommandHistory.reserve(mut h: CommandHistory, scope: CommandScope, move q: wire.control.Request, now_ns: u64) -> Reservation {
+    let .Some(i) = h.channel(scope) else { return .Denied }
+    if now_ns >= scope.until_ns { return .Denied }
+    if !bounded_action(q) { return .Invalid }
+    if now_ns >= q.until_ns { return .Expired }
+    let last = h.channels[i].request.id
+    if q.id < last { return .Expired }
+    if q.id == last {
+        if h.channels[i].request != q { return .Conflict }
+        if h.channels[i].phase == .Answered { return .Original(h.channels[i].reply.clone()) }
+        return .Unknown
+    }
+    // q.id > last, so subtraction cannot wrap even at the final ID.
+    if q.id - last != 1 { return .Gap }
+    if q.until_ns > scope.until_ns || q.until_ns - now_ns > wire.control.TIME_NS { return .Invalid }
+    if h.channels[i].phase == .Reserved && now_ns < h.channels[i].request.until_ns { return .Busy }
+    h.channels[i] = ActionChannel { scope, phase: .Reserved, request: move q }
+    assert h.channels[i].request.id > last
+    .Forward
+}
+
+/// Disconnect, missing answer or deadline. A lost send after completion
+/// cannot erase the original decision, nor can a stale close affect a new ID.
+fn CommandHistory.disconnect(mut h: CommandHistory, scope: CommandScope, id: u64) {
+    let .Some(i) = h.channel(scope) else { return }
+    if h.channels[i].phase == .Reserved && h.channels[i].request.id == id { h.channels[i].phase = .Unknown }
+}
+
+/// Six fields of at most 512 bytes, no snapshots. Even worst-case JSON escapes
+/// fit the wire limit. A missing app receipt never becomes a confirmed save.
+priv fn bounded_disposition(r: wire.control.Reply) -> bool {
+    if r.snapshot.is_some() || r.problem.len() > 512 || r.fix.len() > 512 { return false }
+    if r.decision.len() > 512 || r.delivery.len() > 512 || r.presentation.len() > 512 || r.effect.len() > 512 { return false }
+    r.effect == "unknown" || !r.ok && r.effect == "unobserved"
+}
+
+/// Record the first matching Core disposition before attempting a send.
+/// Pass the reserved ID separately from the incoming reply.
+fn CommandHistory.finish(mut h: CommandHistory, scope: CommandScope, id: u64, move reply: wire.control.Reply, now_ns: u64) -> bool {
+    let .Some(i) = h.channel(scope) else { return false }
+    if h.channels[i].phase != .Reserved || h.channels[i].request.id != id { return false }
+    h.channels[i].phase = .Unknown
+    if now_ns >= scope.until_ns || now_ns >= h.channels[i].request.until_ns { return false }
+    if !bounded_disposition(reply) || !reply.matches(h.channels[i].request) { return false }
+    h.channels[i].reply = move reply
+    h.channels[i].phase = .Answered
+    assert h.channels[i].reply.id == id
+    true
+}

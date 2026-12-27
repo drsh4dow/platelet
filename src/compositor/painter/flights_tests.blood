@@ -1,0 +1,212 @@
+namespace painter
+
+fn Bench.coverage(mut b: Bench, device: u64, withdrawing: bool) -> Coverage {
+    if b.cancelled == .Some(device) {
+        if b.carriers.any({ c => c.gpu == device && c.copies }) || b.frames.any({ f => f.gpu == device && f.drawing }) {
+            b.broken = .Some("false cancellation")
+            return Coverage.Unknown
+        }
+        return Coverage.Disposed
+    }
+    // This simulator can still attest to individual completions after
+    // withdrawal. Live Vulkan cannot make that promise after loss.
+    if withdrawing { return Coverage.Individual }
+    if !b.lost(device) || b.carriers.any({ c => c.gpu == device && !c.gone && c.pending }) { return Coverage.Unknown }
+    // Existing frame scenarios simulate synchronous cancellation.
+    for f in mut b.frames { if f.gpu == device { f.drawing = false } }
+    Coverage.Disposed
+}
+
+priv fn queue_rows(mut es: Easel, texture: core.TextureId, number: u64, content: u64) {
+    let rows = core.RowCopy { request: core.CarryId { raw: number }, content }
+    es.ask(.Carry { texture, buffer: row_source(), rows })
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn next_rows(mut es: Easel) -> Option<core.PaintEvent> needs { GpuDriver, std.sys.Clock } {
+    let done = es.step()?
+    done.event
+}
+
+test "identical losses at submit retain fresh and reused rows until this device confirms cancellation" {
+    for reused in [false, true] { for accepted in [false, true] {
+        let bench = std.sync.Mutex.new(Bench.new())
+        defer { let _ = std.sync.Mutex.into_inner(move bench) }
+        provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+            let es = an_easel()
+            defer es.close()
+            let texture = core.TextureId { raw: 3 }
+            if reused {
+                queue_rows(mut es, texture, 11, 7)
+                assert es.step() is .Some(a) && a.event.is_none()
+                bench.with { mut b => b.carriers[0].copies = false }
+                assert next_rows(mut es) is .Some(.Carried { request, .. }) && request.raw == 11
+            }
+            bench.with { mut b => b.accept_before_loss = .Some(accepted) }
+            queue_rows(mut es, texture, 21, 8)
+            es.ask(.Finish { texture, batch: core.FinishId { raw: 71 } })
+            es.ask(.Forget { texture })
+            let .Some(done) = es.step() else { assert false; return }
+            assert done.event is .Some(.NotCarried { error: .DeviceLost, request, end: .Unknown, .. }) && request.raw == 21
+            assert done.fd == .Some(row_source().fd)
+            assert es.sealed && es.carries[0].flies && es.carries[0].filled == 0
+            assert es.carries[0].submitted.request.raw == 21 && es.carries[0].unknown
+            let checks = bench.with { b => b.copy_checks }
+            bench.with { mut b => b.cancelled = .Some(1) }
+            es.regained()
+            assert es.step().is_none() && es.nap(std.sys.Clock.now()).is_none()
+            assert !es.drained() && es.jobs.len() == 2 && !es.emptied
+            assert bench.with { b => b.carriers.len() == 1 && b.carriers[0].copies == accepted && !b.carriers[0].gone && b.copy_checks == checks && b.closed == 0 }
+            bench.with { mut b => b.carriers[0].copies = false; b.cancelled = .Some(0) }
+            es.regained()
+            assert next_rows(mut es) is .Some(.CarryClosed { texture: id, request, .. }) && id == texture && request.raw == 21
+            assert next_rows(mut es) is .Some(.Emptied { .. })
+            assert next_rows(mut es) is .Some(.Unused { batch: sent_batch, .. }) && sent_batch.raw == 71
+            assert next_rows(mut es) is .Some(.Freed { .. })
+            assert es.step().is_none() && es.drained()
+            assert bench.with { b => b.carriers[0].gone && b.closed == 1 && b.broken.is_none() }
+        } }
+    } }
+}
+
+test "a second submit can lose the first copy and withdrawal cannot make either end" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = an_easel()
+        defer es.close()
+        queue_rows(mut es, core.TextureId { raw: 3 }, 11, 7)
+        assert es.step() is .Some(first) && first.event.is_none()
+        bench.with { mut b => b.accept_before_loss = .Some(true) }
+        queue_rows(mut es, core.TextureId { raw: 4 }, 19, 7)
+        assert es.step() is .Some(b) && b.event is .Some(.NotCarried { request, end: .Unknown, .. }) && request.raw == 19
+        // Retire before the worker has even published the other loss.
+        es.drain()
+        es.shut()
+        assert !es.drained() && es.carries.len_linear() == 2 && es.open.len_linear() == 1
+        assert bench.with { b => b.carriers.all({ c => c.copies && !c.gone }) && b.closed == 0 }
+        bench.with { mut b => for c in mut b.carriers { c.copies = false } }
+        es.drain()
+        es.shut()
+        assert !es.drained() && !es.emptied
+        bench.with { mut b => b.cancelled = .Some(0) }
+        es.drain()
+        es.shut()
+        assert es.drained() && bench.with({ b => b.closed == 1 && b.broken.is_none() })
+    } }
+}
+
+test "a status loss keeps every carrier, forbids queued reuse and cannot be cleared by an apparent success" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = an_easel()
+        defer es.close()
+        let texture = core.TextureId { raw: 3 }
+        queue_rows(mut es, texture, 7, 1)
+        queue_rows(mut es, core.TextureId { raw: 4 }, 8, 1)
+        queue_rows(mut es, texture, 9, 2)
+        for _ in 0..2u8 { assert es.step() is .Some(d) && d.event.is_none() }
+        bench.with { mut b => b.lost_ones.push(0) }
+        for id in [7u64, 8] {
+            assert next_rows(mut es) is .Some(.NotCarried { request, end: .Unknown, error: .DeviceLost, .. }) && request.raw == id
+        }
+        bench.with { mut b => b.lost_ones.clear(); for c in mut b.carriers { c.copies = false } }
+        es.regained()
+        assert es.step().is_none() && es.jobs.len() == 1 && es.sealed
+        assert bench.with { b => b.carriers.len() == 2 && b.carriers.all({ c => !c.gone }) && b.closed == 0 }
+        es.jobs.clear()
+        es.drain()
+        es.shut()
+        assert !es.drained() && !es.emptied
+    } }
+}
+
+test "the worker deadline wins a tie, releases no rows and permits exactly one later closure" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = an_easel()
+        defer es.close()
+        let texture = core.TextureId { raw: 3 }
+        queue_rows(mut es, texture, 17, 1)
+        assert es.step() is .Some(first) && first.event.is_none()
+        es.ask(.Forget { texture })
+        std.sys.Clock.TestControl.advance(std.time.nanos(CARRY_LIMIT_NS - 1))
+        assert es.step().is_none() && es.nap(std.sys.Clock.now()) == .Some(1)
+        bench.with { mut b => b.carriers[0].copies = false }
+        std.sys.Clock.TestControl.advance(std.time.nanos(1))
+        assert next_rows(mut es) is .Some(.NotCarried { end: .Unknown, request, .. }) && request.raw == 17
+        assert es.nap(std.sys.Clock.now()).is_none() && es.jobs.len() == 1
+        assert next_rows(mut es) is .Some(.CarryClosed { request, .. }) && request.raw == 17
+        assert es.carries[0].filled == 0 && !es.carries[0].flies
+        assert next_rows(mut es) is .Some(.Freed { .. }) && es.step().is_none()
+        assert bench.with { b => b.carriers[0].gone && b.broken.is_none() }
+    } }
+}
+
+test "a cold refusal has no submitted use and a later request can still carry" {
+    let bench = std.sync.Mutex.new(Bench { open_fails: true, ..Bench.new() })
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = an_easel()
+        defer es.close()
+        let texture = core.TextureId { raw: 3 }
+        queue_rows(mut es, texture, 37, 7)
+        let .Some(done) = es.step() else { assert false; return }
+        assert done.fd == .Some(row_source().fd)
+        assert done.event is .Some(.NotCarried { request, error: .DeviceLost, end: .NeverSubmitted, .. }) && request.raw == 37
+        assert es.drained() && bench.with({ b => b.carriers.is_empty() })
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        queue_rows(mut es, texture, 38, 7)
+        assert es.step() is .Some(started) && started.event.is_none()
+        bench.with { mut b => b.carriers[0].copies = false }
+        assert next_rows(mut es) is .Some(.Carried { request, .. }) && request.raw == 38
+    } }
+}
+
+test "an exact cancellation ends the source once, even if closing the device then fails" {
+    let bench = std.sync.Mutex.new(Bench { clings: true, ..Bench.new() })
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = an_easel()
+        defer es.close()
+        queue_rows(mut es, core.TextureId { raw: 3 }, 23, 1)
+        assert es.step() is .Some(first) && first.event.is_none()
+        bench.with { mut b =>
+            b.lost_ones.push(0)
+            b.carriers[0].copies = false
+            b.cancelled = .Some(0)
+        }
+        assert next_rows(mut es) is .Some(.NotCarried { request, end: .Disposed, .. }) && request.raw == 23
+        assert next_rows(mut es) is .Some(.Emptied { .. }) && es.step().is_none()
+        assert es.stuck && es.retirement_over() && !es.drained()
+        es.regained()
+        assert es.replaced && !es.drained()
+        assert bench.with { b => b.carriers[0].gone && b.closed == 1 && b.broken.is_none() }
+    } }
+}
+
+test "a late exported fence stays observable while unrelated orders make progress" {
+    let bench = std.sync.Mutex.new(Bench.new())
+    defer { let _ = std.sync.Mutex.into_inner(move bench) }
+    provide { std.Unsafe } { provide { os.Memory, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test, BenchDriver(bench) } {
+        let es = easel_at(INTEL_AT)
+        defer es.close()
+        queue_rows(mut es, core.TextureId { raw: 3 }, 29, 1)
+        assert es.step() is .Some(started) && started.event.is_none()
+        es.carries[0].carrier.ending.submitted = false
+        if std.mem.replace(mut es.carries[0].carrier.ending.fence, .Some(std.os.from_raw(-1))) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        assert es.nap(std.sys.Clock.now()) == .Some(CARRY_LIMIT_NS)
+        std.sys.Clock.TestControl.advance(std.time.nanos(CARRY_LIMIT_NS))
+        assert next_rows(mut es) is .Some(.NotCarried { request, end: .Unknown, .. }) && request.raw == 29
+        for i in 0..(DRAIN_ROUNDS + 1) {
+            es.ask(.Finish { texture: core.TextureId { raw: 4 }, batch: core.FinishId { raw: 501 + i } })
+            assert next_rows(mut es) is .Some(.Unused { batch: sent_batch, .. }) && sent_batch.raw == 501 + i
+        }
+        assert es.nap(std.sys.Clock.now()).is_none() && !es.drained()
+        bench.with { mut b => b.carriers[0].copies = false }
+        assert next_rows(mut es) is .Some(.CarryClosed { request, .. }) && request.raw == 29
+        assert es.step().is_none() && es.carries[0].filled == 0
+    } }
+}

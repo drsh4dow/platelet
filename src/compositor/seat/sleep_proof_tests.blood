@@ -1,0 +1,121 @@
+namespace seat
+
+/// The bus answers the two property reads immediately, but may withhold
+/// Inhibit forever. One outstanding serial represents any fresh serial; the
+/// socket tests also send a stale grant while its replacement is held.
+@derive(Copy, Eq, Hash, Show) priv struct DelayState {
+    waiting: bool = true
+    held: bool = false
+    current: bool = false
+    wrong: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show) priv enum DelayAct { Prepare, Return, Grant, Refuse, Timeout, Idle }
+@derive(Copy) priv struct DelayModel {}
+
+impl verify.Model<DelayState, DelayAct> for DelayModel {
+    fn init(_m: Self, mut out: Vec<DelayState>) { out.push(DelayState {}) }
+    fn actions(_m: Self, _s: DelayState, mut out: Vec<DelayAct>) {
+        for a in [DelayAct.Prepare, .Return, .Grant, .Refuse, .Timeout, .Idle] { out.push(a) }
+    }
+    fn step(_m: Self, s: DelayState, a: DelayAct) -> Option<DelayState> {
+        if !s.waiting && (a is .Grant | .Refuse | .Timeout) { return .None }
+        .Some(match a {
+            .Prepare | .Idle => s
+            .Return => DelayState { held: s.held }
+            .Grant => DelayState { waiting: false, held: true, current: true }
+            .Refuse | .Timeout => DelayState { waiting: false, held: s.held }
+        })
+    }
+    fn check(_m: Self, s: DelayState, mut broken: Vec<verify.FailureId>) {
+        if s.wrong || s.current && (!s.held || s.waiting) {
+            broken.push(verify.FailureId.invariant("sleep", .Custom("reported an unconfirmed grant")))
+        }
+    }
+}
+
+impl verify.Named<DelayAct> for DelayModel {
+    fn action_name(_m: Self, a: DelayAct) -> str { if a == .Prepare { "prepare" } else { std.text.show(a) } }
+}
+
+@derive(Copy, Eq) priv enum DelayWish { Waiting, Settled }
+@derive(Copy, Eq) priv enum DelayTrust { Deadline }
+
+impl verify.Temporal<DelayState, DelayAct, DelayWish, DelayTrust> for DelayModel {
+    fn holds(_m: Self, w: DelayWish, s: DelayState) -> bool { s.waiting == (w == .Waiting) }
+    fn law_bit(_m: Self, _t: DelayTrust) -> u8 { 0 }
+    fn law(_m: Self, a: DelayAct) -> Option<DelayTrust> { if a == .Timeout { .Some(.Deadline) } else { .None } }
+}
+
+priv fn answer_properties(mut peer: os.UnixStream, sent: [wire.dbus.Message], at: u64) -> u32 needs { Host } fails { std.os.Errno, wire.dbus.Fault } {
+    if sent.len() != at + 3 || sent[at].member != "Inhibit" || sent[at + 1].member != "Get" || sent[at + 2].member != "Get" { fail .BadValue }
+    say(mut peer, limit_reply(sent[at + 1].serial, 1), [])?
+    say(mut peer, preparing_reply(sent[at + 2].serial, false), [])?
+    sent[at].serial
+}
+
+priv fn delay_run(script: [DelayAct], releases: bool) -> Played<DelayState, DelayAct> needs { Host } fails { std.os.Errno, bus.BusError, wire.dbus.Fault, core.SessionError } {
+    let (l, peer) = connected()?
+    defer peer.close()
+    let c = Control.over(move l, "self", [], [], settings.Touchpad {})
+    defer c.close()
+    c.watch_sleep(0)
+    let wrong = sleep_news(mut c, 0)?.is_some()
+    let first = asked(mut peer)?
+    if first.len() != 5 || first[1].member != "AddMatch" { fail .BadValue }
+    say(mut peer, wire.dbus.Message { kind: .Reply, serial: 4, reply_to: first[1].serial, sender: bus.NAME }, [])?
+    let serial = answer_properties(mut peer, first, 2)?
+    if sleep_news(mut c, 0)?.is_some() { wrong = true }
+    let now: u64 = 0
+    let expected = DelayState {}
+    let model = DelayModel {}
+    for a in script {
+        let notice: Option<core.SleepNews> = .None
+        match a {
+            .Grant => say_with_descriptor(mut peer, lock_reply(serial))?.close()
+            .Refuse => {
+                say(mut peer, wire.dbus.Message { kind: .Error, serial: 7, reply_to: serial, sender: OWNER, error: "org.example.Denied" }, [])?
+                notice = .Some(.Unprotected)
+            }
+            .Prepare => {
+                say(mut peer, sleep_signal(true), [])?
+                notice = .Some(.Preparing { held: expected.current, limit_us: .Some(1) })
+            }
+            .Return => { say(mut peer, sleep_signal(false), [])?; notice = .Some(.Returned) }
+            .Timeout => { now += SLEEP_REPLY_NS; notice = .Some(.Unprotected) }
+            .Idle => {}
+        }
+        if sleep_news(mut c, now)? != notice { wrong = true }
+        if a == .Prepare && releases { c.logind.allow_sleep() }
+        if a == .Return {
+            if sleep_news(mut c, now)?.is_some() { wrong = true }
+            let sent = asked(mut peer)?
+            serial = answer_properties(mut peer, sent, 0)?
+        }
+        if sleep_news(mut c, now)?.is_some() || c.logind.wants_write() { wrong = true }
+        expected = verify.Model.step(model, expected, a) ?? expected
+    }
+    let waiting = c.logind.talk.pending.any { p => p.request == .Inhibit }
+    if c.wake() != (if waiting { .Some(now + SLEEP_REPLY_NS) } else { .None }) { wrong = true }
+    Played { state: DelayState { waiting, held: c.logind.sleep_lock.is_some(), current: c.sleep.granted, wrong }, rest: [c.logind.talk.pending.len()] }
+}
+
+test "preparation never releases an unverified delay lock and unanswered renewal ends at its own deadline" {
+    provide { Host } {
+        let sp = verify.spec<DelayModel, DelayState, DelayAct>(DelayModel {})
+        let space = sp.explore(.{ name: "sleep delay" })
+        assert space.states_len() == 5
+        let props: Vec<verify.Property<DelayWish>> = [.LeadsTo { trigger: .Waiting, response: .Settled }]
+        let fair: Vec<verify.Fairness<DelayTrust>> = [.Weak { law: .Deadline }]
+        sp.try_liveness_of(space, props, fair, .{ name: "sleep delay" }).assert_proved()
+        for releases in [false, true] {
+            let code = Replay<DelayModel, DelayState, DelayAct> { model: DelayModel {} }
+            while code.unplayed() is .Some(script) { code.add(script.clone(), delay_run(script, releases)?) }
+            let runs = code.seen.clone()
+            let result = sp.try_refine(space, mut code, .{ name: "sleep delay" }) { i: u64 => runs[i].state }
+            if releases {
+                verify.breaks("released before coverage", result, op: .Some("prepare"), kind: .Some(.ConformDrift)).assert_caught()
+            } else { result.assert_proved() }
+        }
+    }
+}

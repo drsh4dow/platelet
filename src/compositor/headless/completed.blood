@@ -1,0 +1,232 @@
+namespace headless
+
+/// Only the serialized owner of this run can supply a current whole-monitor
+/// permission. No request, socket message or rehearsal constructs one.
+@derive(Copy, Eq) struct MonitorAccess {
+    run: u64
+    grant: u64
+    output: core.OutputId
+    until_ns: u64
+}
+
+@derive(Copy, Eq) struct Paint { turn: u64, serial: u64 }
+
+/// The identity remains fixed through callback-only submissions. No descriptor,
+/// pixel buffer or scene is kept here. The submitted scale can differ from
+/// the script's requested percentage.
+@derive(Copy, Eq) struct Completed {
+    access: MonitorAccess
+    paint: Paint
+    version: u64
+    area: core.Rect
+    rotation: settings.Turn
+    scale_per_120: u32 = 120
+    requested_percent: u64
+    fb: core.FbId
+    number: u32
+    submission: core.Submission
+    turn: u64
+    at_ns: u64
+}
+
+@derive(Copy, Eq) struct Refresh {
+    picture: Completed
+    sequence: u64
+    submission: core.Submission
+    turn: u64
+    at_ns: u64
+}
+
+/// One pending submission and one visible picture per connected monitor.
+/// A missing observation cannot be reconstructed from a later request.
+@derive(Copy, Eq) struct Observation {
+    drawing: Option<Paint> = .None
+    accepted: Option<Paint> = .None
+    sent: Option<Completed> = .None
+    shown: Option<Refresh> = .None
+    checked: u64 = 0
+}
+
+fn Observation.accept(mut v: Observation, turn: u64, repeat: bool) {
+    let draw = std.mem.replace(mut v.drawing, .None)
+    v.sent = .None
+    v.accepted = .None
+    if repeat {
+        if draw.is_none() && v.shown is .Some(old) { v.sent = .Some(old.picture) }
+    } else if draw is .Some(p) && p.turn == turn { v.accepted = draw }
+}
+
+/// Only the successful Panel.refresh path calls this. The later .Flipped
+/// notification may arrive after several more turns.
+fn Observation.finish(mut v: Observation, turn: u64, at_ns: u64, sequence: u64, submission: core.Submission, invalid: bool) {
+    let sent = std.mem.replace(mut v.sent, .None)
+    v.accepted = .None
+    let previous = std.mem.replace(mut v.shown, .None)
+    if previous is .Some(old) && (submission.raw <= old.submission.raw || at_ns <= old.at_ns || sequence <= old.sequence) { return }
+    if invalid || submission.raw == 0 || turn == 0 { return }
+    let .Some(p) = sent else { return }
+    if submission.raw < p.submission.raw || at_ns < p.at_ns || turn < p.turn { return }
+    if p.submission != submission && !(previous is .Some(old) && old.picture == p) { return }
+    let picture = if p.submission == submission { Completed { turn, at_ns, ..p } } else { p }
+    v.shown = .Some(Refresh { picture, sequence, submission, turn, at_ns })
+}
+
+priv fn MonitorAccess.valid(a: MonitorAccess, o: core.frame.Output, now: u64) -> bool {
+    a.run != 0 && a.grant != 0 && a.output.raw != 0 && a.output == o.id && now < a.until_ns &&
+        o.gpu == NO_GPU && o.route == .Own
+}
+
+priv fn Completed.targets(p: Completed, access: MonitorAccess, o: core.frame.Output) -> bool {
+    p.access == access && p.area == o.area && p.rotation == o.turn && p.scale_per_120 == o.projection.scale.preferred()
+}
+
+priv fn Completed.matches(p: Completed, access: MonitorAccess, o: core.frame.Output, image: Presentation) -> bool {
+    let size = o.picture()
+    p.targets(access, o) && image.output == access.output && size.w > 0 && size.h > 0 &&
+        image.buffer.w == size.w.to_u32() && image.buffer.h == size.h.to_u32() &&
+        image.fb == p.fb && image.buffer.offset == p.number
+}
+
+/// Call once per settled Core turn, with the same fresh Reference and Machine
+/// for the entire run. The callback reads Reference.paint_stamp under its borrow.
+/// A delayed paint without the initiating turn's evidence is deliberately lost.
+fn Machine.observe(mut m: Machine, o: core.frame.Output, turn: u64, now: u64, locked: bool, access: Option<MonitorAccess>, stamp: (core.OutputId, core.DmaBuf) -> Option<(u64, settings.Turn)>) {
+    if !locked && !m.away && turn != 0 && turn == m.turn && access is .Some(a) && a.valid(o, now) {
+        m.observe_picture(o, turn, now, a, stamp)
+    } else if m.monitors.find_index({ monitor => monitor.id == o.id }) is .Some(i) {
+        m.monitors[i].observation = Observation {}
+    }
+}
+
+priv fn Machine.observe_picture(mut m: Machine, o: core.frame.Output, turn: u64, now: u64, a: MonitorAccess, stamp: (core.OutputId, core.DmaBuf) -> Option<(u64, settings.Turn)>) requires turn > 0 && turn == m.turn {
+    let .Some(i) = m.monitors.find_index({ monitor => monitor.id == o.id }) else { return }
+    let sort = m.monitors[i].sort
+    let v = m.monitors[i].observation
+    m.monitors[i].observation = Observation {}
+    if m.sorts[sort].card.is_some() || m.sorts[sort].turn != o.turn { return }
+    if v.checked != turn && v.checked != turn - 1 { v.shown = .None; v.sent = .None }
+    v.checked = turn
+    if v.shown is .Some(old) && !old.picture.targets(a, o) { v.shown = .None }
+    if v.sent is .Some(p) && p.access != a { v.sent = .None }
+    if m.monitors[i].panel.question is .Sent { .. } {
+        let .Some(image) = m.submitted(sort) else { return }
+        let b = image.buffer
+        let size = o.picture()
+        if b.fd != events.Lent.made_up(0) || b.format != FORMAT || b.modifier != 0 || size.w <= 0 || size.h <= 0 { return }
+        if b.w != size.w.to_u32() || b.h != size.h.to_u32() || b.w.to_u64() * b.h.to_u64() > 4_194_304 || b.stride != b.w * 4 { return }
+        if o.submitted_at > now || o.card != .Flipping || !o.brings_windows || o.submission.raw == 0 || o.submission != m.monitors[i].pending { return }
+        let .Some(version) = o.submitted else { return }
+        if v.accepted is .Some(paint) && paint.turn == turn && paint.serial != 0 && paint.serial != std.u64.MAX {
+            v.sent = .Some(Completed {
+                access: a, paint, version, area: o.area, rotation: o.turn
+                scale_per_120: o.projection.scale.preferred(), requested_percent: m.sorts[sort].scale
+                fb: image.fb, number: b.offset, submission: o.submission, turn, at_ns: o.submitted_at
+            })
+        }
+        v.accepted = .None
+        let .Some(p) = v.sent else { return }
+        if !p.matches(a, o, image) || stamp(o.id, b) != .Some((p.paint.serial, p.rotation)) { return }
+    }
+    m.monitors[i].observation = v
+}
+
+/// Metadata only. Recheck the actual paper in the same synchronous borrow
+/// as any private inspection. Never enqueue a view or a descriptor.
+fn Machine.completed(m: Machine, o: core.frame.Output, turn: u64, now: u64, locked: bool, access: Option<MonitorAccess>, stamp: (core.OutputId, core.DmaBuf) -> Option<(u64, settings.Turn)>) -> Option<Refresh> {
+    let a = access?
+    if locked || m.away || turn != m.turn || !a.valid(o, now) { return .None }
+    m.visible_picture(o, turn, now, a, stamp)
+}
+
+priv fn Machine.visible_picture(m: Machine, o: core.frame.Output, turn: u64, now: u64, a: MonitorAccess, stamp: (core.OutputId, core.DmaBuf) -> Option<(u64, settings.Turn)>) -> Option<Refresh> {
+    let i = m.monitors.find_index { monitor => monitor.id == o.id }?
+    let v = m.monitors[i].observation
+    let shown = v.shown?
+    if v.checked != turn || shown.at_ns > now { return .None }
+    let image = m.displayed(m.monitors[i].sort)?
+    let p = shown.picture
+    if shown.sequence != image.sequence || !p.matches(a, o, image) { return .None }
+    if stamp(o.id, image.buffer) != .Some((p.paint.serial, p.rotation)) { return .None }
+    .Some(shown)
+}
+
+/// One private, synchronous sample in upright monitor coordinates. The owner
+/// supplies the stamp and the words from the same borrowed Reference paper.
+/// No work is queued; the current panel reader and both borrows last through
+/// the read. Only the matching picture may answer, even after slot reuse.
+fn Machine.sample(
+    m: Machine, o: core.frame.Output, turn: u64, now: u64, locked: bool, access: Option<MonitorAccess>,
+    expected: Completed, x: u32, y: u32, stamp: (core.OutputId, core.DmaBuf) -> Option<(u64, settings.Turn)>,
+    read: (core.OutputId, core.DmaBuf, u64) -> Option<u32>
+) -> Option<u32> {
+    let shown = m.completed(o, turn, now, locked, access, stamp)?
+    if expected != shown.picture { return .None }
+    m.picture_word(o, expected, x, y, read)
+}
+
+priv fn Machine.picture_word(m: Machine, o: core.frame.Output, expected: Completed, x: u32, y: u32, read: (core.OutputId, core.DmaBuf, u64) -> Option<u32>) -> Option<u32> {
+    let pixels = o.upright()
+    if x >= pixels.w.to_u32() || y >= pixels.h.to_u32() { return .None }
+    let i = m.monitors.find_index { monitor => monitor.id == o.id }?
+    let image = m.displayed(m.monitors[i].sort)?
+    let b = image.buffer
+    let (col, row) = place(expected.rotation, x, y, b.w, b.h)
+    let at = row.to_u64() * b.w.to_u64() + col.to_u64()
+    .Some(read(o.id, b, at)? & 0x00ff_ffff)
+}
+
+/// A single preselected check for an in-process synthetic fixture. The zero
+/// grant is an identity marker only: valid() and sample() always reject it.
+/// Only the fixture harness creates this before the first wake.
+struct FixturePictures {
+    priv identity: MonitorAccess
+    priv x: u32
+    priv y: u32
+    priv rgb: u32
+    priv last_turn: u64 = 0
+    priv last_ns: u64 = 0
+}
+
+fn FixturePictures.revoke(mut f: FixturePictures, mut m: Machine) {
+    if f.identity.run == 0 { return }
+    for monitor in mut m.monitors {
+        if monitor.id != f.identity.output { continue }
+        let v = monitor.observation
+        if v.sent is .Some(p) && p.access == f.identity { monitor.observation.sent = .None }
+        if v.shown is .Some(r) && r.picture.access == f.identity { monitor.observation.shown = .None }
+    }
+    f.identity.run = 0
+}
+
+/// The fixture owns one fresh Machine and Reference for its entire lifetime.
+/// Call after each Session.next, before any further wake or paper mutation.
+/// Missing evidence is distinct from a completed picture with a wrong word.
+fn FixturePictures.observe_session(
+    mut f: FixturePictures, mut m: Machine, session: core.Session, now: u64,
+    stamp: (core.OutputId, core.DmaBuf) -> Option<(u64, settings.Turn)>,
+    read: (core.OutputId, core.DmaBuf, u64) -> Option<u32>
+) -> Option<(Refresh, bool)> {
+    let turn = session.decision_turn()
+    let a = f.identity
+    if a.run == 0 || a.grant != 0 || a.output.raw == 0 || now >= a.until_ns || now < f.last_ns ||
+        session.is_locked() || session.ended_ns().is_some() || m.away || turn == 0 || turn == std.u64.MAX ||
+        turn != m.turns() || turn - 1 != f.last_turn || m.count() != 1 || session.monitors().len() != 1 {
+        f.revoke(mut m)
+        return .None
+    }
+    let o = session.monitors()[0]
+    if o.id != a.output || m.monitors[0].id != o.id || o.gpu != NO_GPU || o.route != .Own {
+        f.revoke(mut m)
+        return .None
+    }
+    f.last_turn = turn
+    f.last_ns = now
+    m.observe_picture(o, turn, now, a, stamp)
+    let .Some(shown) = m.visible_picture(o, turn, now, a, stamp) else {
+        // A lost paper must never reappear on a later callback repeat.
+        m.monitors[0].observation.shown = .None
+        return .None
+    }
+    let word = m.picture_word(o, shown.picture, f.x, f.y, read)?
+    .Some((shown, word == f.rgb))
+}

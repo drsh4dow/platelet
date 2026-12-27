@@ -1,0 +1,552 @@
+namespace core.buffers
+
+/// One older high point with two holds, two equal lower points (one on
+/// another import), and one optional use on an independent line. Every
+/// permutation of final drops, including discard before acquire. Only
+/// Sharing can establish identity here: 11 and 12 overlap as id 1.
+/// Assume ordered, reliable dispatch, no outside advances and no reopen.
+@derive(Copy, Eq, Hash, Show) priv enum Acquisition { Pending, Unknown, Reached, Forgotten }
+@derive(Copy, Eq, Hash, Show) priv struct ReleaseState {
+    left: [u32; 4] = [2, 1, 1, 0]
+    /// The new use takes the most recently vacated slot, or a fresh
+    /// fourth slot. Keep its identity even after it has ended.
+    slot: u32 = 3
+    acquire: Acquisition = .Pending
+    admitted: bool = false
+    failed: bool = false
+    invalid: bool = false
+}
+
+@derive(Copy, Eq, Show) priv enum ReleaseStep {
+    Finish(u64), Admit, RefuseWait, Covered(u64), TooLarge, Stale, Reach, Lose, Leave, Idle
+}
+
+priv fn ReleaseState.waiting(s: ReleaseState) -> bool { s.acquire is .Pending | .Unknown }
+
+/// Recompute coverage from all remaining users, independently of the
+/// release index, admission accounts, completion history and free lists.
+priv fn ReleaseState.floor(s: ReleaseState) -> u64 {
+    if s.left[1] > 0 || s.left[2] > 0 { return 1 }
+    if s.left[0] > 0 { 5 } else { 9 }
+}
+
+priv fn ReleaseState.last(s: ReleaseState) -> u64 {
+    let n = 4u64
+    if s.admitted { n += 1 }
+    if s.failed { n += 1 }
+    n
+}
+
+priv fn ReleaseState.after(s: ReleaseState, a: ReleaseStep) -> ReleaseState {
+    let next = s
+    match a {
+        .Finish(i) => if s.left[i] > 0 { next.left[i] -= 1 }
+        .Admit => { next.admitted = true; next.left[3] = 1 }
+        .RefuseWait => { next.failed = true }
+        .Reach if s.acquire == .Pending => { next.acquire = .Reached }
+        .Lose if s.waiting() => { next.acquire = .Unknown }
+        .Leave if s.waiting() => { next.acquire = .Forgotten }
+        _ => {}
+    }
+    // After an unread discard and wait removal there is no survivor
+    // whose permission could distinguish a forgotten wait from a wake.
+    if next.left[1] == 0 && next.acquire == .Forgotten { next.acquire = .Reached }
+    next
+}
+
+@derive(Copy) priv struct ReleaseModel { stuck: bool = false, slots: bool = false }
+
+impl verify.Model<ReleaseState, ReleaseStep> for ReleaseModel {
+    fn init(_m: Self, mut out: Vec<ReleaseState>) { out.push(ReleaseState {}) }
+
+    fn actions(_m: Self, s: ReleaseState, mut out: Vec<ReleaseStep>) {
+        for a in [ReleaseStep.Idle, .Stale, .Reach, .Lose, .Leave, .TooLarge] { out.push(a) }
+        if !s.admitted { out.push(.Admit) }
+        if !s.failed { out.push(.RefuseWait) }
+        for at in [1u64, 5, 9] { if at <= s.floor() { out.push(.Covered(at)) } }
+        for i in 0..4u64 { if s.left[i] > 0 { out.push(.Finish(i)) } }
+    }
+
+    fn step(m: Self, s: ReleaseState, a: ReleaseStep) -> Option<ReleaseState> {
+        if m.stuck && a == .Finish(0) { return .Some(s) }
+        let next = s.after(a)
+        if m.slots && !s.admitted && a is .Finish(i) && s.left[i] == 1 { next.slot = i.to_u32() }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: ReleaseState, mut broken: Vec<verify.FailureId>) {
+        if s.invalid || s.left[3] > 0 && !s.admitted || s.left[1] == 0 && s.acquire == .Forgotten {
+            broken.push(verify.FailureId.invariant("release", .Custom("unowned use")))
+        }
+    }
+}
+
+impl verify.Named<ReleaseStep> for ReleaseModel {
+    fn action_name(_m: Self, a: ReleaseStep) -> str { "$a" }
+}
+
+/// Only assume that holds eventually end. No fairness for acquire news,
+/// reconnect or admission. Finite work means a common finish law suffices.
+@derive(Copy, Eq) priv enum ReleaseGoal { Busy, Free }
+@derive(Copy, Eq) priv enum ReleaseTrust { Finish }
+
+impl verify.Temporal<ReleaseState, ReleaseStep, ReleaseGoal, ReleaseTrust> for ReleaseModel {
+    fn holds(_m: Self, goal: ReleaseGoal, s: ReleaseState) -> bool {
+        let busy = s.left.any { n => n > 0 }
+        if goal == .Busy { busy } else { !busy }
+    }
+    fn law(_m: Self, a: ReleaseStep) -> Option<ReleaseTrust> { if a is .Finish(_) { .Some(.Finish) } else { .None } }
+    fn law_bit(_m: Self, _law: ReleaseTrust) -> u8 { 0 }
+}
+
+priv fn release_progress(stuck: bool) -> verify.Proof<ReleaseStep> needs { std.test.Asserts } {
+    let sp = verify.spec<ReleaseModel, ReleaseState, ReleaseStep>(ReleaseModel { stuck })
+    let props: Vec<verify.Property<ReleaseGoal>> = [.LeadsTo { trigger: .Busy, response: .Free }]
+    let fair: Vec<verify.Fairness<ReleaseTrust>> = [.Weak { law: .Finish }]
+    sp.try_liveness_of(sp.explore(.{ name: "release progress" }), props, fair, .{ name: "release progress" })
+}
+
+@derive(Copy, Eq, Show) priv enum ReleaseCall {
+    Open(u32), Wait(u64, u32, u64), Implicit(u64, events.Lent), Signal(u32, u64), Forget(u64), Close(u32), Room(u32, bool), News(core.SharingEvent)
+}
+
+priv fn ReleaseState.calls(s: ReleaseState, a: ReleaseStep) -> Vec<ReleaseCall> {
+    let calls: Vec<ReleaseCall> = []
+    let next = s.after(a)
+    if a == .Admit { calls.push(.Implicit(s.last() + 1, events.Lent.made_up(23))) }
+    if a == .RefuseWait { calls.push(.Wait(s.last() + 1, 2, 8)) }
+    if s.waiting() && !next.waiting() {
+        if a == .Leave { calls.push(.Forget(3)) }
+        calls.push(.Close(3))
+    }
+    if s.floor() < 5 && next.floor() >= 5 {
+        calls.push(.Room(1, true)); calls.push(.Signal(1, 5)); calls.push(.News(report_event(1, 5, true)))
+        calls.push(.Close(1))
+    }
+    if s.floor() < 9 && next.floor() == 9 { calls.push(.Room(1, true)); calls.push(.Signal(1, 9)); calls.push(.News(report_event(1, 9, true))) }
+    if s.left[3] > 0 && next.left[3] == 0 { calls.push(.Room(2, true)); calls.push(.Signal(2, 9)); calls.push(.News(report_event(2, 9, true))) }
+    calls
+}
+
+@derive(Copy, Eq, Hash, Show) priv enum Gate { Ready, Busy, Refuse }
+
+/// At most one outstanding report per line. The immediate fixture queues
+/// a success on handoff. The delayed fixture chooses when and how to
+/// answer each outstanding request. Forged reports do not spend a slot.
+@derive(Copy, Eq) priv struct ReleaseMail {
+    pending: [u64; 2] = [0; 2]
+    armed: bool = false
+    news: Option<core.SharingEvent> = .None
+    invalid: bool = false
+}
+
+priv struct ReleaseService {
+    calls: Vec<ReleaseCall> = []
+    mail: ReleaseMail = ReleaseMail {}
+    gate: Gate = .Ready
+    immediate: bool = true
+}
+
+priv layer SimRelease(calls: view std.sync.Mutex<ReleaseService>): core.Sharing {
+    fn choose(question: core.captures.Question) -> Option<core.ClientId> { let _ = question; .None }
+    fn capture() -> Option<core.captures.Event> { .None }
+    fn deliver(move transfer: core.captures.Transfer) -> core.captures.Submission { transfer.decline() }
+    fn next() -> Option<core.SharingEvent> {
+        calls.with { mut v =>
+            let event = v.mail.news
+            v.mail.news = .None
+            if event is .Some(e) {
+                v.calls.push(.News(e))
+                if e is .SignalRoom(id) && id.raw == 1 { v.mail.armed = false }
+                if e is .Released { timeline, point, .. } && timeline.raw >= 1 && timeline.raw <= 2 {
+                    let i = timeline.raw.to_u64() - 1
+                    if v.mail.pending[i] == point { v.mail.pending[i] = 0 }
+                }
+            }
+            event
+        }
+    }
+    fn size(fd: events.Lent) -> Option<u64> { let _ = fd; .None }
+    fn open(move fd: events.Owned) -> Option<core.TimelineId> {
+        let raw = if fd.lend() == events.Lent.made_up(13) { 2u32 } else if fd.lend() == events.Lent.made_up(14) { 3u32 } else { 1u32 }
+        fd.unmake()
+        calls.with { mut v => v.calls.push(.Open(raw)) }
+        .Some(core.TimelineId { raw })
+    }
+    fn close(id: core.TimelineId) { calls.with { mut v => v.calls.push(.Close(id.raw)) } }
+    fn wait(id: core.WaitId, timeline: core.TimelineId, point: u64) -> bool fails { core.NoFence } {
+        calls.with { mut v => v.calls.push(.Wait(id.raw, timeline.raw, point)) }
+        if point == 8 { fail core.NoFence {} }
+        false
+    }
+    fn wait_for(id: core.WaitId, fd: events.Lent) -> bool fails { core.NoFence } {
+        calls.with { mut v => v.calls.push(.Implicit(id.raw, fd)) }
+        true
+    }
+    fn forget(id: core.WaitId) { calls.with { mut v => v.calls.push(.Forget(id.raw)) } }
+    fn can_signal(id: core.TimelineId) -> bool {
+        calls.with { mut v =>
+            let room = v.gate != .Busy || id.raw != 1
+            v.calls.push(.Room(id.raw, room))
+            if !room { v.mail.armed = true }
+            room
+        }
+    }
+    fn signal(id: core.TimelineId, point: u64) -> bool {
+        calls.with { mut v =>
+            v.calls.push(.Signal(id.raw, point))
+            let accepted = !(v.gate == .Refuse && id.raw == 1)
+            if id.raw < 1 || id.raw > 2 {
+                v.mail.invalid = true
+                accepted = false
+            } else if accepted {
+                let i = id.raw.to_u64() - 1
+                if v.mail.pending[i] != 0 || point == 0 { v.mail.invalid = true }
+                v.mail.pending[i] = point
+                if v.immediate {
+                    if v.mail.news.is_some() { v.mail.invalid = true }
+                    v.mail.news = .Some(.Released { timeline: id, point, confirmed: true })
+                }
+            }
+            accepted
+        }
+    }
+}
+
+/// Two successive distinct releases can become ready on the same drop.
+/// Keep a third read to check that the simulated service is drained.
+fn Timelines.confirm_ready(mut t: Timelines) needs { core.Sharing } {
+    for _ in 0..3u64 {
+        let .Some(event) = core.Sharing.next() else { return }
+        assert t.hear(event).is_none()
+    }
+    assert false
+}
+
+@derive(Eq) priv struct ReleaseSave {
+    b: Buffers
+    keys: [core.Key; 4] = [core.Key.NONE; 4]
+    stale: core.Key = core.Key.NONE
+    primary: core.Key = core.Key.NONE
+    other: core.Key = core.Key.NONE
+    spare: core.Key = core.Key.NONE
+}
+
+priv fn release_start() -> ReleaseSave {
+    let first = core.ClientId { raw: 1 }
+    let second = core.ClientId { raw: 2 }
+    let apps = core.apps.Apps.new()
+    let r = ReleaseSave { b: Buffers.new() }
+    let high = release_buffer(mut r.b, apps, first, 20)
+    let low = release_buffer(mut r.b, apps, second, 21)
+    let tie = release_buffer(mut r.b, apps, first, 22)
+    r.spare = release_buffer(mut r.b, apps, first, 23)
+    let calls = std.sync.Mutex.new(ReleaseService {})
+    provide { SimRelease(calls), core.NoApps() } {
+        r.primary = r.b.timelines.share(first, events.Owned.made_up(11)) ?? core.Key.NONE
+        let alias = r.b.timelines.share(second, events.Owned.made_up(12)) ?? core.Key.NONE
+        r.other = r.b.timelines.share(first, events.Owned.made_up(13)) ?? core.Key.NONE
+        let source = r.b.timelines.share(second, events.Owned.made_up(14)) ?? core.Key.NONE
+        r.stale = r.b.begin(high, .None, .Some(Point { timeline: r.primary, at: 1 })) ?? core.Key.NONE
+        r.b.let_go(r.stale)
+        r.b.settle(mut apps)
+        r.b.timelines.confirm_ready()
+        r.keys[0] = r.b.begin(high, .None, .Some(Point { timeline: r.primary, at: 9 })) ?? core.Key.NONE
+        r.b.hold(r.keys[0])
+        let acquire = Point { timeline: source, at: 7 }
+        r.keys[1] = r.b.begin(low, .Some(acquire), .Some(Point { timeline: alias, at: 5 })) ?? core.Key.NONE
+        r.keys[2] = r.b.begin(tie, .None, .Some(Point { timeline: r.primary, at: 5 })) ?? core.Key.NONE
+        r.b.timelines.unname(source)
+        r.b.timelines.unname(alias)
+    }
+    let expected: Vec<ReleaseCall> = [
+        .Open(1), .Open(1), .Open(2), .Open(3), .Implicit(1, events.Lent.made_up(20)), .Room(1, true), .Signal(1, 1), .News(report_event(1, 1, true)),
+        .Implicit(2, events.Lent.made_up(20)), .Wait(3, 3, 7), .Implicit(4, events.Lent.made_up(22))
+    ]
+    let service = std.sync.Mutex.into_inner(move calls)
+    assert service.mail == ReleaseMail {} && service.calls == expected
+    assert r.stale != core.Key.NONE && r.stale != r.keys[0]
+    r
+}
+
+@derive(Copy, Eq, Show) priv enum ReleaseBug {
+    None, Early, SplitTie, BlockLower, BlockOther, TrustUnknown, ForgetDebt, Stale, SkipCharge, LeakWait, RetryCovered, Restore
+}
+
+priv struct ReleaseCode {
+    start: ReleaseSave
+    live: ReleaseSave
+    bug: ReleaseBug
+    large: Vec<wire.wl_callback.Id>
+    calls: Vec<ReleaseCall> = []
+    fault: Option<u32> = .None
+    exact: bool = true
+}
+
+impl verify.Snapshot<ReleaseSave> for ReleaseCode {
+    fn save(c: Self) -> ReleaseSave { c.live.clone() }
+    fn restore(mut c: Self, move saved: ReleaseSave) {
+        c.live = saved.clone()
+        c.calls.clear()
+        c.fault = .None
+        // Alter only a hidden generation counter, leaving every live
+        // handle, visible balance and permission unchanged.
+        if c.bug == .Restore { c.live.b.counts_from(99) }
+        c.exact = c.live == saved
+    }
+}
+
+priv fn ReleaseCode.request(mut c: ReleaseCode, a: ReleaseStep, apps: core.apps.Apps) needs { core.Sharing } {
+    let key = c.live.spare
+    let independent = c.live.other
+    let acquire = Point { timeline: independent, at: 8 }
+    let p = if a is .Covered(at) { Point { timeline: c.live.primary, at } } else { Point { timeline: independent, at: 10 } }
+    let before = c.live.b.clone()
+    let result = if a == .Admit {
+        try c.live.b.begin(key, .None, .Some(Point { timeline: independent, at: 9 }))
+    } else if a == .TooLarge {
+        try c.live.b.replace(key, .Some(acquire), .Some(p), core.Key.NONE, c.large, apps)
+    } else {
+        try c.live.b.begin(key, .Some(acquire), .Some(p))
+    }
+    match result {
+        .Ok(commit) => {
+            c.live.keys[3] = commit
+            if c.bug == .SkipCharge { c.live.b.admission = before.admission.clone() }
+        }
+        .Err(e) => {
+            c.fault = .Some(e.code)
+            if a == .RefuseWait {
+                before.timelines.last += 1
+                if c.bug == .LeakWait { c.live.b.timelines.reserve_release(p) }
+            }
+            c.exact = c.exact && c.live.b == before && e.object == core.apps.DISPLAY
+            if c.bug == .RetryCovered && a is .Covered(_) { let _ = try c.live.b.begin(key, .Some(acquire), .None) }
+        }
+    }
+}
+
+priv fn ReleaseCode.perform(mut c: ReleaseCode, a: ReleaseStep, mut apps: core.apps.Apps) needs { core.Sharing, core.Clients } {
+    let id = core.WaitId { raw: 3 }
+    match a {
+        .Finish(i) => {
+            c.live.b.let_go(c.live.keys[i])
+            if c.bug == .Early && i == 0 { let _ = core.Sharing.signal(core.TimelineId { raw: 1 }, 9) }
+            if c.bug == .SplitTie && i == 2 { let _ = core.Sharing.signal(core.TimelineId { raw: 1 }, 5) }
+        }
+        .Stale => {
+            let key = if c.bug == .Stale { c.live.keys[0] } else { c.live.stale }
+            c.live.b.hold(key)
+            c.live.b.let_go(c.live.stale)
+        }
+        .Leave => {
+            c.live.b.leave(core.ClientId { raw: 2 })
+            if c.bug == .ForgetDebt { c.live.b.let_go(c.live.keys[1]) }
+        }
+        .Reach => { let _ = c.live.b.hear(.Reached(id)) }
+        .Lose => {
+            let event: core.SharingEvent = if c.bug == .TrustUnknown { .Reached(id) } else { .AcquireUnknown(id) }
+            let _ = c.live.b.hear(event)
+        }
+        .Idle => {}
+        _ => c.request(a, apps)
+    }
+    c.live.b.settle(mut apps)
+}
+
+/// Compare use charges and retained release references separately. A
+/// discarded high use repays its account while its release stays pinned.
+priv fn ReleaseSave.balances(r: ReleaseSave, s: ReleaseState) -> bool {
+    let first = 0u64
+    for i in [0u64, 2, 3] { if s.left[i] > 0 { first += 1 } }
+    let second = s.left[1].to_u64()
+    let accounts = r.b.admission.places
+    if accounts.len() != 3 || accounts[1].units != first || accounts[2].units != second { return false }
+    if r.b.admission.available != 8192 || !accounts.all({ a => a.borrowed == 0 }) { return false }
+    if r.b.uses.all().len() != first + second || !r.b.over.is_empty() || !r.b.asked.all().is_empty() { return false }
+    let t = r.b.timelines
+    let releases = t.releases
+    let tied = if s.floor() < 5 { 1u64 } else { 0u64 }
+    let high = if s.floor() < 9 { 1u64 } else { 0u64 }
+    let other = s.left[3].to_u64()
+    let used = releases.charges.used
+    if used.len() != 3 || used[1] != high + tied + other || used[2] != tied { return false }
+    if releases.holds.all().len() != high + tied * 2 + other || releases.charges.borrowed != 0 { return false }
+    if releases.thresholds.all().len() != high + tied + other { return false }
+    let .Some(main) = t.all.get(r.primary) else { return false }
+    let .Some(extra) = t.all.get(r.other) else { return false }
+    let .Some(one) = releases.orders.get(main.order) else { return false }
+    let .Some(two) = releases.orders.get(extra.order) else { return false }
+    if one.delivery != .Idle || two.delivery != .Idle || t.cleanup_uncertain() { return false }
+    if one.sent != .Some(s.floor()) || one.pending != high + tied * 2 || one.imports != 1 + tied { return false }
+    let sent: Option<u64> = if s.admitted && other == 0 { .Some(9) } else { .None }
+    if two.sent != sent || two.pending != other || two.imports != 1 { return false }
+    let source = if s.waiting() { 1u64 } else { 0u64 }
+    if t.imports.used.len() != 3 || t.imports.used[1] != 2 || t.imports.used[2] != tied + source { return false }
+    t.all.all().len() == 2 + tied + source && releases.orders.all().len() == 2 + source
+}
+
+priv fn ReleaseSave.readings(r: ReleaseSave, exact: bool) -> ReleaseState {
+    let s = ReleaseState { admitted: r.keys[3] != core.Key.NONE, acquire: .Reached, invalid: !exact }
+    let t = r.b.timelines
+    let free = r.b.uses.free
+    s.slot = if s.admitted { r.keys[3].place } else if free == std.u32.MAX { r.b.uses.all().len().to_u32() } else { free }
+    s.failed = t.last > s.last()
+    if t.last != s.last() || t.waits.len() > 1 { s.invalid = true }
+    if !t.waits.is_empty() {
+        let w = t.waits[0]
+        if w.id.raw != 3 || w.commit != r.keys[1] || w.client.raw != 2 { s.invalid = true }
+        s.acquire = if w.unknown { .Unknown } else { .Pending }
+    } else if r.b.uses.get(r.keys[1]) is .Some(u) && u.acquire == .Abandoned { s.acquire = .Forgotten }
+    for i in 0..4u64 {
+        let key = r.keys[i]
+        let .Some(u) = r.b.uses.get(key) else { s.left[i] = 0; continue }
+        s.left[i] = u.holds
+        let .Some(f) = r.b.shown(key) else { s.invalid = true; continue }
+        if f.id.raw != 20 + i.to_u32() || f.uses != 1 || u.holds == 0 { s.invalid = true }
+        if r.b.is_ready(key) != (i != 1 || s.acquire == .Reached) { s.invalid = true }
+    }
+    if !r.balances(s) { s.invalid = true }
+    s
+}
+
+impl verify.Sut<ReleaseState, ReleaseStep> for ReleaseCode {
+    fn reset(mut c: Self) {
+        c.live = c.start.clone()
+        c.calls.clear()
+        c.fault = .None
+        c.exact = c.live == c.start
+    }
+
+    fn apply(mut c: Self, a: ReleaseStep) fails { verify.Refused } {
+        c.fault = .None
+        let calls = std.sync.Mutex.new(ReleaseService {})
+        // No live callback objects or implicit releases. Apps and the
+        // recording layer carry no state between transitions.
+        let apps = core.apps.Apps.new()
+        provide { SimRelease(calls), core.NoApps() } { c.perform(a, mut apps); c.live.b.timelines.confirm_ready() }
+        let service = std.sync.Mutex.into_inner(move calls)
+        c.exact = c.exact && service.mail == ReleaseMail {}
+        c.calls = std.mem.take(mut service.calls)
+        if c.bug == .BlockLower && c.live.b.shown(c.live.keys[0]).is_some() && c.calls.contains(.Signal(1, 5)) { c.calls.clear() }
+        if c.bug == .BlockOther && c.live.b.shown(c.live.keys[1]).is_some() && c.calls.contains(.Signal(2, 9)) { c.calls.clear() }
+    }
+
+    fn observe(c: Self) -> ReleaseState { c.live.readings(c.exact) }
+}
+
+priv fn ReleaseCode.matches(c: ReleaseCode, s: ReleaseState, a: ReleaseStep) -> bool {
+    let expected: Option<u32> = match a {
+        .Covered(_) => .Some(wire.wl_display.Error.Implementation.to_raw())
+        .TooLarge | .RefuseWait => .Some(wire.wl_display.Error.NoMemory.to_raw())
+        _ => .None
+    }
+    c.exact && c.fault == expected && c.calls == s.calls(a)
+}
+
+priv fn release_code(start: ReleaseSave, bug: ReleaseBug) -> ReleaseCode {
+    let large = [wire.wl_callback.Id { raw: 3 } for _ in 0..4097u64]
+    ReleaseCode { start: start.clone(), live: start.clone(), large, bug }
+}
+
+test "release signals cover only finished uses and independent lines can progress during a lost acquire" {
+    let basic = verify.spec<ReleaseModel, ReleaseState, ReleaseStep>(ReleaseModel {}).try_explore(.{ name: "release" })
+    basic.verdict.assert_proved()
+    // Three high counts, two tie counts, three independent phases,
+    // two wait-attempt histories and seven low use/acquire combinations.
+    assert basic.space.states_len() == 252 && basic.space.generated_edges() == 2568
+    // Refine every order of slot reuse. Equal balances can leave more
+    // than 64 different concrete pools behind one original state.
+    let sp = verify.spec<ReleaseModel, ReleaseState, ReleaseStep>(ReleaseModel { slots: true })
+    let graph = sp.try_explore(.{ name: "release with slot reuse" })
+    graph.verdict.assert_proved()
+    assert graph.space.states_len() == 502 && graph.space.generated_edges() == 5017
+    let start = release_start()
+    for bug in [
+        ReleaseBug.None, .Early, .SplitTie, .BlockLower, .BlockOther, .TrustUnknown, .ForgetDebt,
+        .Stale, .SkipCharge, .LeakWait, .RetryCovered, .Restore
+    ] {
+        let code = release_code(start, bug)
+        let proof = sp.try_refine_out(graph.space, mut code, .{ name: "release" }, { s: ReleaseState => s },
+            { s: ReleaseState, a: ReleaseStep, c: ReleaseCode => c.matches(s, a) })
+        if bug == .None { proof.assert_proved() } else { verify.breaks("$bug", proof, .{}).assert_caught() }
+    }
+    release_progress(false).assert_proved()
+    verify.breaks("lost last hold", release_progress(true), kind: .Some(.Liveness)).assert_caught()
+}
+
+test "restoring a deferred high release retains the wait and the next use generation" {
+    let start = release_start()
+    let code = release_code(start, .None)
+    for _ in 0..2u64 { assert (try verify.Sut.apply(mut code, ReleaseStep.Finish(0))).is_ok() }
+    let pending = verify.Snapshot.save(code)
+    let hidden = pending.clone()
+    hidden.b.counts_from(99)
+    assert hidden != pending && hidden.readings(true) == pending.readings(true)
+    assert (try verify.Sut.apply(mut code, ReleaseStep.Lose)).is_ok()
+    let unknown = verify.Snapshot.save(code)
+    assert unknown != pending
+    let next = core.Key.NONE
+    for _ in 0..2u64 {
+        for saved in [pending.clone(), hidden.clone(), unknown.clone()] {
+            verify.Snapshot.restore(mut code, saved.clone())
+            assert code.exact && code.live == saved
+            assert (try verify.Sut.apply(mut code, ReleaseStep.Reach)).is_ok()
+            assert code.live.b.is_ready(code.live.keys[1]) == (saved != unknown)
+            assert (try verify.Sut.apply(mut code, ReleaseStep.Admit)).is_ok()
+            assert code.live.b.admission.places[1].units == 2
+            if next == core.Key.NONE { next = code.live.keys[3] }
+            assert next != core.Key.NONE && (code.live.keys[3] != next) == (saved == hidden)
+            assert (try verify.Sut.apply(mut code, ReleaseStep.Finish(2))).is_ok() && code.calls.is_empty()
+            assert (try verify.Sut.apply(mut code, ReleaseStep.Finish(1))).is_ok()
+            let expected: Vec<ReleaseCall> = [
+                .Room(1, true), .Signal(1, 5), .News(report_event(1, 5, true)), .Close(1),
+                .Room(1, true), .Signal(1, 9), .News(report_event(1, 9, true))
+            ]
+            assert code.calls == expected
+        }
+    }
+}
+
+/// Perturb one field at a time. Never submit a damaged branch to the
+/// owner. Equality must distinguish it even where the model cannot.
+test "buffer equality preserves deferred release and admission details across clones" {
+    let start = release_start()
+    let code = release_code(start, .None)
+    for _ in 0..2u64 { assert (try verify.Sut.apply(mut code, ReleaseStep.Finish(0))).is_ok() }
+    let saved = code.live.b.clone()
+    assert saved == code.live.b
+    let altered = saved.clone()
+    altered.admission.places[1].units += 1
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.waits[0].commit = start.stale
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.waits[0].unknown = true
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.cleanup_unknown = true
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.releases.orders.each { move _key, mut o => if o.id.raw == 1 { o.delivery = .Blocked } }
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.imports.used[2] -= 1
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.releases.charges.used[1] -= 1
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.releases.orders.each { move _key, mut o => if o.id.raw == 1 { o.sent = .Some(2) } }
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.releases.holds.each { move _key, mut h => h.next = core.Key.NONE }
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.releases.thresholds.each { move _key, mut level => if level.busy == 0 { level.busy = 1 } }
+    assert altered != saved
+    altered = saved.clone()
+    altered.timelines.releases.points.nodes.each { move _key, mut n => n.sample += 1 }
+    assert altered != saved && saved == code.live.b
+}

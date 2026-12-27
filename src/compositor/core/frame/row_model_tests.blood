@@ -1,0 +1,162 @@
+namespace core.frame
+
+/// One producer and two destinations: losing either can leave a live peer.
+/// Name sets relative to the last reservation. Only equality matters: after
+/// producer disposal we follow orphan imports to their last release before
+/// starting another producer. A Taken may sample through invalidation.
+@derive(Copy, Eq, Hash, Show) enum RowSlot { Empty, Latest, Earlier }
+@derive(Copy, Eq, Hash, Show) struct RowReader {
+    reads: RowSlot = .Empty
+    retained: RowSlot = .Empty
+    waiting: bool = false
+    pinned: bool = false
+}
+fn RowReader.held(r: RowReader) -> bool { r.reads != .Empty || r.waiting || r.pinned }
+
+@derive(Copy, Eq, Hash, Show) enum RowJob { Idle, Write, Share, Apart, Renew }
+@derive(Copy, Eq, Hash, Show) struct RowState {
+    content: u64 = 1
+    filled: u64 = 0
+    sets: u64 = 0
+    suspect: bool = false
+    pinned: bool = false
+    retry: bool = false
+    job: RowJob = .Idle
+    readers: [RowReader; 2] = [RowReader {}; 2]
+}
+
+@derive(Copy, Eq, Show) enum RowStep {
+    Carry, Copied, Failed, LostExport, NewContent, Idle, Late
+    Import(u64), Taken(u64), Refused(u64)
+    Invalidate(u64), Empty(u64), Release(u64)
+}
+@derive(Copy, Eq, Show) enum RowOrder { Quiet, Busy, Copy(core.RowCopy), Import(u64), SentImport(u64, core.LoadId), Wrong }
+
+fn RowState.trusted(s: RowState) -> bool { s.filled == s.content && !s.pinned && !s.suspect }
+
+fn RowState.charged(s: RowState) -> u64 {
+    if s.sets > 0 { return s.sets }
+    let count = 0u64
+    if s.readers.any({ r => r.reads == .Latest || r.retained == .Latest || r.waiting }) { count += 1 }
+    if s.readers.any({ r => r.reads == .Earlier || r.retained == .Earlier }) { count += 1 }
+    count
+}
+
+priv fn RowState.reserve(mut s: RowState) -> RowOrder {
+    if s.pinned || s.job != .Idle { return .Busy }
+    if s.filled != s.content {
+        if s.sets == 0 { s.sets = 1 }
+        s.job = if s.sets == 2 || s.suspect { .Renew } else { .Write }
+    } else if !s.suspect {
+        s.job = .Share
+    } else if !s.retry && s.sets == 2 {
+        if s.readers.any({ r => r.held() }) { return .Busy }
+        s.job = .Renew
+    } else {
+        if !s.retry {
+            for r in mut s.readers {
+                if r.reads == .Latest { r.reads = .Earlier }
+                if r.retained == .Latest { r.retained = .Earlier }
+            }
+            s.sets = 2
+        }
+        s.job = .Apart
+    }
+    let action: core.RowAction = match s.job {
+        .Write => .Write, .Share => .Share, .Apart => .Apart, .Renew => .Renew, .Idle => return .Wrong
+    }
+    .Copy(core.RowCopy { content: s.content, action })
+}
+
+fn RowState.follow(mut s: RowState, a: RowStep) -> RowOrder {
+    match a {
+        .Carry => return s.reserve()
+        .NewContent => s.content = 2
+        .Copied => {
+            // Only separate storage is independent of the lost reader.
+            if s.job == .Apart || s.job == .Renew { s.suspect = false }
+            if s.job == .Renew { s.sets = 1 }
+            s.filled = s.content
+            s.retry = false
+            s.job = .Idle
+        }
+        .LostExport => { s.suspect = true; s.job = .Idle }
+        .Failed => {
+            if s.job == .Apart { s.retry = true }
+            s.job = .Idle
+        }
+        .Import(i) => {
+            if !s.trusted() || s.readers[i].pinned || s.readers[i].waiting { return .Busy }
+            s.readers[i].waiting = true
+            return .Import(i)
+        }
+        .Taken(i) | .Refused(i) => {
+            if a == .Taken(i) { s.readers[i].reads = .Latest }
+            if a == .Refused(i) && s.readers[i].pinned { s.readers[i].retained = .Latest }
+            s.readers[i].waiting = false
+        }
+        .Invalidate(i) if i == 2 => { s.pinned = true; s.suspect = true }
+        .Empty(i) | .Release(i) if i == 2 => {
+            s = RowState { content: s.content, readers: s.readers }
+        }
+        .Invalidate(i) | .Empty(i) | .Release(i) => {
+            let r = s.readers[i]
+            if s.sets > 0 && (r.reads == .Latest || r.waiting) { s.suspect = true }
+            if a == .Invalidate(i) { s.readers[i].pinned = true } else { s.readers[i] = RowReader {} }
+        }
+        .Idle | .Late => {}
+    }
+    .Quiet
+}
+
+@derive(Copy) struct RowModel { start: RowState = RowState {} }
+
+impl verify.Model<RowState, RowStep> for RowModel {
+    fn init(m: Self, mut out: Vec<RowState>) { out.push(m.start) }
+
+    /// Two positive values distinguish reuse from changed pixels. The app can
+    /// change them only after all requests and possible readers are gone.
+    /// Pictures serializes Carries against TakesIn but fans imports out.
+    /// A worker answers before its own disposal; other GPUs may overtake.
+    /// Repeated requests and Busy stay observable even on self loops.
+    fn actions(_m: Self, s: RowState, mut out: Vec<RowStep>) {
+        out.push(.Idle)
+        out.push(.Late)
+        let held = s.readers.any { r => r.held() }
+        if !s.readers.any({ r => r.waiting }) && (s.sets > 0 || !held) { out.push(.Carry) }
+        if s.job != .Idle {
+            out.push(.Copied)
+            out.push(.Failed)
+            if s.job == .Share { out.push(.LostExport) }
+        } else {
+            if s.content == 1 && !held && !s.pinned && s.filled == 1 { out.push(.NewContent) }
+            if s.pinned { out.push(.Release(2)) } else if s.sets > 0 { out.push(.Invalidate(2)); out.push(.Empty(2)) }
+        }
+        for i in 0..2u64 {
+            let r = s.readers[i]
+            if s.job == .Idle && (s.filled == 0 || s.filled == s.content) && (r.reads != .Latest || !s.trusted()) {
+                out.push(.Import(i))
+            }
+            if r.waiting { out.push(.Taken(i)); out.push(.Refused(i)) }
+            if !r.held() { continue }
+            if !r.pinned { out.push(.Invalidate(i)) }
+            if !r.waiting { if r.pinned { out.push(.Release(i)) } else { out.push(.Empty(i)) } }
+        }
+    }
+
+    fn step(_m: Self, s: RowState, a: RowStep) -> Option<RowState> {
+        let next = s
+        let _ = next.follow(a)
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: RowState, mut broken: Vec<verify.FailureId>) {
+        if (s.job is .Write | .Renew) && s.readers.any({ r => r.held() }) {
+            broken.push(verify.FailureId.invariant("rows", .Custom("unsafe reservation")))
+        }
+    }
+}
+
+impl verify.Named<RowStep> for RowModel {
+    fn action_name(_m: Self, a: RowStep) -> str { "$a" }
+}
