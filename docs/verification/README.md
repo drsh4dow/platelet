@@ -15,7 +15,13 @@ blood build bench.main --dev -o "$bench"
 "$bench" verify fresh
 ```
 
-`edit` accepts explicit Blood files. It measures a selection and makes no claim about other files. `full` selects the workspace and allows Blood to reuse valid passes. `fresh` selects the workspace and forces execution; it can still reuse compiler objects. Each command reports the child wall time and status, streams Blood's counts, failures and slowest tests, and returns a nonzero status on failure. All three use a 120 s per-test limit for comparison with the baseline. The existing release proof gate keeps its own 30 s limit.
+`edit` accepts explicit Blood files. It measures a selection and makes no claim about other files. `full` selects the workspace and allows Blood to reuse valid passes. `fresh` selects the workspace and forces execution; it can still reuse compiler objects. Each command reports the child wall time and status, streams Blood's counts, failures and slowest tests, and returns a nonzero status on failure. All three use a 120 s default per test. The three largest timed window proofs specify 420 s each. The release proof gate keeps its own 30 s limit.
+
+## First complete run on Blood 0.0.25
+
+`bench verify fresh` executed all 4,563 tests in **494.135 s**. All passed, with no skips or refusals. The inventory retained all 4,560 earlier tests and added two loader checks and a DRM mode round trip. The separate release selection executed all 187 proofs within their original limits, with verdict reuse disabled.
+
+The earlier timings below include 17 failures. Four timed window proofs stopped at the old 10,000-state guard. The completed walks check exact state, transition and refusal counts, with a separate 65,536-row guard for timed walks. The largest reached 50,338 states. The three longest runs took 251.7 s without room, 216.1 s through trouble and 132.9 s through hiding. Use this complete run as the baseline for future speed comparisons.
 
 ## First optimization: sustained load
 
