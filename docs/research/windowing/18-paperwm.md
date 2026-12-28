@@ -1,0 +1,15 @@
+# PaperWM: stable neighbors can still be moving targets
+
+**Design evidence.** PaperWM’s [October 2026 release-branch guide](https://github.com/paperwm/PaperWM/blob/2d460db8365b2dee235dde15103161e67df83247/README.md#L5-L7) credits paper notebooks and tiling managers as inspiration. Its default places each new window immediately right of the active one. Selecting a window scrolls the strip as needed to reveal it; a minimap shows the sequence during keyboard navigation. A mouse user can [click a partly visible neighbor or scroll over the panel](https://github.com/paperwm/PaperWM/blob/2d460db8365b2dee235dde15103161e67df83247/README.md#L76-L96). The [insertion control](https://github.com/paperwm/PaperWM/blob/2d460db8365b2dee235dde15103161e67df83247/README.md#L299-L301) changes where new windows land. Separately, [focus modes](https://github.com/paperwm/PaperWM/blob/2d460db8365b2dee235dde15103161e67df83247/README.md#L247-L255) offer free scrolling, centering or snapping to an edge.
+
+**Preview and escape.** Most navigation shortcuts [defer focus until Super is released; Escape returns to the original window](https://github.com/paperwm/PaperWM/blob/2d460db8365b2dee235dde15103161e67df83247/README.md#L80-L80). For globally useful tools such as chat, the [scratch layer](https://github.com/paperwm/PaperWM/blob/2d460db8365b2dee235dde15103161e67df83247/README.md#L200-L211) floats above tiles and minimizes its windows when hidden. The window menu lets users move a window between layers in either direction. This gives a discoverable alternative to memorizing a shortcut, though the guide supplies no newcomer success rates.
+
+**Where continuity breaks.** Each monitor displays a workspace from a [shared stack](https://github.com/paperwm/PaperWM/blob/2d460db8365b2dee235dde15103161e67df83247/README.md#L152-L164); moving a workspace between displays can resize windows vertically. Three open first-person reports illustrate distinct risks:
+
+- [#1046, July 2025](https://github.com/paperwm/PaperWM/issues/1046): alternating between two mouse-heavy apps moved targets enough to prompt a request to lock the viewport.
+- [#1206, October 2026](https://github.com/paperwm/PaperWM/issues/1206): crossing displays to scroll redirected keyboard focus despite click-to-focus.
+- [#1094, October 2025](https://github.com/paperwm/PaperWM/issues/1094): after unplugging a display, the reporter needed shortcuts to retrieve stranded windows. This was GNOME 43.9 on X11. These anecdotes establish neither prevalence nor current Wayland behavior.
+
+**Inference for Platelet.** Preserving split order alone leaves room for pointer targets to move. Opening a third app as a float protects the pair’s geometry but may cover the very control the user needs next.
+
+**Proposed test.** Mark a control in each laptop tile. Open a third app, dismiss it, then alternate clicks at the original coordinates. Scroll on the external display without clicking, unplug it and type a marker. Fail if either control moved, the marker reaches another app, or external windows cannot be recovered by mouse.

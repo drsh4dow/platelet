@@ -1,0 +1,13 @@
+# When does an elastic group earn its setup cost?
+
+**Elastic Windows — controlled comparison, CHI 1997.** Users opened a container and dropped selected items inside. Each item opened in its own tile. Users could then maximize a whole subtree together. This gave the user a way to declare which documents belonged together before opening them. [Kandogan and Shneiderman, interface and switching examples](https://www.cs.umd.edu/hcil/trs/96-17/96-17.html) · [HCIL publication record](https://www.cs.umd.edu/hcil/elastic-windows/)
+
+In a counterbalanced experiment, 12 computer science graduate students used both Elastic Windows and independent overlapping windows to set up, switch between and search a hypothetical student’s materials. Eleven had over five years of windowing experience. Setup was significantly faster with elastic groups at six and twelve windows. **At two windows, setup, sequential scanning and recalling a context then scanning showed no statistically significant advantage.** Some participants initially struggled to see the hierarchy; others reported remembering locations more easily. [Experiment, Figures 7–9 and interviews](https://www.cs.umd.edu/hcil/trs/96-17/96-17.html)
+
+The comparison bundled batch opening, group operations and layout. It cannot isolate the benefit of automatic resizing or establish equivalence at two windows. [Study design and setup discussion](https://www.cs.umd.edu/hcil/trs/96-17/96-17.html)
+
+**Fixed tiles — a novice comparison, January 1997.** In a robotic control-panel search experiment with 35 novices, fixed-size tiling beat arbitrary overlap on completion time, with significant differences on trials 2–5. Error rates showed no significant difference. The specialized search task and just two experienced testers limit generalization to everyday app launches. [Lane, Kuester and Shneiderman, §§7–8](https://www.cs.umd.edu/hcil/trs/97-06/97-06.html)
+
+**Inference for Platelet.** Separate the value of keeping related information visible from the choice to admit a new window. A temporary lookup can obscure the pair if floated or shrink both panes if admitted automatically.
+
+**Proposed test.** Counterbalance floating until explicit edge drop against automatic splitting. Give mouse newcomers and habitual tilers a side-by-side comparison, then open a calculator for one lookup and later a third document to keep visible. Record time to resume comparison, unintended layout changes and corrective drags separately by task and group. Reject the floating default if automatic splitting speeds both tasks in both groups without increasing corrections or unintended changes.

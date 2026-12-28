@@ -1,0 +1,12 @@
+# Two windows: comparison and scanning gave different results
+
+**Experimental evidence.** [Bly and Rosenberg (1986), publisher abstract via Crossref](https://api.crossref.org/works/10.1145/22339.22356), report faster performance with tiling for *some* combinations of users and tasks. The [ACM full text](https://dl.acm.org/doi/pdf/10.1145/22339.22356) was blocked. The abstract gives no sample size, task breakdown or effect sizes, so I could not verify claims about novice versus expert performance.
+
+[Kandogan and Shneiderman (1998), pp. 240–243](https://www.cs.umd.edu/~ben/papers/Kandogan1998Elastic.pdf), tested 12 computer science graduate students on both hierarchical tiled Elastic Windows and independent overlapping windows. Eleven had over five years of window-system experience. Participants set up, switched between and searched collections of 2, 6 or 12 windows containing a fictional student’s materials.
+
+- **Setup:** At 12 windows, mean setup took 20.5 seconds tiled versus 75.3 seconds overlapping. Setup differences were significant at 6 and 12 windows (p < .01). Elastic Windows let participants drag several selected objects into a container together; the overlapping interface required opening and placing each separately. [Results and procedures, pp. 243–244](https://www.cs.umd.edu/~ben/papers/Kandogan1998Elastic.pdf).
+- **Execution:** With two windows, Elastic Windows was significantly faster for comparison and determining context then scanning (p < .05). Sequential scanning and recalling context then scanning showed no significant advantage. At 6 and 12 windows all four favored Elastic Windows. [Task execution, Fig. 15](https://www.cs.umd.edu/~ben/papers/Kandogan1998Elastic.pdf).
+
+**Inference for Platelet.** The setup result mixes placement with batch opening. It cannot justify automatically splitting a tile whenever another app launches. Even the two-window comparison benefit leaves open whether mouse newcomers can discover an edge drag quickly enough to benefit.
+
+**Proposed test.** Give mouse newcomers and habitual tilers a tiled document. Counterbalance floating versus automatically splitting the next app. Ask users to compare two invoices, then separately consult a calculator briefly and resume editing. Measure time from launch to correct answer or resumed edit, unintended layout changes and unaided joins. If automatic splitting improves both tasks in both groups without more corrections, that challenges floating by default.

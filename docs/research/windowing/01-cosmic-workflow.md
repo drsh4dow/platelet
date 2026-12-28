@@ -1,0 +1,13 @@
+# COSMIC separates “put this here” from “arrange future windows”
+
+**Evidence:** System76’s [Pop!_OS 24.04 LTS guide](https://support.system76.com/articles/pop-basics#automatic-window-tiling), release description and COSMIC Epoch 1.0.0 panel implementation document available actions. They do not measure whether newcomers find them.
+
+## What the user can discover
+
+- **“Put these two side by side.”** System76 describes dragging a floating window to a display edge to snap it to a half or quarter. Automatic tiling has a separate panel toggle. When rearranging tiled windows, visual hints show the destination; dropping directly onto another window creates a stack ([release guide, Desktop Environment Highlights](https://system76.com/blog/post/pop-24-04-lts-upgrade)).
+- **“Keep arranging apps here.”** The [basics guide](https://support.system76.com/articles/pop-basics#automatic-window-tiling) directs users to the top-right tiling icon and **Tile current workspace**. The same [applet](https://github.com/pop-os/cosmic-applets/blob/epoch-1.0.0/cosmic-applet-tiling/src/window.rs#L293-L340) exposes **New workspace behavior**, with [Tiled and Floating choices](https://github.com/pop-os/cosmic-applets/blob/epoch-1.0.0/cosmic-applet-tiling/src/window.rs#L95-L109). A [pinned tiled workspace stays pinned and tiled across reboot](https://system76.com/blog/post/pop-24-04-lts-upgrade).
+- **“Make one exception, then swap two windows.”** The [panel shortcut list](https://github.com/pop-os/cosmic-applets/blob/epoch-1.0.0/cosmic-applet-tiling/src/window.rs#L316-L355) advertises toggling floating. The [shortcut guide](https://support.system76.com/articles/pop-cosmic-keyboard-shortcuts#manage-tiled-windows) distinguishes Super+G (window) from Super+Y (workspace) and teaches Super+X then direction for swap. Launch context also matters: [launching from the launcher with a stack active adds the app to that stack](https://support.system76.com/articles/pop-basics#window-stacking).
+
+**Inference for Platelet:** A half-screen preview can show exactly where a window will land while leaving the next launch ambiguous. COSMIC gives workspace policy a named control, but the user must first find its icon. If an edge drop changes future placement, explain that consequence during the drag.
+
+**Proposed test:** Give first-time users two floating apps to arrange side by side. Randomize geometry-only previews versus previews also naming the next launch behavior. Before opening a third app, ask users to predict which windows will resize. Equal or worse prediction accuracy with the added cue would challenge its value.
