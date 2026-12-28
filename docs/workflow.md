@@ -1,0 +1,63 @@
+# Working on Platelet
+
+From the root on Linux with Git, Clang and [pinned Blood](upgrading.md#two-workspaces), run `blood pkg fetch`. Use one writer per store. Set `out` to a private directory outside the checkout for binaries and logs.
+
+For custom caches or [tools/terminal](../tools/terminal), set `BLOOD_PKG_CACHE` to an absolute external directory. Purity ignores `BLOOD_CACHE_DIR` and `XDG_CACHE_HOME`; the terminal script can default to a rejected in-tree path.
+
+## Test the change
+
+Find the owner with `blood map src/shell/shell` or `blood show --callers core.Core.turn`. Iterate with `blood test PATH`. Inspect `--list`: a source file normally reaches sibling tests and one-hop callers. Use `--all-reaching` for indirect callers. See `blood guide testing`.
+
+- Assert observable results against an independent expectation: recipients, order, bytes, pixels or absent effects. Wait for a condition with a deadline. Keep failing inputs and replay data.
+- For fixes, show the intended failure before and a pass after. For state-machine proofs, trust and resource boundaries, and verification tools, retain executable negative controls. A planted fault must trip the intended check.
+- Prove state-machine safety and liveness with `verify`. Require `.Proved`. Cover refusals, idle steps, failures and recovery. Test scheduling and device assumptions live. Compare production transitions and ordered effects with the [model](../src/compositor/core/sim/flood_tests.blood).
+- Bound exploration before allocation. Confirm hash matches by exact state equality. Check restored successors against fresh runs. Validate reductions on complete small cases, including progress and counterexamples.
+
+## Finish
+
+For code, rerun affected tests on the final edit, run `blood check` and `blood lint`, then build and exercise affected shipping binaries, e.g. `blood build platelet.main -o "$out/platelet"`.
+
+| Change | Also check |
+| --- | --- |
+| Production code, manifests, dependencies or purity | `blood run purity.main` checks development builds. Inspect shipping binaries for native changes. |
+| ABI, concurrency, arithmetic limits, performance or budgets | `blood test --release` on affected cases |
+| Shared contracts, compiler or uncertain reach | [Full suite](#bench). Compare inventory, skips, refusals and results. |
+| Generated inputs or tools | [Regenerate](#generated-files) and test consumers. |
+| Proofs, workers, drivers or performance | Run relevant controls, [regression](#bench) and [measurements](#measurement). |
+| Docs only | Verify links, anchors, renamed references and changed commands. |
+
+Review `git status --short`, new files and `git diff --check`. Report commands, modes, results and unverified behavior.
+
+## Bench
+
+Build once: `blood build bench.main --dev -o "$out/bench"`.
+
+- `"$out/bench" verify full` permits cached passes. Use `verify fresh` to execute every test.
+- `"$out/bench" regression` runs pinned proofs and a GPU-free `foot` session in development mode. See [prerequisites](../tools/terminal) except Vulkan. The [session](../tools/bench/regression.blood) checks allocating turns only during typing and idle. It misses buffer copies. Input-to-socket timing ends before display.
+
+For a shipping build smoke test without drawing:
+
+```sh
+printf '%s\n' 'monitor DP-1 320x240@60' 'limit 3s' 'until still' \
+  'expect DP-1.frames = 1' > "$out/idle.txt"
+"$out/platelet" --headless "$out/idle.txt" --gpu none
+```
+
+Expecting zero must fail with the observed count and exit 1. Inspect other scripts first: they can launch commands.
+
+## Generated files
+
+Edit inputs. Compare outputs, check for obsolete files and repeat for stability.
+
+- Wayland: [standalone generator](upgrading.md#two-workspaces). X11: `blood run x11gen.main -- --check`. Omit `-- --check` to write, then recheck.
+- Keyboard: `blood run keymap.main` [checks text and modifiers](../tools/keymap/main.blood).
+- Shaders: `blood run shaders.main` writes files. Compare bytes in a disposable checkout with the intended `glslc`.
+- Unicode: verify the [input digest](../licenses/unicode/ORIGIN), then compare `blood run letters.main -- composed UnicodeData.txt` stdout with [the table](../src/shell/widgets/text/composed.blood).
+
+## Measurement
+
+Justify optimizations with comparable before/after runs (`blood guide perf`). Hold workload, hardware, display settings and build mode constant. Record revisions, sample counts, spread, tails and failures.
+
+- For each [hot path](invariants.md#hot-paths), warm up, then wrap the operation in a private test function with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`. Assert [completed work](../src/compositor/core/sim/steady_tests.blood) on each thread. Plant an allocation or copy to check the counter. Measure arenas, native allocations and GPU transfers separately.
+- Stall a live peer or fill its queue. Show the critical thread returns and serves other work before the peer resumes.
+- On a shipping build, `platelet probe --json` checks routes off screen. **Only with explicit permission:** `platelet probe --seconds N --json` takes over the display. Inspect [refresh and driver evidence](../src/compositor/platelet/findings.blood).

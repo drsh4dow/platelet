@@ -35,9 +35,14 @@ _Avoid_: Active output, focused monitor
 **Captured mouse**:
 A mouse that a game holds in one place or inside a part of its window. Super+Escape always gives it back to the person, together with shortcuts that the app holds. The game gets it again when the person clicks on it.
 _Avoid_: Pointer lock, grab
+
 **Compositor**:
 The part of Platelet that owns the screen, input and windows. The session lasts as long as it does.
 _Avoid_: Window manager, display server
+
+**Compositor turn**:
+One round in which the **compositor** handles a bounded batch of ready work and decides what changes. Several turns can pass between pictures on a monitor.
+_Avoid_: Frame, refresh
 
 **Surface**:
 A rectangle that an app draws into and changes all at once. A window has at least one, and so do menus and mouse cursors.
@@ -70,6 +75,7 @@ _Avoid_: Menu, run dialog, application grid
 **Early keys**:
 What a person types between calling the **launcher** and the moment its panel has the keyboard. The launcher gets them, and no window does.
 _Avoid_: Type-ahead, key buffer
+
 **Direct display**:
 Showing a window's own image on a monitor without the **compositor** redrawing it. A fullscreen game uses it whenever the hardware allows.
 _Avoid_: Direct scanout, bypass, unredirect
@@ -186,3 +192,6 @@ _Avoid_: Triple buffering, prerendering
 **Display submission**:
 One request from the **compositor** to show a picture on a particular monitor. Showing the same image again is a new submission, even if the monitor reports the same refresh number.
 _Avoid_: Flip, refresh, kernel attempt
+
+**Display read**:
+The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
