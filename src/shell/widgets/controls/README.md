@@ -52,8 +52,11 @@ and outline assertions.
 
 ## Evidence and limits
 
-- Development and release: five control tests passed. A one-unit input origin
+- Development and release: five control tests passed. A one-device-pixel input origin
   error left the focused raster unchanged and failed the recipient sweep.
+  The sweep checks every pixel center at 100%, 150% and 200%, plus one
+  pixel outside each edge. Excluding [31.5, 32) from the hit area alone
+  failed the sweep at 200%; restoring the control passed all five tests.
   Suppressing focus lost the outline. Clearing physical column 90 at 150%
   changed the digest with both neighbors intact. A stale reset initially
   re-enabled generation 7 after 8; both providers now reject it.
