@@ -716,3 +716,159 @@ test "a handoff cannot exceed descriptor limits or reach a later round" {
         assert k.lines[0].got_fds.len() == limit && k.lines[1].got_fds.is_empty()
     }
 }
+
+priv fn Desk.engine(d: Desk) -> (core.ClientId, std.os.Fd) needs { Host } fails { SocketError } {
+    let opened = provide { Sockets.Live(d.entrance) } { d.connections.with { mut cs => try cs.open_engine() } }
+    opened?
+}
+
+test "only the preassigned engine socket joins as Engine before its first request" {
+    provide { std.sys.Host, Host, os.Waiting } { provide { os.Polling.Live } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let ordinary = App.connect(d.path())?
+        defer ordinary.close()
+        let told = events()
+        d.turn(mut told)
+        let app = core.ClientId { raw: 0 }
+        assert told == [core.ClientEvent.Joined { client: app, link: .App }]
+        told.clear()
+        provide { Sockets.Live(d.entrance) } { d.connections.with { mut cs => cs.revoke_engine(app) } }
+        let (client, child) = d.engine()?
+        let engine = App { stream: os.UnixStream.over(move child)? }
+        defer engine.close()
+        engine.ask(1, 1, [2], [])
+        d.turn(mut told)
+        assert told == [core.ClientEvent.Joined { client, link: .Engine }, .Request { client }]
+        assert engine.hear().bytes.view_of() == message(1, 1, [2]).view_of()
+        let quiet = ordinary.hear()
+        assert !quiet.ended && quiet.bytes.is_empty()
+        assert !d.connections.with({ mut cs => cs.has_shell() })
+        told.clear()
+        d.usual_turn(mut told)
+        assert told.is_empty() && !d.wakes()?
+    } }
+}
+
+priv fn Desk.refuses_engine(d: Desk) -> bool needs { Host } {
+    match move (try d.engine()) {
+        .Err(e) => e == .NoRoom
+        .Ok(pair) => {
+            let (_, child) = move pair
+            std.os.close_quiet(move child)
+            false
+        }
+    }
+}
+
+test "the preassigned engine is exclusive until retirement and a late exit cannot revoke its successor" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let m = blank()
+        provide { Sockets.Live(d.entrance), Live(d.connections) } {
+            let (first, child) = d.engine()?
+            let old = App { stream: os.UnixStream.over(move child)? }
+            defer old.close()
+            assert d.refuses_engine()
+            assert core.Clients.next(mut m) == .Some(.Joined { client: first, link: .Engine })
+            core.Clients.send(first, message(1, 0, [7]).view_of(), [])
+            old.ask(1, 1, [2], [])
+            d.connections.with { mut cs => cs.revoke_engine(first) }
+            let last = old.hear()
+            assert last.ended && last.bytes.is_empty()
+            assert d.refuses_engine()
+            assert core.Clients.next(mut m) == .Some(.Left { client: first, reason: .Dropped })
+            assert core.Clients.next(mut m).is_none() && d.refuses_engine()
+            core.Clients.flush()
+            let (second, other) = d.engine()?
+            let fresh = App { stream: os.UnixStream.over(move other)? }
+            assert second != first
+            assert core.Clients.next(mut m) == .Some(.Joined { client: second, link: .Engine })
+            d.connections.with { mut cs => cs.revoke_engine(first) }
+            core.Clients.send(first, message(1, 0, [8]).view_of(), [])
+            core.Clients.send(second, message(1, 0, [9]).view_of(), [])
+            core.Clients.flush()
+            assert fresh.hear().bytes.view_of() == message(1, 0, [9]).view_of()
+            fresh.close()
+            assert core.Clients.next(mut m) == .Some(.Left { client: second, reason: .Closed })
+            assert core.Clients.next(mut m).is_none()
+            core.Clients.flush()
+            assert d.connections.with({ mut cs => cs.wake(0).is_none() })
+        }
+    }
+}
+
+test "a failed preassigned engine launch leaves no client and adoption cannot promote another socket" {
+    provide { std.sys.Host, Host } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let (server, other) = std.os.unix_pair_nonblocking()?
+        let raw = std.os.into_raw(move server)
+        provide { Sockets.Live(d.entrance) } {
+            assert !d.connections.with({ mut cs => cs.adopt(std.os.from_raw(raw), .Engine) })
+        }
+        let peer = App { stream: os.UnixStream.over(move other)? }
+        defer peer.close()
+        assert peer.hear().ended
+        let (client, child) = d.engine()?
+        provide { Sockets.Live(d.entrance) } { d.connections.with { mut cs => cs.revoke_engine(client) } }
+        std.os.close_quiet(move child)
+        let told = events()
+        d.turn(mut told)
+        assert told.is_empty()
+        let (fresh, child) = d.engine()?
+        std.os.close_quiet(move child)
+        d.turn(mut told)
+        assert told == [core.ClientEvent.Joined { client: fresh, link: .Engine }, .Left { client: fresh, reason: .Closed }]
+    }
+}
+
+/// GetRegistry(2) on the inherited descriptor, with no named display or bus.
+priv const ENGINE_PROBE: str = r#"#!/bin/sh
+[ "$WAYLAND_SOCKET" = 3 ] && [ -z "$WAYLAND_DISPLAY$DISPLAY$DBUS_SESSION_BUS_ADDRESS" ] || exit 1
+[ -S /proc/self/fd/3 ] && [ ! -S /proc/self/fd/4 ] || exit 2
+printf '\001\000\000\000\001\000\014\000\002\000\000\000' >&3
+"#
+
+test "a preassigned engine child inherits WAYLAND_SOCKET and its exit closes the last copy" {
+    provide { std.sys.Host, Host, std.Unsafe, os.Spawn, os.Waiting } {
+        let dir = runtime_dir()?
+        defer dir.close()?
+        let fixture = std.r#test.TempDir.with_prefix("im")?
+        defer fixture.close()?
+        let program = "${fixture.path()}/engine"
+        std.sys.write_text(program, ENGINE_PROBE)?
+        let file = std.sys.Fs.open(program, .Read)?
+        defer std.os.close_quiet(move file)
+        std.os.fchmod(file.borrow().raw_fd(), 0o700)?
+        let d = Desk.open(dir.path(), Limits {})?
+        defer d.close()
+        let (client, child) = d.engine()?
+        let started = try os.with_socket(program, child.borrow().raw_fd(), ["WAYLAND_SOCKET=3"])
+        std.os.close_quiet(move child)
+        let pid = started?
+        defer os.reap(pid)
+        let watch = std.os.from_raw(os.Spawn.watch(pid, 0)?)
+        defer std.os.close_quiet(move watch)
+        let w = os.Watched.new()
+        w.add(watch.borrow().raw_fd())
+        w.sleep(5000)?
+        assert w.any_ready()
+        provide { Sockets.Live(d.entrance), Live(d.connections) } {
+            let m = blank()
+            assert core.Clients.next(mut m) == .Some(.Joined { client, link: .Engine })
+            assert core.Clients.next(mut m) == .Some(.Request { client })
+            assert m.object == 1 && m.opcode == 1 && m.body.view_of() == [2, 0, 0, 0] && m.descriptors == 0
+            core.Clients.flush()
+            assert core.Clients.next(mut m) == .Some(.Left { client, reason: .Closed })
+            core.Clients.flush()
+        }
+    }
+}
