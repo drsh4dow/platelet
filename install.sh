@@ -5,7 +5,7 @@ umask 022
 usage='usage: ./install.sh [restore DIR | remove]
 
 Builds an optional Platelet entry for login managers that list Wayland sessions.
-Leaves the previous desktop and login defaults alone. Log out of Platelet first.
+Leaves the previous desktop and login defaults alone. Updates take effect at next login. Log out before removal.
   DESTDIR=DIR ./install.sh   build a complete set in a private folder
   ./install.sh restore DIR   install or roll back from a trusted saved set, without rebuilding
   ./install.sh remove        remove unchanged Platelet files
@@ -103,7 +103,28 @@ ensure_folder() {
     done
 }
 
-# The login and compositor hold shared locks. Also guard upgrades from versions before the lock.
+# Older sessions reopen helpers by name. Allow replacement only when the
+# running compositor retains both inodes, including across a second update.
+retained() (
+    while read -r pid; do
+        case $pid in ''|*[!0-9]*) return 1 ;; esac
+        case $(readlink "/proc/$pid/exe") in
+            /usr/bin/platelet|"/usr/bin/platelet (deleted)") ;;
+            *) continue ;;
+        esac
+        shell=no auth=no
+        for fd in /proc/"$pid"/fd/*; do
+            case $(readlink "$fd") in
+                /usr/lib/platelet/shell|"/usr/lib/platelet/shell (deleted)") shell=yes ;;
+                /usr/lib/platelet/auth|"/usr/lib/platelet/auth (deleted)") auth=yes ;;
+            esac
+            if [ "$shell" = yes ] && [ "$auth" = yes ]; then return 0; fi
+        done
+    done < "$1/cgroup.procs"
+    return 1
+)
+
+# Login and compositor startup hold shared locks until verification completes.
 exclusive() {
     straight "$sums" || stop "Refusing a link in the installation path."
     ensure_folder usr/lib/platelet
@@ -111,7 +132,10 @@ exclusive() {
     flock -xn 9 || stop "Platelet is running or being updated. Log out and retry."
     if [ -z "$root" ]; then
         for running in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/session.slice/platelet.service; do
-            if [ -e "$running" ]; then stop "Platelet is running. Log out before changing the installation."; fi
+            [ -e "$running" ] || continue
+            if [ "$1" != put ] || ! retained "$running"; then
+                stop "Platelet is running. Log out before changing the installation."
+            fi
         done
     fi
 }
@@ -129,7 +153,7 @@ place() {
 
 put() {
     stage=$1
-    exclusive
+    exclusive put
     free
     part=
     scratch=$(mktemp -d)
@@ -154,7 +178,7 @@ put() {
 }
 
 delete() {
-    exclusive
+    exclusive delete
     listed || stop "The installed file list changed. Retry."
     kept=
     for name in $names; do

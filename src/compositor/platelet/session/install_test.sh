@@ -126,8 +126,16 @@ check "incomplete set changes nothing" [ "$(sums)" = "$updated" ]
     run remove
     [ "$got" = 1 ] || exit 1
     [ "$(sums)" = "$updated" ]
-) || check "an active session prevents update and removal" false
+) || check "login validation prevents update and removal" false
 VERSION=1
+
+new retained
+(
+    exec 7< "$root/usr/lib/platelet/shell" 8< "$root/usr/lib/platelet/auth"
+    VERSION=2 run
+    [ "$got" = 0 ] && [ "$(cat <&7)" = "program 1" ] && [ "$(cat <&8)" = "program 1" ] &&
+        grep -qx 'program 2' "$root/usr/lib/platelet/shell" && grep -qx 'program 2' "$root/usr/lib/platelet/auth"
+) || check "updates preserve the open shell and authentication pair" false
 
 new mode
 chmod 644 "$root/usr/lib/platelet/auth"
