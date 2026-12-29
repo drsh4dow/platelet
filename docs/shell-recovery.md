@@ -20,3 +20,22 @@ The [supervisor](../src/compositor/platelet/supervision.blood) owns one child. I
 - [Shell receiver](../src/shell/shell/desktop_tests.blood): an incomplete first publication and duplicate, zero or skipped serials cannot release an acknowledgment or change the published windows. The missing-initial-state test failed on the previous receiver.
 - [Linux processes](../src/compositor/platelet/installation_tests.blood): open executable fixtures, rename replacements over both files, and execute the retained pair using the production socket launchers. Exit codes distinguish both roles and releases. Opening the next pair selects the replacements. The [installer test](../src/compositor/platelet/session/install_test.sh) uses a private destination and stand-in builds.
 - The focused Blood run passed 117 tests, including shell supervision, frame readers, input, session, wire and manifest tests. The shell package passed 70 tests. These runs do not exercise a system installation, real PAM authentication, physical displays or suspend.
+
+## Logout after an upgrade
+
+The compositor's descriptors disappear before systemd runs its stop hook. The
+[unit](../src/compositor/platelet/session/platelet.service) stages its own
+mode-0700 cleanup executable under the shared installation lock before starting
+the compositor. Systemd keeps the private runtime directory through
+`ExecStopPost`, including failed starts and abnormal exits. Preparation first
+removes the previous copy and publishes the new one by rename. If preparation
+fails there is no fallback to an unrelated installed version. This requires
+space for one executable and permission to execute in the user runtime directory.
+
+Before the repair the [isolated fixture](../src/compositor/platelet/session/cleanup_test.sh)
+observed v2 cleanup for a v1 session. After the repair the fixture ran the
+unit's commands against temporary executables for success, nonzero exit and
+signal results. Each selected v1 cleanup and v2 on the next start. It also
+checked failure to stage a replacement. All 25 login and installation tests
+passed. The fixture substitutes paths and service results; it does not start a
+user manager or change the installed desktop.
