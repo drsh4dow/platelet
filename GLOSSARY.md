@@ -12,12 +12,6 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
-**Chooser**:
-A window where a person selects files or folders to open, or a destination for saving.
-
-**Parent window**:
-The window that requested a **chooser**. A modal chooser receives attempts to use that window until the chooser closes. Other windows remain usable.
-
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
@@ -226,3 +220,6 @@ _Avoid_: Flip, refresh, kernel attempt
 
 **Display read**:
 The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
+
+**Pairing**:
+A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
