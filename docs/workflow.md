@@ -15,7 +15,9 @@ Find the owner with `blood map src/shell/shell` or `blood show --callers core.Co
 
 ## Finish
 
-For code, rerun affected tests on the final edit, run `blood check` and `blood lint`, then build and exercise affected shipping binaries, e.g. `blood build platelet.main -o "$out/platelet"`.
+Run `tools/check-markdown "$(git merge-base main HEAD)"` for a branch targeting main, or pass the relevant base commit. The [check](../tools/check-markdown) compares indexed and non-ignored untracked paths with that commit. Limit new Markdown to concise, scoped `AGENTS.md` files. Exercise the check with `tools/test-markdown` (Python 3 and Git).
+
+For code, rerun affected tests on the final edit, run `blood check` and `blood lint`, then build and exercise affected shipping binaries, e.g. `blood build desktop.main -o "$out/platelet"`.
 
 | Change | Also check |
 | --- | --- |
@@ -35,15 +37,22 @@ Build once: `blood build bench.main --dev -o "$out/bench"`.
 - `"$out/bench" verify full` permits cached passes. Use `verify fresh` to execute every test.
 - `"$out/bench" regression` runs pinned proofs and a GPU-free `foot` session in development mode. See [prerequisites](../tools/terminal) except Vulkan. The [session](../tools/bench/regression.blood) checks allocating turns only during typing and idle. It misses buffer copies. Input-to-socket timing ends before display.
 
-For a shipping build smoke test without drawing:
+## Diagnostics and shipping
+
+Build the optional [diagnostics runner](../src/compositor/diagnostics/main.blood) separately. Inspect scripts before running them: they can launch commands.
 
 ```sh
+blood build diagnostics.main -o "$out/diagnostics"
 printf '%s\n' 'monitor DP-1 320x240@60' 'limit 3s' 'until still' \
   'expect DP-1.frames = 1' > "$out/idle.txt"
-"$out/platelet" --headless "$out/idle.txt" --gpu none
+"$out/diagnostics" --headless "$out/idle.txt" --gpu none
 ```
 
-Expecting zero must fail with the observed count and exit 1. Inspect other scripts first: they can launch commands.
+Expecting zero must fail with the observed count and exit 1. Use the runner for [record and replay](../src/compositor/diagnostics/simulate/offline.blood), [previews](../src/compositor/diagnostics/preview.blood) and [fault injection](../src/compositor/diagnostics/usage.blood). The installed desktop keeps its live probe and refuses diagnostic commands and test flags.
+
+Run `blood run purity.main` to check the [shipping dependencies](../tools/purity/shipping.blood) and development binaries. Run [tools/test-shipping](../tools/test-shipping) for scripted input, refused presentations, [replay and changed traces](../src/compositor/diagnostics/replay_test.sh), CLI refusals and a private release installation. `tools/test-shipping --stage STAGE` reruns just the payload checks and negative controls on a private copy.
+
+Use [tools/check-shipping](../tools/check-shipping) `STAGE [INSTALLED_ROOT]` on a trusted dedicated `DESTDIR` tree. It inspects activation registrations and binaries and invokes the desktop. Supply a second root to compare an installation with the stage from the same build. Unrelated system files are allowed outside the private helper directory. A copied tree exercises the comparison only; verify the installed system separately.
 
 ## Xwayland process lifetime
 

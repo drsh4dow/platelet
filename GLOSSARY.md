@@ -31,6 +31,9 @@ The identity Core assigns to a **workspace** until it disappears. Moving or renu
 A **workspace** temporarily hosted by another monitor while its home monitor is unplugged. Its temporary number can differ from its home number.
 _Avoid_: Orphan, moved workspace
 
+**Workspace overflow**:
+**Guests** beyond the ten numbered slots on a monitor. They keep their home labels and can be selected by **workspace lifetime**.
+
 **Minimized window**:
 A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
 _Avoid_: Covered window
@@ -154,7 +157,7 @@ An image that the display hardware places on a monitor by itself. **Direct displ
 _Avoid_: Layer, plane, overlay
 
 **Virtual monitor**:
-A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `platelet --headless` runs on it.
+A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `diagnostics --headless` runs on it.
 _Avoid_: Headless output, fake monitor
 
 **Drawing deadline**:
@@ -167,7 +170,7 @@ An app's request to hear when it can draw again. A covered window on the shown w
 What an app hears about a particular commit: when it reached a monitor, or that it was discarded.
 
 **Stretch**:
-A part of a `platelet --headless` script that is measured on its own.
+A part of a `diagnostics --headless` script that is measured on its own.
 _Avoid_: Phase, section, span
 
 **Scene**:
@@ -220,3 +223,6 @@ _Avoid_: Flip, refresh, kernel attempt
 
 **Display read**:
 The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
+
+**Pairing**:
+A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
