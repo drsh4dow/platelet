@@ -31,6 +31,9 @@ The identity Core assigns to a **workspace** until it disappears. Moving or renu
 A **workspace** temporarily hosted by another monitor while its home monitor is unplugged. Its temporary number can differ from its home number.
 _Avoid_: Orphan, moved workspace
 
+**Workspace overflow**:
+**Guests** beyond the ten numbered slots on a monitor. They keep their home labels and can be selected by **workspace lifetime**.
+
 **Minimized window**:
 A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
 _Avoid_: Covered window
@@ -93,6 +96,10 @@ The part of the **shell** where people can change common settings, such as volum
 The part of the **shell** where people can start apps, find windows and switch workspaces.
 _Avoid_: Menu, run dialog, application grid
 
+**Favorite**:
+An app that a person keeps on the first page of the **launcher**, in an order of their own. While the app isn't installed, its favorite keeps its place and starts nothing.
+_Avoid_: Pinned app, bookmark
+
 **Early keys**:
 What a person types between calling the **launcher** and the moment its panel has the keyboard. The launcher gets them, and no window does.
 _Avoid_: Type-ahead, key buffer
@@ -154,7 +161,7 @@ An image that the display hardware places on a monitor by itself. **Direct displ
 _Avoid_: Layer, plane, overlay
 
 **Virtual monitor**:
-A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `platelet --headless` runs on it.
+A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `diagnostics --headless` runs on it.
 _Avoid_: Headless output, fake monitor
 
 **Drawing deadline**:
@@ -167,7 +174,7 @@ An app's request to hear when it can draw again. A covered window on the shown w
 What an app hears about a particular commit: when it reached a monitor, or that it was discarded.
 
 **Stretch**:
-A part of a `platelet --headless` script that is measured on its own.
+A part of a `diagnostics --headless` script that is measured on its own.
 _Avoid_: Phase, section, span
 
 **Scene**:
