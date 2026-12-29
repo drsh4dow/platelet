@@ -217,3 +217,6 @@ _Avoid_: Flip, refresh, kernel attempt
 
 **Display read**:
 The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
+
+**Screenshot**:
+A still image of one monitor, a region on that monitor or one isolated window. A region uses upright pixels after monitor rotation. A window includes only its own content, even when another window covers it.
