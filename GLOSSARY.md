@@ -21,12 +21,24 @@ Room shared by two sides, next to each other or on top of each other. Each side 
 _Avoid_: Container, node
 
 **Workspace**:
-A set of windows shown together on one monitor. Every monitor has its own ten, which stay its own while it is unplugged. Each workspace is tiling or floating, which decides how new windows open in it; any window can still be switched individually.
+A set of windows you can switch to together on one monitor. It is empty when its last window leaves, including through minimization.
 _Avoid_: Virtual desktop, desktop
 
 **Guest**:
-A **workspace** of an unplugged monitor that another monitor shows in the meantime, under the number it has at home.
+A **workspace** temporarily hosted by another monitor while its home monitor is unplugged. Its temporary number can differ from its home number.
 _Avoid_: Orphan, moved workspace
+
+**Minimized window**:
+A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
+_Avoid_: Covered window
+
+**Inventory entry**:
+One stay of a **minimized window** in **Inventory**. Restoring and minimizing the same window creates a new entry.
+_Avoid_: Window ID, icon
+
+**Inventory**:
+The desktop-wide collection of **minimized windows**. They belong to no **workspace** until restored.
+_Avoid_: Hidden workspace
 
 **Monitor in use**:
 The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard.
@@ -71,8 +83,11 @@ _Avoid_: Presentation time
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
 
+**Quick controls**:
+The part of the **shell** where people can change common settings, such as volume, without opening Settings.
+
 **Launcher**:
-The part of the **shell** that finds an app by a few letters and starts it.
+The part of the **shell** where people can start apps, find windows and switch workspaces.
 _Avoid_: Menu, run dialog, application grid
 
 **Early keys**:
@@ -98,6 +113,10 @@ _Avoid_: Plugin, script
 **Chord**:
 A key or mouse button together with the modifiers held for it, such as Super+Shift+Q.
 _Avoid_: Shortcut, hotkey, combo
+
+**Session coordinator**:
+The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
+_Avoid_: Shell, compositor
 
 **Login session**:
 One person's stay at one screen and keyboard, from logging in to logging out, as systemd-logind records it. The **compositor** takes over the display on its behalf.
