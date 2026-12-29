@@ -24,6 +24,9 @@ _Avoid_: Container, node
 A set of windows you can switch to together on one monitor. It is empty when its last window leaves, including through minimization.
 _Avoid_: Virtual desktop, desktop
 
+**Workspace lifetime**:
+The identity Core assigns to a **workspace** until it disappears. Moving or renumbering preserves it. Reusing a slot starts another lifetime. A numbered shortcut selects the current occupant.
+
 **Guest**:
 A **workspace** temporarily hosted by another monitor while its home monitor is unplugged. Its temporary number can differ from its home number.
 _Avoid_: Orphan, moved workspace
@@ -217,3 +220,6 @@ _Avoid_: Flip, refresh, kernel attempt
 
 **Display read**:
 The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
+
+**Pairing**:
+A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
