@@ -1,0 +1,152 @@
+namespace platelet
+
+linear struct DocumentBus { folder: std.r#test.TempDir, dir: std.os.Fd, listener: std.os.Fd, path: str }
+
+priv fn document_bus() -> DocumentBus needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let folder = std.r#test.TempDir.with_prefix("pl")?
+    errdefer folder.close() ?? ()
+    let dir = std.os.open(folder.path(), std.os.O_RDONLY, 0)?
+    errdefer std.os.close_quiet(move dir)
+    let path = "/proc/self/fd/${dir.borrow().raw_fd()}/bus"
+    let listener = std.os.unix_listen(path, 16)?
+    errdefer std.os.close_quiet(move listener)
+    std.os.set_nonblocking(listener)?
+    DocumentBus { folder: move folder, dir: move dir, listener: move listener, path }
+}
+
+fn DocumentBus.close(move p: DocumentBus) needs { std.sys.Fs, std.os.Libc } {
+    let DocumentBus { folder, dir, listener, .. } = move p
+    std.os.close_quiet(move listener)
+    std.os.close_quiet(move dir)
+    folder.close() ?? ()
+}
+
+/// Lets the next connection in and returns it with the last call that came over it.
+fn DocumentBus.accepts(p: DocumentBus, mut s: Starts) -> (std.os.Fd, wire.dbus.Message) needs { std.os.Libc, seat.Host, os.Polling } fails { std.os.Errno, wire.dbus.Fault } {
+    let peer = std.os.accept_nonblocking(p.listener)?
+    errdefer std.os.close_quiet(move peer)
+    let fd = peer.borrow().raw_fd()
+    let _ = received(fd)?
+    let _ = std.os.Libc.write(fd, std.bytes.of_str("DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n"))?
+    let _ = s.hear()
+    let calls = received(fd)?
+    let hello = wire.dbus.Message { kind: .Reply, sender: bus.NAME, serial: 1, reply_to: 1 }
+    hello.push_text(":1.9")
+    says(peer, hello)?
+    let _ = s.hear()
+    // The message with a file comes only after that answer.
+    while (try received(fd)) is .Ok(more) { for byte in more { calls.push(byte) } }
+    let at = 7u64
+    loop {
+        let end = at + wire.dbus.Message.size(calls[at..])?
+        if end == calls.len() { break }
+        at = end
+    }
+    let m = wire.dbus.Message.decode(calls[at..], if calls[at..].len() > 0 && s.slots.items[0].phase is .Asking(_) { 1 } else { 0 })?
+    (move peer, move m)
+}
+
+priv fn says(fd: std.os.Fd, m: wire.dbus.Message) needs { std.os.Libc } fails { std.os.Errno } { let _ = std.os.Libc.write(fd.borrow().raw_fd(), m.encode().view_of())? }
+
+priv const HERE: str = "org.freedesktop.DBus.Error."
+
+test "an error is a sure failure only if no document can have been opened" {
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } {
+        let p = document_bus()?
+        defer p.close()
+        let s = Starts.new(p.path.clone(), AppSession.new("wayland-test", "test.service", []))
+        defer s.close()
+        let earlier = StartedApp { stamp: 3, number: 3 }
+        s.apps.record(earlier, "earlier.service")
+        s.slots.items[0].app = earlier
+        let request = 0u32
+        for (sender, error, delivery) in [
+            (":1.7", "", core.Delivery.Sent)
+            (bus.NAME, "${HERE}ServiceUnknown", .Failed(.Refused))
+            (bus.NAME, "${HERE}AccessDenied", .Failed(.Refused))
+            (bus.NAME, "${HERE}Spawn.ChildExited", .Failed(.LaunchFailed))
+            (bus.NAME, "${HERE}NoReply", .Unconfirmed)
+            (bus.NAME, "${HERE}TimedOut", .Unconfirmed)
+            (":1.7", "${HERE}UnknownMethod", .Failed(.Refused))
+            // An app can pass on such an error for its second document.
+            (":1.7", "${HERE}AccessDenied", .Unconfirmed)
+            (":1.7", "${HERE}Spawn.Failed", .Unconfirmed)
+            (":1.7", "org.example.ReadError", .Unconfirmed)
+        ] {
+            request += 1
+            let target = core.LaunchGroup { request, items: 3 }
+            s.queue_open("org.exa-mple.Sheet", ["file:///a%FF", "file:///a%25FF"], target)?
+            assert s.hear().is_empty()
+            let (peer, call) = p.accepts(mut s)?
+            defer std.os.close_quiet(move peer)
+            assert call.destination == "org.exa-mple.Sheet" && call.path == "/org/exa_mple/Sheet"
+            assert call.interface == "org.freedesktop.Application" && call.member == "Open"
+            let c = call.arguments("asa{sv}")?
+            assert strings(mut c)? == ["file:///a%FF", "file:///a%25FF"]
+            // An answer to another call says nothing.
+            says(peer, wire.dbus.Message { kind: .Reply, sender: ":1.7", serial: 8, reply_to: call.serial + 1 })?
+            assert s.hear().is_empty() && s.completed().is_none()
+            says(peer, wire.dbus.Message { kind: if error.is_empty() { .Reply } else { .Error }, sender: sender.clone(), serial: 9, reply_to: call.serial, error: error.clone() })?
+            assert s.hear().is_empty() == (delivery == .Sent)
+            assert s.completed() == .Some(core.LaunchOutcome { target, delivery })
+            assert s.hear().is_empty()
+            if (try std.os.accept_nonblocking(p.listener)).ok() is .Some(again) { std.os.close_quiet(move again); assert false }
+            // A service of its own gets no unit from us, and leaves the one that had this place before.
+            assert s.apps.name(earlier) == .Some("earlier.service")
+        }
+    }
+}
+
+priv layer DocumentClock(now: view std.sync.Mutex<u64>): os.Polling needs { os.Polling } {
+    fn now() -> u64 { now.with { t => t } }
+    ..
+}
+
+test "only the portal's own answer about this request counts, and an open question never blocks recovery for long" {
+    let time = std.sync.Mutex.new(5u64)
+    defer { let _ = std.sync.Mutex.into_inner(move time) }
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } { provide { DocumentClock(time) } {
+        let p = document_bus()?
+        defer p.close()
+        let s = Starts.new(p.path.clone(), AppSession.new("wayland-test", "test.service", []))
+        defer s.close()
+        let file = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move file)
+        for (request, answer, delivery) in [(1u32, 0u32, core.Delivery.Sent), (2, 1, .Failed(.Refused)), (3, 2, .Unconfirmed), (4, 9, .Unconfirmed)] {
+            let target = core.LaunchGroup { request, items: 1 }
+            s.queue_file(events.Lent.of(file), target)?
+            assert s.hear().is_empty()
+            let (peer, call) = p.accepts(mut s)?
+            defer std.os.close_quiet(move peer)
+            assert call.member == "OpenFile" && call.descriptors == 1
+            let c = call.arguments("sha{sv}")?
+            assert c.text()?.is_empty() && c.descriptor()? == 0
+            let yes = wire.dbus.Message { kind: .Reply, sender: ":1.5", serial: 8, reply_to: call.serial }
+            yes.push_path("/request/1")
+            says(peer, yes)?
+            assert s.hear().is_empty() && s.completed().is_none()
+            // A person can take longer than any app may.
+            time.with { mut t => t += APP_ANSWER_NS + 1 }
+            for (sender, path) in [(":1.6", "/request/1"), (":1.5", "/request/2")] {
+                let other = wire.dbus.Message { kind: .Signal, sender: sender.clone(), serial: 9, path: path.clone(), interface: PORTAL_REQUEST, member: "Response" }
+                other.push_u32(0)
+                other.push_no_options()
+                says(peer, other)?
+            }
+            assert s.hear().is_empty() && s.completed().is_none()
+            if request == 4 {
+                s.broken = true
+                assert s.supervise().is_empty()
+                time.with { mut t => t += ANSWER_NS }
+                assert s.supervise() == [(target, core.ProgramFailure.NoAnswer)] && !s.broken
+            } else {
+                let over = wire.dbus.Message { kind: .Signal, sender: ":1.5", serial: 10, path: "/request/1", interface: PORTAL_REQUEST, member: "Response" }
+                over.push_u32(answer)
+                over.push_no_options()
+                says(peer, over)?
+                let _ = s.hear()
+            }
+            assert s.completed() == .Some(core.LaunchOutcome { target, delivery })
+        }
+    } }
+}
