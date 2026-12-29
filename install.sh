@@ -191,7 +191,7 @@ delete() {
 
 build() {
     say "Building Platelet. This can take a few minutes."
-    blood build platelet.main -o "$tree/usr/bin/platelet" || stop "the build failed, so nothing was installed."
+    blood build desktop.main -o "$tree/usr/bin/platelet" || stop "the build failed, so nothing was installed."
     for helper in shell auth portal; do
         blood build "$helper.main" -o "$tree/usr/lib/platelet/$helper" || stop "the $helper build failed, so nothing was installed."
     done
