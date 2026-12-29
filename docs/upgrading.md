@@ -4,12 +4,14 @@ Pin the exact [latest published stable release](https://github.com/anomalyco/blo
 
 ## Two workspaces
 
-[Install Blood](https://github.com/anomalyco/blood#readme) and use `blood toolchain install X.Y.Z` for a missing pin. Set `version` to the [root toolchain](../workspace.blood) without `v`. The [standalone generator](../tools/protogen/workspace.blood) has its own lock and currently lacks a pin. Until pinned, select the root version for every standalone command:
+[Install Blood](https://github.com/anomalyco/blood#readme) and use `blood toolchain install X.Y.Z` for a missing pin. Set `version` to the [root toolchain](../workspace.blood) without `v`. The [standalone generator](../tools/protogen/workspace.blood) has its own lock and the same pin. Use one dependency owner and change both pairs together. From the root, set `out` to a private absolute directory outside this worktree. Give each workspace its own store with a single writer:
 
 ```sh
+unset BLOOD_TOOLCHAIN
+export BLOOD_DB="${out:?}/root" BLOOD_PKG_CACHE="$out/packages"
 blood --version && blood pkg fetch && (
   cd tools/protogen || exit 1
-  export BLOOD_TOOLCHAIN="${version:?set version to the root pin}"
+  export BLOOD_DB="$out/protogen"
   blood --version && blood pkg fetch && blood run protogen.main -- --check
 )
 ```
@@ -20,6 +22,12 @@ blood --version && blood pkg fetch && (
 2. Follow the target compiler’s `blood guide upgrading` in both workspaces. Preview updates and rewrites. Use `--allow-dirty` only for reviewed migration edits. Inspect both locks for source, digest and grant changes. Verify all `.Blood` commits against the release tag, including transitive entries.
 3. Pin both workspaces. Remove overrides and verify `blood --version` in each. Check the skill below.
 4. Run [final checks](workflow.md#finish), including fresh workspace tests, standalone checks and tests, generator comparisons, purity and builds of [installed programs](../install.sh). Recheck affected workloads and release currency.
+
+## Review and release
+
+In the upgrade PR explain each migration, the alternatives in upstream Blood and the observed results, including a failing control. Link [native allowance evidence](../CODING_STANDARDS.md#dependencies). Have affected owners review their changes and a maintainer accept the upgrade. Recheck the latest stable tag at handoff. If an upstream regression blocks migration, report the smallest reproducer with the exact pin, command and expected and observed results. Keep main on its working pin and hold release until current stable passes.
+
+Track each temporary app library patch with a reproducible diff against the pin, owner, upstream link, regression test and cleanup reminder. Justify each retained patch at every upgrade. Remove it at the first release containing the fix and rerun the test against unmodified upstream.
 
 ## Blood skill
 
