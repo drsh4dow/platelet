@@ -2,6 +2,7 @@
 # Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+sh "$repo/src/compositor/platelet/session/cleanup_test.sh" || exit 1
 work=$(mktemp -d) || exit 1
 trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 mkdir "$work/bin"
@@ -126,8 +127,16 @@ check "incomplete set changes nothing" [ "$(sums)" = "$updated" ]
     run remove
     [ "$got" = 1 ] || exit 1
     [ "$(sums)" = "$updated" ]
-) || check "an active session prevents update and removal" false
+) || check "login validation prevents update and removal" false
 VERSION=1
+
+new retained
+(
+    exec 7< "$root/usr/lib/platelet/shell" 8< "$root/usr/lib/platelet/auth"
+    VERSION=2 run
+    [ "$got" = 0 ] && [ "$(cat <&7)" = "program 1" ] && [ "$(cat <&8)" = "program 1" ] &&
+        grep -qx 'program 2' "$root/usr/lib/platelet/shell" && grep -qx 'program 2' "$root/usr/lib/platelet/auth"
+) || check "updates preserve the open shell and authentication pair" false
 
 new mode
 chmod 644 "$root/usr/lib/platelet/auth"
