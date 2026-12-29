@@ -40,6 +40,9 @@ _Avoid_: Pointer lock, grab
 The part of Platelet that owns the screen, input and windows. The session lasts as long as it does.
 _Avoid_: Window manager, display server
 
+**Clipboard owner**:
+The app that supplies the current selection when another app pastes. It can offer several formats for the same selection. Closing the owner clears the selection.
+
 **Compositor turn**:
 One round in which the **compositor** handles a bounded batch of ready work and decides what changes. Several turns can pass between pictures on a monitor.
 _Avoid_: Frame, refresh

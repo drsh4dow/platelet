@@ -1,0 +1,125 @@
+namespace os
+
+priv struct Stream { blocked: bool = false, contents: Vec<u8> = [], closed: u64 = 0 }
+
+priv layer Replay(s: view std.sync.Mutex<Stream>): events.clipboard.Channel {
+    fn read(pipe: events.Lent, mut into: [u8]) -> events.clipboard.Read {
+        let _ = pipe
+        s.with { mut state =>
+            if state.blocked { return events.clipboard.Read.Blocked }
+            let n = std.num.min(into.len(), state.contents.len())
+            for i in 0..n { into[i] = state.contents[i] }
+            state.contents = state.contents.slice(n, state.contents.len())
+            events.clipboard.Read.Bytes(n)
+        }
+    }
+
+    fn close(move pipe: events.Owned) {
+        pipe.unmake()
+        s.with { mut state => state.closed += 1 }
+    }
+}
+
+priv fn input(data: [u8], sim: view std.sync.Mutex<Stream>, live: bool) -> events.Owned needs { std.os.Libc, std.test.Asserts } fails { std.os.Errno } {
+    if !live {
+        sim.with { mut s => s.contents = [b for b in data] }
+        return events.Owned.made_up(1)
+    }
+    let (read, write) = std.os.unix_pair_nonblocking()?
+    defer std.os.close_quiet(move write)
+    assert (try std.os.Libc.write(write.borrow().raw_fd(), data)) == .Ok(data.len().to_i64())
+    events.Owned.of(move read)
+}
+
+priv fn deliveries(sim: view std.sync.Mutex<Stream>, live: bool) needs { events.clipboard.Channel, std.os.Libc, std.test.Asserts } fails { std.os.Errno } {
+    let r = events.clipboard.Receiver.new()
+    defer r.close()
+    let id: u64 = 0
+    for (format, mime, payload) in [
+        (events.clipboard.Format.Utf8, "text/plain;charset=utf-8", "one\r\ntwo é\n")
+        (.Uris, "text/uri-list", "file:///z%FF\r\nfile:///a%20b\r\n")
+        (.CopiedFiles, "x-special/gnome-copied-files", "cut\nfile:///z%FF\nfile:///a%20b")
+    ] {
+        id += 1
+        assert r.begin(format, input(payload, sim, live)?, 100, payload.len()) == .Some(id)
+        assert r.advance(id, 10) is .More
+        assert r.advance(id, 11) is .Sync
+        assert r.confirm(id - 1, 12) is .Stale
+        let result = r.confirm(id, 13)
+        assert result is .Done(kind, bytes) && kind.mime() == mime && bytes == std.bytes.of_str(payload)
+        assert r.confirm(id, 14) is .Stale
+    }
+}
+
+test "ordered file selections and text retain exact bytes and type across a round trip" {
+    let s = std.sync.Mutex.new(Stream {})
+    provide { std.os.Libc, Replay(s) } { assert (try deliveries(s, false)).is_ok() }
+    assert s.with({ mut state => state.closed }) == 3
+    provide { std.os.Libc, Clipboard } { assert (try deliveries(s, true)).is_ok() }
+    let _ = std.sync.Mutex.into_inner(move s)
+}
+
+priv fn interrupted(sim: view std.sync.Mutex<Stream>, live: bool) needs { events.clipboard.Channel, std.os.Libc, std.test.Asserts } fails { std.os.Errno } {
+    let r = events.clipboard.Receiver.new()
+    defer r.close()
+    assert r.begin(.Text, input("old", sim, live)?, 100, 3) == .Some(1)
+    assert r.watch(1).is_some()
+    assert r.advance(1, 1) is .More
+    r.cancel()
+    assert r.watch(1).is_none()
+    assert r.begin(.Text, input("other", sim, live)?, 100, 5) == .Some(2)
+    assert r.advance(1, 2) is .Stale
+    assert r.advance(2, 2) is .More
+    assert r.advance(2, 3) is .Sync
+    assert r.watch(2).is_none()
+    assert r.begin(.Text, input("busy", sim, live)?, 100, 4).is_none()
+    r.cancel()
+    assert r.confirm(2, 4) is .Stale
+
+    assert r.begin(.Text, input("overflow", sim, live)?, 100, 7) == .Some(3)
+    assert r.advance(3, 5) is .Failed
+    assert r.begin(.Text, input("late", sim, live)?, 10, 4) == .Some(4)
+    assert r.advance(4, 10) is .Failed
+    assert r.begin(.Text, input("new", sim, live)?, 100, 3) == .Some(5)
+    assert r.advance(5, 11) is .More
+    assert r.advance(5, 12) is .Sync
+    assert r.confirm(2, 13) is .Stale
+    let result = r.confirm(5, 14)
+    assert result is .Done(.Text, bytes) && bytes.view_of() == b"new"
+}
+
+test "owner loss before or after EOF discards pending bytes and frees the next slot" {
+    let s = std.sync.Mutex.new(Stream {})
+    provide { std.os.Libc, Replay(s) } { assert (try interrupted(s, false)).is_ok() }
+    assert s.with({ mut state => state.closed }) == 6
+    provide { std.os.Libc, Clipboard } { assert (try interrupted(s, true)).is_ok() }
+    let _ = std.sync.Mutex.into_inner(move s)
+}
+
+priv fn wake_paste(move read: events.Owned, move write: events.Owned, s: view std.sync.Mutex<Stream>, live: bool) needs { events.clipboard.Channel, std.os.Libc, std.test.Asserts } {
+    let r = events.clipboard.Receiver.new()
+    defer r.close()
+    assert r.begin(.Text, move read, 20, 1) == .Some(1)
+    assert r.advance(1, 1) is .Waiting
+    if live {
+        assert (try std.os.Libc.write(write.lend().raw(), b"x")) == .Ok(1)
+        std.os.close_quiet(write.take())
+    } else {
+        write.unmake()
+        s.with { mut stream => stream.blocked = false; stream.contents = [120] }
+    }
+    assert r.advance(1, 2) is .More
+    assert r.advance(1, 3) is .Sync
+    assert r.confirm(1, 20) is .Failed
+    assert r.confirm(1, 21) is .Stale
+}
+
+test "a blocked selection wakes for data and a delayed confirmation expires" {
+    provide { std.os.Libc } {
+        let (read, write) = std.os.unix_pair_nonblocking()?
+        let s = std.sync.Mutex.new(Stream { blocked: true })
+        provide { Replay(s) } { wake_paste(events.Owned.made_up(1), events.Owned.made_up(2), s, false) }
+        provide { Clipboard } { wake_paste(events.Owned.of(move read), events.Owned.of(move write), s, true) }
+        assert std.sync.Mutex.into_inner(move s).closed == 1
+    }
+}
