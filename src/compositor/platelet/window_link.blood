@@ -1,0 +1,129 @@
+namespace platelet
+
+/// The receiver can keep its sealed copy. Recheck the supervisor binding
+/// after the potentially slow file creation and immediately before send.
+fn publish_window(mut sender: os.Packet, bound: wire.capture.Stream, image: wire.cast.WindowImage, pixels: [u8], authorized: () -> bool) -> bool needs { os.Shm, os.SocketSys, std.os.Libc } {
+    if image.stream != bound || image.length() != .Some(pixels.len()) || sender.frame_bytes() != wire.cast.IMAGE_BYTES { return false }
+    let bytes = [0u8; 64]
+    if !image.encode(mut bytes) { return false }
+    let file = os.published(pixels) catch { std.os.Errno { .. } => return false }
+    defer std.os.close_quiet(move file)
+    authorized() && sender.attach(bytes, file.borrow())
+}
+
+/// Between preview turns, with exclusive access to a software session,
+/// its painter, and a fresh image endpoint bound to this stream. The owner
+/// serializes cancellation with the final send and closes on any send error.
+fn send_window_copy(mut session: core.Session, reference: view std.sync.Mutex<painter.Reference>, mut sender: os.Packet,
+    bound: wire.capture.Stream, request: u32, gpu: core.GpuId, storage: u64, authorized: () -> bool)
+    -> Option<bool> needs { os.Shm, os.SocketSys, os.Polling, std.os.Libc } {
+    if !authorized() { return .Some(false) }
+    let now = os.Polling.now()
+    let size = session.window_size(bound, request, now)?
+    let image = wire.cast.WindowImage { stream: bound, request: request.to_u64(), storage, size }
+    let pixels = Vec.filled<u8>(image.length()?, 0)
+    let receipt = provide { painter.UploadedWindows(reference) } {
+        session.send_window(bound, request, gpu, storage, now, mut pixels)
+    }?
+    let sent = publish_window(mut sender, bound, image, pixels) { =>
+        authorized() && session.window_live(bound, request, os.Polling.now())
+    }
+    // The kernel owns any transferred copy. No remote reader uses this slot.
+    let retired = session.end_window_read(receipt)
+    .Some(sent && retired)
+}
+
+/// One sealed image in flight. The acknowledgement is flow control only:
+/// it cannot release a compositor buffer or extend a grant.
+struct WindowSlot {
+    storage: u64 = 0
+    busy: bool = false
+}
+
+fn WindowSlot.sent(mut slot: WindowSlot) {
+    slot.storage += 1
+    slot.busy = true
+}
+
+fn WindowSlot.release(mut slot: WindowSlot, bound: wire.capture.Stream, number: u32, message: wire.cast.Request) -> bool {
+    let expected = wire.cast.Request.ReadEnded { stream: bound, request: number.to_u64(), storage: slot.storage }
+    if !slot.busy || message != expected { return false }
+    slot.busy = false
+    true
+}
+
+/// The supervisor gives each receiver two fresh packet pairs. Only the
+/// control endpoint takes input. No public socket can construct this binding.
+linear struct WindowLink {
+    control: os.Packet
+    images: os.Packet
+    bound: wire.capture.Stream
+    until_ns: u64
+    request: u32 = 0
+    slot: WindowSlot = WindowSlot {}
+    stopped: bool = false
+}
+
+fn WindowLink.watch(link: view WindowLink, mut into: os.Listing) {
+    if link.stopped { return }
+    into.add("window sharing", link.control.fd().raw_fd(), link.slot.storage)
+    into.wake_at("window sharing deadline", link.until_ns, 0)
+}
+
+priv fn WindowLink.reply(mut link: WindowLink, response: wire.cast.Reply) -> bool needs { os.SocketSys } {
+    let bytes = [0u8; 56]
+    response.encode(mut bytes) && link.control.send(bytes)
+}
+
+priv fn WindowLink.stop(mut link: WindowLink, mut session: core.Session) needs { core.Clients, os.SocketSys } {
+    if link.stopped { return }
+    link.stopped = true
+    let stream = link.bound
+    if link.request != 0 {
+        let _ = session.window_request(stream, .Cancel(stream), 0, 0)
+    }
+    let _ = link.reply(.Stop(stream))
+}
+
+priv fn next_control(mut control: os.Packet) -> Option<wire.cast.Request> needs { os.SocketSys, std.os.Libc } fails { os.PacketError } {
+    let (message, file) = control.receive(wire.cast.request) catch {
+        .Empty => return .None
+        .Broken => fail .Broken
+    }
+    if move file is .Some(fd) { std.os.close_quiet(move fd); fail .Broken }
+    .Some(message)
+}
+
+/// Call after dispatching input and shell replies. Refuse any queued
+/// cancellation, duplicate request, loss or unknown result before attaching
+/// a descriptor. Drop the connection after a single failed publication.
+fn WindowLink.turn(mut link: WindowLink, mut session: core.Session, reference: view std.sync.Mutex<painter.Reference>, gpu: core.GpuId)
+    needs { core.Clients, os.Shm, os.SocketSys, os.Polling, std.os.Libc } {
+    if link.stopped { return }
+    let now = os.Polling.now()
+    if now >= link.until_ns || link.slot.storage == std.u64.MAX { link.stop(mut session); return }
+    let .Ok(message) = try next_control(mut link.control) else { link.stop(mut session); return }
+    if link.request == 0 {
+        let .Some(packet) = message else { return }
+        if !(packet is .Ask { .. }) { link.stop(mut session); return }
+        let .Some(response) = session.window_request(link.bound, packet, now, link.until_ns) else { link.stop(mut session); return }
+        let .Asked { request, .. } = response else { link.stop(mut session); return }
+        link.request = request.to_u32()
+        if !link.reply(response) { link.stop(mut session) }
+        return
+    }
+    if !session.window_bound(link.bound) { link.stop(mut session); return }
+    if message is .Some(packet) && !link.slot.release(link.bound, link.request, packet) { link.stop(mut session); return }
+    if link.slot.busy { return }
+    let sent = send_window_copy(mut session, reference, mut link.images, link.bound, link.request, gpu, link.slot.storage + 1) { =>
+        (try next_control(mut link.control)) == .Ok(.None)
+    }
+    if sent == .Some(false) { link.stop(mut session) }
+    if sent == .Some(true) { link.slot.sent() }
+}
+
+fn WindowLink.close(move link: WindowLink) needs { os.Memory, std.os.Libc } {
+    let WindowLink { control, images, .. } = move link
+    control.close()
+    images.close()
+}
