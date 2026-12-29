@@ -9,6 +9,12 @@ priv struct Darkroom {
     answers: Vec<PaintEvent> = []
     no_copies: bool = false
     hold: bool = false
+    /// The GPU draws without an end, and what it says after that.
+    slow: bool = false
+    drawing: Option<PaintEvent> = .None
+    /// No image at all.
+    broken: bool = false
+    ends: Option<ShotError> = .None
     shots: Vec<Shot> = []
     developed: Vec<ShotId> = []
     published: Vec<ShotId> = []
@@ -23,7 +29,10 @@ priv fn is_private(output: OutputId) -> bool { output.source() == 255 }
 
 priv layer Enlarger(d: view std.sync.Mutex<Darkroom>): Painter needs { Painter } {
     fn withdrawals(mut out: core.Withdrawals) { Painter.withdrawals(mut out) }
-    fn next() -> Option<PaintEvent> { d.with({ mut d => d.answers.try_remove(0) }) ?? (Painter.next()?) }
+    fn next() -> Option<PaintEvent> {
+        let own = d.with { mut d => d.answers.try_remove(0) }
+        if own.is_some() { own } else { Painter.next() }
+    }
     fn connect(output: OutputId, connector: str, gpu: GpuId, w: u32, h: u32, layouts: [u64]) {
         if !is_private(output) { Painter.connect(output, connector, gpu, w, h, layouts); return }
         assert layouts.len() == 1 && layouts[0] == 0
@@ -35,24 +44,25 @@ priv layer Enlarger(d: view std.sync.Mutex<Darkroom>): Painter needs { Painter }
         if !is_private(output) { Painter.image(output, slot); return }
         d.with { mut d =>
             let (_, w, h) = d.made[d.made.len() - 1]
-            if d.no_copies && d.routes[d.routes.len() - 1] != .Own { d.answers.push(.Failed { output, error: .Unsupported }); return }
+            if d.broken || d.no_copies && d.routes[d.routes.len() - 1] != .Own { d.answers.push(.Failed { output, error: .Unsupported }); return }
             d.answers.push(.Made { output, slot, buffer: DmaBuf { fd: events.Lent.made_up(900), format: 0, modifier: 0, w, h, stride: w * 4, offset: 0 } })
         }
     }
     fn paint(output: OutputId, slot: u32, scene: Scene, areas: Region) {
         if !is_private(output) { Painter.paint(output, slot, scene, areas); return }
-        d.with { mut d => d.scenes.push(scene.clone()); d.answers.push(.Drawn { output, slot, ready: .None }) }
+        d.with { mut d =>
+            d.scenes.push(scene.clone())
+            let done = PaintEvent.Drawn { output, slot, ready: .None }
+            if d.slow { d.drawing = .Some(done) } else { d.answers.push(done) }
+        }
     }
     ..
 }
 
 priv layer Developer(d: view std.sync.Mutex<Darkroom>): Sharing needs { Sharing } {
     fn next() -> Option<SharingEvent> {
-        d.with({ mut d =>
-            if d.news.is_empty() || d.announced { return .None }
-            d.announced = true
-            .Some(SharingEvent.Shot)
-        }) ?? (Sharing.next()?)
+        let first = d.with { mut d => let first = !d.news.is_empty() && !d.announced; if first { d.announced = true }; first }
+        if first { .Some(.Shot) } else { Sharing.next() }
     }
     fn begin_shot(shot: Shot, image: DmaBuf) -> bool { d.with { mut d => assert image.w > 0; d.shots.push(shot); true } }
     fn develop_shot(id: ShotId, ready: Option<events.Lent>) {
@@ -63,6 +73,7 @@ priv layer Developer(d: view std.sync.Mutex<Darkroom>): Sharing needs { Sharing 
     fn publish_shot(id: ShotId) {
         d.with { mut d =>
             d.published.push(id)
+            if d.ends.take() is .Some(e) { d.news.push(.Done { id, result: .Failed(e) }); return }
             d.news.push(.Done { id, result: if d.shots[d.shots.len() - 1].target == .File { .Saved("a.png") } else { .Copied } })
         }
     }
@@ -110,7 +121,7 @@ priv fn Studio.does(mut s: Studio, does: [SeatEvent]) needs { std.test.Asserts }
 /// Opens the picker, and lets the shell say what the mouse picks.
 priv fn Studio.opens(mut s: Studio, mode: wire.platelet_shell_v1.ScreenshotMode, target: wire.platelet_shell_v1.ScreenshotTarget = .File) -> u32 needs { std.test.Asserts } fails { wire.wl.Refused } {
     s.does([types(125, true), types(SHIFT, true), types(25, true), types(25, false), types(SHIFT, false), types(125, false)])
-    let number = s.calls()?
+    let number = s.hears()?.0
     asks(s.street, 2, wire.platelet_shell_v1.Id { raw: 8 }.request(.Pick { invocation: number, mode, target, color: 0xfff5c2e7 }))
     s.does([])
     number
@@ -123,29 +134,23 @@ priv fn Studio.drags(mut s: Studio, from: (f64, f64), to: (f64, f64)) needs { st
     s.does([clicks(LEFT_BUTTON, false)])
 }
 
-priv fn Studio.hears(s: Studio) -> Vec<wire.platelet_shell_v1.Event> fails { wire.wl.Refused } {
-    let heard: Vec<wire.platelet_shell_v1.Event> = []
-    for (client, bytes) in s.street.with({ mut s => s.letters.clone() }) {
+/// The number of the last picker that the shell was asked for, or 0, and the states that it heard, in order, as
+/// `number state detail`.
+priv fn Studio.hears(s: Studio) -> (u32, Vec<str>) fails { wire.wl.Refused } {
+    let (last, said) = (0u32, Vec.new<str>())
+    let letters = s.street.with { mut s => s.letters.clone() }
+    for (client, bytes) in letters {
         if client != 2 { continue }
         let b = bytes.view_of()
         let h = wire.Header.decode([b.load_u32_le(0), b.load_u32_le(4)]) catch { _ => continue }
-        if h.object == 8 { heard.push(wire.platelet_shell_v1.Event.decode(wire.wl.Raw { opcode: h.opcode, body: b[8..], descriptors: 0 }, 1, { _, _ => true })?) }
+        if h.object != 8 { continue }
+        match wire.platelet_shell_v1.Event.decode(wire.wl.Raw { opcode: h.opcode, body: b[8..], descriptors: 0 }, 1, { _, _ => true })? {
+            .Called { what: 4, invocation } => last = invocation
+            .Screenshot { invocation, state, detail } => said.push("$invocation $state ${std.text.from_utf8_lossy(detail.bytes())}".replace("ScreenshotState.", "").trim())
+            _ => {}
+        }
     }
-    heard
-}
-
-/// The number of the last picker that the shell was asked for, or 0.
-priv fn Studio.calls(s: Studio) -> u32 fails { wire.wl.Refused } {
-    let last: u32 = 0
-    for e in s.hears()? { if e is .Called { what: 4, invocation } { last = invocation } }
-    last
-}
-
-/// The states that the shell heard, in order, as `number state detail`.
-priv fn Studio.told(s: Studio) -> Vec<str> fails { wire.wl.Refused } {
-    let said: Vec<str> = []
-    for e in s.hears()? { if e is .Screenshot { invocation, state, detail } { said.push("$invocation $state ${std.text.from_utf8_lossy(detail.bytes())}".trim()) } }
-    said
+    (last, said)
 }
 
 priv fn same(ids: [ShotId], expected: [u64]) -> bool {
@@ -156,6 +161,7 @@ priv fn same(ids: [ShotId], expected: [u64]) -> bool {
 
 test "a drag in any direction takes exactly the pixels under it, without the picker or the mouse" {
     let s = studio()
+    defer s.close()
     let number = s.opens(.Region)?
     let panel = s.shell.asks_for_panel(s.street, launcher(), .None, "platelet-picker")
     s.does([])
@@ -167,11 +173,171 @@ test "a drag in any direction takes exactly the pixels under it, without the pic
     let d = s.dark.with { mut d => std.mem.replace(mut d, Darkroom {}) }
     assert d.shots.len() == 1 && d.shots[0] == Shot { id: ShotId { raw: 1 }, target: .File, part: Rect { x: 400, y: 40, w: 21, h: 51 } }
     assert d.made.len() == 1 && d.made[0].1 == 1000 && d.made[0].2 == 800 && d.routes == [Route.Copied(CHIP)]
-    // The window and the backdrop. The panel covers the middle of the monitor.
-    assert d.scenes.len() == 1 && d.scenes[0].items.len() == 2
-    assert d.scenes[0].items[1].fill is .Texture { .. } && d.scenes[0].items[0].fill is .Pattern { .. }
+    // Only the window, which fills the monitor. The panel lies on the middle of it.
+    assert d.scenes.len() == 1 && d.scenes[0].items.len() == 1 && d.scenes[0].items[0].fill is .Texture { .. }
     assert same(d.published, [1]) && d.discarded.is_empty() && d.gone == [d.made[0].0]
-    assert s.told()? == ["$number Closed", "$number Saved a.png"]
+    assert s.hears()?.1 == ["$number Closed", "$number Saved a.png"]
     assert !s.c.screenshots.busy()
-    s.close()
+}
+
+test "a drag on a monitor of its own scale takes that monitor's pixels, and stops at its edge" {
+    let s = studio("[monitors.HDMI-A-1]\nscale = 150", true)
+    defer s.close()
+    let area = s.c.monitors.all()[1].area
+    let _ = s.opens(.Region)?
+    s.drags((area.x.to_f64() + 10.0, area.y.to_f64() + 10.0), (area.x.to_f64() + 29.0, area.y.to_f64() + 29.0))
+    let _ = s.opens(.Region)?
+    // From its left edge far onto the other monitor.
+    s.drags((area.x.to_f64() + 9.0, area.y.to_f64() + 20.0), (area.x.to_f64() - 300.0, area.y.to_f64() + 21.0))
+    let _ = s.opens(.Screen)?
+    s.drags((area.x.to_f64() + 5.0, area.y.to_f64() + 5.0), (area.x.to_f64() + 5.0, area.y.to_f64() + 5.0))
+    let d = s.dark.with { mut d => std.mem.replace(mut d, Darkroom {}) }
+    assert d.made.len() == 3 && d.made.all { m => m.1 == 800 && m.2 == 600 }
+    assert [shot.part for shot in d.shots] == [Rect { x: 15, y: 15, w: 30, h: 30 }, Rect { x: 0, y: 30, w: 15, h: 3 }, Rect { x: 0, y: 0, w: 800, h: 600 }]
+    assert same(d.published, [1, 2, 3])
+}
+
+test "a window comes alone and twice, whatever covers it" {
+    let s = studio()
+    defer s.close()
+    let cover = s.shell.asks_for_panel(s.street, launcher(), .None)
+    s.does([])
+    s.shell.fills(s.street, cover)
+    s.does([])
+    let area = s.c.desk.layers(WALL)[0].area
+    let _ = s.opens(.Window)?
+    // Down on the window and up on what covers it chooses nothing.
+    s.drags((area.x.to_f64() + 20.0, area.y.to_f64() + 20.0), (500.0, 400.0))
+    assert !s.c.screenshots.busy() && s.c.screenshots.picker.is_some()
+    s.drags((area.x.to_f64() + 20.0, area.y.to_f64() + 20.0), (area.x.to_f64() + 30.0, area.y.to_f64() + 20.0))
+    let d = s.dark.with { mut d => std.mem.replace(mut d, Darkroom {}) }
+    assert d.shots.len() == 1 && d.shots[0] == Shot { id: ShotId { raw: 1 }, target: .File, part: Rect { x: 0, y: 0, w: area.w, h: area.h }, twice: true }
+    assert d.made[0].1 == area.w.to_u32() * 2 && d.made[0].2 == area.h.to_u32()
+    let items = d.scenes[0].items
+    assert items.len() == 4
+    assert items[0].fill == .Color(Color { argb: 0xff000000 }) && items[2].fill == .Color(Color { argb: 0xffffffff })
+    assert items[1].fill is .Texture { .. } && items[3].fill == items[1].fill && items[3].to == Rect { x: items[1].to.x + area.w, ..items[1].to }
+    assert same(d.published, [1])
+}
+
+@derive(Copy, Eq, Show) priv enum Cut { Lock, Unplug, Pause, CloseWindow }
+
+priv fn Studio.suffers(mut s: Studio, cut: Cut) needs { std.test.Asserts } {
+    match cut {
+        .Lock => s.c.lock = s.c.lock.engage()
+        .Unplug => s.room.with { mut r => r.screens.push(.Gone { output: WALL }) }
+        .Pause => { s.does([.Paused]); return }
+        .CloseWindow => s.street.with { mut t => t.loses(1) }
+    }
+    s.does([])
+}
+
+priv fn Studio.recovers(mut s: Studio, cut: Cut) needs { std.test.Asserts } {
+    match cut {
+        .Lock => s.c.lock = core.lock.Lock.new()
+        .Unplug => s.room.with { mut r => r.screens.push(wall_returns(SIDE)) }
+        .Pause => { s.does([.Resumed]); return }
+        .CloseWindow => {}
+    }
+    s.does([])
+}
+
+test "nothing comes out after the desktop changed under a screenshot, and the next one works" {
+    for cut in [Cut.Lock, .Unplug, .Pause, .CloseWindow] {
+        for drawing in [true, false] {
+            for target in [wire.platelet_shell_v1.ScreenshotTarget.File, .Clipboard] {
+                let s = studio()
+                defer s.close()
+                s.dark.with { mut d => d.slow = drawing; d.hold = !drawing }
+                let first = s.opens(if cut == .CloseWindow { .Window } else { .Screen }, target)?
+                s.drags((30.0, 30.0), (31.0, 30.0))
+                assert s.c.screenshots.busy() && s.dark.with({ mut d => d.scenes.len() == 1 && d.shots.len() == 1 && d.developed.is_empty() == drawing })
+                s.suffers(cut)
+                // What was under way ends after that, and changes nothing.
+                s.dark.with { mut d =>
+                    assert same(d.discarded, [1])
+                    if d.drawing.take() is .Some(late) { d.answers.push(late) }
+                    if !drawing { d.news.push(.Prepared(ShotId { raw: 1 })); d.announced = false }
+                }
+                s.does([])
+                assert s.dark.with({ mut d => d.published.is_empty() && d.gone.len() == 1 && d.gone[0] == d.made[0].0 })
+                assert !s.c.screenshots.busy() && s.c.data.shot().is_none()
+                let said = s.hears()?.1
+                assert said.len() == 2 && said[1] == "$first Failed $CHANGED"
+                s.recovers(cut)
+                s.dark.with { mut d => d.slow = false; d.hold = false }
+                let _ = s.opens(.Screen)?
+                s.drags((30.0, 30.0), (31.0, 30.0))
+                assert s.dark.with({ mut d => same(d.published, [2]) && d.gone.len() == 2 })
+            }
+        }
+    }
+}
+
+test "the picker leaves its own panel alone, and Escape ends it without a word to anyone else" {
+    let s = studio()
+    defer s.close()
+    let number = s.opens(.Screen)?
+    let panel = s.shell.asks_for_panel(s.street, launcher(), .None, "platelet-picker")
+    s.does([])
+    s.shell.fills(s.street, panel)
+    s.does([])
+    s.drags((500.0, 400.0), (500.0, 400.0))
+    assert !s.c.screenshots.busy() && s.c.screenshots.picker.is_some()
+    // A click that the picker takes is none of the window's.
+    let _ = heard(s.street)
+    s.does([goes_to(s.c, 30.0, 30.0), clicks(LEFT_BUTTON + 1, true), clicks(LEFT_BUTTON + 1, false)])
+    s.does([types(1, true), types(1, false)])
+    let letters = heard(s.street)
+    assert !letters.contains("1: ${s.ears.pointer.raw}.3") && !letters.contains("1: ${s.ears.keyboard.raw}.3")
+    assert s.hears()?.1 == ["$number Closed"] && !s.c.screenshots.busy()
+    // The next click is an ordinary one again.
+    s.does([clicks(LEFT_BUTTON, true), clicks(LEFT_BUTTON, false)])
+    assert heard(s.street).contains("1: ${s.ears.pointer.raw}.3")
+    assert s.dark.with({ mut d => d.made.is_empty() && d.shots.is_empty() })
+}
+
+test "the clipboard has a screenshot until somebody copies something else" {
+    let s = studio()
+    defer s.close()
+    let copying = s.app.copies(mut s.c, s.street)
+    let number = s.opens(.Region, .Clipboard)?
+    s.drags((30.0, 30.0), (40.0, 40.0))
+    assert s.hears()?.1 == ["$number Closed", "$number Copied"]
+    let offer = last_argument(s.street, 1, copying.device.raw, 5)
+    assert offer != 0
+    paste(s.street, 1, offer, "text/plain", 500)
+    paste(s.street, 1, offer, "image/png", 501)
+    s.does([])
+    assert s.dark.with({ mut d => d.pasted.len() == 1 && d.pasted[0] == (ShotId { raw: 1 }, events.Lent.made_up(501)) })
+    // The core keeps no copy of either pipe.
+    assert !s.street.with { mut t => t.open.any { f => f.1 == events.Lent.made_up(500) || f.1 == events.Lent.made_up(501) } }
+    s.does([types(LETTER_A, true), types(LETTER_A, false)])
+    let serial = last_argument(s.street, 1, s.ears.keyboard.raw, 3)
+    asks(s.street, 1, copying.device.request(.SetSelection { source: .Some(copying.source), serial }))
+    s.does([])
+    assert s.dark.with({ mut d => same(d.forgotten, [1]) })
+    paste(s.street, 1, offer, "image/png", 502)
+    s.does([])
+    assert s.dark.with({ mut d => d.pasted.len() == 1 })
+}
+
+test "a GPU without a queue for copies gives its own memory, and a failure leaves room for the next try" {
+    let s = studio()
+    defer s.close()
+    s.dark.with { mut d => d.no_copies = true }
+    let _ = s.opens(.Screen)?
+    s.drags((30.0, 30.0), (30.0, 30.0))
+    assert s.dark.with({ mut d => d.routes == [Route.Copied(CHIP), .Own] && same(d.published, [1]) })
+    s.dark.with { mut d => d.broken = true }
+    let second = s.opens(.Screen)?
+    s.drags((30.0, 30.0), (30.0, 30.0))
+    assert s.hears()?.1[3] == "$second Failed ${ShotError.Unreadable.reason()}" && s.dark.with({ mut d => d.shots.len() == 1 && d.gone.len() == 2 })
+    s.dark.with { mut d => d.broken = false; d.ends = .Some(.NoSpace) }
+    let third = s.opens(.Screen, .Clipboard)?
+    s.drags((30.0, 30.0), (30.0, 30.0))
+    assert s.hears()?.1[5] == "$third Failed ${ShotError.NoSpace.reason()}" && s.c.data.shot().is_none()
+    let fourth = s.opens(.Screen)?
+    s.drags((30.0, 30.0), (30.0, 30.0))
+    assert s.hears()?.1[7] == "$fourth Saved a.png"
 }
