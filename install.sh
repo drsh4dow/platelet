@@ -103,23 +103,14 @@ ensure_folder() {
     done
 }
 
-# Older sessions reopen helpers by name. Allow replacement only when the
-# running compositor retains both inodes, including across a second update.
+# Only the compositor launched from the private set can finish an upgrade
+# without resolving another installed program at restart or logout.
 retained() (
     while read -r pid; do
         case $pid in ''|*[!0-9]*) return 1 ;; esac
         case $(readlink "/proc/$pid/exe") in
-            /usr/bin/platelet|"/usr/bin/platelet (deleted)") ;;
-            *) continue ;;
+            /run/user/*/platelet/programs/platelet) return 0 ;;
         esac
-        shell=no auth=no
-        for fd in /proc/"$pid"/fd/*; do
-            case $(readlink "$fd") in
-                /usr/lib/platelet/shell|"/usr/lib/platelet/shell (deleted)") shell=yes ;;
-                /usr/lib/platelet/auth|"/usr/lib/platelet/auth (deleted)") auth=yes ;;
-            esac
-            if [ "$shell" = yes ] && [ "$auth" = yes ]; then return 0; fi
-        done
     done < "$1/cgroup.procs"
     return 1
 )
