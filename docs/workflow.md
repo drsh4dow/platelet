@@ -15,6 +15,8 @@ Find the owner with `blood map src/shell/shell` or `blood show --callers core.Co
 
 ## Finish
 
+Run `tools/check-markdown "$(git merge-base main HEAD)"` for a branch targeting main, or pass the relevant base commit. The [check](../tools/check-markdown) compares indexed and non-ignored untracked paths with that commit. Limit new Markdown to concise, scoped `AGENTS.md` files. Exercise the check with `tools/test-markdown` (Python 3 and Git).
+
 For code, rerun affected tests on the final edit, run `blood check` and `blood lint`, then build and exercise affected shipping binaries, e.g. `blood build platelet.main -o "$out/platelet"`.
 
 | Change | Also check |
