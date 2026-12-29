@@ -66,7 +66,7 @@ with the parent directory itself.
   The full-disk case requires a disposable two-page tmpfs named by
   `PLATELET_PREFERENCE_TMPFS`, containing `platelet.toml` with exactly
   `favor-games = true` and a 4096-byte zero file named `filler`. It removes
-  the filler to test recovery. Without that fixture the case returns early.
+  the filler to test recovery. Without that fixture the test checks recovery from an occupied candidate.
 
 These tests do not drive a graphical shell or measure physical display
 deadlines. Draft reconciliation belongs to [#177](https://github.com/drsh4dow/platelet/issues/177).
