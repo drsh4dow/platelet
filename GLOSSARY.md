@@ -223,3 +223,11 @@ The time during which a monitor may still be reading an app's image for an accep
 
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
+
+**Interruption**:
+Anything after which an integration must not go on unseen: a lock, a pause, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes.
+_Avoid_: Suspension, pause
+
+**Disconnect**:
+To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
+_Avoid_: Block, kick, revoke
