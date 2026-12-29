@@ -58,6 +58,12 @@ def check_box(app):
 def image():
     return sp.check_output(['grim','-t','ppm','-'],timeout=4,stderr=sp.DEVNULL)
 
+def field(frame):
+    # Only the rows of the search field. Fcitx shows its mode below them.
+    head, body = frame.split(b"\n255\n", 1)
+    row = int(head.split()[1]) * 3
+    return body[36 * row:66 * row]
+
 def attempt(app, launch, engine, case):
     grab_iface="zwp_input_method_keyboard_grab_v2"
     vk="zwp_virtual_keyboard_v1"
@@ -83,7 +89,7 @@ def attempt(app, launch, engine, case):
     until(lambda: ".activate()" in engine() and ".grab_keyboard(" in engine(), "Fcitx activation and grab")
     run("fcitx5-remote", "-s", "hangul")
     until(lambda: run("fcitx5-remote", "-n") == "hangul", "Hangul")
-    empty = image()
+    empty = field(image())
     start, grab = len(trace()), len(engine())
     run("wtype", "-d", "65", "-s", "250", "gks")
     if not re.search(r"zwp_input_method_keyboard_grab_v2#\d+\.key\(", engine()[grab:]):
@@ -128,7 +134,7 @@ def attempt(app, launch, engine, case):
     until(lambda: f"{client.surface}.attach(wl_buffer" in trace()[before:], "field repaint")
     if not expected:
         # The caret blinks, so wait for the same phase.
-        until(lambda: image() == empty, "cancelled text off the screen")
+        until(lambda: field(image()) == empty, "cancelled text off the screen")
         print("cancelled_text_gone=true")
     segment = trace()[start:]
     composition(ti, segment, expected)

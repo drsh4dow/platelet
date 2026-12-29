@@ -26,13 +26,19 @@ Layout=
 [GroupOrder]
 0=Default
 """
-RECEIPTS = {"cancel": 40, "commit": 41, "hold": 41, "fresh": 42, "duplicate": 55}
+RECEIPTS = {"refocus": 40, "cancel": 40, "commit": 41, "hold": 41, "fresh": 42, "duplicate": 55}
 FRESH = {"fresh": 1, "duplicate": 2}
 RETURN, BACKSPACE = 28, 14
 
 
 def script(case, scale):
     size = {"100": "900x640", "150": "1350x960", "200": "1800x1280"}[scale]
+    if case == "refocus":
+        return "\n".join([f"monitor DP-1 {size}@60 scale={scale}", "limit 45s", "start /fixture/settings.sh",
+                          "until DP-1.windows = 1", "wait 1s", "key Tab", "wait 300ms",
+                          "start env VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json /fixture-bin/settings || true",
+                          "until DP-1.windows = 2", "wait 1s", "key Super+Shift+Q", "until DP-1.windows = 1",
+                          "wait 500ms", "key Super+Shift+Q", "until programs.running = 0", ""])
     keys = ["Tab", "G", "K", "S"]
     keys += ["BackSpace"] * 3 if case == "cancel" else ["F9", "Down"]
     lines = [f"monitor DP-1 {size}@60 scale={scale}", "limit 45s", "wait 2s", "start /fixture/settings.sh",
@@ -86,6 +92,12 @@ def check(case, done, app, engine):
     require("error(" not in "".join(re.findall(r"wl_display#1\.\w+\(", app + engine)), "protocol error")
     client = Settings(app)
     ti = find(app, r"\.get_text_input\(new id (zwp_text_input_v3#\d+)")[1]
+    if case == "refocus":
+        states = re.findall(rf"{ti}\.(enter|leave|enable)\(", app)
+        require(states[:5] == ["enter", "enable", "leave", "enter", "enable"], f"field states {states}")
+        require(int(Path("receipt").read_text()) == RECEIPTS[case], "wrong Settings receipt")
+        print("PASS refocus")
+        return
     require(len(re.findall(rf"{ti}\.enable\(\)", app)) == 1, "one field must be enabled once")
     expected = None if case == "cancel" else "恨"
     segment = app[app.index(f"{ti}.enable()"):app.index(client.top + ".close(")]
@@ -99,7 +111,10 @@ def check(case, done, app, engine):
     pairs = lambda code, n: [(code, 1), (code, 0)] * n
     only = lambda edges, code: [e for e in edges if e[0] == code]
     require(only(typed, RETURN) == pairs(RETURN, fresh), f"Settings got Return as {only(typed, RETURN)}")
-    require(only(returned, RETURN) == pairs(RETURN, fresh), "engine returned the accepting Return")
+    # Fcitx also returns the release of the accepting Return. Platelet has to drop it.
+    # It repeats a held one by itself, and those presses have to be dropped as well.
+    pressed = returned.count((RETURN, 1))
+    require(pressed > 1 if case == "hold" else pressed == fresh, f"engine returned {pressed} presses of Return")
     require(only(grabbed, RETURN) == pairs(RETURN, fresh + (expected is not None)), "wrong grabbed Return")
     require(not [e for e in typed if e[0] in (34, 37, 31, 67, 108, BACKSPACE)], "a composition key leaked")
     if expected:
