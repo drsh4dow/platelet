@@ -23,7 +23,33 @@ and the [widget service](../src/shell/widgets/services/desktop.blood) ship toget
   loss cancels outstanding work. A replacement starts from a new snapshot
   and never replays selections.
 
+## Guest placement
+
+On display loss, Core visits occupied groups in home-number order, appends
+after the highest used number and fills gaps from the left when 10 is taken.
+A shown empty slot stays available to its user while another slot is free.
+When all ten slots have windows, additional groups remain selectable by
+lifetime. Freeing a slot promotes a waiting guest without changing its
+lifetime. A selected guest can be empty. Leaving it empty retires its
+lifetime. A later occupant of that slot has no claim on the former home.
+The [source amendment](https://github.com/drsh4dow/platelet/issues/123#issuecomment-8163532483)
+distinguishes a surviving group from a new workspace reusing its number.
+
+Space flag 4 means the home monitor is absent. Flag 32 marks overflow.
+The number of an overflow group is its home label. Sort numbered slots
+first and overflow by home and label. Join windows by lifetime: a label
+alone can match both a shortcut and an overflow group. The shell publishes
+the change to both lists at Done. On reconnect Core matches the physical
+monitor using its reported identity, independent of elapsed time. Layout
+and current membership stay at the home address throughout.
+
 ## Executable examples
+
+- [Numbering](../src/compositor/core/desk/guests_tests.blood): fill gaps,
+  select each overflow lifetime and reject a retired guest.
+- [Monitor changes](../src/compositor/core/sim/workspaces_tests.blood):
+  edit group 3, move one window out and return on another connector after
+  65 seconds of simulated time.
 
 - [Core simulation](../src/compositor/core/sim/private_tests.blood): keep
   a snapshot unacknowledged across unplug. Select the old vacant slot
