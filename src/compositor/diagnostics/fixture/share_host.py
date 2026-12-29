@@ -215,7 +215,7 @@ try:
             )
             colors = received.getcolors(1 << 24)
             print("image", w, h, "dominant", max(colors), flush=True)
-            assert (w, h) == (576, 694) and colors == [
+            assert (w, h) == (576, 720 - 28) and colors == [
                 (w * h, red if not seen else (193, 49, 66))
             ]
             seen.append((w, h))
