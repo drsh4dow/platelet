@@ -169,6 +169,14 @@ test "the manager returns the exact affected group once when it cannot connect" 
     }
 }
 
+priv fn expect_one_start(fd: i32) needs { std.os.Libc } fails { std.os.Errno, wire.dbus.Fault } {
+    let calls = received(fd)?
+    let at = 7u64
+    for _ in 0..3 { at += wire.dbus.Message.size(calls[at..])? }
+    assert wire.dbus.Message.decode(calls[at..], 0)?.member == "StartTransientUnit"
+    assert at + wire.dbus.Message.size(calls[at..])? == calls.len()
+}
+
 test "a lost reply after the recipient reads StartTransientUnit never dispatches twice" {
     provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } {
         let folder = std.r#test.TempDir.with_prefix("pl")?
@@ -191,11 +199,7 @@ test "a lost reply after the recipient reads StartTransientUnit never dispatches
             let _ = received(fd)?
             let _ = std.os.Libc.write(fd, std.bytes.of_str("DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n"))?
             assert s.hear().is_empty()
-            let calls = received(fd)?
-            let at = 7u64
-            for _ in 0..3 { at += wire.dbus.Message.size(calls[at..])? }
-            assert wire.dbus.Message.decode(calls[at..], 0)?.member == "StartTransientUnit"
-            assert at + wire.dbus.Message.size(calls[at..])? == calls.len()
+            expect_one_start(fd)?
         }
         assert s.hear() == [(target, core.ProgramFailure.NoAnswer)]
         assert s.completed() == .Some(core.LaunchOutcome { target, delivery: .Unconfirmed })
@@ -230,8 +234,8 @@ priv layer LaunchShell(receiver: view std.sync.Mutex<LaunchReceiver>): core.Clie
     ..
 }
 
-test "a broken launch transport replaces the live coordinator without replaying the outstanding start" {
-    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live } { provide { std.sys.Env.Test } {
+test "a stalled preference leaves another save and one launch live across a transport gap" {
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live, os.Pairs, os.Slots, os.Threads, SettingsThread } { provide { std.sys.Env.Test } {
         let folder = std.r#test.TempDir.with_prefix("pl")?
         defer folder.close()?
         let dir = std.os.open(folder.path(), std.os.O_RDONLY, 0)?
@@ -246,9 +250,28 @@ test "a broken launch transport replaces the live coordinator without replaying 
         defer { let _ = std.sync.Mutex.into_inner(move notes) }
         let receiver = std.sync.Mutex.new(LaunchReceiver {})
         defer { let _ = std.sync.Mutex.into_inner(move receiver) }
+        let file = "${folder.path()}/platelet.toml"
+        std.sys.write_text(file, "favor-games=true")?
+        let stalled = os.Caller.open()?
+        defer stalled.close()
+        let helper = os.Helper.of(stalled)
+        let writer = start_settings_worker(file, true)?
+        let owner = std.sync.Mutex.new(PreferenceOwner {
+            games: PreferenceWriter { line: .Some(move writer) }
+            animations: PreferenceWriter { line: .Some(stalled.clone()) }
+        })
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        let terminal = settings.Program {}
         let c = core.Core.new(settings.Settings {}, .Still)
         provide { NoSources, SimLogin(notes), SimCards(notes), SimDrawing(notes), SimNotices(notes),
-            NoChecks, NoSharing(), NoApps(), SimProcesses } { provide { LaunchShell(receiver), Groups(session) } {
+            NoChecks, NoSharing(), NoApps(), SimProcesses } { provide { LaunchShell(receiver), QuietPreferences, Groups(session),
+            SavedSettings(file, terminal), SessionPreferences(owner) } { provide { PreferenceKeys } {
+            // Stop after dispatch to the animations line, before publication.
+            assert settings.Preferences.save(settings.Preference { key: .Animations, expected: .None, value: false }) == .Some(1)
+            let listing = os.Listing.new()
+            os.Sources.list(mut listing)
+            assert !settings.Preferences.cancel(1)
+            std.sys.write_text("$file.animations.next", "# partial")?
             c.turn(0)
             let client = core.ClientId { raw: 1 }
             let shell = wire.platelet_shell_v1.Id { raw: 2 }
@@ -261,8 +284,19 @@ test "a broken launch transport replaces the live coordinator without replaying 
             c.turn(1)
             assert receiver.with({ r => r.events == [(1, 0)] })
             os.Sources.hear()
-            let peer = std.os.accept_nonblocking(listener)?
-            std.os.close_quiet(move peer)
+            for _ in 0..1 {
+                let peer = std.os.accept_nonblocking(listener)?
+                defer std.os.close_quiet(move peer)
+                let fd = peer.borrow().raw_fd()
+                let _ = received(fd)?
+                let _ = std.os.Libc.write(fd, std.bytes.of_str("DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n"))?
+                os.Sources.hear()
+                expect_one_start(fd)?
+                assert settings.Preferences.save(settings.Preference { expected: .Some(true), value: false }) == .Some(2)
+                await_games_save()?
+                assert std.sys.Fs.read_text(file)? == "favor-games=false"
+                assert (try received(fd)) is .Err(e) && e.code == std.os.EAGAIN
+            }
             os.Sources.hear()
             c.turn(2)
             c.turn(3)
@@ -270,10 +304,18 @@ test "a broken launch transport replaces the live coordinator without replaying 
             assert (try core.Programs.start(["reader"], "", "", core.LaunchGroup { request: 1 })).err() == .Some(.Busy)
             os.Sources.hear()
             if (try std.os.accept_nonblocking(listener)).ok() is .Some(fd) { std.os.close_quiet(move fd); assert false }
+            assert settings.Preferences.status(.Animations).result == .Pending
+            assert settings.Preferences.snapshot().saved == 2
+            assert std.sys.Fs.read_text("$file.animations.next")? == "# partial"
+            std.sys.Fs.remove("$file.animations.next")?
+            provide { Publication.Live } { assert write_one(mut helper, file) }
+            os.Sources.hear()
+            assert settings.Preferences.status(.Animations).saved == 1
+            assert std.sys.Fs.read_text(file)? == "animations = false\nfavor-games=false"
             assert c.act(.Run(["next"])) == .Queued
             os.Sources.hear()
             let next = std.os.accept_nonblocking(listener)?
             std.os.close_quiet(move next)
-        } }
+        } } }
     } }
 }
