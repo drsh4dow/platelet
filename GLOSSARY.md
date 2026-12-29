@@ -24,6 +24,9 @@ _Avoid_: Container, node
 A set of windows shown together on one monitor. Every monitor has its own ten, which stay its own while it is unplugged. Each workspace is tiling or floating, which decides how new windows open in it; any window can still be switched individually.
 _Avoid_: Virtual desktop, desktop
 
+**Workspace lifetime**:
+The identity Core assigns to a **workspace** until it disappears. Moving or renumbering preserves it. Reusing a slot starts another lifetime. A numbered shortcut selects the current occupant.
+
 **Guest**:
 A **workspace** of an unplugged monitor that another monitor shows in the meantime, under the number it has at home.
 _Avoid_: Orphan, moved workspace
