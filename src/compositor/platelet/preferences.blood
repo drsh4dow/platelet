@@ -2,50 +2,128 @@ namespace platelet
 
 service Publication {
     fn install(stage: str, file: str) fails { std.sys.IoError }
+    fn create(_stage: str, _file: str) -> bool { false }
 }
 
 layer Publication.Live: Publication needs { std.sys.Fs } {
     fn install(stage: str, file: str) fails { std.sys.IoError } {
         std.sys.Fs.exchange(stage, file)?
     }
+    fn create(stage: str, file: str) -> bool {
+        // No-replace rename publishes a closed file. A bare hard link
+        // would leave the watcher waiting for a CLOSE_WRITE on this name.
+        (try std.sys.Fs.copy_file_with(stage, file, std.sys.CopyOptions { overwrite: .FailIfExists })).is_ok()
+    }
 }
 
 priv fn contents(path: str) -> Option<str> needs { std.sys.Fs } {
     let .Ok(info) = try std.sys.Fs.stat(path) else { return .None }
     if info.kind != .File || info.nlink > 1 { return .None }
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, settings.MAX_BYTES) else { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, settings.MAX_BYTES) else { return .None }
     (try bytes.to_str()).ok()
 }
 
-priv fn stage_edit(path: str, text: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, text)?
-    std.sys.Fs.sync(fd, .Stable)?
-    std.sys.Fs.stat_fd(fd)?
+priv fn same_file(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Ok(found) = try std.sys.Fs.stat(path) else { return false }
+    expected.file_id().is_some() && found.file_id() == expected.file_id()
 }
 
-/// The exclusive staging name doubles as a recovery interlock. After the
-/// exchange it holds whatever was actually displaced, even if a different
-/// editor won the race. Never swap back over another possible edit.
-fn save_preference(file: str, edit: settings.Preference) -> settings.SaveResult needs { std.sys.Fs, Publication } {
-    let .Ok(original) = try std.sys.Fs.stat(file) else { return .Unavailable }
-    if original.file_id().is_none() || original.mode != 0 && (original.mode & 128) == 0 { return .Unavailable }
-    let .Some(before) = contents(file) else { return .Unavailable }
-    let .Some(after) = edit.patch(before) else { return .Conflict }
-    let stage = "$file.recovery"
-    let .Ok(candidate) = try stage_edit(stage, after) else { return .Unavailable }
-    if candidate.file_id().is_none() || (try std.sys.Fs.stat(stage)).ok() != .Some(candidate) { return .Uncertain }
-    if contents(file) != .Some(before.clone()) || (try std.sys.Fs.stat(file)).ok() != .Some(original) {
-        if (try std.sys.Fs.stat(stage)).ok() != .Some(candidate) { return .Uncertain }
-        if (try std.sys.Fs.remove(stage)).is_err() { return .Uncertain }
-        return .Conflict
+priv fn discard(path: str, candidate: std.sys.Stat, result: settings.SaveResult) -> settings.SaveResult needs { std.sys.Fs } {
+    if !same_file(path, candidate) || (try std.sys.Fs.remove(path)).is_err() { return .Uncertain }
+    result
+}
+
+priv fn fill_candidate(fd: std.os.Fd, text: str, mode: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, text)?
+    if mode != 0 { std.sys.set_file_mode(fd, (mode & 0o777).to_u32())? }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// A read lease cannot be acquired while another descriptor can write.
+/// Hold it through unlink so even a writer that has not issued a write yet
+/// keeps the displaced inode reachable. Linux F_SETSIG selects SIGURG
+/// (ignored by default) instead of the terminating default SIGIO.
+priv fn read_lease(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let raw = fd.borrow().raw_fd()
+    (try std.os.Libc.fcntl(raw, 10, 23)).is_ok() && (try std.os.Libc.fcntl(raw, 1024, 0)).is_ok()
+}
+
+priv fn finish_exchange(file: str, stage: str, original: std.sys.Stat, candidate: std.sys.Stat, before: str, after: str) -> settings.SaveResult needs { std.sys.Fs, std.os.Libc } {
+    if !same_file(stage, original) || !same_file(file, candidate) { return .Uncertain }
+    let .Ok(fd) = move (try std.sys.Fs.open(stage, .ReadNonBlockNoFollow)) else { return .Uncertain }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(displaced) = try std.sys.Fs.stat_fd(fd) else { return .Uncertain }
+    if displaced.file_id() != original.file_id() || displaced.mode != original.mode { return .Uncertain }
+    // Virtual filesystems have no kernel descriptor or POSIX mode.
+    if std.sys.Fs.native_fd(fd).is_some() {
+        let safe = read_lease(fd)
+        if !safe { return .Uncertain }
     }
-    if (try Publication.install(stage, file)).is_err() { return .Uncertain }
-    let .Ok(displaced) = try std.sys.Fs.stat(stage) else { return .Uncertain }
-    let .Ok(installed) = try std.sys.Fs.stat(file) else { return .Uncertain }
-    if displaced.file_id() != original.file_id() || installed.file_id() != candidate.file_id() { return .Uncertain }
-    if contents(stage) != .Some(before) || contents(file) != .Some(after) { return .Uncertain }
-    if (try std.sys.Fs.remove(stage)).is_err() { return .Uncertain }
-    .Saved
+    if contents(stage) != .Some(before.clone()) || contents(file) != .Some(after.clone()) { return .Uncertain }
+    if !same_file(file, candidate) { return .Uncertain }
+    discard(stage, original, .Saved)
+}
+
+priv fn publish(file: str, stage: str, original: Option<std.sys.Stat>, candidate: std.sys.Stat, before: str, after: str) -> settings.SaveResult needs { std.sys.Fs, std.os.Libc, Publication } {
+    if (try std.sys.Fs.stat(stage)).ok() != .Some(candidate) { return .Uncertain }
+    let .Some(old) = original else {
+        if !Publication.create(stage, file) { return discard(stage, candidate, .Unavailable) }
+        if contents(file) != .Some(after.clone()) { return .Uncertain }
+        return discard(stage, candidate, .Saved)
+    }
+    if contents(file) != .Some(before.clone()) || (try std.sys.Fs.stat(file)).ok() != original {
+        return discard(stage, candidate, .Conflict)
+    }
+    if (try Publication.install(stage, file)).is_err() {
+        // An error after a successful exchange leaves a different inode here.
+        return discard(stage, candidate, .Unavailable)
+    }
+    finish_exchange(file, stage, old, candidate, before, after)
+}
+
+/// Stage independently. Reserve the one exchange name only once the bytes
+/// are stable. A stalled write or fsync on one key leaves the other free.
+priv fn reserve(file: str, pending: str, fd: std.os.Fd, created: std.sys.Stat, old: Option<std.sys.Stat>, before: str, after: str) -> settings.SaveResult needs { std.sys.Fs, std.os.Libc, Publication } {
+    let stage = "$file.recovery"
+    if !same_file(pending, created) { return .Uncertain }
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(pending), std.path.OsPath.from_str(stage))).is_err() {
+        let reason = if (std.sys.Fs.exists(stage) ?? false) { settings.SaveResult.Uncertain } else { settings.SaveResult.Unavailable }
+        return discard(pending, created, reason)
+    }
+    if discard(pending, created, .Saved) != .Saved { return .Uncertain }
+    let .Ok(candidate) = try std.sys.Fs.stat_fd(fd) else { return discard(stage, created, .Unavailable) }
+    if candidate.nlink > 1 || contents(stage) != .Some(after.clone()) { return .Uncertain }
+    if old is .Some(previous) && candidate.mode != previous.mode { return discard(stage, created, .Unavailable) }
+    publish(file, stage, old, candidate, before, after)
+}
+
+/// Hold the candidate descriptor through cleanup to prevent inode reuse.
+fn save_preference(file: str, edit: settings.Preference) -> settings.SaveResult needs { std.sys.Fs, std.os.Libc, Publication } {
+    let original: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(file)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        _ => return .Unavailable
+    }
+    let before = ""
+    let mode: u16 = 0
+    if original is .Some(old) {
+        if old.kind != .File || old.file_id().is_none() || old.nlink > 1 { return .Unavailable }
+        if old.mode != 0 && (old.mode & 0o7200) != 0o200 { return .Unavailable }
+        mode = old.mode
+        let .Some(text) = contents(file) else { return .Unavailable }
+        before = move text
+    }
+    let .Some(after) = edit.patch(before) else { return .Conflict }
+    if original.is_none() {
+        let parent = std.path.parent(file) ?? "."
+        if (try std.sys.Fs.make_dir_all(parent)).is_err() { return .Unavailable }
+    }
+    let stage = if edit.key == .FavorGames { "$file.favor-games.next" } else { "$file.animations.next" }
+    let .Ok(fd) = move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)) else {
+        return if (std.sys.Fs.exists(stage) ?? false) { .Uncertain } else { .Unavailable }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(created) = try std.sys.Fs.stat_fd(fd) else { return .Uncertain }
+    if created.file_id().is_none() { return .Uncertain }
+    if (try fill_candidate(fd, after, mode)).is_err() { return discard(stage, created, .Unavailable) }
+    reserve(file, stage, fd, created, original, before, after)
 }
