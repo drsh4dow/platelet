@@ -113,25 +113,22 @@ class Settings:
 
 def composition(ti, trace, expected):
     """Check only completed text-input batches for a fresh field."""
-    marked = seen = pending = False
+    marked = seen = pending = preedit = False
     commits = []
     for event, args in re.findall(rf"{ti}\.(\w+)\((.*)\)", trace.replace("@", "#")):
         require(event not in ("leave", "disable", "delete_surrounding_text"),
                 "focus lost or unexpected deletion during composition")
         if event == "preedit_string":
-            marked = args.split(",", 1)[0] not in ('""', "nil", "(null)", "null")
+            preedit = args.split(",", 1)[0] not in ('""', "nil", "(null)", "null")
             pending = True
         if event == "commit_string":
             require(seen, "commit before first completed preedit")
             commits.append(args)
-            # done applies the new preedit after the commit, regardless of
-            # delivery order. A commit alone replaces the previous preedit.
-            if not pending:
-                marked = False
             pending = True
         if event == "done":
+            # Every batch replaces the preedit. One without any clears it.
+            marked, pending, preedit = preedit, False, False
             seen |= marked
-            pending = False
     require(seen and not pending and not marked, "missing preedit, clear or done")
     require(commits == ([] if expected is None else [f'"{expected}"']),
             f"wrong composition result ({len(commits)} commits)")

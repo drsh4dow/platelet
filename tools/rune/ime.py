@@ -1,4 +1,4 @@
-"""Sway control only. The Platelet trial also needs physical input above its grab."""
+"""The same composition on Sway, as a control for engine.py. Run by ./ime inside its sandbox."""
 import os
 from pathlib import Path
 import re
@@ -6,6 +6,10 @@ import subprocess as sp
 import sys
 import time
 
+if __file__ != "/fixture/ime.py" or not __debug__ or Path.cwd()!=Path("/work"):
+    sys.exit("use ./ime")
+sys.path.insert(0,"/fixture")
+import traceback
 from controls import ime_control
 from observe import Settings, advertised, composition, find, require
 
@@ -24,7 +28,7 @@ def until(condition, description):
 
 
 def type_keys(*keys):
-    run("wtype", "-d", "65", *[item for k in keys for item in ("-k", k)])
+    run("wtype", "-d", "65", "-s", "250", *[item for k in keys for item in ("-k", k)])
 
 
 def events(fd):
@@ -34,12 +38,42 @@ def events(fd):
     return os.pread(fd, size, 0).decode(errors="replace").replace("@", "#")
 
 
+def edges(trace, iface):
+    return re.findall(iface+r"#\d+\.key\([^)]*, ([01])\)",trace)
+
+def check_box(app):
+    assert not any(Path(p).exists() for p in ['/dev/dri','/dev/input','/run/user','/sys/class'])
+    assert not any(k in os.environ for k in ['DISPLAY','WAYLAND_DISPLAY','SWAYSOCK','WAYLAND_SOCKET'])
+    assert os.environ['DBUS_SESSION_BUS_ADDRESS'].startswith('unix:')
+    assert all(line.split(':')[0].strip()=='lo' for line in Path('/proc/net/dev').read_text().splitlines()[2:])
+    mounts=Path('/proc/self/mountinfo').read_text().splitlines()
+    for target in ['/work','/tmp']:
+        assert ' - tmpfs ' in next(line for line in mounts if line.split()[4]==target)
+    print("isolation_checked=true")
+    linked=run('readelf','-d',app)
+    assert re.search(r'\(NEEDED\).*?\[libwgpu_native\.so\]',linked)
+    assert re.search(r'\(R(?:UN)?PATH\).*?\[/home/drsh4dow/\.cache/tmp/opencode/p166-build/176/lib(?:\]|:)',linked)
+    print('isolated_start=true linkage=true')
+
+def image():
+    return sp.check_output(['grim','-t','ppm','-'],timeout=4,stderr=sp.DEVNULL)
+
 def attempt(app, launch, engine, case):
+    grab_iface="zwp_input_method_keyboard_grab_v2"
+    vk="zwp_virtual_keyboard_v1"
     child, trace = launch([app])
-    until(lambda: ".attach(wl_buffer" in trace(), "first Settings buffer")
-    type_keys("Tab")
-    until(lambda: re.search(r"wl_keyboard#\d+\.enter\(", trace()), "Settings keyboard focus")
+    def attached():
+        if child.poll() is not None:
+            print("premature_exit=",child.returncode)
+            raise RuntimeError
+        return ".attach(wl_buffer" in trace() and re.search(r"wl_keyboard#\d+\.enter\(",trace())
+    until(attached,"first Settings buffer and focus")
     client = Settings(trace())
+    mapped = Path(f"/proc/{child.pid}/maps").read_text()
+    require("/p166-build/176/lib/libwgpu_native.so" in mapped,"wrong mapped library")
+    type_keys("Tab")
+    until(lambda:edges(trace(),"wl_keyboard")==["1","0"],"Tab delivery")
+    print("focused=true mapped_library=true Tab=true")
     if "zwp_text_input_manager_v3" not in advertised(trace()):
         print("BLOCKED: no text-input-v3 on Sway")
         return 77
@@ -49,8 +83,9 @@ def attempt(app, launch, engine, case):
     until(lambda: ".activate()" in engine() and ".grab_keyboard(" in engine(), "Fcitx activation and grab")
     run("fcitx5-remote", "-s", "hangul")
     until(lambda: run("fcitx5-remote", "-n") == "hangul", "Hangul")
+    empty = image()
     start, grab = len(trace()), len(engine())
-    run("wtype", "-d", "65", "gks")
+    run("wtype", "-d", "65", "-s", "250", "gks")
     if not re.search(r"zwp_input_method_keyboard_grab_v2#\d+\.key\(", engine()[grab:]):
         print("BLOCKED: virtual typing did not reach the input method grab")
         return 77
@@ -58,18 +93,25 @@ def attempt(app, launch, engine, case):
                             trace()[start:], re.S), "Hangul preedit")
     popup = len(engine())
     type_keys("F9")
-    until(lambda: ".get_input_popup_surface(" in engine()
-          and ".attach(wl_buffer" in engine()[popup:], "candidate popup")
-    second = len(engine())
+    role = r"\.get_input_popup_surface\(new id zwp_input_popup_surface_v2#\d+, (wl_surface#\d+)\)"
+    until(lambda:re.search(role,engine()),"candidate popup role")
+    surface=find(engine(),role)[1]
+    painted=rf"{surface}\.attach\(wl_buffer.*?{surface}\.commit\(\)"
+    until(lambda:re.search(painted,engine()[popup:],re.S),"candidate popup")
+    time.sleep(.16)
+    page=image()
+    second=len(engine())
     type_keys("Down")
-    until(lambda: ".attach(wl_buffer" in engine()[second:], "next candidate page")
-    run("grim", f"{case}-candidate.png")
+    until(lambda:re.search(painted,engine()[second:],re.S),"second page")
+    until(lambda:image()!=page,"changed screen")
+    require(edges(engine()[grab:],grab_iface)==["1","0"]*5,"missing composition keys")
+    print("preedit=true popup=true page_changed=true grab_pairs=5")
     require(f"{ti}.commit_string(" not in trace()[start:], "committed before acceptance")
     before, key_start = len(trace()), len(engine())
     expected = None if case == "cancel" else "恨"
     if expected:
         if case == "hold":
-            run("wtype", "-P", "Return", "-s", "1400", "-p", "Return")
+            run("wtype", "-s", "250", "-P", "Return", "-s", "1400", "-p", "Return")
         else:
             type_keys("Return")
         # wtype assigns keycodes dynamically. Only this pair was injected.
@@ -81,26 +123,44 @@ def attempt(app, launch, engine, case):
         for reading in ("하", "ㅎ", ""):
             pos = len(trace())
             type_keys("BackSpace")
-            payload = f'"{reading}"' if reading else '(?:""|nil|null|\\(null\\))'
-            until(lambda: re.search(rf'{ti}\.preedit_string\({payload},.*?{ti}\.done\(',
-                                    trace()[pos:], re.S), "erase preedit")
+            wanted = rf'{ti}\.preedit_string\("{reading}",.*?{ti}\.done\(' if reading else rf'{ti}\.done\('
+            until(lambda: re.search(wanted, trace()[pos:], re.S), "erase preedit")
     until(lambda: f"{client.surface}.attach(wl_buffer" in trace()[before:], "field repaint")
+    if not expected:
+        # The caret blinks, so wait for the same phase.
+        until(lambda: image() == empty, "cancelled text off the screen")
+        print("cancelled_text_gone=true")
     segment = trace()[start:]
     composition(ti, segment, expected)
     ime_control(ti, segment, expected)
-    early = re.findall(r"wl_keyboard#\d+\.key\([^)]*, 1\)", trace()[before:])
-    if case in ("fresh", "duplicate"):
-        for _ in range(2 if case == "duplicate" else 1):
-            pos = len(trace())
-            type_keys("Return")
-            until(lambda: re.search(rf"{client.keyboard}\.key\([^)]*, 0\)",
-                                    trace()[pos:]), "fresh Enter released at Settings")
-    run("swaymsg", '[title="^Settings$"] kill')
-    receipt = child.wait(timeout=5)
-    print(f"{case}: receiver exit {receipt}, early keyboard presses {len(early)}", flush=True)
-    require(receipt == {"cancel": 40, "commit": 41, "hold": 41, "fresh": 42, "duplicate": 55}[case],
-            f"{case}: wrong Settings receiver outcome {receipt}")
-    require(not early, "acceptance or cancellation leaked a key press to Settings")
+    time.sleep(.2)
+    fresh = {"fresh":1,"duplicate":2}.get(case,0)
+    split, injected = len(trace()), len(engine())
+    for i in range(fresh):
+        type_keys("Return")
+        until(lambda:edges(trace()[split:],"wl_keyboard")==["1","0"]*(i+1),"fresh Enter pair")
+    time.sleep(.2)
+    require(child.poll() is None,"premature close")
+    last_engine=engine()
+    close=len(trace())
+    run("swaymsg", f'[pid={child.pid} title="^Settings$"] kill')
+    receipt=child.wait(timeout=5)
+    final=trace()
+    until_close=final[:close]
+    early=edges(final[start:split],"wl_keyboard").count("1")
+    extra=edges(final[split:],"wl_keyboard")
+    accepted=edges(engine()[key_start:injected],grab_iface)
+    forwarded=edges(engine()[key_start:injected],vk)
+    print(case,"receipt=",receipt,"early_down=",early,"grab=",accepted.count("1"),accepted.count("0"),
+          "vk=",forwarded.count("1"),forwarded.count("0"),"fresh_down=",extra.count("1"))
+    require(client.top+".close(" in final[close:],"no requested close")
+    require(receipt == {"cancel":40,"commit":41,"hold":41,"fresh":42,"duplicate":55}[case],"receiver mismatch")
+    require(not early and extra==["1","0"]*fresh,"unexpected Settings keys")
+    require(accepted==["1","0"]*(3 if case=="cancel" else 1),"wrong grab count")
+    require(edges(last_engine[injected:],grab_iface)==["1","0"]*fresh,"wrong fresh grab")
+    require(edges(last_engine[injected:],vk)==["1","0"]*fresh,"wrong fresh forwarding")
+    composition(ti,until_close[start:],expected)
+    print(f"PASS {case} receipt={receipt}")
     return 0
 
 
@@ -147,6 +207,8 @@ Layout=
             p.is_socket() for p in root.glob("wayland-*")), "private Sway")
         os.environ["SWAYSOCK"] = str(next(root.glob("sway-ipc.*.sock")))
         os.environ["WAYLAND_DISPLAY"] = next(p.name for p in root.glob("wayland-*") if p.is_socket())
+        children.append(sp.Popen(["wtype","-s","52000"],stdout=sp.DEVNULL,stderr=sp.DEVNULL))
+        time.sleep(.35)
         _, engine = launch(["fcitx5", "-D", "--disable=all",
                             "--enable=keyboard,wayland,waylandim,dbus,classicui,hangul"])
         until(lambda: '"xdg_wm_base"' in engine(), "Fcitx Wayland connection")
@@ -168,4 +230,12 @@ Layout=
 
 
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:]))
+    try:
+        check_box(sys.argv[1])
+        sys.exit(main(*sys.argv[1:]))
+    except Exception as e:
+        location=traceback.extract_tb(e.__traceback__)[-1]
+        print("failure=",type(e).__name__,"source=",Path(location.filename).name,"line=",location.lineno)
+        if isinstance(e,AssertionError) and re.fullmatch(r"[A-Za-z0-9 :._-]{1,100}",str(e)):
+            print("reason=",str(e))
+        sys.exit(1)
