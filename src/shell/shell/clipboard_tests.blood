@@ -1,0 +1,122 @@
+namespace shell
+
+priv fn clipboard_pair() -> (Connection, os.UnixStream) needs { Host } fails { std.os.Errno } {
+    let (near, far) = std.os.unix_pair_nonblocking()?
+    let stream = match move (try os.UnixStream.over(move near)) {
+        .Ok(s) => move s
+        .Err(e) => { std.os.close_quiet(move far); fail e }
+    }
+    let peer = match move (try os.UnixStream.over(move far)) {
+        .Ok(s) => move s
+        .Err(e) => { stream.close(); fail e }
+    }
+    (Connection {
+        stream: move stream, display: Display {}
+        incoming: std.bytes.Bytes.new()
+        out: Requests { bytes: std.bytes.Bytes.new(), files: Vec.new_linear<std.os.Fd>() }
+    }, move peer)
+}
+
+/// Inspect requests at the other end of the socket. The registry can list
+/// the seat before or after the data device manager.
+test "the trusted shell obtains a clipboard device without claiming the selection" {
+    provide { Host } {
+        for seat_first in [true, false] {
+            let (c, peer) = clipboard_pair()?
+            defer peer.close()
+            defer c.close()
+            let registry = wire.wl_registry.Id { raw: 2 }
+            let globals = std.bytes.Bytes.new()
+            let seat = registry.event(.Global { name: 31, interface: wire.wl.Text.new("wl_seat"), version: 9 })
+            if seat_first { wire.wl.encode(seat, mut globals)? }
+            wire.wl.encode(registry.event(.Global { name: 32, interface: wire.wl.Text.new("wl_data_device_manager"), version: 3 }), mut globals)?
+            if !seat_first { wire.wl.encode(seat, mut globals)? }
+            wire.wl.encode(registry.event(.Global { name: 33, interface: wire.wl.Text.new("platelet_shell_v1"), version: 1 }), mut globals)?
+            wire.wl.encode(registry.event(.Global { name: 34, interface: wire.wl.Text.new("wl_compositor"), version: 4 }), mut globals)?
+            wire.wl.encode(registry.event(.Global { name: 35, interface: wire.wl.Text.new("wl_shm"), version: 1 }), mut globals)?
+            wire.wl.encode(registry.event(.Global { name: 36, interface: wire.wl.Text.new("zwlr_layer_shell_v1"), version: 4 }), mut globals)?
+            wire.wl.encode(wire.wl_callback.Id { raw: 3 }.event(.Done { callback_data: 1 }), mut globals)?
+            assert peer.send(globals.view_of(), [])? == globals.len()
+            c.receive()
+            assert c.next()?.is_none()
+            c.flush()?
+            let bytes = std.bytes.Bytes.new()
+            let files = Vec.new_linear<std.os.Fd>()
+            defer files.drain_with { move fd => std.os.close_quiet(move fd) }
+            assert peer.recv(4096, mut bytes, mut files)? > 0
+            assert files.len_linear() == 0
+            let (seat_id, manager, device) = (0u32, 0u32, 0u32)
+            let at: u64 = 0
+            while at < bytes.len() {
+                let b = bytes.view_of()[at..]
+                let h = wire.Header.decode([b.load_u32_le(0), b.load_u32_le(4)])?
+                let raw = wire.wl.Raw { opcode: h.opcode, body: b[8..h.size.to_u64()], descriptors: 0 }
+                if h.object == registry.raw {
+                    let .Bind { name, id } = wire.wl_registry.Request.decode(raw, 1) { _, _ => false }? else { assert false; return }
+                    if name == 31 { seat_id = id.raw }
+                    if name == 32 {
+                        assert manager == 0 && id.interface.bytes() == b"wl_data_device_manager"
+                        manager = id.raw
+                    }
+                } else if h.object == manager {
+                    let .GetDataDevice { id, seat: bound } = wire.wl_data_device_manager.Request.decode(raw, 3) { n, kind => n == seat_id && kind == .WlSeat }? else { assert false; return }
+                    assert device == 0 && bound.raw == seat_id
+                    device = id.raw
+                } else { assert h.object != device }
+                at += h.size.to_u64()
+            }
+            assert seat_id != 0 && manager != 0 && device != 0
+        }
+    }
+}
+
+/// A descriptor can arrive with the first byte of a later message. Only the
+/// complete keymap can consume one. Disconnect or an unknown source must
+/// dispose of the other without writing any bytes.
+test "a split clipboard send keeps its own descriptor until dispatch or disconnect" {
+    provide { Host } {
+        let bytes = std.bytes.Bytes.new()
+        let fd = wire.wl.Fd { index: 0 }
+        wire.wl.encode(wire.wl_keyboard.Id { raw: 5 }.event(.Keymap { format: .XkbV1, fd, size: 1 }), mut bytes)?
+        let split = bytes.len() + 1
+        let source = wire.wl_data_source.Id { raw: 6 }
+        wire.wl.encode(source.event(.Send { mime_type: wire.wl.Text.new("image/png"), fd }), mut bytes)?
+        wire.wl.encode(source.event(.Cancelled), mut bytes)?
+        for finish in [true, false] {
+            let (c, peer) = clipboard_pair()?
+            defer peer.close()
+            c.display.seat.keyboard = 5
+            let (key, key_sender) = match move (try std.os.unix_pair_nonblocking()) {
+                .Ok(pair) => move pair
+                .Err(e) => { c.close(); fail e }
+            }
+            defer std.os.close_quiet(move key)
+            let (read, write) = match move (try std.os.unix_pair_nonblocking()) {
+                .Ok(pair) => move pair
+                .Err(e) => { c.close(); std.os.close_quiet(move key_sender); fail e }
+            }
+            defer std.os.close_quiet(move read)
+            let sent = try peer.send(bytes.view_of()[..split], [key_sender.borrow().raw_fd(), write.borrow().raw_fd()])
+            std.os.close_quiet(move key_sender)
+            std.os.close_quiet(move write)
+            assert sent == .Ok(split)
+            c.receive()
+            let event = try c.next()
+            let page: [u8; 1] = [0; 1]
+            let consumed = try std.os.Libc.read(key.borrow().raw_fd(), mut page)
+            let waiting = try std.os.Libc.read(read.borrow().raw_fd(), mut page)
+            if finish {
+                let suffix = bytes.view_of()[split..]
+                assert (try peer.send(suffix, [])) == .Ok(suffix.len())
+                c.receive()
+                // An unknown object may also terminate the connection.
+                if (try c.next()).is_ok() { assert (try std.os.Libc.read(read.borrow().raw_fd(), mut page)) == .Ok(0) }
+            }
+            c.close()
+            assert event is .Ok(.None)
+            assert consumed == .Ok(0)
+            assert waiting is .Err(e) && e.code == std.os.EAGAIN
+            assert std.os.Libc.read(read.borrow().raw_fd(), mut page)? == 0
+        }
+    }
+}
