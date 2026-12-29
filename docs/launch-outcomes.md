@@ -50,3 +50,18 @@ loss of that process ends the login session.
 
 The socket peer is a fixture. These checks do not qualify a real session
 manager, application delivery, a physical display or the combined desktop.
+
+## Ticket evidence
+
+On the ticket branch with Blood 0.0.25, the focused development run passed
+129 tests and the release subset passed 39. Neither run skipped or refused a
+test. The standalone generator comparison and its 18 tests passed. Workspace
+check and lint passed; lint advised renaming a shadowed binding in the
+acknowledgment handler. The follow-up renames it. Purity inspected 14
+development programs. These are ticket results, not combined qualification.
+
+The Unix socket test failed before duplicate rejection: it could queue the
+same request after losing the reply. A separate control found that a D-Bus
+NoReply error was treated as a definitive refusal. Both cases now leave the
+outcome unconfirmed. The simulator observed one dispatch across shell
+replacement and refused the ninth start until a final acknowledgment.
