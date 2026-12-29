@@ -154,7 +154,7 @@ An image that the display hardware places on a monitor by itself. **Direct displ
 _Avoid_: Layer, plane, overlay
 
 **Virtual monitor**:
-A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `platelet --headless` runs on it.
+A monitor that exists only in memory. It takes pictures at its refresh rate as a real one does, and `diagnostics --headless` runs on it.
 _Avoid_: Headless output, fake monitor
 
 **Drawing deadline**:
@@ -167,7 +167,7 @@ An app's request to hear when it can draw again. A covered window on the shown w
 What an app hears about a particular commit: when it reached a monitor, or that it was discarded.
 
 **Stretch**:
-A part of a `platelet --headless` script that is measured on its own.
+A part of a `diagnostics --headless` script that is measured on its own.
 _Avoid_: Phase, section, span
 
 **Scene**:
@@ -223,3 +223,6 @@ The time during which a monitor may still be reading an app's image for an accep
 
 **Screenshot**:
 A still image of one monitor, a region on that monitor or one isolated window. A region uses upright pixels after monitor rotation. A window includes only its own content, even when another window covers it.
+
+**Pairing**:
+A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
