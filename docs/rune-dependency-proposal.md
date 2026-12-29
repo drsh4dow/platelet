@@ -1,0 +1,32 @@
+# Rune on Linux: permission request for Settings and the bar meter
+
+**Pending maintainer decision.** [E5](https://github.com/drsh4dow/platelet/issues/128#issuecomment-8160392285) selects Rune for Settings. [E6](https://github.com/drsh4dow/platelet/issues/129#issuecomment-8165501387) authorizes a bar experiment. [E4](https://github.com/drsh4dow/platelet/issues/127#issuecomment-8150481742) requires separate approval of native dependencies. I found no approval for this package, callback or linker policy in those decisions, the two tickets or integration tree `d33ca72b`.
+
+## Decisions requested
+
+1. **[#176](https://github.com/drsh4dow/platelet/issues/176): permit a Linux Settings trial only?** Limit the native dependency to the package owning `preferences.main`. Start with one direct dependency:
+
+   ```blood
+   Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+   ```
+
+   Keep application capabilities empty. Put Rune-specific view code in that package for the trial. The proposed separate controls package currently names `ui.View` and `ui.TextField`: importing `ui` there too would expose another package to the host. Keep shared state, actions and settings transactions independent of the native package. If a separate Rune adapter is necessary, bring its exact edges back for review. Omit the callback permission if a fetched-package build and resize test establish it is unnecessary. Blood's direct dependency rules preclude a workspace `Grant` for the same target.
+
+2. **[#202](https://github.com/drsh4dow/platelet/issues/202): keep the shell free of new native grants.** Share only pure dependencies where useful, for example [ui.tokens](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/tokens/package.blood) for layout constants. [ui.render_plan](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/render_plan/package.blood) describes render dependencies and leases; it cannot draw the meter alone. A token-only comparison cannot qualify Rune rendering. Seek a host-independent renderer upstream or request a separate isolated trial with its own evidence. Keep the existing renderer until the three-display comparison passes. Platelet retains its connection, roles, scale, focus, input, frame callbacks and buffer lifetimes. No Rune host loop in the shell, lock screen or compositor.
+
+One owner should reconcile the root lock for approved consumers. Leave the standalone generator independent. No permission is requested for Files, the chooser, other executables, arbitrary callbacks, system installs or a general purity exception.
+
+## What Settings would trust
+
+Source inspection at Blood [0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/ui). The manifest and six Linux C translation units matched the published Git blobs. No grant was applied or tested.
+
+- [ui.run](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/window/run.blood#L280) uses `ui.WindowHost`. The [manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/package.blood) has `caps: []`, but native code runs with the application's process rights. It authorizes symbol families `blood_ui_*`, `blood_linux_*`, `blood_mac_*`, `blood_win_*` and `blood_android_*`. The proposed callback list limits calls back into Blood; it cannot sandbox C or limit the dependency to one outbound function.
+- The [callback](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/window/shell.blood#L367) receives a host handle, borrowed event pointer and context ID, and returns a 64-bit handled flag. [Linux polling](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/linux/shell_linux.c#L2435) invokes it synchronously on resize, suppresses nested polling and keeps unhandled events. The Blood dispatcher accepts resize or tick for a matching parked window. Require UI-thread execution, no saved event pointer, a live pool through return, close after polling and controls for stale host, recursion and double delivery.
+- Linux builds C23 `wayland_stubs.c`, `shell_linux.c` (includes Wayland and X11 backends), `wgpu_linux.c`, `text_linux.c`, `a11y_linux.c` and `protocols_linux.c`. [Header probes](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/linux/ui_linux.h) select optional links: wayland-client, xkbcommon, xcb, xcb-randr, wgpu_native, harfbuzz, fontconfig, freetype, dbus-1. The manifest adds /usr/local/include, /usr/local/lib and an rpath there. Require trusted deployment paths and a reproducible header/library set. Review actual ELF dependencies, runtime search paths and dynamic calls before approving any exact Settings-only purity rule. Reject renamed programs, changed package digests, extra libraries and callbacks. Keep [pure roots](../tools/purity/scan.blood) unchanged.
+- The benefit is a single upstream layout, text shaping and window implementation with synchronous resizing. Costs include native initialization, process-wide library loading, GPU/driver requirements, font discovery, maintenance and a broader failure surface. Preserve [Blood's MIT notice](https://github.com/anomalyco/blood/blob/v0.0.26/LICENSE) and protocol notices; inventory licenses for the exact distributed libraries and transitive components before packaging.
+
+## Evidence required before rollout
+
+The [window opener](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/linux/shell_linux.c#L994) returns zero with ENOSYS without wgpu-native v29. Neither required WebGPU header nor libwgpu_native.so was present in the standard /usr or /usr/local locations inspected. The tag lacks the text-input-v3 header under [linux/third_party](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/ui/linux/third_party); the accessibility capability defaults off. A successful link cannot establish composition or accessibility.
+
+After permission, verify locked sources, compile with and without the proposed grant, inspect development and shipping binaries, run purity and exercise missing libraries and failed initialization. Require real Platelet Wayland evidence for mouse-only movement and resize, mixed scales, focus, IME commit/cancel and Enter delivered once. Record upstream reproducers and patch cleanup under [the upgrade rules](upgrading.md#review-and-release). For the meter, independently measure local redraws, copies, wakes, latency, pacing, memory and startup with a stalled and reconnected display. Keep each rollout decision separate.
