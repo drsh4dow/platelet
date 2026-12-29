@@ -4,25 +4,25 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-blood build platelet.main --dev -o "$work/platelet"
+if [ "$#" = 1 ]; then cp "$1" "$work/diagnostics"; else blood build diagnostics.main --dev -o "$work/diagnostics"; fi
 cd "$work"
 for schedule in start desktop monitors trouble; do
     for name in first second; do
         rm -f "$name.platelet"
-        ./platelet record fixture "$schedule" --trace "$name.platelet"
-        ./platelet replay "$name.platelet" --json > "$name.json"
+        ./diagnostics record fixture "$schedule" --trace "$name.platelet"
+        ./diagnostics replay "$name.platelet" --json > "$name.json"
     done
     cmp first.platelet second.platelet
     cmp first.json second.json
     grep -q Exact first.json
-    ./platelet replay first.platelet
+    ./diagnostics replay first.platelet
 done
 rm -f first.platelet
-./platelet record fixture --trace first.platelet
+./diagnostics record fixture --trace first.platelet
 
 expect() {
     status=0
-    ./platelet replay changed.platelet --json > result.json || status=$?
+    ./diagnostics replay changed.platelet --json > result.json || status=$?
     cat result.json
     test "$status" = "$1"
     grep -q "$2" result.json
