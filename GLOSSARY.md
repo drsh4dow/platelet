@@ -96,6 +96,10 @@ The part of the **shell** where people can change common settings, such as volum
 The part of the **shell** where people can start apps, find windows and switch workspaces.
 _Avoid_: Menu, run dialog, application grid
 
+**Favorite**:
+An app that a person keeps on the first page of the **launcher**, in an order of their own. While the app isn't installed, its favorite keeps its place and starts nothing.
+_Avoid_: Pinned app, bookmark
+
 **Early keys**:
 What a person types between calling the **launcher** and the moment its panel has the keyboard. The launcher gets them, and no window does.
 _Avoid_: Type-ahead, key buffer
