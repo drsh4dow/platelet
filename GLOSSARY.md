@@ -220,3 +220,6 @@ _Avoid_: Flip, refresh, kernel attempt
 
 **Display read**:
 The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
+
+**Pairing**:
+A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
