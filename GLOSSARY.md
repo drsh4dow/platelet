@@ -64,6 +64,9 @@ _Avoid_: Refresh rate, frame rate
 The latest time the **compositor** estimates it can begin the remaining work and still meet the **target refresh**, allowing for uncertainty.
 _Avoid_: Presentation time
 
+**Session coordinator**:
+The session owner that serializes desktop preference changes and keeps their outcomes available when the **shell** restarts.
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
