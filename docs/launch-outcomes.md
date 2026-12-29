@@ -24,8 +24,16 @@ unconfirmed. No reply can change a terminal outcome.
 The [private launcher protocol](../tools/protogen/xml/platelet/platelet-launcher-v1.xml)
 publishes in reservation order. Rebinding republishes all pending and
 unacknowledged rows. Acknowledging a published final frees that reservation.
-A replacement manager announces its connection before results. The surviving
-session marks outstanding groups unconfirmed and reports a gap. A manual
+The shell acknowledges warnings only after the notification queue admits
+them. If the queue or sender is full it retains up to eight warnings and the
+latest gap. Dismissal or a one-second rate-limit wake retries admission.
+Repeated reports of the same gap do not produce another notification.
+
+A broken launch transport retires the dispatch coordinator. The old owner
+refuses more work while independent calls finish or reach their deadline.
+The replacement preserves the request watermark and app registry, drains
+known results, then announces the new connection. The surviving session
+marks outstanding groups unconfirmed and reports a gap. A manual
 retry is a fresh request and can duplicate the first. No automatic retries or
 on-disk launch journal. The manager and session run in the compositor process;
 loss of that process ends the login session.
@@ -36,10 +44,14 @@ loss of that process ends the login session.
   the shell during a pending launch, replace the manager at capacity, inject a
   late success and drain one slot. Count calls and read private protocol bytes.
 - [Shell](../src/shell/shell/launcher_delivery_tests.blood): consume events
-  and inspect acknowledgment bytes and the duplicate warning.
+  and inspect acknowledgment bytes and the duplicate warning. Fill all four
+  sender slots, deliver the same gap twice, then free one slot and check
+  for a single warning and acknowledgment.
 - [Manager](../src/compositor/platelet/groups_tests.blood): read one
   StartTransientUnit from a private Unix socket, disconnect without replying,
-  try the same group again and check for another connection.
+  try the same group again and check for another connection. A separate
+  test closes the peer with Core running and checks the ordered pending,
+  gap and unconfirmed events at the private shell receiver.
 - [Contract](../src/compositor/platelet/launch_contract_tests.blood):
   run the same queue, rejection and drain sequence with an unreachable bus
   and a simulated manager.
