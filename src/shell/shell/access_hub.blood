@@ -34,6 +34,9 @@ priv struct AccessPeer {
     frame: std.bytes.Bytes = std.bytes.Bytes.new()
     id: Option<pairing.Connection> = .None
     reply: bool = false
+    // Keep refusing a frame that straddles an interruption, including its final byte.
+    draining: bool = false
+    read_again: bool = false
 }
 
 struct AccessHub {
@@ -43,6 +46,7 @@ struct AccessHub {
     admin: str = ""
     folder: str = ""
     peers: Vec<AccessPeer> = []
+    opened: bool = false
     moved: u64 = 0
 }
 
@@ -91,24 +95,38 @@ fn AccessHub.list(h: AccessHub, mut watch: os.Listing) {
     let next = std.u64.MAX
     for p in h.peers {
         watch.add("desktop access", p.fd, h.moved)
+        if p.read_again { watch.run_now() }
         next = std.num.min(next, p.until)
     }
     if next != std.u64.MAX { watch.wake_at("desktop access", next, h.moved) }
 }
 
-fn AccessHub.turn(mut h: AccessHub, now: u64, unlocked: bool) needs { pairing.Desktop, pairing.Setup, std.sys.Fs, std.os.Libc, os.SocketSys } {
+fn AccessHub.turn(mut h: AccessHub, now: u64, unlocked: bool, has_monitor: bool = true) needs { pairing.Desktop, pairing.Setup, pairing.Interruption, std.sys.Fs, std.os.Libc, os.SocketSys } {
     if h.listener < 0 { return }
+    // Absence of the initial monitor batch is not an interruption. After
+    // opening, loss of the display closes the same gate as a lock.
+    if !unlocked || (h.opened && !has_monitor) {
+        for p in h.peers {
+            // Deny the pending invocation before retiring its prompt. A
+            // revoked or cancelled connection still gets only EOF.
+            if p.reply && p.id is .Some(id) && pairing.Desktop.status(id) == .Waiting {
+                let _ = os.send_directly(p.fd, "N") ?? 0
+            }
+        }
+        pairing.Interruption.suspend()
+    }
+    h.opened = unlocked && has_monitor
     let listener = std.os.from_raw(h.listener)
     defer { let _ = std.os.into_raw(move listener) }
     for _ in 0..8 {
         let .Ok(fd) = try std.os.accept_nonblocking(listener) else { break }
         h.moved += 1
-        if !unlocked || h.peers.len() >= 64 { std.os.close_quiet(move fd); continue }
+        if !h.opened || h.peers.len() >= 64 { std.os.close_quiet(move fd); continue }
         h.peers.push(AccessPeer { fd: std.os.into_raw(move fd), until: now.saturating_add(5_000_000_000) })
     }
     let i = 0u64
     while i < h.peers.len() {
-        if !unlocked || !h.peers[i].step(now, h.admin, h.folder) {
+        if !h.peers[i].step(now, h.admin, h.folder, h.opened) {
             h.peers[i].end()
             let _ = h.peers.remove(i) ?? return
             h.moved += 1
@@ -151,11 +169,18 @@ priv fn AccessPeer.message(mut p: AccessPeer, frame: str, admin: str, folder: st
     true
 }
 
-priv fn AccessPeer.step(mut p: AccessPeer, now: u64, admin: str, folder: str) -> bool needs { pairing.Desktop, pairing.Setup, std.sys.Fs, std.os.Libc, os.SocketSys } {
-    if now >= p.until { return false }
+priv fn AccessPeer.step(mut p: AccessPeer, now: u64, admin: str, folder: str, open: bool) -> bool needs { pairing.Desktop, pairing.Setup, std.sys.Fs, std.os.Libc, os.SocketSys } {
+    if now >= p.until || (!open && p.id.is_none()) { return false }
+    let suspended = p.id is .Some(id) && pairing.Desktop.status(id) == .Suspended
+    if suspended || !open { p.draining = true }
     let bytes: [u8; 128] = [0; 128]
     match try std.os.Libc.read(p.fd, mut bytes) {
-        .Err(e) if e.code == std.os.EAGAIN || e.code == std.os.EINTR => {}
+        .Err(e) if e.code == std.os.EAGAIN => {
+            // Only a post-recovery empty read at a frame boundary allows
+            // the next invocation through. EINTR proves nothing.
+            if open && !suspended && p.frame.is_empty() { p.draining = false }
+        }
+        .Err(e) if e.code == std.os.EINTR => {}
         .Ok(n) if n > 0 => {
             if p.frame.len() + n.to_u64() > 128 { return false }
             p.frame.push_bytes(bytes[..n.to_u64()])
@@ -170,10 +195,14 @@ priv fn AccessPeer.step(mut p: AccessPeer, now: u64, admin: str, folder: str) ->
     }
     let .Some(id) = p.id else { return true }
     match pairing.Desktop.status(id) {
-        .Connected => {
-            if p.reply && (os.send_directly(p.fd, "Y") ?? 0) != 1 { return false }
-            p.reply = false
+        .Connected | .Suspended => {
+            if p.reply {
+                let reply = if open && !p.draining && pairing.Desktop.allowed(id) { "Y" } else { "N" }
+                if (os.send_directly(p.fd, reply) ?? 0) != 1 { return false }
+                p.reply = false
+            }
             p.until = std.u64.MAX
+            p.read_again = p.draining && open && p.frame.is_empty() && pairing.Desktop.allowed(id)
             true
         }
         .Waiting => true
