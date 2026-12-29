@@ -12,7 +12,8 @@ release() {
     mv -fT "$program.new" "$program"
     for helper in shell auth; do
         path=$root/usr/lib/platelet/$helper
-        cp "$program" "$path.new"
+        printf '#!/bin/sh\necho "%s %s $*"\n' "$1" "$helper" > "$path.new"
+        chmod 755 "$path.new"
         mv -fT "$path.new" "$path"
     done
 }
@@ -20,19 +21,24 @@ hook() {
     sed -n "s|^$1=||p" "$unit" | sed "s|/usr/bin/platelet|$program|g; s|/usr/lib/platelet|$root/usr/lib/platelet|g; s|%t|$root/runtime|g" > "$root/hook"
     sh -e "$root/hook"
 }
+check_helpers() {
+    for helper in shell auth shell; do
+        retained=$root/runtime/platelet/programs/$helper
+        [ "$(stat -c %a "$retained")" = 700 ]
+        [ "$("$retained" retry)" = "$1 $helper retry" ]
+    done
+}
 # Replace the installation after setup, before the service manager starts the desktop.
 release v1
 hook ExecStartPre
 release v2
 started=$(XDG_SESSION_ID=42 hook ExecStart)
+check_helpers v1
 stopped=$(SERVICE_RESULT=exit-code hook ExecStopPost)
 if [ "$started" != 'v1 --session 42' ] || [ "$stopped" != 'v1 login --cleanup' ]; then
     echo "between hooks: $started; $stopped" >&2
     exit 1
 fi
-for helper in shell auth; do
-    [ "$("$root/runtime/platelet/programs/$helper" retry)" = 'v1 retry' ]
-done
 
 for result in success exit-code signal; do
     release v1
@@ -40,6 +46,7 @@ for result in success exit-code signal; do
     [ "$(stat -c %a "$root/runtime/platelet/programs/platelet")" = 700 ]
     [ "$(XDG_SESSION_ID=42 hook ExecStart)" = 'v1 --session 42' ]
     release v2
+    check_helpers v1
     actual=$(SERVICE_RESULT=$result hook ExecStopPost)
     if [ "$actual" != 'v1 login --cleanup' ]; then
         echo "$result ran '$actual', expected v1 login --cleanup" >&2
@@ -47,6 +54,7 @@ for result in success exit-code signal; do
     fi
     hook ExecStartPre
     [ "$(XDG_SESSION_ID=43 hook ExecStart)" = 'v2 --session 43' ]
+    check_helpers v2
     [ "$(hook ExecStopPost)" = 'v2 login --cleanup' ]
 done
 
