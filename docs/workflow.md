@@ -45,6 +45,14 @@ printf '%s\n' 'monitor DP-1 320x240@60' 'limit 3s' 'until still' \
 
 Expecting zero must fail with the observed count and exit 1. Inspect other scripts first: they can launch commands.
 
+## Xwayland process lifetime
+
+Run [tools/test-x11](../tools/test-x11) from the root (`--release` for optimized code). It needs Bubblewrap with user namespaces, Sway, Mesa, Xwayland, setpriv, Python 3, libX11, libXtst and xprop. Use the wrapper: it creates private process, network, IPC and `/tmp` namespaces, starts a software-only Wayland display and enables the [live case](../src/compositor/platelet/xclient_tests.blood). Ordinary `blood test` skips that case.
+
+The test fails descriptor inheritance, interrupts two starts and checks descriptor counts and child disappearance before reusing the same listener. The [desktop launcher](../src/compositor/platelet/xwayland.blood) then starts Xwayland. An unchanged `xprop` must read a marked root property by interactive selection after an XTEST click. The server must exit with status zero after its last client leaves. A readable pidfd alone cannot establish reaping, so the test checks that the kernel no longer finds the child.
+
+This exercises the production process primitives with Sway and a minimal X11 manager. Platelet's scripted runner, physical input, GPU presentation and the full desktop session are outside this check. Run the [Keeper proof](../src/compositor/platelet/keeper_proof_tests.blood) separately for retry and shutdown decisions.
+
 ## Generated files
 
 Edit inputs. Compare outputs, check for obsolete files and repeat for stability.
