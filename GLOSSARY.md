@@ -12,6 +12,12 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Chooser**:
+A window where a person selects files or folders to open, or a destination for saving.
+
+**Parent window**:
+The window that requested a **chooser**. A modal chooser receives attempts to use that window until the chooser closes. Other windows remain usable.
+
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
