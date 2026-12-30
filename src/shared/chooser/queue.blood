@@ -1,0 +1,145 @@
+namespace chooser
+
+/// Everything the desktop owes the portal frontend for file choosers: which calls are open, whose turn it is
+/// and what still has to be said. It knows no socket and no clock, so any provider can run it.
+pub struct Queue {
+    priv lines: Lines
+    priv calls: Vec<Call> = []
+    /// The unique name of the one program that may ask. Empty while there is none.
+    priv frontend: str = ""
+    priv generation: u64 = 1
+    priv number: u64 = 0
+    priv held: u64 = 0
+    priv replies: std.VecDeque<wire.dbus.Message>
+    priv orders: std.VecDeque<Order>
+}
+
+/// An open call. Its path is the request object that the frontend can close.
+priv struct Call { path: str, question: Question }
+
+/// What the compositor has to be asked, in this order.
+@derive(Eq) pub enum Order { Watch { id: Id, parent: str }, Forget(Id) }
+
+/// All open calls together. An app chooses how long its texts are.
+pub const MOST_BYTES: u64 = 4_194_304
+
+/// The largest call that is read. It has room for 4000 names of the greatest length.
+pub const LARGEST_CALL: u64 = 1_048_576
+
+pub fn Queue.new(limits: Limits = Limits {}) -> Queue {
+    Queue { lines: Lines { limits }, replies: std.VecDeque.new<wire.dbus.Message>(), orders: std.VecDeque.new<Order>() }
+}
+
+/// The frontend is `owner` now, or nobody. Nothing that another one asked for goes on.
+pub fn Queue.serve(mut q: Queue, owner: str) {
+    if q.frontend == owner { return }
+    q.end_all()
+    q.generation += 1
+    q.frontend = owner.clone()
+}
+
+/// The connection to the bus is gone, and with it everyone who could hear an answer.
+pub fn Queue.disconnect(mut q: Queue) {
+    q.serve("")
+    q.replies.clear()
+}
+
+/// What goes back over the bus, in this order.
+pub fn Queue.reply(mut q: Queue) -> Option<wire.dbus.Message> { q.replies.pop_front() }
+
+pub fn Queue.order(mut q: Queue) -> Option<Order> { q.orders.pop_front() }
+
+/// How many requests aren't over.
+pub fn Queue.len(q: Queue) -> u64 { q.calls.len() }
+
+/// Takes in a call that came over the bus. It fills in the sender, so that can be trusted.
+pub fn Queue.hear(mut q: Queue, m: wire.dbus.Message) {
+    if m.kind != .Call { return }
+    if q.frontend.is_empty() || m.sender != q.frontend { return q.refuse(m, "AccessDenied") }
+    if m.interface == REQUEST && m.member == "Close" { return q.close(m) }
+    if m.path == wire.portal.DESKTOP && m.interface == FILE_CHOOSER { return q.open(m) }
+    if m.path == wire.portal.DESKTOP && m.interface == "org.freedesktop.DBus.Properties" && m.member == "GetAll" {
+        let none = answer_to(m, .Reply)
+        none.push_no_options()
+        q.replies.push_back(move none)
+        return
+    }
+    q.refuse(m, "UnknownMethod")
+}
+
+pub fn Queue.hear_parent(mut q: Queue, news: ParentNews) {
+    match news {
+        .Resolved { id, window } => match q.lines.resolve(id, window) {
+            .Full => q.settle(id, .Fail, false)
+            .Waits => {
+                for i in 0..q.calls.len() { if q.calls[i].question.id == id { q.calls[i].question.window = window } }
+            }
+            .Stale => {}
+        }
+        .Ended(id) => q.settle(id, .Fail, false)
+    }
+}
+
+pub fn Queue.next(mut q: Queue, now_ns: u64) -> Option<News> {
+    match q.lines.next(now_ns)? {
+        .Dismiss(id) => .Some(.Dismiss(id))
+        .Show(id) => {
+            let i = q.calls.find_index({ c => c.question.id == id })?
+            .Some(.Show(q.calls[i].question.clone()))
+        }
+    }
+}
+
+pub fn Queue.answer(mut q: Queue, id: Id, move answer: Answer, pressed_ns: u64) -> Verdict {
+    // A chooser that failed has nobody's key to go by.
+    let verdict = q.lines.judge(id, if answer is .Fail { std.u64.MAX } else { pressed_ns })
+    if verdict != .Settled { return verdict }
+    let .Some(i) = q.calls.find_index({ c => c.question.id == id }) else { return .Stale }
+    if answer is .Confirm(s) && !s.fits(q.calls[i].question) { return .Incomplete }
+    q.settle(id, move answer, true)
+    .Settled
+}
+
+priv fn Queue.open(mut q: Queue, m: wire.dbus.Message) {
+    q.number += 1
+    let id = Id { generation: q.generation, number: q.number }
+    let (path, question) = read_call(m, id) catch {
+        Unreadable.Unknown => return q.refuse(m, "UnknownMethod")
+        Unreadable.Bad => return q.refuse(m, "InvalidArgs")
+    }
+    if q.calls.any({ c => c.path == path }) { return q.refuse(m, "ObjectPathInUse") }
+    if m.payload.len() > MOST_BYTES - q.held || !q.lines.join(id) {
+        q.replies.push_back(response(question, .Fail))
+        return
+    }
+    q.held += m.payload.len()
+    q.orders.push_back(.Watch { id, parent: question.parent.clone() })
+    q.calls.push(Call { path, question })
+}
+
+priv fn Queue.close(mut q: Queue, m: wire.dbus.Message) {
+    let .Some(i) = q.calls.find_index({ c => c.path == m.path }) else { return q.refuse(m, "UnknownObject") }
+    if !m.signature.is_empty() { return q.refuse(m, "InvalidArgs") }
+    q.settle(q.calls[i].question.id, .Fail, false)
+    q.replies.push_back(answer_to(m, .Reply))
+}
+
+/// The one way out for a request, so it is answered once.
+priv fn Queue.settle(mut q: Queue, id: Id, move answer: Answer, told: bool) {
+    let .Some(i) = q.calls.find_index({ c => c.question.id == id }) else { return }
+    let .Some(call) = q.calls.try_remove(i) else { return }
+    q.held -= call.question.call.payload.len()
+    q.lines.leave(id, told)
+    q.orders.push_back(.Forget(id))
+    q.replies.push_back(response(call.question, answer))
+}
+
+priv fn Queue.end_all(mut q: Queue) {
+    while !q.calls.is_empty() { q.settle(q.calls[0].question.id, .Fail, false) }
+}
+
+priv fn Queue.refuse(mut q: Queue, m: wire.dbus.Message, name: str) {
+    let e = answer_to(m, .Error)
+    e.error = "org.freedesktop.DBus.Error.$name"
+    q.replies.push_back(move e)
+}

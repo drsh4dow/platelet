@@ -1,0 +1,111 @@
+namespace platelet
+
+/// What a provider of window pixels stands on. The cases below know nothing else about it.
+priv service WindowLab {
+    /// The app drew its 1x2 window all in `shade`, and the painter took it.
+    fn draws(texture: core.TextureId, shade: u8) -> bool
+    fn loses(texture: core.TextureId) -> bool
+}
+
+priv const CARD: core.GpuId = core.GpuId { raw: 1 }
+priv const SHARED: core.TextureId = core.TextureId { raw: 1 }
+priv const OTHER: core.TextureId = core.TextureId { raw: 2 }
+priv const VIEWER: wire.capture.Stream = wire.capture.Stream { helper: 1, app: 2, session: 3, stream: 4 }
+
+priv fn agreed(request: u64) -> wire.capture.Grant {
+    let source: wire.capture.Source = .Window { window: 1, owner: 2, picture: 3, root: 3, size: wire.capture.Size { w: 1, h: 2 } }
+    let selection = wire.capture.Selection { source, cursor: .Hidden, revision: wire.capture.Revision { picture: 1 } }
+    wire.capture.Grant { request, recipients: .Portal(VIEWER), selection, until_ns: 100 }
+}
+
+priv fn taken(grant: wire.capture.Grant, storage: u64) -> Option<wire.capture.Frame> needs { core.WindowPixels } {
+    let actual = wire.capture.Selection { revision: wire.capture.Revision { picture: storage }, ..grant.selection }
+    let sample = wire.capture.Sample { grant: grant.clone(), actual, storage, sampled_ns: 10, target: .Portal(VIEWER), contents: .IsolatedWindow }
+    .Some(wire.capture.Frame { sample, pixels: core.WindowPixels.read(CARD, SHARED, 1, 2)? })
+}
+
+/// Hands `frame` over, and tells what the viewer has then: 7 where nothing was written.
+priv fn delivered(mut reader: wire.capture.Reader, frame: wire.capture.Frame) -> Vec<u8> {
+    let into = Vec.filled<u8>(8, 7)
+    let access = wire.capture.Access.Open { grant: frame.sample.grant.clone(), current: frame.sample.actual.clone(), now_ns: 11, indicator: .Some(VIEWER) }
+    if reader.reserve(frame, 11) { let _ = reader.write(frame, access, .Portal(VIEWER), mut into) }
+    into
+}
+
+priv fn window_contract() needs { WindowLab, core.WindowPixels, std.test.Asserts } {
+    let nothing = Vec.filled<u8>(8, 7)
+    let reader = wire.capture.Reader.new()
+    let grant = agreed(1)
+    assert reader.start(grant)
+    assert taken(grant, 1).is_none()
+    // In order: each picture once, and never an older one after a newer one.
+    assert WindowLab.draws(OTHER, 99)
+    assert WindowLab.draws(SHARED, 1)
+    let .Some(first) = taken(grant, 1) else { assert false; return }
+    assert WindowLab.draws(SHARED, 2)
+    let .Some(second) = taken(grant, 2) else { assert false; return }
+    assert delivered(mut reader, first) == Vec.filled<u8>(8, 1)
+    // One at a time: the second waits until the viewer is done with the first.
+    assert delivered(mut reader, second) == nothing
+    assert reader.retire(first.sample.receipt()) && !reader.retire(first.sample.receipt())
+    assert delivered(mut reader, second) == Vec.filled<u8>(8, 2)
+    assert reader.retire(second.sample.receipt()) && delivered(mut reader, first) == nothing
+    let .Some(third) = taken(grant, 3) else { assert false; return }
+    assert delivered(mut reader, third) == Vec.filled<u8>(8, 2)
+    // Stopped with that one still out: nothing more arrives, and it comes back exactly once.
+    reader.stop()
+    let .Some(late) = taken(grant, 4) else { assert false; return }
+    assert delivered(mut reader, late) == nothing
+    assert reader.retire(third.sample.receipt()) && !reader.retire(third.sample.receipt())
+    assert delivered(mut reader, late) == nothing
+    // The window closed. What gets its number later is not what was read before.
+    assert WindowLab.loses(SHARED)
+    assert taken(grant, 5).is_none()
+    assert WindowLab.draws(SHARED, 3)
+    assert late.pixels == Vec.filled<u8>(8, 2)
+    // A wrong size or graphics card is refused, and the next good request works again.
+    for (gpu, w, h) in [(CARD, 2u32, 1u32), (CARD, 0, 2), (CARD, 32768, 32768), (core.GpuId { raw: 2 }, 1, 2)] {
+        assert core.WindowPixels.read(gpu, SHARED, w, h).is_none()
+    }
+    let again = agreed(2)
+    assert reader.start(again)
+    let .Some(fresh) = taken(again, 6) else { assert false; return }
+    assert delivered(mut reader, fresh) == Vec.filled<u8>(8, 3)
+}
+
+priv layer Uploads: WindowLab needs { core.Painter, os.Shm, std.os.Libc } {
+    fn draws(texture: core.TextureId, shade: u8) -> bool {
+        let file = os.published(Vec.filled<u8>(8, shade)) catch { std.os.Errno { .. } => return false }
+        defer std.os.close_quiet(move file)
+        let from = core.Pixels { fd: events.Lent.over(file.borrow().raw_fd()), offset: 0, stride: 4, w: 1, h: 2, format: painter.FORMATS[0] }
+        core.Painter.upload(CARD, texture, from, core.Region.of(from.all()), core.LoadId { raw: texture.raw })
+        core.Painter.next() is .Some(.Taken { .. })
+    }
+    fn loses(texture: core.TextureId) -> bool {
+        core.Painter.forget(CARD, texture)
+        core.Painter.next() is .Some(.Freed { .. })
+    }
+}
+
+priv layer SimWindows(shades: view std.sync.Mutex<Map<u64, u8>>): WindowLab, core.WindowPixels {
+    fn draws(texture: core.TextureId, shade: u8) -> bool { shades.with { mut all => all.insert(texture.raw, shade) }; true }
+    fn loses(texture: core.TextureId) -> bool { shades.with { mut all => all.remove(texture.raw).is_some() } }
+    fn read(gpu: core.GpuId, texture: core.TextureId, w: u32, h: u32) -> Option<Vec<u8>> {
+        if gpu != CARD || w != 1 || h != 2 { return .None }
+        .Some(Vec.filled<u8>(8, shades.with({ all => all.lookup(texture.raw) })?))
+    }
+}
+
+test "the software painter keeps the contract of window pixels" {
+    let reference = std.sync.Mutex.new(painter.Reference.interactive())
+    defer { let _ = std.sync.Mutex.into_inner(move reference) }
+    provide { std.Unsafe } { provide { os.Memory, os.Shm, std.os.Libc, painter.AppMemory } {
+        provide { painter.Drafting(reference), painter.UploadedWindows(reference) } { provide { Uploads } { window_contract() } }
+    } }
+}
+
+test "simulated windows keep the contract of window pixels" {
+    let shades = std.sync.Mutex.new(Map.new<u64, u8>())
+    defer { let _ = std.sync.Mutex.into_inner(move shades) }
+    provide { SimWindows(shades) } { window_contract() }
+}
