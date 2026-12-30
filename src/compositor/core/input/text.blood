@@ -1,0 +1,194 @@
+namespace core.input
+
+/// The adapter allocates all text objects in one pool. ClientId includes
+/// the connection generation. Neither a wire number nor a serial is a key.
+@derive(Copy, Eq) pub struct Resource { pub client: core.ClientId, pub key: core.Key }
+
+@derive(Copy, Eq) pub enum TextRequest {
+    Listen
+    Gone
+    Engine
+    Enable
+    Disable
+    Content { hints: u32, purpose: u32 }
+    Cause(bool)
+    Caret(core.Rect)
+    Commit
+    Delete(u32, u32)
+    Finish(u32)
+    Grab(Resource)
+    Keyboard(Resource)
+    Popup(Resource)
+    Keymap
+    Modifiers(u32, u32)
+}
+@derive(Copy, Eq) pub enum TextResult { Accepted, Stale, Full, Unavailable, Invalid }
+
+@derive(Copy, Eq) pub enum TextEffect {
+    /// Send core.KEYMAP, repeat info and initial modifier masks before any key.
+    Grabbed(Resource, u32, u32)
+    Key(Resource, u32, bool, u64, u32, u32)
+    Reset(Field, u32)
+    Deactivate(Resource, u32)
+    Enter(Resource, core.surfaces.SurfaceId)
+    Leave(Resource, core.surfaces.SurfaceId)
+    /// The text stays in the relay. Deliver both before its next request.
+    Context(Publication)
+    Edit(Receipt)
+}
+
+@derive(Eq) struct Reader {
+    changes: Changes = Changes {}
+    resource: Resource
+    serial: u32 = 0
+}
+
+/// One seat. Allow the keyboard listener limit across the seat and reserve
+/// enough effects for a complete focus change and a batch of 64 key edges.
+const TEXT_EFFECTS: u64 = 2 * MOST_LISTENERS + 64
+@derive(Eq) struct Relay {
+    popup: Option<Resource> = .None
+    keys: MethodKeys = MethodKeys {}
+    engine: Option<Resource> = .None
+    retired: Option<core.ClientId> = .None
+    field: Option<Field> = .None
+    edit: TextEdit = TextEdit {}
+    /// The finished batch that the pending Edit stands for.
+    finished: TextEdit = TextEdit {}
+    sensitive: bool = false
+    composing: bool = false
+    invalid: bool = false
+    context: TextContext = TextContext {}
+    generation: u64 = 0
+    active: bool = false
+    done: u32 = 0
+    readers: Vec<Reader> = Vec.with_capacity<Reader>(MOST_LISTENERS)
+    pending: Vec<TextEffect> = Vec.with_capacity<TextEffect>(TEXT_EFFECTS)
+    to: core.surfaces.SurfaceId = NOBODY
+    client: Option<core.ClientId> = .None
+}
+
+pub fn Input.text_pending(i: Input) -> bool { !i.relay.pending.is_empty() }
+
+/// Engine admission requires a fresh private connection validated by the
+/// supervisor. Gone is terminal for an object, even if its number is reused.
+fn Relay.request(mut r: Relay, who: Resource, request: TextRequest, mods: Mods) -> TextResult {
+    if who.key == core.Key.NONE { return .Invalid }
+    match request {
+        .Listen => return r.listen(who)
+        .Engine => {
+            if r.retired == .Some(who.client) || r.readers.any({ l => l.resource == who }) { return .Stale }
+            if r.engine.is_some() { return .Unavailable }
+            if r.keys.keyboard is .Some(k) && k.client != who.client { r.keys.stop() }
+            r.engine = .Some(who)
+            r.publish()
+        }
+        .Delete(before, after) => return r.erase(who, before, after)
+        .Finish(serial) => return r.finish(who, serial)
+        .Grab(child) => return r.child(who, child, true, mods)
+        .Keyboard(child) => return r.child(who, child, false, mods)
+        .Popup(child) => {
+            if r.engine != .Some(who) || child.client != who.client || child == who || child.key == core.Key.NONE { return .Stale }
+            if r.popup.is_some() || r.keys.keyboard == .Some(child) || r.keys.grab == .Some(child) { return .Unavailable }
+            r.popup = .Some(child)
+        }
+        .Keymap => {
+            if r.keys.keyboard != .Some(who) { return .Stale }
+            r.keys.mapped = true
+        }
+        .Modifiers(held, locked) => {
+            if !r.active || r.keys.keyboard != .Some(who) || !r.keys.mapped || r.keys.grab.is_none() { return .Stale }
+            let locks = MOD_CAPS_LOCK | MOD_NUM_LOCK | MOD_SCROLL_LOCK
+            let all = locks | MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER | MOD_ALT_GR | MOD_LEVEL_FIVE | MOD_HYPER
+            if held & ~all != 0 || locked & ~locks != 0 { return .Invalid }
+            r.keys.mods = Mods { held, locked }
+        }
+        .Gone => {
+            if r.popup == .Some(who) { r.popup = .None; return .Accepted }
+            if r.keys.keyboard == .Some(who) || r.keys.grab == .Some(who) {
+                r.keys.stop()
+                return .Accepted
+            }
+            if r.engine == .Some(who) {
+                if r.active && r.field is .Some(f) { r.pending.push(.Reset(f, r.serial(f.reader))) }
+                r.retire()
+                return .Accepted
+            }
+            return r.remove_reader(who)
+        }
+        _ => {
+            let .Some(n) = r.readers.find_index { l => l.resource == who } else { return .Stale }
+            return r.change(n, request)
+        }
+    }
+    .Accepted
+}
+
+fn Relay.listen(mut r: Relay, who: Resource) -> TextResult {
+    if r.engine == .Some(who) || r.readers.any({ l => l.resource == who }) { return .Invalid }
+    if r.readers.len() == MOST_LISTENERS { return .Full }
+    r.readers.push(Reader { resource: who })
+    if r.client == .Some(who.client) { r.pending.push(.Enter(who, r.to)) }
+    .Accepted
+}
+
+fn Relay.remove_reader(mut r: Relay, who: Resource) -> TextResult {
+    let .Some(n) = r.readers.find_index { l => l.resource == who } else { return .Stale }
+    if r.field is .Some(f) && f.reader == who { r.end_field() }
+    let _ = r.readers.try_remove(n)
+    .Accepted
+}
+
+fn Relay.focus(mut r: Relay, mut apps: core.apps.Apps, surfaces: core.surfaces.Surfaces, to: core.surfaces.SurfaceId) needs { core.Clients } {
+    let target = if surfaces.get(to) is .Some(s) { Option<core.ClientId>.Some(s.client) } else { Option<core.ClientId>.None }
+    if r.to == to && r.client == target { return }
+    if r.pending.len() + 1 + 2 * r.readers.len() > TEXT_EFFECTS {
+        // The consumer did not drain between dispatches. No partial focus
+        // publication and no retry to a replacement client.
+        for l in r.readers { apps.disconnect(l.resource.client) }
+        r.readers.clear()
+        r.pending.clear()
+    }
+    r.end_field()
+    for l in mut r.readers {
+        l.changes = Changes {}
+        if r.client == .Some(l.resource.client) { r.pending.push(.Leave(l.resource, r.to)) }
+    }
+    r.to = to
+    r.client = target
+    for l in r.readers {
+        if target == .Some(l.resource.client) { r.pending.push(.Enter(l.resource, to)) }
+    }
+}
+
+/// Revoke before another request in the same client batch. Once the engine
+/// has gone the current field still belongs to the app and can reconnect.
+fn Input.text_left(mut i: Input, client: core.ClientId) {
+    if i.relay.engine is .Some(e) && e.client == client {
+        if i.relay.active && i.relay.field is .Some(f) {
+            let serial = i.relay.serial(f.reader)
+            i.relay.pending.push(.Reset(f, serial))
+        }
+        i.relay.retire()
+    } else if i.relay.keys.keyboard is .Some(k) && k.client == client { i.relay.keys.stop() }
+    if i.relay.client == .Some(client) { i.relay.end_field() }
+    i.relay.readers.retain { l => l.resource.client != client }
+}
+
+/// Scene checks the role, mapping and placement separately. A stale popup
+/// can never follow a replacement field, even on the same app surface.
+pub fn Input.popup_field(i: Input, popup: Resource) -> Option<Field> {
+    if i.relay.active && i.relay.popup == .Some(popup) { i.relay.field } else { .None }
+}
+
+/// Where the active field says its text is, on its own surface.
+pub fn Input.caret(i: Input) -> Option<core.Rect> { i.relay.context.caret }
+
+/// A lock, seat pause or destroyed surface can precede the next keyboard
+/// settlement. No later request in this client batch may reach the old route.
+fn Input.guard_text(mut i: Input, mut apps: core.apps.Apps, surfaces: core.surfaces.Surfaces, blocked: bool) needs { core.Clients } {
+    if i.relay.to != NOBODY && (blocked || surfaces.get(i.relay.to).is_none()) {
+        i.relay.focus(mut apps, surfaces, NOBODY)
+    }
+    i.send_text(mut apps, surfaces)
+}
