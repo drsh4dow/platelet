@@ -55,6 +55,10 @@ The identity Core assigns to a **workspace** until it disappears. Moving or renu
 A **workspace** temporarily hosted by another monitor while its home monitor is unplugged. Its temporary number can differ from its home number.
 _Avoid_: Orphan, moved workspace
 
+**Paused typing**:
+What a person types when the window they typed in left the screen with its monitor. No app hears it until they choose a window or start a program, or until the monitor returns.
+_Avoid_: Lost focus, orphaned input
+
 **Workspace overflow**:
 **Guests** beyond the ten numbered slots on a monitor. They keep their home labels and can be selected by **workspace lifetime**.
 
@@ -65,6 +69,10 @@ _Avoid_: Workspace popup, workspace OSD
 **Minimized window**:
 A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
 _Avoid_: Covered window
+
+**Twin windows**:
+Windows of one app with the same title on one **workspace**. The launcher shows which part of the workspace each one takes.
+_Avoid_: Duplicate, copy
 
 **Inventory entry**:
 One stay of a **minimized window** in **Inventory**. Restoring and minimizing the same window creates a new entry.
@@ -121,6 +129,10 @@ _Avoid_: Presentation time
 A terminal that delivered literal arguments and the requested folder to a real child, started in one known way. WezTerm comes first and then Foot, unless a preference says otherwise. It stays one after an update. Platelet opens shells and terminal apps only in one of these. A preference picks among them and can't add one.
 _Avoid_: Default terminal, supported emulator
 
+**Terminal report**:
+What the desktop tells Settings about its choice at one moment: the **tested terminal** that would open, which named one was passed over and why, and which installed ones refuse the way they are started. Asking for it changes nothing.
+_Avoid_: Terminal status, detection result
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
@@ -168,6 +180,10 @@ _Avoid_: Pinned app, bookmark
 The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
 _Avoid_: Handler, preferred application
 
+**Web choice**:
+The one app for http and https links and web pages. It changes all three or none.
+_Avoid_: Default browser, link handler
+
 **Category**:
 Types of files that a person can give to one **default app** together: images, audio or videos. An **individual choice** stays when its category changes.
 _Avoid_: File group, bulk association
@@ -203,6 +219,14 @@ _Avoid_: Shortcut, hotkey, combo
 **Session coordinator**:
 The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
 _Avoid_: Shell, compositor
+
+**Unsaved choice**:
+A preference that a person changed while the settings file had a mistake or could not be written. The desktop uses it until they sign out. It is saved only when they ask for that. If the repaired file says something else than when they chose, the file wins and the person keeps one of the two.
+_Avoid_: Draft, override, temporary setting
+
+**Working settings**:
+A copy of the last settings file without a mistake. A login that finds a mistake in the file starts with this copy, or with the defaults if there is none.
+_Avoid_: Backup, last known good
 
 **Preference proposal**:
 A change to one preference that a control such as Settings asks for, together with what the control showed at that time. The desktop refuses it if that preference has changed since, so nobody's newer choice is lost.
@@ -401,3 +425,11 @@ _Avoid_: SSID, access point, hotspot
 **Saved network**:
 A **Wi-Fi network** whose password the computer remembers. It becomes one only once joining it worked, and stops being one when a person forgets it.
 _Avoid_: Known network, connection profile
+
+**Paired device**:
+A Bluetooth device that the computer may connect without asking again. It stays one until a person or the device's own menu ends that, connected or not.
+_Avoid_: Known device, bonded device, trusted device
+
+**Nearby device**:
+A Bluetooth device in reach that the computer is not paired with. It is only looked for while a person looks at the list.
+_Avoid_: Discovered device, scan result
