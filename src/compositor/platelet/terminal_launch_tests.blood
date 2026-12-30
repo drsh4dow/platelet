@@ -1,0 +1,235 @@
+namespace platelet
+
+/// For launches that name their own program.
+layer NoTerminals: Terminals {
+    fn resolve(_question: TerminalQuestion) -> bool { false }
+    fn resolved() -> Option<TerminalAnswer> { .None }
+}
+
+struct TerminalStreet { asked: Vec<TerminalQuestion> = [], answers: Vec<TerminalAnswer> = [], gone: bool = false }
+
+layer SimTerminals(street: view std.sync.Mutex<TerminalStreet>): Terminals {
+    fn resolve(question: TerminalQuestion) -> bool { street.with { mut s => if !s.gone { s.asked.push(TerminalQuestion { number: question.number, id: question.id.clone() }) }; !s.gone } }
+    fn resolved() -> Option<TerminalAnswer> { street.with { mut s => s.answers.try_remove(0) } }
+}
+
+priv layer Hour(now: view std.sync.Mutex<u64>): os.Polling needs { os.Polling } {
+    fn now() -> u64 { now.with { t => t } }
+    ..
+}
+
+/// What one manager was asked to start: the program, all words, the folder, and what must succeed before.
+@derive(Eq, Show) priv struct Received { words: Vec<str>, folder: str, check: Vec<str> = [] }
+
+linear struct SilentManager { folder: std.r#test.TempDir, dir: std.os.Fd, listener: std.os.Fd, path: str }
+
+priv fn silent_manager() -> SilentManager needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let folder = std.r#test.TempDir.with_prefix("pl")?
+    errdefer folder.close() ?? ()
+    let dir = std.os.open(folder.path(), std.os.O_RDONLY, 0)?
+    errdefer std.os.close_quiet(move dir)
+    let path = "/proc/self/fd/${dir.borrow().raw_fd()}/bus"
+    let listener = std.os.unix_listen(path, 16)?
+    errdefer std.os.close_quiet(move listener)
+    std.os.set_nonblocking(listener)?
+    SilentManager { folder: move folder, dir: move dir, listener: move listener, path }
+}
+
+fn SilentManager.close(move p: SilentManager) needs { std.sys.Fs, std.os.Libc } {
+    let SilentManager { folder, dir, listener, .. } = move p
+    std.os.close_quiet(move listener)
+    std.os.close_quiet(move dir)
+    folder.close() ?? ()
+}
+
+/// Reads the next start and hangs up without an answer.
+fn SilentManager.takes(p: SilentManager, mut s: Starts) -> Option<Received> needs { std.os.Libc, seat.Host, os.Polling, Terminals } fails { std.os.Errno, wire.dbus.Fault } {
+    let .Ok(bus) = move (try std.os.accept_nonblocking(p.listener)) else { return .None }
+    defer std.os.close_quiet(move bus)
+    let fd = bus.borrow().raw_fd()
+    let _ = received(fd)?
+    let _ = std.os.Libc.write(fd, std.bytes.of_str("DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n"))?
+    let _ = s.hear()
+    let calls = received(fd)?
+    let at = 7u64
+    for _ in 0..3 { at += wire.dbus.Message.size(calls[at..])? }
+    let m = wire.dbus.Message.decode(calls[at..], 0)?
+    assert m.member == "StartTransientUnit" && at + wire.dbus.Message.size(calls[at..])? == calls.len()
+    .Some(start_of(m)?)
+}
+
+priv fn start_of(m: wire.dbus.Message) -> Received fails { wire.dbus.Fault } {
+    let c = m.arguments("ssa(sv)a(sa(sv))")?
+    let _ = (c.text()?, c.text()?)
+    let end = c.array(8)?
+    let got = Received { words: [], folder: "" }
+    while c.before(end)? {
+        c.enter()?
+        let name = c.text()?
+        let signature = c.signature()?
+        if name == "WorkingDirectory" { got.folder = c.text()?; continue }
+        if name != "ExecStartEx" && name != "ExecStartPreEx" { c.skip(signature)?; continue }
+        let _ = c.array(8)?
+        let program = c.text()?
+        let words = strings(mut c)?
+        assert program == words[0] && strings(mut c)? == ["no-env-expand"]
+        if name == "ExecStartEx" { got.words = move words } else { got.check = move words }
+    }
+    got
+}
+
+priv const HARD: [str; 9] = ["tool", "", " a\tb ", "\"quote\"'", "x\ny", "$$HOME; *|& ( ) ` \\", "--", "-e", "file-%FF # 😃"]
+
+priv fn in_terminal(id: str, words: [str]) -> Vec<str> {
+    let all = [core.TERMINAL.clone(), id.clone()]
+    for word in words { all.push(word.clone()) }
+    all
+}
+
+test "the manager gets one literal start in the terminal that qualified, and hanging up never starts another" {
+    let street = std.sync.Mutex.new(TerminalStreet {})
+    defer { let _ = std.sync.Mutex.into_inner(move street) }
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live, SimTerminals(street) } {
+        let p = silent_manager()?
+        defer p.close()
+        let s = Starts.new(p.path.clone(), AppSession.new("wayland-test", "test.service", []))
+        defer s.close()
+        let target = core.LaunchGroup { request: 1 }
+        s.queue(in_terminal("foot.desktop", HARD), "org.example.Tool", "/work/α b", target)?
+        assert s.hear().is_empty() && p.takes(mut s)?.is_none()
+        assert street.with({ mut t => t.asked == [TerminalQuestion { number: 1, id: "foot.desktop" }] })
+        street.with { mut t => t.answers = [TerminalAnswer { number: 9, program: "/bin/late" }, TerminalAnswer { number: 1, program: "/usr/bin/foot" }, TerminalAnswer { number: 1, program: "/bin/again" }] }
+        assert s.hear().is_empty()
+        let expected: Vec<str> = ["/usr/bin/foot", "--"]
+        for word in HARD { expected.push(word.clone()) }
+        assert p.takes(mut s)? == .Some(Received { words: expected, folder: "/work/α b", check: ["/usr/bin/foot", "--config=/dev/null", "--check-config", "--", "true"] })
+        assert s.hear() == [(target, core.ProgramFailure.NoAnswer)]
+        assert s.completed() == .Some(core.LaunchOutcome { target, delivery: .Unconfirmed })
+        street.with { mut t => t.answers.push(TerminalAnswer { number: 1, program: "/bin/other" }) }
+        assert s.hear().is_empty() && s.completed().is_none() && p.takes(mut s)?.is_none()
+        assert street.with({ mut t => t.asked.len() }) == 1
+        assert s.supervise().is_empty()
+        // The replacement coordinator doesn't reuse a number that a late answer can still carry.
+        s.queue(in_terminal("", []), "", "/work", core.LaunchGroup { request: 2 })?
+        assert s.hear().is_empty() && p.takes(mut s)?.is_none()
+        assert street.with({ mut t => t.asked[1].number }) == 2
+        street.with { mut t => t.answers.push(TerminalAnswer { number: 2, program: "/usr/bin/wezterm", kind: .WezTerm }) }
+        assert s.hear().is_empty()
+        let options: Vec<str> = ["/usr/bin/wezterm", "start", "--always-new-process", "--no-auto-connect", "--domain", "local", "--cwd", "."]
+        let check = options.clone()
+        for word in ["--help", "--", "true"] { check.push(word.clone()) }
+        assert p.takes(mut s)? == .Some(Received { words: options, folder: "/work", check })
+    }
+}
+
+test "without an answer nothing is sent, and the place is free again" {
+    let street = std.sync.Mutex.new(TerminalStreet {})
+    defer { let _ = std.sync.Mutex.into_inner(move street) }
+    let time = std.sync.Mutex.new(5u64)
+    defer { let _ = std.sync.Mutex.into_inner(move time) }
+    provide { std.sys.Host, seat.Host, os.Waiting, os.Polling.Live, SimTerminals(street) } { provide { Hour(time) } {
+        let p = silent_manager()?
+        defer p.close()
+        let s = Starts.new(p.path.clone(), AppSession.new("wayland-test", "test.service", []))
+        defer s.close()
+        for request in 1..=3u32 {
+            let target = core.LaunchGroup { request }
+            if request == 3 { street.with { mut t => t.gone = true } }
+            s.queue(in_terminal("", ["tool"]), "", "", target)?
+            if request < 3 {
+                assert s.hear().is_empty()
+                let listing = os.Listing.new()
+                s.watch(mut listing)
+                assert !listing.has_news()?
+                if request == 1 { street.with { mut t => t.answers.push(TerminalAnswer { number: 1, program: "" }) } } else { time.with { mut t => t += ANSWER_NS } }
+            }
+            assert s.hear() == [(target, core.ProgramFailure.NoTerminal)]
+            assert s.completed() == .Some(core.LaunchOutcome { target, delivery: .Refused(.NoProgram) })
+        }
+        // It took longer than the launch waited.
+        street.with { mut t => t.answers.push(TerminalAnswer { number: 2, program: "/usr/bin/foot" }) }
+        assert s.hear().is_empty() && s.completed().is_none() && p.takes(mut s)?.is_none()
+        s.queue(["reader"], "", "", core.LaunchGroup { request: 4 })?
+        assert s.hear().is_empty()
+        assert p.takes(mut s)? == .Some(Received { words: ["reader"], folder: "" })
+    } }
+}
+
+test "a launch in a terminal leaves room for the longest terminal, or is refused at once" {
+    let s = Starts.new("/dev/null", AppSession.new("wayland-test", "test.service", []))
+    provide { seat.Host } {
+        defer s.close()
+        let target = core.LaunchGroup { request: 1 }
+        for (words, error) in [
+            ([core.TERMINAL.clone()].to_vec(), core.StartError.NoProgram)
+            (in_terminal("", [""]), .NoProgram)
+            (in_terminal("", ["a\0b"]), .NoProgram)
+            (in_terminal("x".repeat(256), ["tool"]), .NoProgram)
+            (in_terminal("", ["x".repeat(MOST_TEXT - MOST_TERMINAL - MOST_OPTIONS + 1)]), .TooLong)
+            (in_terminal("", Vec.filled<str>(63, "a")), .TooLong)
+            (["tool", core.TERMINAL.clone()].to_vec(), .NoProgram)
+        ] { assert (try s.queue(words, "", "", target)).err() == .Some(error) }
+        assert (try s.queue(in_terminal("", ["tool"]), "", "work", target)).err() == .Some(.NoFolder)
+        let most = Vec.filled<str>(62, "")
+        most[0] = "x".repeat(MOST_TEXT - MOST_TERMINAL - MOST_OPTIONS)
+        assert (try s.queue(in_terminal("", most), "", "/", target)).is_ok()
+        s.slots.items[0].args.wrap("/".repeat(MOST_TERMINAL), .WezTerm)
+        assert s.slots.items[0].args.body.len() <= MOST_BODY
+    }
+}
+
+priv fn put_foot(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/applications")?
+    std.sys.write_text("$root/applications/foot.desktop", "[Desktop Entry]\nType=Application\nName=Foot\nExec=foot\nCategories=TerminalEmulator;\n")?
+}
+
+/// The simulated terminals answer with the same choice as the live thread, only on this one.
+priv layer SimAnswers(street: view std.sync.Mutex<TerminalStreet>): Terminals, os.Sources needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    fn list(mut into: os.Listing) { if street.with({ mut s => !s.asked.is_empty() }) { into.wake_at("terminals", 0, 0) } }
+    fn hear() {}
+    fn resolve(question: TerminalQuestion) -> bool { street.with { mut s => s.asked.push(TerminalQuestion { number: question.number, id: question.id.clone() }) }; true }
+    fn resolved() -> Option<TerminalAnswer> { if street.with({ mut s => s.asked.try_remove(0) }) is .Some(q) { .Some(q.answer()) } else { .None } }
+}
+
+/// Asks nine times, and expects each answer once, in order, and awake only until the last one came.
+priv fn terminals_contract(program: str, kind: TerminalKind) needs { Terminals, os.Sources, os.Waiting, os.Polling, std.test.Asserts } fails { events.Sleepless } {
+    for number in 1..=9u64 { assert Terminals.resolve(TerminalQuestion { number, id: "" }) }
+    let (next, end, listing) = (1u64, os.Polling.now() + 5_000_000_000, os.Listing.new())
+    while next <= 9 && os.Polling.now() < end {
+        listing.clear()
+        os.Sources.list(mut listing)
+        listing.wake_at("the end of the test", end, 0)
+        listing.rest(.None)?
+        os.Sources.hear()
+        while Terminals.resolved() is .Some(answer) {
+            assert answer == TerminalAnswer { number: next, program: program.clone(), kind }
+            next += 1
+        }
+    }
+    assert next == 10 && Terminals.resolved().is_none()
+}
+
+test "the live and simulated terminals answer every question once and in order" {
+    let street = std.sync.Mutex.new(TerminalStreet {})
+    defer { let _ = std.sync.Mutex.into_inner(move street) }
+    provide { std.sys.Host, std.os.Libc, os.Waiting, os.Polling.Live, os.Memory, os.Pairs, os.Slots, os.Threads, SettingsThread, NoSources } {
+        // What this machine has installed decides, so both must agree, whatever it is.
+        let here = choose_terminal("")
+        provide { Terminals.Live } { terminals_contract(here.program, here.kind)? }
+        provide { SimAnswers(street) } { terminals_contract(here.program, here.kind)? }
+        let dir = std.r#test.TempDir.with_prefix("term")?
+        defer dir.close() ?? ()
+        let root = dir.path()
+        put_foot(root)?
+        std.sys.write_text("$root/foot", "")?
+        let file = std.sys.Fs.open("$root/foot", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.os.fchmod(file.borrow().raw_fd(), 0o700)?
+        provide { std.sys.Env.Test } { provide { SimAnswers(street) } {
+            for name in ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HOME", "XDG_DATA_DIRS"] { std.sys.Env.Test.set(name, root) }
+            terminals_contract("$root/foot", .Foot)?
+            std.sys.Fs.remove("$root/foot")?
+            terminals_contract("", .WezTerm)?
+        } }
+    }
+}
