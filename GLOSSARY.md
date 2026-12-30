@@ -277,6 +277,10 @@ _Avoid_: Input, source
 One **speaker**, **microphone** or other thing that a person can change, for as long as it stays connected. When it comes back it is another device, also under the same name.
 _Avoid_: Peripheral, node
 
+**Light**:
+What makes one monitor bright, for as long as it stays connected. The kernel says how bright it is, and only the login service may change it. Another monitor brings another light, also under the same name.
+_Avoid_: Lamp, panel
+
 **Pending**:
 Asked for by a person, and not yet shown by the service that has to do it. The new value stands beside the old one until the service shows it, refuses it or takes too long.
 _Avoid_: Optimistic, in flight
