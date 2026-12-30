@@ -25,6 +25,12 @@ usr/share/platelet/fonts/Geist-Medium.ttf
 usr/share/platelet/fonts/Geist-SemiBold.ttf
 usr/share/xdg-desktop-portal/platelet-portals.conf
 usr/share/xdg-desktop-portal/portals/platelet-sharing.portal
+usr/lib/platelet/files
+usr/lib/platelet/settings
+usr/share/icons/hicolor/scalable/apps/io.github.drsh4dow.platelet.Files.svg
+usr/share/icons/hicolor/scalable/apps/io.github.drsh4dow.platelet.Settings.svg
+usr/share/applications/io.github.drsh4dow.platelet.Files.desktop
+usr/share/applications/io.github.drsh4dow.platelet.Settings.desktop
 usr/share/wayland-sessions/platelet.desktop'
 sums=usr/lib/platelet/sums
 
@@ -198,6 +204,11 @@ build() {
     blood build desktop.main -o "$tree/usr/bin/platelet" || stop "the build failed, so nothing was installed."
     for helper in shell auth portal; do
         blood build "$helper.main" -o "$tree/usr/lib/platelet/$helper" || stop "the $helper build failed, so nothing was installed."
+    done
+    for app in files:files preferences:settings; do
+        blood build "${app%:*}.main" -o "$tree/usr/lib/platelet/${app#*:}" || stop "the ${app#*:} build failed, so nothing was installed."
+        cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.svg "$tree/usr/share/icons/hicolor/scalable/apps/"
+        cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.desktop "$tree/usr/share/applications/"
     done
     ours=src/compositor/platelet/session
     cp "$ours/platelet.service" "$ours/platelet-session.target" "$tree/usr/lib/systemd/user/"
