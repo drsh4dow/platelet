@@ -239,6 +239,14 @@ The time during which a monitor may still be reading an app's image for an accep
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
 
+**Interruption**:
+Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
+_Avoid_: Suspension, pause
+
+**Disconnect**:
+To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
+_Avoid_: Block, kick, revoke
+
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
