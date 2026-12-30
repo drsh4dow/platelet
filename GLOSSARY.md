@@ -16,6 +16,14 @@ _Avoid_: Normal window, always-on-top window
 A **floating window** that a person dragged to an edge or corner of a monitor, so that it fills that half or quarter. It has no neighbours to resize and keeps its earlier size for when it is pulled away.
 _Avoid_: Tiled window, docked window
 
+**Window trim**:
+What Platelet draws around the picture of a **floating window**: round corners, a thin line and two soft shadows, or only the shadows if the app rounds its own corners. It belongs to the desktop, never to the window's own picture, and nobody can click it.
+_Avoid_: Decoration, border, frame
+
+**Tile line**:
+The one thin line where two **tiled windows** meet. It lies inside the left or upper one, and there is none at the edge of the monitor or beside the bar.
+_Avoid_: Gap, gutter
+
 **Snap area**:
 The half or quarter of a monitor, or at the top edge all of it, clear of panels, that a window would fill if the person let go of it now. It is marked under that window and over all others for as long as that is so.
 _Avoid_: Drop zone, preview window
