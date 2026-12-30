@@ -1,8 +1,11 @@
 #!/usr/bin/python3 -I
 """Recipients of documents on a private session bus: two apps, a portal, and a manager that starts real children.
 They write down what arrived. After the test this compares it with literals of its own."""
+import difflib
 import json
 import os
+import re
+import resource
 import signal
 import subprocess
 import sys
@@ -14,12 +17,22 @@ URL = "file:///tmp/run/set%20%23%3F%25/"
 BODIES = {b"sheet-\xff": b"raw\0\xff", b"sheet-%FF": b"percent\0", b"sheet-\xef\xbf\xbd": b"replacement\0"}
 RAW, LITERAL, REPLACED = (URL + "sheet-" + end for end in ("%FF", "%25FF", "%EF%BF%BD"))
 RAW_BODY, LITERAL_BODY, REPLACED_BODY = (body.hex() for body in BODIES.values())
+P_RAW = "/tmp/run/set #?%/sheet-\udcff"
 P_LITERAL, P_REPLACED = "/tmp/run/set #?%/sheet-%FF", "/tmp/run/set #?%/sheet-\ufffd"
 WORK = "/tmp/run/work α"
 ME = "/tmp/run/reader"
+STARTER = "/tmp/run/platelet"
+compared = []
 
 # What each step of document_client_tests.blood must cause, and nothing else.
 EXPECTED = [
+    ("child", WORK, [ME, "", "$();*", P_RAW, P_LITERAL, P_REPLACED, "--end"], [RAW_BODY, LITERAL_BODY, REPLACED_BODY]),
+    ("child", WORK, [ME, P_RAW], [RAW_BODY]),
+    ("child", WORK, [ME, "--in-terminal", P_RAW], [RAW_BODY]),
+    ("failed", 127),
+    ("failed", 126),
+    ("failed", 126),
+    ("failed", 126),
     ("child", WORK, [ME, "", "$();*", P_LITERAL, P_REPLACED, "--end"], [LITERAL_BODY, REPLACED_BODY]),
     ("child", WORK, [ME, "", "$();*", RAW, "--end"], [RAW_BODY]),
     ("child", WORK, [ME, "", "$();*", LITERAL, "--end"], [LITERAL_BODY]),
@@ -52,6 +65,37 @@ def child():
     print(json.dumps([os.getcwd(), [os.fsdecode(w) for w in words], seen]))
 
 
+def service(words, folder, sigpipe=signal.SIG_IGN, extra=True):
+    """Starts a program as a service manager does, with things that a careless step in between would lose."""
+    def prepare():
+        signal.signal(signal.SIGPIPE, sigpipe)
+        signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGWINCH])
+        resource.setrlimit(resource.RLIMIT_NOFILE, (512, 2048))
+        os.umask(0o027)
+        os.nice(1)
+        if extra:
+            os.dup2(1, 7)
+    env = {b"LANG": b"C.UTF-8", b"PATH": b"/tmp/run/none:/tmp/run:/usr/bin", b"EMPTY": b"", b"RAW": b"\xff=%41\n", b"DISPLAY": b":7", b"0": b"odd"}
+    return subprocess.run(words, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=sys.stderr, preexec_fn=prepare,
+                          restore_signals=False, close_fds=False, start_new_session=True, timeout=8)
+
+
+def compare(words, folder, troubles):
+    """The same start with a probe in the app's place must give it what a plain start does."""
+    at = words.index(STARTER) + 2
+    raw = [b"/tmp/run/probe", DIR + b"sheet-\xff", b"%41"]
+    plain = [w.encode() for w in words[:at - 2]] + raw
+    through = words[:at] + ["/tmp/run/probe", "/tmp/run/set #?%25/sheet-%FF", "%2541"]
+    steady = lambda ran: re.sub(rb"pipe:\[\d+\]", b"pipe", ran.stdout)
+    wanted, got = steady(service(plain, folder)), steady(service(through, folder))
+    if got != wanted or b"377" not in got:
+        troubles.append("another start than a plain one:\n" + "\n".join(difflib.unified_diff(wanted.decode().split("\n"), got.decode().split("\n"), lineterm="")))
+    for fault in ({"sigpipe": signal.SIG_DFL}, {"extra": False}):
+        assert steady(service(through, folder, **fault)) != wanted, "a planted difference went unnoticed"
+    compared.append(len(got))
+
+
 def differences(events):
     """Says where the recipients saw something else than one ordered delivery each."""
     return [(i, a, b) for i, (a, b) in enumerate(zip(events + [None] * 99, EXPECTED + [None] * 99)) if a != b]
@@ -59,11 +103,12 @@ def differences(events):
 
 def controls():
     swapped = [EXPECTED[1], EXPECTED[0], *EXPECTED[2:]]
+    near = [("child", WORK, [ME, P_REPLACED], [REPLACED_BODY]) if i == 1 else e for i, e in enumerate(EXPECTED)]
     joined = [("child", WORK, [ME, "", "$();*", f"{P_LITERAL} {P_REPLACED}", "--end"], []), *EXPECTED[1:]]
     other = [("org.example.Quits", *e[1:]) if e[0] == "org.example.Sheet" else e for e in EXPECTED]
-    label = [*EXPECTED[:9], EXPECTED[11], *EXPECTED[10:]]
-    replay = [*EXPECTED[:9], EXPECTED[8], *EXPECTED[9:]]
-    for fault in (swapped, joined, other, label, replay, EXPECTED[:-1], []):
+    label = [*EXPECTED[:16], EXPECTED[18], *EXPECTED[17:]]
+    replay = [*EXPECTED[:16], EXPECTED[15], *EXPECTED[16:]]
+    for fault in (swapped, near, joined, other, label, replay, EXPECTED[:-1], []):
         assert differences(fault), "a planted fault went unnoticed"
     assert not differences(list(EXPECTED))
 
@@ -135,11 +180,21 @@ def main(command):
         properties = dict(properties)
         [(program, words, flags)] = properties["ExecStartEx"]
         assert program == words[0] and flags == ["no-env-expand"]
-        ran = subprocess.run(words, cwd=properties["WorkingDirectory"], env={"PATH": "/usr/bin", "LANG": "C.UTF-8"}, stdout=subprocess.PIPE, timeout=8)
-        events.append(("child", *json.loads(ran.stdout)))
+        # As systemd: a check that fails ends the job, and so does a program that can't be run.
+        status = 0
+        for checker, check, how in properties.get("ExecStartPreEx", []):
+            assert checker == check[0] and how == ["no-env-expand"]
+            status = status or service(check, properties["WorkingDirectory"]).returncode
+        if status:
+            events.append(("failed", status))
+        else:
+            ran = service(words, properties["WorkingDirectory"])
+            events.append(("child", *json.loads(ran.stdout)))
+            if STARTER in words:
+                compare(words, properties["WorkingDirectory"], troubles)
         call.return_value(GLib.Variant("(o)", ("/job/1",)))
         conn.emit_signal(sender, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "JobRemoved",
-                         GLib.Variant("(uoss)", (1, "/job/1", unit, "done")))
+                         GLib.Variant("(uoss)", (1, "/job/1", unit, "failed" if status else "done")))
 
     def receives(name):
         def receive(conn, sender, path, interface, method, params, call):
@@ -184,8 +239,9 @@ def main(command):
         print(f"delivery {i}: got {got}\n  wanted {wanted}", file=sys.stderr)
     for trouble in troubles:
         print("recipient:", trouble, file=sys.stderr)
-    print(f"recipients saw {len(events)} deliveries, {len(wrong)} wrong; 7 planted faults were noticed")
-    return 1 if status or wrong or troubles else 0
+    print(f"recipients saw {len(events)} deliveries, {len(wrong)} wrong; 8 planted faults were noticed")
+    print(f"{len(compared)} starts were compared with a plain one: {compared}")
+    return 1 if status or wrong or troubles or len(compared) != 3 else 0
 
 
 if __name__ == "__main__":
