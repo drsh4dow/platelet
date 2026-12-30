@@ -323,6 +323,10 @@ The time during which a monitor may still be reading an app's image for an accep
 **Screenshot**:
 A still image of one monitor, a region on that monitor or one isolated window. A region uses upright pixels after monitor rotation. A window includes only its own content, even when another window covers it.
 
+**Integration picture**:
+One still image that an integration asked for: a monitor, a region on one monitor or one window, also a covered one or one on no monitor. The integration gets it only if nothing interrupted its access and the monitor or window is still the same. The question and sharing panels and the screenshot picker are never on it.
+_Avoid_: Agent screenshot, inspection, recording
+
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
 
