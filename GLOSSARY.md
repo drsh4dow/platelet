@@ -50,6 +50,10 @@ _Avoid_: Orphan, moved workspace
 **Workspace overflow**:
 **Guests** beyond the ten numbered slots on a monitor. They keep their home labels and can be selected by **workspace lifetime**.
 
+**Workspace card**:
+The card at the bottom of a monitor that shows its workspaces for a moment after it switched to another one, whatever caused the switch. It never takes keys or clicks.
+_Avoid_: Workspace popup, workspace OSD
+
 **Minimized window**:
 A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
 _Avoid_: Covered window
