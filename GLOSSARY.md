@@ -230,3 +230,15 @@ The time during which a monitor may still be reading an app's image for an accep
 
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
+
+**Engine**:
+The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.
+_Avoid_: IME, input method, IM
+
+**Composition**:
+Text an **engine** shows in a field before it is final. Accepting inserts it once. Cancelling removes it and leaves the field as it was.
+_Avoid_: Preedit, marked text
+
+**Candidates**:
+The choices an **engine** offers for a **composition**, shown beside the text caret.
+_Avoid_: Suggestions, completions, input popup
