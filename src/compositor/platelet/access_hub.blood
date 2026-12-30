@@ -25,6 +25,9 @@ priv struct AccessPeer {
     // Keep refusing a frame that straddles an interruption, including its final byte.
     draining: bool = false
     read_again: bool = false
+    /// A tool call that was just read, and the number of the one that has no answer yet.
+    asked: Option<wire.agent.Ask> = .None
+    call: Option<u64> = .None
 }
 
 struct AccessHub {
@@ -34,6 +37,10 @@ struct AccessHub {
     admin: str = ""
     folder: str = ""
     peers: Vec<AccessPeer> = []
+    calls: Vec<AccessCall> = []
+    last_call: u64 = 0
+    /// For the compositor, in this order.
+    words: Vec<AccessWord> = []
     moved: u64 = 0
 }
 
@@ -111,12 +118,12 @@ fn AccessHub.turn(mut h: AccessHub, now: u64) needs { pairing.Desktop, pairing.S
     }
     let i = 0u64
     while i < h.peers.len() {
-        if !h.peers[i].step(now, h.admin, h.folder, open) {
-            h.peers[i].end()
-            let _ = h.peers.remove(i) ?? return
-            h.moved += 1
-        } else { i += 1 }
+        if h.peers[i].step(now, h.admin, h.folder, open) && h.begin_call(i, now) { i += 1; continue }
+        h.peers[i].end()
+        let _ = h.peers.remove(i) ?? return
+        h.moved += 1
     }
+    h.withdraw()
 }
 
 /// A person can take access away at any time. Setup waits for the desktop.
@@ -139,7 +146,15 @@ priv fn manage(frame: str, admin: str, folder: str, open: bool) -> bool needs { 
 
 priv fn AccessPeer.message(mut p: AccessPeer, frame: str, admin: str, folder: str, now: u64, open: bool) -> bool needs { pairing.Desktop, pairing.Setup, std.sys.Fs, os.SocketSys } {
     if p.id.is_some() {
-        if frame != "?" || p.reply { return false }
+        if p.reply || p.call.is_some() { return false }
+        if frame.starts_with("T") {
+            p.asked = (try std.json.decode<wire.agent.Ask>(frame[1..])).ok()
+            let refusal: wire.agent.Refusal = if !open || p.draining { .Paused } else { .Invalid }
+            if refusal != .Paused && p.asked is .Some(ask) && ask.valid() { return true }
+            p.asked = .None
+            return p.tell(.Refused(refusal))
+        }
+        if frame != "?" { return false }
     } else {
         if frame.starts_with("P") || frame.starts_with("R") {
             if manage(frame, admin, folder, open) { let _ = os.send_directly(p.fd, "Y") ?? 0 }
@@ -169,7 +184,9 @@ priv fn AccessPeer.step(mut p: AccessPeer, now: u64, admin: str, folder: str, op
     if now >= p.until { return false }
     let suspended = p.id is .Some(id) && pairing.Desktop.status(id) == .Suspended
     if suspended || p.id.is_some() && !open { p.draining = true }
-    let bytes: [u8; 128] = [0; 128]
+    // A stranger may send only a credential.
+    let most: u64 = if p.id.is_some() { wire.agent.ASK_BYTES } else { 128 }
+    let bytes: [u8; 4096] = [0; 4096]
     match try std.os.Libc.read(p.fd, mut bytes) {
         .Err(e) if e.code == std.os.EAGAIN => {
             // Only a post-recovery empty read at a frame boundary allows
@@ -178,7 +195,7 @@ priv fn AccessPeer.step(mut p: AccessPeer, now: u64, admin: str, folder: str, op
         }
         .Err(e) if e.code == std.os.EINTR => {}
         .Ok(n) if n > 0 => {
-            if p.frame.len() + n.to_u64() > 128 { return false }
+            if p.frame.len() + n.to_u64() > most { return false }
             p.frame.push_bytes(bytes[..n.to_u64()])
             let data = p.frame.view_of()
             if data[data.len() - 1] == '\n' {
@@ -197,11 +214,71 @@ priv fn AccessPeer.step(mut p: AccessPeer, now: u64, admin: str, folder: str, op
                 if (os.send_directly(p.fd, reply) ?? 0) != 1 { return false }
                 p.reply = false
             }
-            p.until = std.u64.MAX
+            if p.call.is_none() { p.until = std.u64.MAX }
             p.read_again = p.draining && open && p.frame.is_empty() && pairing.Desktop.allowed(id)
             true
         }
         .Waiting => true
         _ => false
     }
+}
+
+/// One call that the compositor owes an answer.
+priv struct AccessCall { number: u64, operation: pairing.Operation }
+
+/// If the compositor is stuck. It answers or refuses long before.
+priv const LOST_NS: u64 = 2 * wire.agent.TIME_NS
+
+/// The connection has to be allowed right now, after everything that was read this turn.
+priv fn AccessHub.begin_call(mut h: AccessHub, i: u64, now: u64) -> bool needs { pairing.Desktop, pairing.Work, os.SocketSys } {
+    let .Some(ask) = std.mem.replace(mut h.peers[i].asked, .None) else { return true }
+    let .Some(id) = h.peers[i].id else { return false }
+    let .Some(operation) = pairing.Work.begin(id) else {
+        return h.peers[i].tell(.Refused(if pairing.Desktop.allowed(id) { .Busy } else { .Paused }))
+    }
+    h.last_call += 1
+    h.calls.push(AccessCall { number: h.last_call, operation })
+    h.peers[i].call = .Some(h.last_call)
+    h.peers[i].until = now.saturating_add(LOST_NS)
+    h.words.push(.Call { number: h.last_call, epoch: operation.epoch, ask })
+    true
+}
+
+/// Two bytes on an empty stream always fit. If not, nobody reads them any more.
+priv fn AccessPeer.tell(p: AccessPeer, outcome: wire.agent.Outcome) -> bool needs { os.SocketSys } {
+    (os.send_directly(p.fd, outcome.bytes()) ?? 0) == 2
+}
+
+/// The integration hears at once that a call lost its authority. The call keeps
+/// its place until the compositor let go of it.
+priv fn AccessHub.withdraw(mut h: AccessHub) needs { pairing.Work, os.SocketSys } {
+    while pairing.Work.cancelled() is .Some(o) {
+        let .Some(c) = h.calls.find_index({ c => c.operation == o }) else { continue }
+        let number = h.calls[c].number
+        h.words.push(.Withdrawn(number))
+        if h.peers.find_index({ p => p.call == .Some(number) }) is .Some(i) {
+            h.peers[i].call = .None
+            // A failed send shows in the next read.
+            let _ = h.peers[i].tell(.Refused(.Interrupted))
+        }
+    }
+}
+
+/// The last check before anything leaves the desktop.
+fn AccessHub.deliver(mut h: AccessHub, number: u64, outcome: wire.agent.Outcome, file: i32) needs { pairing.Work, os.Memory, std.os.Libc, os.SocketSys } {
+    defer { if file >= 0 { std.os.close_quiet(std.os.from_raw(file)) } }
+    let .Some(c) = h.calls.find_index({ c => c.number == number }) else { return }
+    let operation = h.calls[c].operation
+    let _ = h.calls.try_remove(c)
+    let current = pairing.Work.finish(operation)
+    let .Some(i) = h.peers.find_index({ p => p.call == .Some(number) }) else { return }
+    h.peers[i].call = .None
+    if !current { let _ = h.peers[i].tell(.Refused(.Interrupted)); return }
+    if outcome is .Refused(_) { let _ = h.peers[i].tell(outcome); return }
+    // Without a courier the integration would wait for nothing.
+    let .Ok(courier) = move (try os.Courier.open()) else { let _ = h.peers[i].tell(.Refused(.Interrupted)); return }
+    defer courier.close()
+    let stream = std.os.from_raw(h.peers[i].fd)
+    let _ = courier.send(stream.borrow(), outcome.bytes(), [file]) ?? 0
+    let _ = std.os.into_raw(move stream)
 }
