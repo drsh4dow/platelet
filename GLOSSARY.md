@@ -16,6 +16,18 @@ _Avoid_: Normal window, always-on-top window
 The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
 _Avoid_: Desktop mode, workspace layout
 
+**Session choice**:
+Whether a person floated or tiled one window with Super+T or its menu. It goes before the window's **exception** and the **desktop layout** until the person switches back or the window closes.
+_Avoid_: Override, sticky state
+
+**Exception**:
+What a person set in the menu of one window: always float or always tile. It goes before the **desktop layout** and ends when the window closes. Other windows of the same app are not affected.
+_Avoid_: Rule, app rule
+
+**Maximized window**:
+A window that has all the room that panels leave on its monitor. Its tile or its place as a **floating window** stays reserved until it is restored.
+_Avoid_: Fullscreen window
+
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
@@ -225,6 +237,14 @@ _Avoid_: Output, sink
 Anything that records sound for the computer.
 _Avoid_: Input, source
 
+**Device**:
+One **speaker**, **microphone** or other thing that a person can change, for as long as it stays connected. When it comes back it is another device, also under the same name.
+_Avoid_: Peripheral, node
+
+**Pending**:
+Asked for by a person, and not yet shown by the service that has to do it. The new value stands beside the old one until the service shows it, refuses it or takes too long.
+_Avoid_: Optimistic, in flight
+
 **Keymap**:
 The text that tells apps what every key means. Platelet has one, made ahead of time.
 _Avoid_: Keyboard layout, key table
@@ -240,6 +260,14 @@ _Avoid_: Gesture
 **Palm**:
 A touch that does nothing until it is lifted, such as the side of a hand or a thumb that rests on the touchpad.
 _Avoid_: Accidental touch
+
+**Display layout**:
+The turn and scale of every monitor. Its modes and their order are not part of it.
+_Avoid_: Layout, display configuration
+
+**Display trial**:
+The 15 seconds in which a person can keep a new **display layout** as a whole. Without a Keep, the last confirmed one returns. Lock, suspension and a restarted shell neither pause nor extend it. A layout that nobody kept is not tried again by itself, also after a login.
+_Avoid_: Confirmation, preview
 
 **Route**:
 How a picture gets from the GPU that draws it to the graphics card that its monitor is plugged into. It is drawn straight where the card reads it, copied there by the drawing GPU, read into a local image by the monitor's GPU, or drawn locally. When one is refused, the next one takes over.
