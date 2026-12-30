@@ -1,18 +1,31 @@
 namespace pairing
 
 priv struct Peer { id: Connection, name: str, waiting: bool }
+priv struct Task { operation: Operation, live: bool = true, told: bool = false }
+
+priv const MOST_PEERS: u64 = 64
+priv const MOST_TASKS: u64 = 64
+priv const TASKS_EACH: u64 = 8
+
 struct State {
     login: str
+    /// Numbers connections, integrations and operations alike.
     serial: u64 = 0
     peers: Vec<Peer> = []
     entries: Vec<Entry> = []
+    tasks: Vec<Task> = []
     ready: bool = true
+    enabled: bool = true
+    /// Closed until the first recovery. Restrictions stay separate, so lifting
+    /// one never clears another.
+    epoch: u64 = 0
+    open: bool = false
 }
 
 /// The account owner supplies an absolute path in a private state directory
 /// outside projects. Never take it from the bridge. File I/O and the session
 /// mutex can block, so keep this layer off compositor threads.
-pub layer Session(path: str): Desktop, Consent, Setup needs { std.sys.Random, std.sys.Fs } {
+pub layer Session(path: str): Desktop, Work, Consent, Setup, Interruption, Activity needs { std.sys.Random, std.sys.Fs } {
     let lock: Option<std.sys.Fs.Lock> = reserve(path)
     defer release(move lock)
     let state: std.sync.Mutex<State> = open_session(path, lock)
@@ -21,23 +34,31 @@ pub layer Session(path: str): Desktop, Consent, Setup needs { std.sys.Random, st
         if kind is .Discovery { return .Discovered }
         state.with { mut s => s.connect(bearer) }
     }
-    fn allowed(id: Connection) -> bool {
-        state.with { mut s => s.status(id) == .Connected }
-    }
-    fn status(id: Connection) -> Status {
-        state.with { mut s => s.status(id) }
-    }
+    fn allowed(id: Connection) -> bool { state.with { mut s => s.status(id) == .Connected } }
+    fn status(id: Connection) -> Status { state.with { mut s => s.status(id) } }
     fn close(id: Connection) { state.with { mut s => s.remove(id) } }
+    fn begin(id: Connection) -> Option<Operation> { state.with { mut s => s.begin(id) } }
+    fn current(operation: Operation) -> bool { state.with { mut s => s.tasks.any({ t => t.operation == operation && t.live }) } }
+    fn cancelled() -> Option<Operation> { state.with { mut s => s.cancelled() } }
+    fn finish(operation: Operation) -> bool { state.with { mut s => s.finish(operation) } }
     fn pending() -> Option<Prompt> { state.with { mut s => s.next() } }
-    fn answer(id: Connection, approve: bool) -> bool {
-        state.with { mut s => s.answer(path, id, approve) }
+    fn answer(id: Connection, approve: bool) -> bool { state.with { mut s => s.answer(path, id, approve) } }
+    fn issue(integration: str) -> Option<str> { state.with { mut s => s.issue(path, integration) } }
+    fn revoke(integration: str) -> bool { state.with { mut s => s.revoke(path, integration) } }
+    fn interrupt(epoch: u64) { state.with { mut s => s.interrupt(epoch) } }
+    fn recover(epoch: u64) -> bool {
+        state.with { mut s => {
+            if epoch == 0 || epoch != s.epoch { return false }
+            s.open = true
+            true
+        } }
     }
-    fn issue(integration: str) -> Option<str> {
-        state.with { mut s => s.issue(path, integration) }
-    }
-    fn revoke(integration: str) -> bool {
-        state.with { mut s => s.revoke(path, integration) }
-    }
+    fn open() -> bool { state.with { mut s => s.open } }
+    fn view() -> View { state.with { mut s => s.view() } }
+    fn disconnect(integration: u64) -> bool { state.with { mut s => s.disconnect(path, .Some(integration)) } }
+    fn disconnect_all() -> bool { state.with { mut s => s.disconnect(path, .None) } }
+    fn resume(integration: u64) -> bool { state.with { mut s => s.resume(path, integration) } }
+    fn set_enabled(enabled: bool) -> bool { state.with { mut s => s.enable(path, enabled) } }
 }
 
 priv fn reserve(path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
@@ -63,23 +84,27 @@ priv fn digest(bearer: str) -> str {
 }
 
 priv fn State.issue(mut s: State, path: str, name: str) -> Option<str> needs { std.sys.Random, std.sys.Fs } {
-    if !s.ready || !valid(name) || s.entries.len() >= 32 { return .None }
+    if !s.ready || !valid(name) || s.entries.len() >= MOST_ENTRIES || s.serial == std.u64.MAX { return .None }
     let .Ok(bytes) = try std.sys.Random.bytes(32) else { return .None }
     let key = std.text.to_hex(bytes)
     let verifier = digest(key)
     for entry in s.entries {
         if entry.name == name || entry.verifier == verifier { return .None }
     }
-    s.entries.push(Entry { name: name.clone(), verifier, approved: false })
+    s.serial += 1
+    s.entries.push(Entry { id: s.serial, name: name.clone(), verifier })
     if !s.save(path) { return .None }
     .Some(key)
 }
 
 priv fn State.connect(mut s: State, bearer: str) -> Answer {
-    if !s.ready || bearer.len() != 64 || s.serial == std.u64.MAX || s.peers.len() >= 64 { return .Denied }
+    if !s.ready || bearer.len() != 64 || s.serial == std.u64.MAX || s.peers.len() >= MOST_PEERS { return .Denied }
+    // Say nothing about the credential while nobody may use one.
+    if !s.open || !s.enabled { return .Suspended }
     let proof = digest(bearer)
     for e in s.entries {
         if !std.crypto.ct_eq(e.verifier, proof) { continue }
+        if e.disconnected { return .Suspended }
         if !e.approved && s.peers.any({ p => p.name == e.name }) { return .Denied }
         s.serial += 1
         let id = Connection { login: s.login.clone(), serial: s.serial }
@@ -98,7 +123,8 @@ priv fn State.next(s: State) -> Option<Prompt> {
 }
 
 priv fn State.remove(mut s: State, id: Connection) {
-    s.peers = s.peers.filter { p => p.id != id }
+    s.peers.retain { p => p.id != id }
+    s.withdraw()
 }
 
 priv fn State.answer(mut s: State, path: str, id: Connection, approve: bool) -> bool needs { std.sys.Fs } {
@@ -117,8 +143,9 @@ priv fn State.answer(mut s: State, path: str, id: Connection, approve: bool) -> 
 
 priv fn State.revoke(mut s: State, path: str, name: str) -> bool needs { std.sys.Fs } {
     if !s.ready || !s.entries.any({ e => e.name == name }) { return false }
-    s.peers = s.peers.filter { p => p.name != name }
-    s.entries = s.entries.filter { e => e.name != name }
+    s.peers.retain { p => p.name != name }
+    s.entries.retain { e => e.name != name }
+    s.withdraw()
     s.save(path)
 }
 
@@ -126,8 +153,88 @@ priv fn State.status(s: State, id: Connection) -> Status {
     for p in s.peers {
         if p.id == id {
             if p.waiting { return .Waiting }
+            if !s.open || !s.enabled { return .Suspended }
             return .Connected
         }
     }
     .Denied
+}
+
+priv fn State.interrupt(mut s: State, epoch: u64) {
+    if epoch < s.epoch { return }
+    s.epoch = epoch
+    s.open = false
+    s.peers.retain { p => !p.waiting }
+    s.withdraw()
+}
+
+/// The groups that a person can see as connected. A waiting question ends too,
+/// but blocks nothing: that pairing was never approved.
+priv fn State.disconnect(mut s: State, path: str, only: Option<u64>) -> bool needs { std.sys.Fs } {
+    if !s.ready { return false }
+    let changed = false
+    for e in mut s.entries {
+        if only is .Some(id) && id != e.id || e.disconnected { continue }
+        if only.is_none() && !s.peers.any({ p => p.name == e.name }) { continue }
+        changed = true
+        e.disconnected = e.approved
+        s.peers.retain { p => p.name != e.name }
+    }
+    if !changed { return false }
+    s.withdraw()
+    s.save(path)
+}
+
+priv fn State.resume(mut s: State, path: str, id: u64) -> bool needs { std.sys.Fs } {
+    let .Some(i) = s.entries.find_index({ e => e.id == id }) else { return false }
+    if !s.ready || !s.entries[i].disconnected { return false }
+    s.entries[i].disconnected = false
+    s.save(path)
+}
+
+priv fn State.enable(mut s: State, path: str, enabled: bool) -> bool needs { std.sys.Fs } {
+    if !s.ready || s.enabled == enabled { return false }
+    s.enabled = enabled
+    if !enabled { s.peers.retain { p => !p.waiting } }
+    s.withdraw()
+    s.save(path)
+}
+
+priv fn State.view(s: State) -> View {
+    let integrations: Vec<Integration> = []
+    for e in s.entries {
+        let connections = s.peers.count({ p => !p.waiting && p.name == e.name }).to_u32()
+        let working = s.tasks.any({ t => t.live && s.peers.any({ p => p.name == e.name && p.id.serial == t.operation.connection }) })
+        if connections == 0 && !e.disconnected { continue }
+        integrations.push(Integration { id: e.id, name: e.name.clone(), connections, working, disconnected: e.disconnected })
+    }
+    View { epoch: s.epoch, open: s.open, available: s.ready, enabled: s.enabled, prompt: s.next(), integrations }
+}
+
+priv fn State.begin(mut s: State, id: Connection) -> Option<Operation> {
+    if s.status(id) != .Connected || s.tasks.len() >= MOST_TASKS || s.serial == std.u64.MAX { return .None }
+    if s.tasks.count({ t => t.operation.connection == id.serial }) >= TASKS_EACH { return .None }
+    s.serial += 1
+    let operation = Operation { connection: id.serial, serial: s.serial }
+    s.tasks.push(Task { operation })
+    .Some(operation)
+}
+
+/// Retire what lost authority now. A later recovery finds it retired.
+fn State.withdraw(mut s: State) {
+    for t in mut s.tasks {
+        if t.live && !(s.open && s.enabled && s.peers.any({ p => !p.waiting && p.id.serial == t.operation.connection })) { t.live = false }
+    }
+}
+
+priv fn State.cancelled(mut s: State) -> Option<Operation> {
+    let i = s.tasks.find_index({ t => !t.live && !t.told })?
+    s.tasks[i].told = true
+    .Some(s.tasks[i].operation)
+}
+
+priv fn State.finish(mut s: State, operation: Operation) -> bool {
+    let .Some(i) = s.tasks.find_index({ t => t.operation == operation }) else { return false }
+    let task = s.tasks.remove(i) ?? return false
+    task.live
 }
