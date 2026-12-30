@@ -341,3 +341,15 @@ _Avoid_: Preedit, marked text
 **Candidates**:
 The choices an **engine** offers for a **composition**, shown beside the text caret.
 _Avoid_: Suggestions, completions, input popup
+
+**Place**:
+A folder that people start from in Files: their home folder and the folders in it that have a fixed purpose, a mounted drive, or the Trash. A folder counts as in the nearest place above it.
+_Avoid_: Bookmark, shortcut, volume
+
+**File label**:
+The readable form of a file's name. The name itself is bytes that need not be text, so two files can have the same label. Platelet shows labels and finds files only by name.
+_Avoid_: Display name, title
+
+**Reading**:
+One request for what is in a folder, from its start to its single end. What it tells is a hint about that moment and never a permission to change a file. After a person goes elsewhere, nothing of an older reading shows.
+_Avoid_: Scan, listing, snapshot
