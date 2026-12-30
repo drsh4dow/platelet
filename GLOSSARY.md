@@ -55,6 +55,10 @@ The identity Core assigns to a **workspace** until it disappears. Moving or renu
 A **workspace** temporarily hosted by another monitor while its home monitor is unplugged. Its temporary number can differ from its home number.
 _Avoid_: Orphan, moved workspace
 
+**Paused typing**:
+What a person types when the window they typed in left the screen with its monitor. No app hears it until they choose a window or start a program, or until the monitor returns.
+_Avoid_: Lost focus, orphaned input
+
 **Workspace overflow**:
 **Guests** beyond the ten numbered slots on a monitor. They keep their home labels and can be selected by **workspace lifetime**.
 
