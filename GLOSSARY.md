@@ -63,6 +63,10 @@ The identity Core assigns to a **workspace** until it disappears. Moving or renu
 A **workspace** temporarily hosted by another monitor while its home monitor is unplugged. Its temporary number can differ from its home number.
 _Avoid_: Orphan, moved workspace
 
+**Paused typing**:
+What a person types when the window they typed in left the screen with its monitor. No app hears it until they choose a window or start a program, or until the monitor returns.
+_Avoid_: Lost focus, orphaned input
+
 **Workspace overflow**:
 **Guests** beyond the ten numbered slots on a monitor. They keep their home labels and can be selected by **workspace lifetime**.
 
@@ -73,6 +77,10 @@ _Avoid_: Workspace popup, workspace OSD
 **Minimized window**:
 A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
 _Avoid_: Covered window
+
+**Twin windows**:
+Windows of one app with the same title on one **workspace**. The launcher shows which part of the workspace each one takes.
+_Avoid_: Duplicate, copy
 
 **Inventory entry**:
 One stay of a **minimized window** in **Inventory**. Restoring and minimizing the same window creates a new entry.
@@ -129,6 +137,10 @@ _Avoid_: Presentation time
 A terminal that delivered literal arguments and the requested folder to a real child, started in one known way. WezTerm comes first and then Foot, unless a preference says otherwise. It stays one after an update. Platelet opens shells and terminal apps only in one of these. A preference picks among them and can't add one.
 _Avoid_: Default terminal, supported emulator
 
+**Terminal report**:
+What the desktop tells Settings about its choice at one moment: the **tested terminal** that would open, which named one was passed over and why, and which installed ones refuse the way they are started. Asking for it changes nothing.
+_Avoid_: Terminal status, detection result
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
@@ -175,6 +187,10 @@ _Avoid_: Pinned app, bookmark
 **Default app**:
 The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
 _Avoid_: Handler, preferred application
+
+**Web choice**:
+The one app for http and https links and web pages. It changes all three or none.
+_Avoid_: Default browser, link handler
 
 **Category**:
 Types of files that a person can give to one **default app** together: images, audio or videos. An **individual choice** stays when its category changes.
@@ -354,6 +370,10 @@ _Avoid_: Agent screenshot, inspection, recording
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
 
+**Harness**:
+A program that runs AI agents, such as OpenCode. Settings adds one entry to its own settings, so that it starts Platelet’s bridge. A **pairing** then stands for all its agents, projects and plugins.
+_Avoid_: Client, provider, agent app
+
 **Interruption**:
 Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
 _Avoid_: Suspension, pause
@@ -413,3 +433,11 @@ _Avoid_: SSID, access point, hotspot
 **Saved network**:
 A **Wi-Fi network** whose password the computer remembers. It becomes one only once joining it worked, and stops being one when a person forgets it.
 _Avoid_: Known network, connection profile
+
+**Paired device**:
+A Bluetooth device that the computer may connect without asking again. It stays one until a person or the device's own menu ends that, connected or not.
+_Avoid_: Known device, bonded device, trusted device
+
+**Nearby device**:
+A Bluetooth device in reach that the computer is not paired with. It is only looked for while a person looks at the list.
+_Avoid_: Discovered device, scan result
