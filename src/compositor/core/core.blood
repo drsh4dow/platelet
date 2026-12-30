@@ -38,6 +38,7 @@ pub struct Core {
     pub pointer: core.pointer.Pointer
     priv cursors: Cursors = Cursors {}
     pub textures: core.frame.Textures
+    priv display: DisplaySafety = DisplaySafety {}
     priv settings: settings.Settings
     priv control: CommandSlot = CommandSlot {}
     priv settings_version: u64 = 0
@@ -57,6 +58,7 @@ priv const INPUTS_PER_TURN: u64 = 64 * (64 + 768 + 1)
 priv const RESULTS_PER_TURN: u64 = 64 * 64
 
 pub fn Core.new(move settings: settings.Settings, backdrop: core.frame.Backdrop, clipboard: bool = true) -> Core {
+    let requested = settings.monitors.clone()
     Core {
         apps: core.apps.Apps.new()
         x11: core.x11.Bridge.new()
@@ -81,6 +83,7 @@ pub fn Core.new(move settings: settings.Settings, backdrop: core.frame.Backdrop,
         advice: core.advice.Advice.new()
         pointer: core.pointer.Pointer.new()
         textures: core.frame.Textures.new()
+        display: DisplaySafety { requested }
         settings
         message: Message { object: 0, opcode: 0, body: std.bytes.Bytes.with_capacity(wire.wl.MAX_MESSAGE) }
     }
@@ -107,6 +110,7 @@ pub fn Core.turn(mut c: Core, now: u64) needs { Checks, Clients, Notices, Painte
 /// The private supervisor reads its clock after ready work and before the decision.
 fn Core.hear_turn(mut c: Core, now: u64, private_step: bool) needs { Checks, Clients, Notices, Painter, Programs, Screens, Seat, Sharing } {
     c.more = false
+    c.display.behind = false
     c.begin_changes()
     if c.launches.hear() { c.more = true }
     c.review_focus(now)
@@ -118,7 +122,7 @@ fn Core.hear_turn(mut c: Core, now: u64, private_step: bool) needs { Checks, Cli
     for i in 0..RESULTS_PER_TURN {
         let .Some(e) = Screens.next() else { break }
         c.on_screen(move e, now)
-        if i + 1 == RESULTS_PER_TURN { c.more = true }
+        if i + 1 == RESULTS_PER_TURN { c.more = true; c.display.behind = true }
     }
     for i in 0..RESULTS_PER_TURN {
         let .Some(e) = Sharing.next() else { break }
@@ -136,12 +140,14 @@ fn Core.hear_turn(mut c: Core, now: u64, private_step: bool) needs { Checks, Cli
 
 fn Core.finish_turn(mut c: Core, now: u64, decision_ns: u64) needs { Checks, Clients, Notices, Painter, Programs, Screens, Seat, Shares, Sharing } {
     if c.controls.suspend == .Requested { c.controls.suspend = .Waiting(now.saturating_add(SUSPEND_WAIT_NS)) }
+    c.check_display(decision_ns)
     c.decide(decision_ns)
     c.captures.before_frame(c.apps, c.lock, c.monitors, now)
     Clients.flush()
     c.pictures.expire_copies(mut c.textures, now)
     c.pictures.finish_expired(mut c.buffers, mut c.textures)
     c.paint_answers(now)
+    c.check_display(decision_ns)
     if c.early.pass(now) { c.order.leave(); c.point() }
     let version = c.settings_version()
     c.shell.publish(mut c.apps, c.desk, c.outputs, c.lock.locked, now, version, c.settings)
@@ -346,7 +352,7 @@ priv fn Core.settle_parts(mut c: Core, check_layout: bool, check_panels: bool = 
     if keep is .Some(from) && c.desk.focus() is .Some(next) && next.client != from.client && c.desk.window(from.window).is_some() {
         let _ = c.desk.focus_on(from.window)
     }
-    c.input.check_drag(c.desk, c.lock.locked || c.monitors.are_paused())
+    c.input.check_drag(c.desk, c.lock.locked || c.monitors.are_paused() || c.question_open())
     c.toplevels.settle(mut c.apps, c.desk, c.settings, c.input.resizing(c.desk))
     c.monitors.settle(c.lock)
     c.captures.settle(c.apps, c.lock, c.monitors)
@@ -375,7 +381,7 @@ fn Core.point(mut c: Core) needs { Clients } {
 
 priv fn Core.guard_transfers(mut c: Core) needs { Clients } {
     let suspended = c.lock.locked || c.monitors.are_paused()
-    c.input.guard_text(mut c.apps, c.surfaces, suspended)
+    c.input.guard_text(mut c.apps, c.surfaces, suspended || c.question_open())
     let blocked = !c.data.enabled || suspended
     if blocked { c.input.revoke_selection() }
     c.data.guard(mut c.apps, c.surfaces, c.input.typed_to(), blocked)
@@ -416,7 +422,8 @@ pub fn Core.is_still(c: Core) -> bool { c.monitors.are_still() && c.captures.pen
 
 /// When `turn` is due again without an event.
 pub fn Core.wake(c: Core) -> Option<u64> {
-    sooner(sooner(c.controls.suspend.deadline(), c.ordinary_wake()), sooner(c.pictures.copy_deadline(), c.textures.load_deadline()))
+    let safety = sooner(c.controls.suspend.deadline(), c.display_deadline())
+    sooner(sooner(safety, c.ordinary_wake()), sooner(c.pictures.copy_deadline(), c.textures.load_deadline()))
 }
 
 fn Core.ordinary_wake(c: Core) -> Option<u64> {
@@ -456,7 +463,16 @@ fn Core.on_screen(mut c: Core, move e: ScreenEvent, now: u64) needs { Clients, P
     if e is .Flipped { output, submission, at_ns, sequence } {
         if !report_flip(mut c, output, submission, at_ns, sequence, now) { return }
     }
-    if !c.monitors.hear(c.settings, e, mut c.buffers, now) { return }
+    // A new connector cannot inherit an unconfirmed projection.
+    let baseline = e is .Connected { .. } && (c.display.trial.is_some() || c.display.recovery is .Waiting(_))
+    if baseline { std.mem.swap(mut c.settings.monitors, mut c.display.previous) }
+    if e is .Connected { gpu, connector, model, serial, .. } {
+        c.guard_arrival(core.frame.Nameplate { gpu, connector: connector.clone(), model: model.clone(), serial: serial.clone() })
+    }
+    let heard = c.monitors.hear(c.settings, e, mut c.buffers, now)
+    if baseline { std.mem.swap(mut c.settings.monitors, mut c.display.previous) }
+    if !heard { return }
+    c.display.observe(e)
     match e { .Failed { output, .. } | .Gone { output } | .Flipped { output, .. } => c.surfaces.unsent(c.monitors, output), _ => {} }
     // A flip or a clear can drop the last display read of an app's buffer.
     // Return it and retire callbacks before handling another request.

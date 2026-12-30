@@ -221,6 +221,14 @@ _Avoid_: Gesture
 A touch that does nothing until it is lifted, such as the side of a hand or a thumb that rests on the touchpad.
 _Avoid_: Accidental touch
 
+**Display layout**:
+The turn and scale of every monitor. Its modes and their order are not part of it.
+_Avoid_: Layout, display configuration
+
+**Display trial**:
+The 15 seconds in which a person can keep a new **display layout** as a whole. Without a Keep, the last confirmed one returns. Lock, suspension and a restarted shell neither pause nor extend it. A layout that nobody kept is not tried again by itself, also after a login.
+_Avoid_: Confirmation, preview
+
 **Route**:
 How a picture gets from the GPU that draws it to the graphics card that its monitor is plugged into. It is drawn straight where the card reads it, copied there by the drawing GPU, read into a local image by the monitor's GPU, or drawn locally. When one is refused, the next one takes over.
 _Avoid_: Path, PRIME, offload
