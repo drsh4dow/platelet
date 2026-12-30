@@ -8,16 +8,17 @@ priv const LONGEST_REST_MS: u64 = 2000
 priv const SHORT_REST_MS: u64 = 16
 priv const MOUNTS: str = "/proc/self/mountinfo"
 
-pub fn main() -> u8 { provide { ui.WindowHost, std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, bus.Host } { show() } }
+pub fn main() -> u8 { provide { ui.WindowHost, std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, disk.NoRenames, bus.Host } { show() } }
 
-priv fn show() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, bus.Host } {
+priv fn show() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, disk.Renames, bus.Host } {
     let .Some(state) = start() else { std.sys.Process.exit(2); return 2 }
     let sh = ui.Window.open(950.0, 622.0, APP, .Dark, .Standard {})
     if !sh.is_open() { return 2 }
     defer sh.close()
     frame.load_fonts(mut sh)
     let ledger = std.sync.Mutex.new(folders.Ledger.new())
-    let orders = disk.orders()
+    let slot = std.sync.Mutex.new(folders.Slot.new())
+    let (orders, changes) = (disk.orders(), disk.orders())
     let ejector = std.sync.Mutex.new(Ejector.new(bus.SYSTEM_BUS))
     defer { std.sync.Mutex.into_inner(move ejector).close() }
     let folder = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")
@@ -25,16 +26,35 @@ priv fn show() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sy
     scope {
         let threads = Vec.new_linear()
         for _ in 0..folders.PLACES { threads.push_linear(fork { disk.work(ledger, orders) }) }
-        provide { disk.Live(ledger, orders), LiveDrives(ejector, "/sys", notes) } { run(mut state, mut sh, ejector) }
+        threads.push_linear(fork { disk.change(slot, changes) })
+        provide { disk.Live(ledger, orders), disk.LiveEdits(slot, changes), LiveDrives(ejector, "/sys", notes) } { run(mut state, mut sh, ejector) }
         orders.close()
+        changes.close()
+        finish(slot)
         // Nothing can end a thread that waits for a disk, and it must not keep the program.
-        if ledger.with({ mut l => l.at_work() }) > 0 { sh.close(); std.sys.Process.exit(0) }
+        if ledger.with({ mut l => l.at_work() }) > 0 || slot.with({ mut s => s.is_busy() }) { sh.close(); std.sys.Process.exit(0) }
         threads.drain_with { move t => t.join_ok() }
     }
     let _ = std.sync.Mutex.into_inner(move ledger)
+    let _ = std.sync.Mutex.into_inner(move slot)
     std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move changes)
     0
 }
+
+/// Who presses Enter and closes the window at once still gets what they asked for, if the disk answers.
+priv fn finish(slot: std.sync.Mutex<folders.Slot>) {
+    for _ in 0..LAST_LOOKS {
+        if !slot.with({ mut s => s.is_busy() }) { return }
+        let pause = std.sync.WaitFlag.new()
+        let _ = pause.wait_timeout(LAST_LOOK_NS)
+        std.sync.WaitFlag.close(move pause)
+    }
+}
+
+/// Together half a second.
+priv const LAST_LOOKS: u64 = 50
+priv const LAST_LOOK_NS: u64 = 10_000_000
 
 /// Wakes the window when the connection to UDisks2 has news. `on` is its descriptor, and a number that tells two apart.
 priv struct Bell { wake: Option<ui.FdWake> = .None, on: Option<(i32, u64)> = .None }
@@ -66,10 +86,12 @@ priv fn start() -> Option<State> needs { std.sys.Env, std.sys.Fs } {
     let user_dirs = std.sys.Fs.read_os(config.join_str("user-dirs.dirs")) catch { std.sys.IoError { .. } => [] }
     let state = State.new(home, data, user_dirs)
     state.wishes.push(.Again)
+    // Not before there is a rename that never writes over anything.
+    state.can_rename = false
     .Some(move state)
 }
 
-priv fn run(mut state: State, mut sh: ui.Window, ejector: view std.sync.Mutex<Ejector>) needs { ui.WindowHost, folders.Folders, Drives, std.sys.Fs } {
+priv fn run(mut state: State, mut sh: ui.Window, ejector: view std.sync.Mutex<Ejector>) needs { ui.WindowHost, folders.Folders, folders.Edits, Drives, std.sys.Fs } {
     let bell = Bell {}
     defer bell.close()
     let scene = ui.Scene.new<Message>(950.0, 622.0)
@@ -83,12 +105,15 @@ priv fn run(mut state: State, mut sh: ui.Window, ejector: view std.sync.Mutex<Ej
             // Without the list nobody knows whether a drive went away, so the last one stays.
             if (try std.sys.Fs.read(MOUNTS)) is .Ok(mounts) && state.look_at_drives(mounts) { scene.invalidate() }
         }
-        let news = state.sync(now)
+        let news = state.sync_edits()
+        if state.sync(now) { news = true }
         if state.sync_drives() { news = true }
         state.fit(mut scene, news)
         if state.pictures.fit(mut sh, wanted) { scene.invalidate() }
         if state.title() != title { title = state.title(); let _ = sh.set_title(title) }
         let kind = scene.step_host_with(state, mut sh, draw)
+        // A field can take the keyboard only once it was drawn.
+        if state.moved_keys { state.keep_keys(mut scene) }
         let moving = scene.wants_frame()
         // A picture brings a wakeup when it is on the screen, so an unchanged one would keep the window awake. When
         // things stop moving the host has to hear that once.
@@ -99,7 +124,7 @@ priv fn run(mut state: State, mut sh: ui.Window, ejector: view std.sync.Mutex<Ej
         // The poll leaves old events in the rest of the buffer.
         for i in 0..32u64 { events[i].kind = 0 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-        let rest = if moving || state.moved_keys || !state.wishes.is_empty() { SHORT_REST_MS } else { std.num.clamp(state.rest_ns() / 1_000_000, SHORT_REST_MS, LONGEST_REST_MS) }
+        let rest = if moving || state.moved_keys && state.menu.is_none() || !state.wishes.is_empty() { SHORT_REST_MS } else { std.num.clamp(state.rest_ns() / 1_000_000, SHORT_REST_MS, LONGEST_REST_MS) }
         ejector.with { mut e => {
             bell.follow(e.descriptor(), sh)
             // Without a line to wake it, the window looks by itself.
@@ -122,11 +147,13 @@ fn State.fit(mut s: State, mut scene: ui.Scene<Message>, news: bool) {
 /// Puts the keyboard where it belongs: in an open field, or else with the files. Somebody who went elsewhere with Tab stays
 /// there. A click on a button, or a menu that closed, gives it back.
 fn State.keep_keys(mut s: State, mut scene: ui.Scene<Message>) {
-    s.follow_caret(mut scene)
+    // The toolkit takes over a new caret with the next draw. Until then its own is the old one.
+    if s.naming is .Some(n) && n.is_placed { s.change_name({ mut n => { n.is_placed = false } }) } else { s.follow_caret(mut scene) }
+    s.follow_marked(mut scene)
     if s.menu.is_some() { return }
     // A click into the field of a search takes the keyboard from the files that it found.
     if !s.moved_keys && scene.focused() == search_field_id() { s.type_again() }
-    let to = if s.typed.is_some() { path_field_id() } else if s.search is .Some(search) && search.is_typing { search_field_id() } else { page_id() }
+    let to = if s.naming.is_some() { name_field_id() } else if s.typed.is_some() { path_field_id() } else if s.search is .Some(search) && search.is_typing { search_field_id() } else { page_id() }
     if scene.focused() != to && (s.moved_keys || !scene.focus_visible()) { scene.input_with(mut s, .Focus { id: to }, draw, on) }
     // A field that isn't on the screen yet can't have the keyboard, so this goes on until it does.
     if scene.focused() == to { s.moved_keys = false }
@@ -136,7 +163,7 @@ fn State.keep_keys(mut s: State, mut scene: ui.Scene<Message>) {
 /// before something else takes the keyboard, so that it gets both back.
 priv fn State.follow_caret(mut s: State, mut scene: ui.Scene<Message>) {
     let id = scene.focused()
-    if id.is_none() || id != search_field_id() && id != path_field_id() { return }
+    if id.is_none() || id != search_field_id() && id != path_field_id() && id != name_field_id() { return }
     let (from, to) = if scene.eph.selection is .Some(x) && x.field == id { (x.anchor.to_u64(), x.head.to_u64()) } else if scene.eph.caret is .Some(c) && c.field == id { (c.at.to_u64(), c.at.to_u64()) } else { return }
     if s.place_caret(from, to) { scene.invalidate() }
 }
