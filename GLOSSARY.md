@@ -201,6 +201,14 @@ _Avoid_: Output, sink
 Anything that records sound for the computer.
 _Avoid_: Input, source
 
+**Device**:
+One **speaker**, **microphone** or other thing that a person can change, for as long as it stays connected. When it comes back it is another device, also under the same name.
+_Avoid_: Peripheral, node
+
+**Pending**:
+Asked for by a person, and not yet shown by the service that has to do it. The new value stands beside the old one until the service shows it, refuses it or takes too long.
+_Avoid_: Optimistic, in flight
+
 **Keymap**:
 The text that tells apps what every key means. Platelet has one, made ahead of time.
 _Avoid_: Keyboard layout, key table
