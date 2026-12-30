@@ -20,6 +20,8 @@ usr/lib/platelet/portal
 usr/lib/systemd/user/platelet.service
 usr/lib/systemd/user/platelet-session.target
 usr/share/licenses/platelet/LICENSES
+usr/share/platelet/fonts/Geist-Regular.ttf
+usr/share/platelet/fonts/Geist-Medium.ttf
 usr/share/xdg-desktop-portal/platelet-portals.conf
 usr/share/xdg-desktop-portal/portals/platelet-sharing.portal
 usr/share/wayland-sessions/platelet.desktop'
@@ -184,7 +186,7 @@ delete() {
     done
     rm -f "$root/$sums"
     sync "$root/usr/lib/platelet"
-    for name in "$sums" usr/share/licenses/platelet/LICENSES; do
+    for name in "$sums" usr/share/licenses/platelet/LICENSES usr/share/platelet/fonts/Geist-Regular.ttf usr/share/platelet/fonts; do
         if straight "$name"; then rmdir "$root/${name%/*}" 2> /dev/null || true; fi
     done
     if [ -n "$kept" ]; then say "These stay, because they are not what was installed:$kept"; fi
@@ -201,6 +203,7 @@ build() {
     cp "$ours/platelet.desktop" "$tree/usr/share/wayland-sessions/"
     cp "$ours/platelet-portals.conf" "$tree/usr/share/xdg-desktop-portal/"
     cp "$ours/platelet-sharing.portal" "$tree/usr/share/xdg-desktop-portal/portals/"
+    cp src/shell/shell/fonts/Geist-Regular.ttf src/shell/shell/fonts/Geist-Medium.ttf "$tree/usr/share/platelet/fonts/" || stop "the fonts are missing, so nothing was installed."
     find LICENSE licenses -type f > "$work/licenses"
     LC_ALL=C sort "$work/licenses" > "$work/sorted"
     while IFS= read -r file; do
