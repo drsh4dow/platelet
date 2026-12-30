@@ -120,6 +120,14 @@ _Avoid_: Confirmation dialog
 The part of the **shell** where people can start apps, find windows and switch workspaces.
 _Avoid_: Menu, run dialog, application grid
 
+**Launcher backdrop**:
+Everything behind the **launcher** or a prompt, drawn soft, even and dark, so that the bar and the panel stand out on any picture.
+_Avoid_: Scrim, veil, overlay
+
+**Tip**:
+The small panel with the name of a sign on the bar, which shows while the pointer rests on it.
+_Avoid_: Tooltip, hint
+
 **Favorite**:
 An app that a person keeps on the first page of the **launcher**, in an order of their own. While the app isn't installed, its favorite keeps its place and starts nothing.
 _Avoid_: Pinned app, bookmark
