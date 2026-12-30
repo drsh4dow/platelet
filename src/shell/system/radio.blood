@@ -4,14 +4,41 @@ priv const ADAPTER: str = "org.bluez.Adapter1"
 priv const DEVICE_NEAR: str = "org.bluez.Device1"
 priv const DEVICE_BATTERY: str = "org.bluez.Battery1"
 
-fn bluez() -> Remote {
+/// More devices nearby than a person would look through.
+priv const MOST_NEARBY: u64 = 64
+
+/// What BlueZ says, and what we asked it for.
+struct Radio {
+    remote: Remote = bluez()
+    contact: devices.Contact = .Looking
+    /// A person looks for devices to add.
+    priv watched: bool = false
+    /// BlueZ looks for them because we asked. It stops by itself with our connection.
+    priv scanning: bool = false
+    /// Counts what `numbers` were given for: one run of BlueZ with one adapter.
+    priv run: u64 = 1
+    priv adapter: str = ""
+    /// The devices that BlueZ knows. One that it forgets and finds again has another number.
+    priv known: Vec<Known> = []
+    priv numbers: u64 = 0
+    requests: devices.Requests<devices.BluetoothChange> = devices.Requests.new<devices.BluetoothChange>()
+    priv last: u64 = 0
+    /// The requests to add a device that isn't paired yet.
+    priv pairing: Vec<u64> = []
+    /// There was an adapter since we started.
+    priv had: bool = false
+}
+
+priv struct Known { path: str, number: u64 }
+
+priv fn bluez() -> Remote {
     Remote {
         name: "org.bluez", source: .Tree("/")
-        wanted: [(ADAPTER, ["Powered"]), (DEVICE_NEAR, ["Alias", "Icon", "Paired", "Connected", "Adapter"]), (DEVICE_BATTERY, ["Percentage"])]
+        wanted: [(ADAPTER, ["Powered"]), (DEVICE_NEAR, ["Address", "Name", "Alias", "Icon", "Paired", "Connected", "Adapter"]), (DEVICE_BATTERY, ["Percentage"])]
     }
 }
 
-fn bluez_rules() -> Vec<str> {
+priv fn bluez_rules() -> Vec<str> {
     let news = "type='signal',sender='org.bluez'"
     [
         "$news,interface='org.freedesktop.DBus.ObjectManager'"
@@ -21,21 +48,22 @@ fn bluez_rules() -> Vec<str> {
     ]
 }
 
-fn radio(r: Remote) -> widgets.Radio {
-    let .Some(adapter) = r.first(ADAPTER) else { return widgets.Radio {} }
-    let devices: Vec<widgets.BluetoothDevice> = []
-    let .Some(on) = adapter.switch("Powered") else { return widgets.Radio {} }
-    for o in r.objects {
-        if !on || o.switch("Connected").is_none() || !o.flag("Paired") || o.text("Adapter") != adapter.path { continue }
-        let battery: Option<u32> = if o.number("Percentage") is .Some(p) { .Some(std.num.min(p, 100).to_u32()) } else { .None }
-        devices.push(widgets.BluetoothDevice { id: o.path.clone(), name: o.text("Alias"), kind: kind_of(o.text("Icon")), connected: o.flag("Connected"), busy: r.is_busy(o.path), failed: r.failed.contains(o.path), battery })
+/// A name as one line. Every device chooses its own, and strangers are listed too.
+priv fn one_line(name: str) -> str {
+    let out = ""
+    let gap = false
+    for letter in name.chars() {
+        // These turn the direction of what follows, also behind the name.
+        if letter >= 0x202A && letter <= 0x202E || letter >= 0x2066 && letter <= 0x2069 { continue }
+        if letter <= ' ' || letter >= 0x7F && letter <= 0xA0 || letter == 0x2028 || letter == 0x2029 { gap = !out.is_empty(); continue }
+        if std.mem.replace(mut gap, false) { out.push(" ") }
+        out.push(std.text.from_scalar(letter))
     }
-    devices.sort_by { a, b => if a.connected != b.connected { if a.connected { .Less } else { .Greater } } else { a.name.cmp(b.name) } }
-    widgets.Radio { present: true, on, busy: r.is_busy(adapter.path), failed: r.failed.contains(adapter.path), devices }
+    out
 }
 
 /// BlueZ names an icon for each class of devices.
-priv fn kind_of(icon: str) -> widgets.DeviceKind {
+priv fn kind_of(icon: str) -> devices.DeviceKind {
     match icon {
         "audio-headset" | "audio-headphones" => .Headphones
         "audio-card" | "multimedia-player" => .Loudspeaker
@@ -51,16 +79,232 @@ priv fn kind_of(icon: str) -> widgets.DeviceKind {
     }
 }
 
-fn turn_radio(mut r: Remote, on: bool) {
-    let .Some(adapter) = r.first(ADAPTER) else { return }
-    if r.is_busy(adapter.path) || adapter.switch("Powered") != .Some(!on) { return }
-    r.set(adapter.path.clone(), ADAPTER, "Powered", on)
+fn Radio.start(mut r: Radio) { r.remote.start(bluez_rules()) }
+
+/// The bus is out of reach, and so is BlueZ.
+fn Radio.lost(mut r: Radio) {
+    r.remote.gone()
+    r.settle()
+    r.contact = .Lost
 }
 
-fn connect_device(mut r: Remote, id: str, on: bool) {
-    let .Some(adapter) = r.first(ADAPTER) else { return }
-    let .Some(device) = r.at(id) else { return }
-    if !adapter.flag("Powered") || r.is_busy(adapter.path) || r.is_busy(id) { return }
-    if !device.has(DEVICE_NEAR) || !device.flag("Paired") || device.text("Adapter") != adapter.path || device.switch("Connected") != .Some(!on) { return }
-    r.order(id, r.message(id, DEVICE_NEAR, if on { "Connect" } else { "Disconnect" }))
+/// A person wants a lost BlueZ back.
+fn Radio.retry(mut r: Radio) {
+    if r.contact != .Lost { return }
+    r.contact = .Looking
+    r.remote.launch()
+}
+
+/// Takes in a message. Whether something may look different.
+fn Radio.hear(mut r: Radio, m: wire.dbus.Message) -> bool {
+    let before = r.contact
+    let heard = r.remote.hear(m)
+    if heard is .Step(number) { r.answer(number, m) }
+    r.settle()
+    heard != .Nothing || r.contact != before
+}
+
+/// Ends what took too long. Whether something may look different.
+fn Radio.expire(mut r: Radio, now: u64) -> bool {
+    let news = r.remote.expire(now)
+    let open = r.requests.open.len()
+    r.requests.allow(now) { change => change.patience() }
+    r.requests.expire(now)
+    if news || r.requests.open.len() != open { r.settle(); return true }
+    false
+}
+
+fn Radio.deadline(r: Radio) -> Option<u64> {
+    let (a, b) = (r.remote.deadline(), r.requests.wake())
+    if a.is_none() { b } else { .Some(std.num.min(a ?? 0, b ?? std.u64.MAX)) }
+}
+
+fn Radio.watch(mut r: Radio, wanted: bool) {
+    r.watched = wanted
+    r.scan()
+}
+
+priv fn Radio.is_on(r: Radio) -> bool { r.remote.at(r.adapter) is .Some(a) && a.flag("Powered") }
+
+/// Has BlueZ look for devices as long as a person does.
+priv fn Radio.scan(mut r: Radio) {
+    if !r.is_on() { r.scanning = false; return }
+    if r.scanning == r.watched { return }
+    r.scanning = r.watched
+    r.remote.ask(r.remote.message(r.adapter, ADAPTER, if r.watched { "StartDiscovery" } else { "StopDiscovery" }), .Nothing)
+}
+
+/// The first one, on or off, so that every program shows the same.
+priv fn Radio.choose_adapter(r: Radio) -> str {
+    let first = ""
+    for o in r.remote.objects { if o.has(ADAPTER) && (first.is_empty() || o.path.cmp(first) == .Less) { first = o.path.clone() } }
+    first
+}
+
+/// Compares what was asked for with what BlueZ says now.
+priv fn Radio.settle(mut r: Radio) {
+    let there = !r.remote.owner.is_empty()
+    if there { r.contact = .Ready } else if r.contact == .Ready {
+        r.contact = .Lost
+        r.requests.lose()
+    } else if !r.remote.looking() { r.contact = .Lost }
+    let adapter = r.choose_adapter()
+    if adapter != r.adapter {
+        // Nothing that was numbered before is meant any more.
+        r.requests.end(.NoDevice) { _ => true }
+        r.run += 1
+        r.known.clear()
+        r.scanning = false
+        r.adapter = adapter
+    }
+    r.had = r.had || !r.adapter.is_empty()
+    r.follow_devices()
+    r.confirm()
+    let open = [a.request.number for a in r.requests.open]
+    r.remote.keep_steps(open)
+    r.pairing.retain { n => open.contains(n) }
+    r.scan()
+}
+
+/// Numbers new devices, and ends what was asked of those that are gone.
+priv fn Radio.follow_devices(mut r: Radio) {
+    let paths = [o.path.clone() for o in r.remote.objects if o.has(DEVICE_NEAR) && o.text("Adapter") == r.adapter]
+    let gone = [k.number for k in r.known if !paths.contains(k.path)]
+    r.known.retain { k => !gone.contains(k.number) }
+    if !gone.is_empty() {
+        r.requests.end(.Confirmed) { a => a.wanted is .Forget(id) && gone.contains(id.number) }
+        r.requests.end(.NoDevice) { a => !(a.wanted is .Power(_)) && gone.contains(a.device.number) }
+    }
+    for path in paths {
+        if r.known.any({ k => k.path == path }) { continue }
+        r.numbers += 1
+        r.known.push(Known { path: path.clone(), number: r.numbers })
+    }
+    // Without power there is no device either.
+    if !r.is_on() { r.requests.end(.NoDevice) { a => !(a.wanted is .Power(_)) } }
+}
+
+/// Ends the requests that BlueZ agreed to and shows as done.
+priv fn Radio.confirm(mut r: Radio) {
+    for a in r.requests.open.clone() {
+        if a.stage != .Agreed || !r.shows(a.wanted) { continue }
+        r.requests.end(.Confirmed) { b => b.request == a.request }
+    }
+}
+
+priv fn Radio.shows(r: Radio, wanted: devices.BluetoothChange) -> bool {
+    if wanted is .Power(on) { return r.is_on() == on }
+    let .Some(o) = r.at(wanted.device()) else { return wanted is .Forget(_) }
+    match wanted {
+        .Connect(_) => o.flag("Connected")
+        .Disconnect(_) => !o.flag("Connected")
+        .Add(_) => o.flag("Paired") && o.flag("Connected")
+        _ => !o.flag("Paired")
+    }
+}
+
+/// What BlueZ says about the device with this id.
+priv fn Radio.at(r: Radio, id: devices.Id) -> Option<view Object> from { r } {
+    if id.run != r.run { return .None }
+    let i = r.known.find_index({ k => k.number == id.number })?
+    r.remote.at(r.known[i].path)
+}
+
+fn Radio.shown(r: Radio) -> devices.BluetoothState {
+    let present = !r.adapter.is_empty()
+    let s = devices.BluetoothState {
+        contact: r.contact, present, lost: r.had && !present, on: r.is_on()
+        wishes: [devices.BluetoothWish { request: a.request, change: a.wanted } for a in r.requests.open]
+    }
+    if !s.on { return s }
+    for k in r.known {
+        let .Some(o) = r.remote.at(k.path) else { continue }
+        let (paired, name) = (o.flag("Paired"), one_line(o.text("Alias")))
+        // BlueZ makes up a name out of the address if there is none.
+        if !paired && (!r.watched || one_line(o.text("Name")).is_empty()) { continue }
+        // BlueZ forgets the battery only a moment after the connection.
+        let battery: Option<u32> = if o.flag("Connected") && o.number("Percentage") is .Some(p) { .Some(std.num.min(p, 100).to_u32()) } else { .None }
+        let one = devices.BluetoothDevice {
+            id: devices.Id { run: r.run, number: k.number }, name: if name.is_empty() { o.text("Address") } else { name }, kind: kind_of(o.text("Icon")), connected: o.flag("Connected"), battery, address: o.text("Address")
+        }
+        if paired { s.devices.push(one) } else if s.nearby.len() < MOST_NEARBY { s.nearby.push(one) }
+    }
+    s.devices.sort_by { a, b => a.order(b) }
+    s.nearby.sort_by { a, b => a.order(b) }
+    s
+}
+
+fn Radio.ask(mut r: Radio, change: devices.BluetoothChange) -> devices.Request fails { devices.Refusal } {
+    if r.contact != .Ready { fail .NoService }
+    if r.adapter.is_empty() { fail .NoDevice }
+    if !(change is .Power(_)) && (!r.is_on() || r.at(change.device()).is_none()) { fail .NoDevice }
+    let request = devices.Request { number: r.last + 1 }
+    r.requests.ask(request, change.device(), change.control(), change)?
+    r.last = request.number
+    request
+}
+
+/// Puts what was asked for into `remote.outbox`. One device never waits for another.
+fn Radio.work(mut r: Radio) { while r.requests.send_now() is .Some(a) { r.begin(a) } }
+
+priv fn Radio.begin(mut r: Radio, a: devices.Asked<devices.BluetoothChange>) {
+    if !(a.wanted is .Forget(_)) && r.shows(a.wanted) { r.requests.end(.Confirmed) { b => b.request == a.request }; return }
+    let step: What = .Step(a.request.number)
+    if a.wanted is .Power(on) { r.remote.ask(r.set(r.adapter, ADAPTER, "Powered", on), move step); return }
+    let .Some(o) = r.at(a.device) else { r.requests.end(.NoDevice) { b => b.request == a.request }; return }
+    let (path, paired) = (o.path.clone(), o.flag("Paired"))
+    match a.wanted {
+        .Disconnect(_) => r.remote.ask(r.remote.message(path, DEVICE_NEAR, "Disconnect"), move step)
+        .Forget(_) => {
+            let m = r.remote.message(r.adapter, ADAPTER, "RemoveDevice")
+            m.push_path(path)
+            r.remote.ask(move m, move step)
+        }
+        // Without an agent of ours, BlueZ pairs only with what needs no code.
+        .Add(_) if !paired => { r.pairing.push(a.request.number); r.remote.ask(r.remote.message(path, DEVICE_NEAR, "Pair"), move step) }
+        _ => r.connect(a, path)
+    }
+}
+
+priv fn Radio.connect(mut r: Radio, a: devices.Asked<devices.BluetoothChange>, path: str) {
+    // So that it may come back by itself.
+    if a.wanted is .Add(_) { r.remote.ask(r.set(path, DEVICE_NEAR, "Trusted", true), .Nothing) }
+    r.remote.ask(r.remote.message(path, DEVICE_NEAR, "Connect"), .Step(a.request.number))
+}
+
+priv fn Radio.set(r: Radio, path: str, interface: str, name: str, on: bool) -> wire.dbus.Message {
+    let m = r.remote.message(path, VALUES, "Set")
+    m.push_text(interface)
+    m.push_text(name)
+    m.push_any_bool(on)
+    m
+}
+
+/// BlueZ answered a step of the request with this number.
+priv fn Radio.answer(mut r: Radio, number: u64, m: wire.dbus.Message) {
+    let .Some(i) = r.requests.open.find_index({ a => a.request.number == number }) else { return }
+    let a = r.requests.open[i]
+    if m.kind == .Error && refused(m) is .Some(ending) { r.requests.end(ending) { b => b.request == a.request }; return }
+    if r.pairing.contains(number) {
+        r.pairing.retain { n => n != number }
+        if r.at(a.device) is .Some(o) { r.connect(a, o.path.clone()); return }
+    }
+    r.requests.agreed(a.request)
+}
+
+priv fn explanation(m: wire.dbus.Message) -> str fails { wire.dbus.Fault } {
+    let c = m.arguments("s")?
+    c.text()?.clone()
+}
+
+/// What an error means for the request. None if it says that everything is as wanted already.
+priv fn refused(m: wire.dbus.Message) -> Option<devices.Ending> {
+    // The bus answers for a program that ended.
+    if m.sender == bus.NAME { return .Some(.NoService) }
+    let name = if m.error.starts_with("org.bluez.Error.") { m.error["org.bluez.Error.".len()..].clone() } else { "" }
+    if name is "AlreadyConnected" | "NotConnected" | "AlreadyExists" | "DoesNotExist" { return .None }
+    if name is "ConnectionAttemptFailed" | "AuthenticationTimeout" { return .Some(.NoAnswer) }
+    let text = explanation(m) ?? ""
+    if text.ends_with("-connection-already-connected") { return .None }
+    .Some(if text.ends_with("-connection-page-timeout") || text.ends_with("-connection-timeout") || text == "le-connection-abort-by-local" { .NoAnswer } else { .Refused })
 }
