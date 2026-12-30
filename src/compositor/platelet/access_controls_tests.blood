@@ -1,0 +1,290 @@
+namespace platelet
+
+/// The session bus and the accessibility bus of a test, both answered from `app`.
+priv struct FakeLines { listeners: [i32; 2], peers: Vec<FakePeer> = [], app: FakeBus, folder: str, silent: bool = false, nameless: bool = false }
+
+priv struct FakePeer { fd: i32, greeted: bool = false, began: bool = false, bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn fake_lines(folder: str, titles: [str]) -> FakeLines needs { std.os.Libc } fails { std.os.Errno } {
+    let l = FakeLines { listeners: [-1; 2], app: fake_app(titles), folder: folder.clone() }
+    for i in 0..2u64 {
+        let fd = std.os.unix_listen_with_mode(if i == 0 { "$folder/bus" } else { "$folder/controls" }, 8, 0o600)?
+        errdefer std.os.close_quiet(move fd)
+        std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+        l.listeners[i] = std.os.into_raw(move fd)
+    }
+    l
+}
+
+priv fn FakeLines.close(l: FakeLines) needs { std.os.Libc } {
+    for fd in l.listeners { std.os.close_quiet(std.os.from_raw(fd)) }
+    for p in l.peers { std.os.close_quiet(std.os.from_raw(p.fd)) }
+}
+
+/// Takes in who comes, and answers all that is there.
+priv fn FakeLines.work(mut l: FakeLines) needs { std.os.Libc } fails { std.os.Errno, wire.dbus.Fault } {
+    for fd in l.listeners {
+        let listener = std.os.from_raw(fd)
+        while (try std.os.accept_nonblocking(listener)) is .Ok(peer) { l.peers.push(FakePeer { fd: std.os.into_raw(move peer) }) }
+        let _ = std.os.into_raw(move listener)
+    }
+    let part: [u8; 16384] = [0; 16384]
+    for i in 0..l.peers.len() {
+        let fd = l.peers[i].fd
+        while (try std.os.Libc.read(fd, mut part)) is .Ok(n) { if n <= 0 { break }; l.peers[i].bytes.push_bytes(part[..n.to_u64()]) }
+        if !l.peers[i].greeted && !l.peers[i].bytes.is_empty() {
+            l.peers[i].greeted = true
+            let _ = std.os.Libc.write(fd, b"DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n")?
+        }
+        if !l.peers[i].began {
+            let text = std.text.from_utf8_lossy(l.peers[i].bytes.view_of())
+            let at = text.find("BEGIN\r\n") ?? continue
+            l.peers[i].began = true
+            l.peers[i].bytes.consume(at + 7)
+        }
+        while l.peers[i].bytes.len() >= wire.dbus.PREFIX {
+            let size = wire.dbus.Message.size(l.peers[i].bytes.view_of()[..wire.dbus.PREFIX])?
+            if l.peers[i].bytes.len() < size { break }
+            let q = wire.dbus.Message.decode(l.peers[i].bytes.view_of()[..size], 0)?
+            l.peers[i].bytes.consume(size)
+            if q.member == "Hello" || l.silent { continue }
+            let r = if q.member == "GetAddress" { l.address(q.serial) } else { l.app.reply(q)? }
+            r.serial = 1
+            // The desktop can have hung up.
+            let _ = try std.os.Libc.write(fd, r.encode().view_of())
+        }
+    }
+}
+
+priv fn FakeLines.address(l: FakeLines, serial: u32) -> wire.dbus.Message {
+    if l.nameless { return wire.dbus.Message { kind: .Error, reply_to: serial, error: "org.freedesktop.DBus.Error.ServiceUnknown" } }
+    let m = wire.dbus.Message { kind: .Reply, reply_to: serial }
+    m.push_text("unix:path=${l.folder}/controls,guid=12")
+    m
+}
+
+/// Longer than anything takes that needs no news from elsewhere.
+priv fn keeps_on(mut c: Coordinator, mut l: FakeLines, now: u64 = 1) needs { Pairings, AccessHost } fails { std.os.Errno, wire.dbus.Fault } {
+    for _ in 0..40 { c.turn(now); l.work()? }
+}
+
+priv fn asks_for(socket: i32, ask: wire.agent.Ask) needs { AccessHost, std.test.Asserts } fails { std.os.Errno } {
+    let line = "T${std.json.encode(ask)}\n"
+    assert os.send_directly(socket, line)? == line.len()
+}
+
+priv const ALL_OF_IT: wire.agent.Ask = .Controls { window: SEEN, role: "", name: "", from: 0 }
+
+priv fn pressing(f: FakeBus) -> wire.agent.Ask {
+    .Use { window: SEEN, control: wire.agent.ControlName { bus: ":1.7", path: "/c/3", mark: wire.agent.mark_of(f.controls[3].role, f.controls[3].name) }.text(), deed: .Act("click") }
+}
+
+priv fn its_app() -> ControlApp { ControlApp { process: 42, title: "one", windows: 1, twins: 1 } }
+
+/// Where a call about controls can be when something happens.
+@derive(Copy, Eq, Show) priv enum ControlMoment { Called, Reading, Agreeing, Done }
+
+test "a call about controls hears of its app from the compositor, then from the app, and an effect waits for the compositor again" {
+    provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory, os.Pairs, os.Shm } {
+        // The desktop ignores this signal too.
+        let quiet = std.sys.ignore_sigpipe_scoped()?
+        defer quiet.restore()
+        let dir = std.r#test.TempDir.with_prefix("pa")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The checkout may be deep, and a socket's path has to be short.
+        let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move root)
+        let folder = "/proc/self/fd/${root.borrow().raw_fd()}/private"
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        let lines = fake_lines(folder, ["one"])?
+        defer lines.close()
+        provide { pairing.Session("$folder/account") } {
+            let c = Coordinator.open(folder, folder, "$folder/bus")
+            defer c.close()
+            let shell = new_shell(mut c)?
+            defer shell.close()
+            assert reopens_at(mut c, mut shell, 7)
+            let pi = approved_stream(mut c, folder, "Pi")?
+            defer std.os.close_quiet(move pi)
+            let one_of = pi.borrow().raw_fd()
+            let codex = approved_stream(mut c, folder, "Codex")?
+            defer std.os.close_quiet(move codex)
+            let two_of = codex.borrow().raw_fd()
+            asks_for(one_of, ALL_OF_IT)?
+            c.turn(1)
+            asks_for(two_of, pressing(lines.app))?
+            keeps_on(mut c, mut lines)?
+            // Neither bus is there for a call that the compositor didn't agree to.
+            assert takes_words(mut c) == [AccessWord.Call { number: 1, epoch: 7, ask: ALL_OF_IT }, .Call { number: 2, epoch: 7, ask: pressing(lines.app) }] && lines.peers.is_empty()
+            c.obey(.App { number: 1, app: its_app() })
+            c.obey(.App { number: 2, app: its_app() })
+            keeps_on(mut c, mut lines)?
+            let (outcome, text) = heard_on(one_of)?
+            assert outcome == .Some(.Given(.Text)) && text.starts_with("{\"controls\":[{\"control\":\"")
+            assert takes_words(mut c) == [AccessWord.Call { number: 3, epoch: 7, ask: pressing(lines.app) }] && lines.app.did.is_empty() && heard_on(two_of)?.0.is_none()
+            c.obey(.App { number: 3, app: its_app() })
+            // Nothing is said twice.
+            c.obey(.App { number: 3, app: its_app() })
+            keeps_on(mut c, mut lines)?
+            assert lines.app.did == ["click on Save"] && heard_on(two_of)?.0 == .Some(.Given(.Text))
+            assert c.hub.calls.is_empty() && c.hub.jobs.is_empty() && takes_words(mut c).is_empty()
+            // The compositor's own refusals reach the integration at both times.
+            for second in [false, true] {
+                let number = c.hub.last_call + 1
+                asks_for(one_of, pressing(lines.app))?
+                keeps_on(mut c, mut lines)?
+                if second { c.obey(.App { number, app: its_app() }); keeps_on(mut c, mut lines)?; number += 1 }
+                c.obey(.Answered { number, outcome: .Refused(.Person), file: -1 })
+                keeps_on(mut c, mut lines)?
+                assert heard_on(one_of)? == (.Some(.Refused(.Person)), "") && c.hub.calls.is_empty() && c.hub.jobs.is_empty()
+            }
+            assert lines.app.did.len() == 1
+        }
+    }
+}
+
+test "a lock at any moment ends a call about controls, nothing is done after it, and a new one works" {
+    provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory, os.Pairs, os.Shm } {
+        // The desktop ignores this signal too.
+        let quiet = std.sys.ignore_sigpipe_scoped()?
+        defer quiet.restore()
+        let dir = std.r#test.TempDir.with_prefix("pa")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The checkout may be deep, and a socket's path has to be short.
+        let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move root)
+        let folder = "/proc/self/fd/${root.borrow().raw_fd()}/private"
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        let lines = fake_lines(folder, ["one"])?
+        defer lines.close()
+        provide { pairing.Session("$folder/account") } {
+            let c = Coordinator.open(folder, folder, "$folder/bus")
+            defer c.close()
+            let shell = new_shell(mut c)?
+            defer shell.close()
+            assert reopens_at(mut c, mut shell, 7)
+            let pi = approved_stream(mut c, folder, "Pi")?
+            defer std.os.close_quiet(move pi)
+            let one_of = pi.borrow().raw_fd()
+            let epoch: u64 = 7
+            for moment in [ControlMoment.Called, .Reading, .Agreeing, .Done] {
+                lines.app.did.clear()
+                let _ = takes_words(mut c)
+                let number = c.hub.last_call + 1
+                asks_for(one_of, pressing(lines.app))?
+                c.turn(1)
+                if moment != .Called {
+                    lines.silent = moment == .Reading
+                    c.obey(.App { number, app: its_app() })
+                    keeps_on(mut c, mut lines)?
+                }
+                if moment == .Done { c.obey(.App { number: number + 1, app: its_app() }); c.turn(1) }
+                epoch += 1
+                c.obey(.Interrupted(epoch))
+                c.turn(1)
+                lines.silent = false
+                assert heard_on(one_of)? == (.Some(.Refused(.Interrupted)), "")
+                assert c.controls.controls.is_none() && c.controls.session.is_none()
+                // The compositor agrees too late.
+                c.obey(.App { number: if moment is .Agreeing { number + 1 } else { number }, app: its_app() })
+                keeps_on(mut c, mut lines)?
+                assert lines.app.did.len() == (if moment == .Done { 1u64 } else { 0 }) && heard_on(one_of)?.0.is_none()
+                assert c.hub.calls.is_empty() && c.hub.jobs.is_empty()
+                assert reopens_at(mut c, mut shell, epoch)
+                keeps_on(mut c, mut lines)?
+                let _ = takes_words(mut c)
+                asks_for(one_of, ALL_OF_IT)?
+                keeps_on(mut c, mut lines)?
+                c.obey(.App { number: c.hub.last_call, app: its_app() })
+                keeps_on(mut c, mut lines)?
+                assert heard_on(one_of)?.0 == .Some(.Given(.Text))
+            }
+        }
+    }
+}
+
+priv fn asks_and_leaves(mut c: Coordinator, folder: str) needs { Pairings, AccessHost, std.test.Asserts } fails { std.os.Errno } {
+    let codex = approved_stream(mut c, folder, "Codex")?
+    defer std.os.close_quiet(move codex)
+    asks_for(codex.borrow().raw_fd(), ALL_OF_IT)?
+    c.turn(1)
+    c.obey(.App { number: c.hub.last_call, app: its_app() })
+    c.turn(1)
+}
+
+test "without an accessibility bus the integration hears that at once, and an app that never answers ends at the deadline" {
+    provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory, os.Pairs, os.Shm } {
+        // The desktop ignores this signal too.
+        let quiet = std.sys.ignore_sigpipe_scoped()?
+        defer quiet.restore()
+        let dir = std.r#test.TempDir.with_prefix("pa")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The checkout may be deep, and a socket's path has to be short.
+        let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move root)
+        let folder = "/proc/self/fd/${root.borrow().raw_fd()}/private"
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        let lines = fake_lines(folder, ["one"])?
+        defer lines.close()
+        provide { pairing.Session("$folder/account") } {
+            let c = Coordinator.open(folder, folder, "$folder/bus")
+            defer c.close()
+            let shell = new_shell(mut c)?
+            defer shell.close()
+            assert reopens_at(mut c, mut shell, 7)
+            let pi = approved_stream(mut c, folder, "Pi")?
+            defer std.os.close_quiet(move pi)
+            let one_of = pi.borrow().raw_fd()
+            lines.nameless = true
+            asks_for(one_of, ALL_OF_IT)?
+            c.turn(1)
+            c.obey(.App { number: 1, app: its_app() })
+            keeps_on(mut c, mut lines)?
+            assert heard_on(one_of)? == (.Some(.Refused(.NoControls)), "")
+            lines.nameless = false
+            for acts in [false, true] {
+                let number = c.hub.last_call + 1
+                asks_for(one_of, pressing(lines.app))?
+                c.turn(1)
+                lines.silent = !acts
+                c.obey(.App { number, app: its_app() })
+                keeps_on(mut c, mut lines)?
+                if acts { lines.silent = true; c.obey(.App { number: number + 1, app: its_app() }); keeps_on(mut c, mut lines)? }
+                keeps_on(mut c, mut lines, CONTROLS_NS)?
+                assert heard_on(one_of)?.0.is_none()
+                keeps_on(mut c, mut lines, CONTROLS_NS + 1)?
+                assert heard_on(one_of)? == (.Some(.Refused(if acts { .Interrupted } else { .Late })), "")
+                assert c.hub.calls.is_empty() && c.hub.jobs.is_empty() && lines.app.did.is_empty()
+            }
+            // A call that ends while the bus still starts leaves the way open for the next one.
+            c.controls.hang_up()
+            lines.silent = true
+            asks_and_leaves(mut c, folder)?
+            c.turn(1)
+            c.turn(1)
+            assert c.hub.jobs.is_empty() && c.controls.session.is_some()
+            lines.silent = false
+            asks_for(one_of, ALL_OF_IT)?
+            keeps_on(mut c, mut lines)?
+            c.obey(.App { number: c.hub.last_call, app: its_app() })
+            keeps_on(mut c, mut lines)?
+            assert heard_on(one_of)?.0 == .Some(.Given(.Text))
+            // The bus goes away in the middle, and is there again for the next call.
+            lines.silent = true
+            asks_for(one_of, ALL_OF_IT)?
+            c.turn(1)
+            c.obey(.App { number: c.hub.last_call, app: its_app() })
+            keeps_on(mut c, mut lines)?
+            for p in lines.peers { std.os.close_quiet(std.os.from_raw(p.fd)) }
+            lines.peers.clear()
+            lines.silent = false
+            keeps_on(mut c, mut lines)?
+            assert heard_on(one_of)? == (.Some(.Refused(.NoControls)), "")
+            asks_for(one_of, ALL_OF_IT)?
+            c.turn(1)
+            c.obey(.App { number: c.hub.last_call, app: its_app() })
+            keeps_on(mut c, mut lines)?
+            assert heard_on(one_of)?.0 == .Some(.Given(.Text))
+        }
+    }
+}
