@@ -1,8 +1,11 @@
 namespace platelet
 
-@derive(bind.Pack) enum SaveChange { Setting(settings.Preference), Pin(settings.Pin) }
+@derive(bind.Pack) enum SaveChange { Setting(settings.Preference), Pin(settings.Pin), Open }
 @derive(bind.Pack) struct SaveOrder { revision: u64, change: SaveChange }
-@derive(Copy, bind.Pack) struct SaveReply { revision: u64, result: settings.SaveResult }
+@derive(Copy, bind.Pack) struct SaveReply { revision: u64, result: settings.SaveResult, barrier: Option<Barrier> = .None, opened: Option<i32> = .None }
+
+/// Why no change of the file can be saved, whatever it says.
+@derive(Copy, Eq, Show, bind.Pack) enum Barrier { Broken, ReadOnly, Refused }
 
 /// The session owns the lines across shell replacements. Never replay an
 /// outstanding order: its writer may already have exchanged the file.
@@ -12,7 +15,11 @@ struct PreferenceOwner {
     animations: PreferenceWriter = PreferenceWriter {}
     layout: PreferenceWriter = PreferenceWriter {}
     favorites: PreferenceWriter = PreferenceWriter {}
+    /// Opens the file for whoever edits it, so that no other line waits for that.
+    opener: PreferenceWriter = PreferenceWriter {}
     in_effect: InEffect = InEffect.since_login(settings.Settings {})
+    choices: settings.Choices = settings.Choices.new(settings.Settings {}, .None)
+    edits: SessionEdits = SessionEdits {}
 }
 
 /// What Core uses of every preference. `taken` belongs to the reading that Core got last and can still refuse.
@@ -34,10 +41,23 @@ priv fn InEffect.of(e: InEffect, key: settings.PreferenceKey) -> Option<settings
     .None
 }
 
+/// What the compositor needs to tell a person of a mistake in the file.
+service SettingsFile {
+    /// Which one it is, counted from 1, and its line or 0.
+    fn mistake() -> Option<(u64, u64)>
+    /// What `settings.Unsaved.open_file` opened, until `let_go`.
+    fn opened() -> Option<events.Lent>
+    fn let_go()
+}
+
 struct PreferenceWriter {
     line: Option<os.Caller> = .None
     queued: Option<SaveOrder> = .None
     state: settings.PreferenceState = settings.PreferenceState {}
+    /// What the change that waits for its answer asks for.
+    wanted: Option<settings.PreferenceValue> = .None
+    /// The number of a descriptor that is ours until [[PreferenceWriter.let_go]].
+    opened: Option<i32> = .None
 }
 
 priv fn writer_for(file: str) -> PreferenceWriter needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
@@ -45,14 +65,18 @@ priv fn writer_for(file: str) -> PreferenceWriter needs { SettingsThread, os.Mem
     PreferenceWriter { line: move line }
 }
 
-fn preference_owner(file: str, chosen: settings.Settings) -> std.sync.Mutex<PreferenceOwner> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
-    std.sync.Mutex.new(PreferenceOwner { games: writer_for(file), animations: writer_for(file), layout: writer_for(file), favorites: writer_for(file), in_effect: InEffect.since_login(chosen) })
+/// `names` and `mistake` are what the login found in the file.
+fn preference_owner(file: str, chosen: settings.Settings, names: Option<Vec<settings.PreferenceKey>> = .None, mistake: Option<settings.Finding> = .None) -> std.sync.Mutex<PreferenceOwner> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
+    let choices = settings.Choices.new(chosen, if names is .Some(n) { .Some(n.view_of()) } else { .None })
+    if mistake is .Some(m) { choices.found(m) }
+    std.sync.Mutex.new(PreferenceOwner { games: writer_for(file), animations: writer_for(file), layout: writer_for(file), favorites: writer_for(file), opener: writer_for(file), in_effect: InEffect.since_login(chosen), choices: move choices })
 }
 
 priv fn PreferenceWriter.accept(mut w: PreferenceWriter, change: SaveChange, revision: u64) -> bool {
     if w.line.is_none() || w.state.result == .Pending { return false }
     w.state.attempted = revision
     w.state.result = .Pending
+    w.wanted = if change is .Setting(edit) { .Some(edit.wanted()) } else { .None }
     w.queued = .Some(SaveOrder { revision, change: change.clone() })
     true
 }
@@ -72,7 +96,7 @@ priv fn PreferenceOwner.can_save(o: PreferenceOwner, key: settings.PreferenceKey
 priv fn PreferenceOwner.save(mut o: PreferenceOwner, edit: settings.Preference) -> Option<u64> {
     if !o.can_save(edit.key()) { return .None }
     let id = o.next + 1
-    let change = SaveChange.Setting(edit)
+    let change = SaveChange.Setting(o.choices.against_file(edit))
     let accepted = match edit.key() {
         .FavorGames => o.games.accept(change, id)
         .Animations => o.animations.accept(change, id)
@@ -103,7 +127,31 @@ priv fn PreferenceOwner.outcome(o: PreferenceOwner, request: u64) -> settings.Sa
     .Uncertain
 }
 
-layer SessionPreferences(owner: view std.sync.Mutex<PreferenceOwner>): settings.Preferences, settings.Proposals, os.Sources, core.SettingsNews needs { os.Sources, core.SettingsNews, os.Waiting, std.os.Libc } {
+/// What the answers of the writers and the newest reading leave to do.
+priv fn PreferenceOwner.hear(mut o: PreferenceOwner) needs { core.SettingsNews, os.Waiting, std.os.Libc } {
+    let _ = (o.favorites.hear(), o.opener.hear())
+    for answer in [o.games.hear(), o.animations.hear(), o.layout.hear()] { if answer is .Some(a) { o.settle(a) } }
+    o.edits.follow(mut o.choices)
+}
+
+priv fn PreferenceOwner.settle(mut o: PreferenceOwner, a: Answer) {
+    let key = a.wanted.key()
+    let before = o.choices.uses(key)
+    match (a.result, a.barrier) {
+        (.Saved, _) => o.choices.saved(a.wanted)
+        (_, .Some(.Broken)) => o.choices.keep(a.wanted, .None)
+        (_, .Some(.ReadOnly)) => o.choices.keep(a.wanted, .Some(.ReadOnly))
+        (_, .Some(.Refused)) => o.choices.keep(a.wanted, .Some(.Refused))
+        _ => {}
+    }
+    if o.choices.uses(key) != before { o.edits.owed = true }
+}
+
+priv fn PreferenceOwner.retry(mut o: PreferenceOwner) {
+    for key in settings.PREFERENCES { if o.choices.again(key) is .Some(edit) { let _ = o.save(edit) } }
+}
+
+layer SessionPreferences(owner: view std.sync.Mutex<PreferenceOwner>): settings.Preferences, settings.Proposals, settings.Unsaved, SettingsFile, os.Sources, core.SettingsNews needs { os.Sources, core.SettingsNews, os.Waiting, std.os.Libc } {
     fn snapshot() -> settings.PreferenceState { owner.with { mut o => o.games.state } }
     fn status(key: settings.PreferenceKey) -> settings.PreferenceState {
         owner.with { mut o => match key {
@@ -116,6 +164,20 @@ layer SessionPreferences(owner: view std.sync.Mutex<PreferenceOwner>): settings.
     fn held(key: settings.PreferenceKey) -> Option<settings.Held> { owner.with { mut o => o.in_effect.of(key) } }
     fn propose(p: settings.Proposal) -> u64 fails { settings.SaveResult } { owner.with { mut o => o.propose(p)? } }
     fn outcome(request: u64) -> settings.SaveResult { owner.with { mut o => o.outcome(request) } }
+    fn version() -> u64 { owner.with { mut o => o.choices.version() } }
+    fn choice(key: settings.PreferenceKey) -> Option<settings.Choice> { owner.with { mut o => o.choices.of(key) } }
+    fn trouble() -> Option<settings.FileTrouble> { owner.with { mut o => o.choices.trouble() } }
+    fn retry() { owner.with { mut o => o.retry() } }
+    fn drop(key: settings.PreferenceKey) { owner.with { mut o => o.choices.drop(key) } }
+    fn open_file() {
+        owner.with { mut o => {
+            if o.next == std.u64.MAX || o.opener.opened.is_some() || !o.opener.accept(.Open, o.next + 1) { return }
+            o.next += 1
+        } }
+    }
+    fn mistake() -> Option<(u64, u64)> { owner.with { mut o => o.choices.mistake() } }
+    fn opened() -> Option<events.Lent> { owner.with { mut o => if o.opener.opened is .Some(number) { .Some(events.Lent.over(number)) } else { .None } } }
+    fn let_go() { owner.with { mut o => o.opener.let_go() } }
     fn pin(pin: settings.Pin) -> Option<u64> {
         owner.with { mut o => {
             if o.next == std.u64.MAX || !o.favorites.accept(.Pin(pin.clone()), o.next + 1) { return .None }
@@ -129,20 +191,23 @@ layer SessionPreferences(owner: view std.sync.Mutex<PreferenceOwner>): settings.
     }
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
-        owner.with { mut o => o.games.list(mut into); o.animations.list(mut into); o.layout.list(mut into); o.favorites.list(mut into) }
+        owner.with { mut o => o.games.list(mut into); o.animations.list(mut into); o.layout.list(mut into); o.favorites.list(mut into); o.opener.list(mut into); o.edits.list(mut into) }
     }
     fn hear() {
         os.Sources.hear()
-        owner.with { mut o => o.games.hear(); o.animations.hear(); o.layout.hear(); o.favorites.hear() }
+        owner.with { mut o => o.hear() }
     }
-    fn latest() -> Option<u64> { core.SettingsNews.latest() }
+    fn latest() -> Option<u64> { owner.with { mut o => o.edits.latest() } }
     fn take() -> Option<core.Edit> {
-        let edit = core.SettingsNews.take()
-        if edit is .Some(e) { owner.with { mut o => o.in_effect.take(e.reading.settings) } }
-        move edit
+        owner.with { mut o => {
+            let edit = o.edits.take()
+            if edit is .Some(e) && e.reading.problems.is_empty() { o.in_effect.take(e.reading.settings) }
+            move edit
+        } }
     }
     fn report(version: u64, result: core.Adoption) {
         if result is .Applied { owner.with { mut o => o.in_effect.adopt(version); o.games.state.applied = version; o.animations.state.applied = version; o.layout.state.applied = version; o.favorites.state.applied = version } }
+        owner.with { mut o => o.edits.out = false }
         core.SettingsNews.report(version, result)
     }
 }
@@ -156,35 +221,72 @@ priv fn PreferenceWriter.list(mut o: PreferenceWriter, mut into: os.Listing) nee
     o.line = .Some(move line)
 }
 
-priv fn PreferenceWriter.hear(mut o: PreferenceWriter) needs { os.Waiting, std.os.Libc } {
-    let .Some(line) = std.mem.replace(mut o.line, .None) else { return }
+/// What became of a change of a preference.
+@derive(Copy) priv struct Answer { wanted: settings.PreferenceValue, result: settings.SaveResult, barrier: Option<Barrier> }
+
+priv fn PreferenceWriter.hear(mut o: PreferenceWriter) -> Option<Answer> needs { os.Waiting, std.os.Libc } {
+    let .Some(line) = std.mem.replace(mut o.line, .None) else { return .None }
+    let answer: Option<Answer> = .None
     if line.is_behind() { let _ = line.caught_up() }
     let reply: Option<os.Heard<SaveReply>> = line.hear()
     match reply {
         .Some(.Stopped { .. }) => {
             if o.state.result == .Pending { o.state.result = .Uncertain }
             o.queued = .None
-            return
+            return .None
         }
         .Some(.Word(word)) => {
             if o.queued.is_none() && o.state.result == .Pending && word.revision == o.state.attempted {
                 o.state.result = word.result
+                o.opened = word.opened
                 if word.result == .Saved { o.state.saved = word.revision }
+                if o.wanted.take() is .Some(wanted) { answer = .Some(Answer { wanted, result: word.result, barrier: word.barrier }) }
             }
         }
         _ => {}
     }
     o.line = .Some(move line)
+    answer
+}
+
+priv fn PreferenceWriter.let_go(mut o: PreferenceWriter) needs { std.os.Libc } {
+    if o.opened.take() is .Some(number) { std.os.close_quiet(std.os.from_raw(number)) }
+}
+
+/// Only for reading. The editor opens the file by its name.
+priv fn opened_file(file: str) -> Option<i32> needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat(file) else { return .None }
+    if info.kind != .File { return .None }
+    let .Ok(fd) = move (try std.sys.Fs.open(file, .Read)) else { return .None }
+    .Some(std.os.into_raw(move fd))
+}
+
+/// Looked at once more after a refusal, because the refusal alone doesn't tell.
+priv fn barrier(file: str, result: settings.SaveResult) -> Option<Barrier> needs { std.sys.Fs } {
+    if result != .Conflict && result != .Unavailable { return .None }
+    let .Ok(info) = try std.sys.Fs.stat(file) else { return if result == .Unavailable { .Some(.Refused) } else { .None } }
+    if !read_settings(file, true).reading.problems.is_empty() { return .Some(.Broken) }
+    if result == .Conflict { return .None }
+    .Some(if info.mode != 0 && (info.mode & 0o200) == 0 { .ReadOnly } else { .Refused })
 }
 
 fn write_one(mut helper: os.Helper, file: str) -> bool needs { std.sys.Fs, Publication, std.os.Libc, os.Waiting } {
     let next: Option<SaveOrder> = helper.next()
     let .Some(order) = next else { return false }
-    let result = match order.change {
-        .Setting(edit) => save_preference(file, edit)
-        .Pin(pin) => save_pin(file, pin)
+    let reply = match order.change {
+        .Setting(edit) => {
+            let result = save_preference(file, edit)
+            let barrier = barrier(file, result)
+            // Nobody else changed the preference: a file with a mistake takes no change at all.
+            SaveReply { revision: order.revision, result: if barrier == .Some(.Broken) { .Unavailable } else { result }, barrier }
+        }
+        .Pin(pin) => SaveReply { revision: order.revision, result: save_pin(file, pin) }
+        .Open => {
+            let opened = opened_file(file)
+            SaveReply { revision: order.revision, result: if opened.is_some() { .Saved } else { .Unavailable }, opened }
+        }
     }
-    helper.tell(SaveReply { revision: order.revision, result })
+    helper.tell(reply)
     true
 }
 
@@ -200,7 +302,7 @@ fn write_preferences(mut helper: os.Helper, file: str) needs { std.sys.Fs, Publi
 
 /// Only physical bindings and the private launcher connection reach this
 /// adapter. The command vocabulary alone grants no permission to change the session.
-layer PreferenceKeys: core.Notices needs { core.Notices, settings.Preferences } {
+layer PreferenceKeys: core.Notices needs { core.Notices, settings.Preferences, settings.Unsaved, SettingsFile } {
     fn tell(notice: core.Notice) { core.Notices.tell(notice) }
     fn prefer(edit: settings.Preference) -> bool { settings.Preferences.save(edit).is_some() }
     fn pin(pin: settings.Pin) -> Option<u64> { settings.Preferences.pin(pin) }
@@ -208,4 +310,11 @@ layer PreferenceKeys: core.Notices needs { core.Notices, settings.Preferences } 
         let state = settings.Preferences.pins()
         if state.attempted == order { state.result } else { .Uncertain }
     }
+    fn broken_settings() -> Option<core.BrokenSettings> {
+        let (number, line) = SettingsFile.mistake()?
+        .Some(core.BrokenSettings { number: number.to_u32(), line: line.to_u32() })
+    }
+    fn open_settings() { settings.Unsaved.open_file() }
+    fn settings_file() -> Option<events.Lent> { SettingsFile.opened() }
+    fn settings_file_sent() { SettingsFile.let_go() }
 }

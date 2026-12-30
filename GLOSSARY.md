@@ -164,6 +164,14 @@ _Avoid_: Shortcut, hotkey, combo
 The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
 _Avoid_: Shell, compositor
 
+**Unsaved choice**:
+A preference that a person changed while the settings file had a mistake or could not be written. The desktop uses it until they sign out. It is saved only when they ask for that. If the repaired file says something else than when they chose, the file wins and the person keeps one of the two.
+_Avoid_: Draft, override, temporary setting
+
+**Working settings**:
+A copy of the last settings file without a mistake. A login that finds a mistake in the file starts with this copy, or with the defaults if there is none.
+_Avoid_: Backup, last known good
+
 **Preference proposal**:
 A change to one preference that a control such as Settings asks for, together with what the control showed at that time. The desktop refuses it if that preference has changed since, so nobody's newer choice is lost.
 _Avoid_: Draft edit, patch
