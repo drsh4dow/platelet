@@ -1,0 +1,192 @@
+namespace platelet
+
+/// Which layouts nobody confirmed, for the next login. The settings file
+/// belongs to the person and keeps what they asked for.
+@derive(Eq, std.Json) @std.Json(deny_unknown_fields) priv struct RefusedLayouts { version: u64, monitors: Vec<RefusedMonitor> }
+
+@derive(Eq, std.Json) @std.Json(deny_unknown_fields) priv struct RefusedMonitor {
+    connector: str
+    model: str
+    serial: str
+    refused_turn: u64
+    refused_scale: u64
+    usable_turn: u64
+    usable_scale: u64
+}
+
+priv const LAYOUTS_BYTES: u64 = 65536
+priv const LAYOUTS_VERSION: u64 = 1
+priv const TURNS: [settings.Turn; 4] = [.Upright, .Quarter, .Half, .ThreeQuarters]
+
+/// From the variables `XDG_STATE_HOME` and `HOME`. Empty without a home.
+fn layouts_file(state_home: Option<str>, home: Option<str>) -> str {
+    if state_home is .Some(folder) && folder.starts_with("/") { return std.path.join(folder, "platelet/refused-display-layouts.json") }
+    if home is .Some(folder) && folder.starts_with("/") { return std.path.join(folder, ".local/state/platelet/refused-display-layouts.json") }
+    ""
+}
+
+priv fn turn_number(turn: settings.Turn) -> u64 { TURNS[..].find_index({ t => t == turn }) ?? 0 }
+
+priv fn usable_geometry(turn: u64, scale: u64) -> Option<core.DisplayGeometry> {
+    if turn >= TURNS.len() || scale < 50 || scale > 400 { return .None }
+    .Some(core.DisplayGeometry { turn: TURNS[turn], scale })
+}
+
+fn layouts_text(refusals: [core.DisplayRefusal]) -> str {
+    let monitors = [RefusedMonitor {
+        connector: r.connector.clone(), model: r.model.clone(), serial: r.serial.clone()
+        refused_turn: turn_number(r.refused.turn), refused_scale: r.refused.scale
+        usable_turn: turn_number(r.usable.turn), usable_scale: r.usable.scale
+    } for r in refusals]
+    std.json.encode(RefusedLayouts { version: LAYOUTS_VERSION, monitors })
+}
+
+/// All of it or nothing. Half a layout would name another one.
+fn layouts_from(text: str) -> Option<Vec<core.DisplayRefusal>> {
+    let decoded: Result<RefusedLayouts, std.json.Bad> = try std.json.decode<RefusedLayouts>(text)
+    let .Ok(file) = move decoded else { return .None }
+    if file.version != LAYOUTS_VERSION { return .None }
+    let found: Vec<core.DisplayRefusal> = []
+    for m in file.monitors {
+        found.push(core.DisplayRefusal {
+            connector: m.connector.clone(), model: m.model.clone(), serial: m.serial.clone()
+            refused: usable_geometry(m.refused_turn, m.refused_scale)?, usable: usable_geometry(m.usable_turn, m.usable_scale)?
+        })
+    }
+    .Some(found)
+}
+
+/// Before the first monitor. A broken file is reported and then ignored.
+fn refused_layouts(file: str) -> Vec<core.DisplayRefusal> needs { std.sys.Fs, std.sys.Stdio } {
+    if file.is_empty() { return [] }
+    let bytes = try { std.sys.Fs.read_regular_bounded(file, LAYOUTS_BYTES)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("platelet: $file: ${kind.message()}. Unconfirmed display layouts are tried again."); return [] }
+    }
+    let text = (try bytes.to_str()).ok() ?? ""
+    layouts_from(text) ?? {
+        std.sys.Stdio.eprintln("platelet: $file: cannot read this list. Unconfirmed display layouts are tried again.")
+        []
+    }
+}
+
+fn save_layouts(file: str, text: str) -> bool needs { std.sys.Fs } {
+    (try { std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?; std.sys.Fs.write_durable(file, std.bytes.of_str(text), .Stable)? }).is_ok()
+}
+
+@derive(bind.Pack) struct LayoutsOrder { revision: u64, refusals: Vec<core.DisplayRefusal> }
+@derive(Copy, bind.Pack) struct LayoutsReply { revision: u64, saved: bool }
+
+/// The newest list replaces one that still waits for the writer.
+struct LayoutsOwner {
+    line: Option<os.Caller> = .None
+    queued: Option<Vec<core.DisplayRefusal>> = .None
+    last: u64 = 0
+    written: u64 = 0
+}
+
+fn layouts_owner(file: str) -> std.sync.Mutex<LayoutsOwner> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
+    let line: Option<os.Caller> = if file.is_empty() { .None } else { try start_settings_worker(.Layouts(file.clone())) }
+    std.sync.Mutex.new(LayoutsOwner { line: move line })
+}
+
+layer DisplayMemory(owner: view std.sync.Mutex<LayoutsOwner>): core.SettingsNews, os.Sources needs { os.Sources, core.SettingsNews, os.Waiting, std.os.Libc, std.sys.Stdio } {
+    fn latest() -> Option<u64> { core.SettingsNews.latest() }
+    fn take() -> Option<core.Edit> { core.SettingsNews.take() }
+    fn report(version: u64, result: core.Adoption) { core.SettingsNews.report(version, result) }
+    fn remember(refusals: [core.DisplayRefusal]) { owner.with { mut o => o.queued = .Some(refusals.to_vec()); o.send() } }
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        owner.with { mut o => o.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        owner.with { mut o => o.hear() }
+    }
+}
+
+priv fn LayoutsOwner.send(mut o: LayoutsOwner) needs { std.os.Libc } {
+    if o.last != o.written { return }
+    let .Some(line) = std.mem.replace(mut o.line, .None) else { o.queued = .None; return }
+    if std.mem.replace(mut o.queued, .None) is .Some(refusals) {
+        o.last += 1
+        if !line.order(LayoutsOrder { revision: o.last, refusals: refusals.clone() }) {
+            o.last -= 1
+            o.queued = .Some(refusals)
+        }
+    }
+    o.line = .Some(move line)
+}
+
+priv fn LayoutsOwner.list(mut o: LayoutsOwner, mut into: os.Listing) needs { std.os.Libc } {
+    let .Some(line) = std.mem.replace(mut o.line, .None) else { return }
+    line.list("the display layout writer", mut into)
+    o.line = .Some(move line)
+}
+
+priv fn LayoutsOwner.hear(mut o: LayoutsOwner) needs { os.Waiting, std.os.Libc, std.sys.Stdio } {
+    let .Some(line) = std.mem.replace(mut o.line, .None) else { return }
+    if line.is_behind() { let _ = line.caught_up() }
+    let reply: Option<os.Heard<LayoutsReply>> = line.hear()
+    match reply {
+        .Some(.Stopped { reason }) => {
+            std.sys.Stdio.eprintln("platelet: cannot remember unconfirmed display layouts: $reason.")
+            o.queued = .None
+            o.written = o.last
+            return
+        }
+        .Some(.Word(word)) => {
+            if word.revision == o.last { o.written = o.last }
+            if !word.saved { std.sys.Stdio.eprintln("platelet: cannot save which display layouts nobody confirmed. The next login may try one again.") }
+        }
+        _ => {}
+    }
+    o.line = .Some(move line)
+    o.send()
+}
+
+priv const LAST_SAVE_NS: u64 = 3_000_000_000
+
+/// A Keep right before logout still has to reach the disk. A stuck disk
+/// cannot hold up the end of the session for longer than this.
+fn close_layouts(move owner: std.sync.Mutex<LayoutsOwner>, limit_ns: u64 = LAST_SAVE_NS) needs { os.Waiting, os.Polling, std.os.Libc, std.sys.Stdio } {
+    let o = std.sync.Mutex.into_inner(move owner)
+    let until = os.Polling.now().saturating_add(limit_ns)
+    let listing = os.Listing.new()
+    while o.line.is_some() && (o.last != o.written || o.queued.is_some()) && os.Polling.now() < until {
+        listing.clear()
+        o.list(mut listing)
+        if (try listing.rest(.Some(until))).is_err() { return }
+        o.hear()
+    }
+}
+
+fn write_layouts(mut helper: os.Helper, file: str) needs { std.sys.Fs, std.os.Libc, os.Waiting, os.Polling } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    while !helper.is_over() {
+        listing.clear()
+        helper.list("the next display layout", mut listing)
+        listing.rest(.None)?
+        let next: Option<LayoutsOrder> = helper.next()
+        let .Some(order) = move next else { continue }
+        helper.tell(LayoutsReply { revision: order.revision, saved: save_layouts(file, layouts_text(order.refusals)) })
+    }
+}
+
+/// Only what a person did not see for themselves.
+fn layout_news(status: core.DisplayStatus) -> Option<str> {
+    let (why, back) = match status {
+        .Restored(why) => (why, "The previous layout is back.")
+        .Fallback(why) => (why, "The previous layout did not come back either. Every monitor is upright at 100% now.")
+        .Unresolved(why) => (why, "No usable layout could be confirmed on every monitor. Check their cables, or restart with --ignore-display-layouts.")
+        .Settled | .Trying(_) | .Kept | .Restoring(_) => return .None
+    }
+    let reason = match why {
+        .TimedOut => "Nobody kept the new display layout within 15 seconds."
+        .Reverted => "The new display layout was reverted."
+        .Failed => "A monitor could not show the new display layout."
+        .HardwareChanged => "The monitors changed before the new display layout was kept."
+        .Replaced => "Another display layout replaced the new one before it was kept."
+    }
+    .Some("$reason $back")
+}
