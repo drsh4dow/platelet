@@ -322,6 +322,10 @@ _Avoid_: Block, kick, revoke
 What an integration is while it reads or changes the desktop, and for two seconds after that.
 _Avoid_: Working, busy, active
 
+**Sight**:
+One window as an integration last saw it: its identity, workspace, place and state. An action on a window that has changed since is refused, and the integration has to look again.
+_Avoid_: Handle, snapshot, window ID
+
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
