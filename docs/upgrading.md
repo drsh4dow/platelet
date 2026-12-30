@@ -27,7 +27,7 @@ blood --version && blood pkg fetch && (
 
 In the upgrade PR explain each migration, the alternatives in upstream Blood and the observed results, including a failing control. Link [native allowance evidence](../CODING_STANDARDS.md#dependencies). Have affected owners review their changes and a maintainer accept the upgrade. Recheck the latest stable tag at handoff. If an upstream regression blocks migration, report the smallest reproducer with the exact pin, command and expected and observed results. Keep main on its working pin and hold release until current stable passes.
 
-Track each temporary app library patch with a reproducible diff against the pin, owner, upstream link, regression test and cleanup reminder. Justify each retained patch at every upgrade. Remove it at the first release containing the fix and rerun the test against unmodified upstream.
+[tools/toolkit](../tools/toolkit/prepare) holds the patches to Blood’s `ui` for Files and Settings and the pinned wgpu-native. The installer builds both from its copy; everything else, purity included, sees the unpatched `ui`. Track each temporary app library patch with a reproducible diff against the pin, owner, upstream link, regression test and cleanup reminder. Justify each retained patch at every upgrade. Remove it at the first release containing the fix and rerun the test against unmodified upstream.
 
 ## Blood skill
 
