@@ -100,6 +100,18 @@ _Avoid_: Panel, desktop environment
 **Quick controls**:
 The part of the **shell** where people can change common settings, such as volume, without opening Settings.
 
+**Charge limit**:
+How full a laptop's battery is allowed to get while it stays plugged in, so that it lasts more years. The firmware sets the percentage, and a person can only turn it on or off.
+_Avoid_: Charge threshold, battery care
+
+**Power mode**:
+One of up to three ways for the computer to trade speed for energy: saver, balanced and performance.
+_Avoid_: Power profile, governor
+
+**Second press**:
+What the **quick controls** wait for before they sign out, restart or shut down. The first press only asks, for three seconds.
+_Avoid_: Confirmation dialog
+
 **Launcher**:
 The part of the **shell** where people can start apps, find windows and switch workspaces.
 _Avoid_: Menu, run dialog, application grid
@@ -246,6 +258,10 @@ _Avoid_: Suspension, pause
 **Disconnect**:
 To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
 _Avoid_: Block, kick, revoke
+
+**Acting**:
+What an integration is while it reads or changes the desktop, and for two seconds after that.
+_Avoid_: Working, busy, active
 
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
