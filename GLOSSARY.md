@@ -12,6 +12,10 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Desktop layout**:
+The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
+_Avoid_: Desktop mode, workspace layout
+
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
@@ -233,3 +237,15 @@ A still image of one monitor, a region on that monitor or one isolated window. A
 
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
+
+**Engine**:
+The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.
+_Avoid_: IME, input method, IM
+
+**Composition**:
+Text an **engine** shows in a field before it is final. Accepting inserts it once. Cancelling removes it and leaves the field as it was.
+_Avoid_: Preedit, marked text
+
+**Candidates**:
+The choices an **engine** offers for a **composition**, shown beside the text caret.
+_Avoid_: Suggestions, completions, input popup
