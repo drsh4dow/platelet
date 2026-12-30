@@ -1,38 +1,78 @@
 namespace preferences
 
+/// What the live window runs on.
+priv bundle Machine = { ui.WindowHost, os.Polling, os.Sources, devices.Sound, settings.Proposals }
+
 /// The longest that the window sleeps. Its host allows no more.
 priv const LONGEST_REST_MS: u64 = 2000
-/// A frame, for what moves.
+/// A frame, for what moves or can't wake the window by itself.
 priv const SHORT_REST_MS: u64 = 16
 
-/// Settings has no connection to a sound server yet. It never learns of a device, so the page shows none.
-priv layer NoSound: devices.Sound {
-    fn next() -> Option<devices.SoundState> { .None }
-    fn ask(_device: devices.Id, _change: devices.SoundChange) -> devices.Request fails { devices.Refusal } { fail .NoService }
-    fn cancel(_request: devices.Request) -> bool { false }
-    fn ended() -> Option<devices.Ended> { .None }
-    fn retry() {}
+/// A connection that wakes the window. `opened` tells apart two that had the same number.
+@derive(Copy, Eq) priv struct Line { fd: i32, opened: u64 }
+
+/// Wakes the window when one service has news.
+priv struct Bell { wake: Option<ui.FdWake> = .None, on: Option<Line> = .None }
+
+priv fn Bell.follow(mut b: Bell, on: Option<Line>, sh: ui.Window) needs { ui.WindowHost } {
+    if on == b.on {
+        if b.wake is .Some(wake) { let _ = wake.rearm() }
+        return
+    }
+    b.close()
+    b.on = on
+    if on is .Some(line) { b.wake = sh.watch_fd(line.fd) }
 }
 
-/// Settings has no connection to the desktop yet either. It never learns what a preference is, so it offers no change.
-priv layer NoDesktop: settings.Proposals {
-    fn held(_key: settings.PreferenceKey) -> Option<settings.Held> { .None }
-    fn propose(_p: settings.Proposal) -> u64 fails { settings.SaveResult } { fail .Unavailable }
-    fn outcome(_request: u64) -> settings.SaveResult { .Uncertain }
+priv fn Bell.close(mut b: Bell) needs { ui.WindowHost } {
+    if std.mem.replace(mut b.wake, .None) is .Some(wake) { wake.close() }
+    b.on = .None
 }
 
-pub fn main() -> u8 { provide { ui.WindowHost, NoSound, NoDesktop } { show() } }
+/// The host has no room for another line, so the window looks by itself.
+priv fn Bell.is_missing(b: Bell) -> bool { b.on.is_some() && b.wake.is_none() }
 
-priv fn show() -> u8 needs { ui.WindowHost, devices.Sound, settings.Proposals } {
+/// How long to sleep when `at` is the next deadline.
+priv fn rest(at: Option<u64>, now: u64) -> u64 {
+    let .Some(deadline) = at else { return LONGEST_REST_MS }
+    std.num.min(deadline.saturating_sub(now).saturating_add(999_999) / 1_000_000, LONGEST_REST_MS)
+}
+
+/// The two connections on their own, because the window has an event loop already.
+priv layer NoSources: os.Sources {
+    fn list(mut _into: os.Listing) {}
+    fn hear() {}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, sound.Host, os.Waiting, os.Polling.Live } {
+        let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        let server = std.sync.Mutex.new(sound.Server.new(folder))
+        defer { std.sync.Mutex.into_inner(move server).close() }
+        let desktop = std.sync.Mutex.new(desk_link.Desktop.new(folder))
+        defer { std.sync.Mutex.into_inner(move desktop).close() }
+        provide { NoSources, sound.Live(server), desk_link.Live(desktop) } { show(server, desktop) }
+    }
+}
+
+priv fn show(server: view std.sync.Mutex<sound.Server>, desktop: view std.sync.Mutex<desk_link.Desktop>) -> u8 needs { Machine } {
     let sh = ui.Window.open(600.0, 480.0, "Settings", .Dark, .Standard {})
     if !sh.is_open() { return 2 }
     defer sh.close()
     let scene = ui.Scene.new<Message>(600.0, 480.0)
     let state = State.new()
+    let (hears_sound, hears_desktop) = (Bell {}, Bell {})
+    defer { hears_sound.close(); hears_desktop.close() }
     let moved = false
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     while true {
-        if state.sync() { scene.invalidate() }
+        os.Sources.hear()
+        if state.sync() {
+            // Sends what was asked for just now.
+            os.Sources.hear()
+            let _ = state.sync()
+            scene.invalidate()
+        }
         let kind = scene.step_host_with(state, mut sh, draw)
         let moving = scene.wants_frame()
         // A picture brings a wakeup when it is on the screen, so an unchanged one would keep the window awake. When
@@ -41,11 +81,21 @@ priv fn show() -> u8 needs { ui.WindowHost, devices.Sound, settings.Proposals } 
             let _ = sh.present(mut scene, kind, moving)
             moved = moving
         }
+        let now = os.Polling.now()
+        let sleep = if moving { SHORT_REST_MS } else { LONGEST_REST_MS }
+        server.with { mut s => {
+            hears_sound.follow(if s.descriptor() is .Some(d) { .Some(Line { fd: d.fd, opened: d.opened }) } else { .None }, sh)
+            sleep = std.num.min(sleep, if s.is_writing() || hears_sound.is_missing() { SHORT_REST_MS } else { rest(s.wake(), now) })
+        } }
+        desktop.with { mut d => {
+            hears_desktop.follow(if d.descriptor() is .Some((fd, opened)) { .Some(Line { fd, opened }) } else { .None }, sh)
+            sleep = std.num.min(sleep, if d.is_writing() || hears_desktop.is_missing() { SHORT_REST_MS } else { rest(d.wake(), now) })
+        } }
         // The poll leaves old events in the rest of the buffer.
         for i in 0..32u64 { events[i].kind = 0 }
         let focus = scene.focused()
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-        if !sh.poll_inputs_with(if moving { SHORT_REST_MS } else { LONGEST_REST_MS }, mut into, mut scene, mut state, ui.OutlineText {}, draw, on) { break }
+        if !sh.poll_inputs_with(sleep, mut into, mut scene, mut state, ui.OutlineText {}, draw, on) { break }
         if state.frame.follow(into, mut scene, ui.key("settings").child("header"), sh) { refocus(mut state, mut scene, focus) }
     }
     0
