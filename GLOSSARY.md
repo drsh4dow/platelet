@@ -212,6 +212,14 @@ _Avoid_: Shortcut, hotkey, combo
 The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
 _Avoid_: Shell, compositor
 
+**Unsaved choice**:
+A preference that a person changed while the settings file had a mistake or could not be written. The desktop uses it until they sign out. It is saved only when they ask for that. If the repaired file says something else than when they chose, the file wins and the person keeps one of the two.
+_Avoid_: Draft, override, temporary setting
+
+**Working settings**:
+A copy of the last settings file without a mistake. A login that finds a mistake in the file starts with this copy, or with the defaults if there is none.
+_Avoid_: Backup, last known good
+
 **Preference proposal**:
 A change to one preference that a control such as Settings asks for, together with what the control showed at that time. The desktop refuses it if that preference has changed since, so nobody's newer choice is lost.
 _Avoid_: Draft edit, patch
@@ -285,6 +293,10 @@ _Avoid_: Input, source
 One **speaker**, **microphone** or other thing that a person can change, for as long as it stays connected. When it comes back it is another device, also under the same name.
 _Avoid_: Peripheral, node
 
+**Light**:
+What makes one monitor bright, for as long as it stays connected. The kernel says how bright it is, and only the login service may change it. Another monitor brings another light, also under the same name.
+_Avoid_: Lamp, panel
+
 **Pending**:
 Asked for by a person, and not yet shown by the service that has to do it. The new value stands beside the old one until the service shows it, refuses it or takes too long.
 _Avoid_: Optimistic, in flight
@@ -335,12 +347,20 @@ The time during which a monitor may still be reading an app's image for an accep
 **Screenshot**:
 A still image of one monitor, a region on that monitor or one isolated window. A region uses upright pixels after monitor rotation. A window includes only its own content, even when another window covers it.
 
+**Integration picture**:
+One still image that an integration asked for: a monitor, a region on one monitor or one window, also a covered one or one on no monitor. The integration gets it only if nothing interrupted its access and the monitor or window is still the same. The question and sharing panels and the screenshot picker are never on it.
+_Avoid_: Agent screenshot, inspection, recording
+
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
 
 **Interruption**:
 Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
 _Avoid_: Suspension, pause
+
+**Input gesture**:
+One pointer or keyboard action of an integration, such as a drag or a typed text, until every key and button it pressed is up. All integrations share one line of them. Conflicting input from the person ends the current one at once.
+_Avoid_: Macro, automation, synthetic input
 
 **Disconnect**:
 To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
@@ -349,6 +369,10 @@ _Avoid_: Block, kick, revoke
 **Acting**:
 What an integration is while it reads or changes the desktop, and for two seconds after that.
 _Avoid_: Working, busy, active
+
+**Sight**:
+One window as an integration last saw it: its identity, workspace, place and state. An action on a window that has changed since is refused, and the integration has to look again.
+_Avoid_: Handle, snapshot, window ID
 
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
