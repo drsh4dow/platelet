@@ -12,6 +12,10 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Desktop layout**:
+The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
+_Avoid_: Desktop mode, workspace layout
+
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
