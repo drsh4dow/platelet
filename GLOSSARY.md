@@ -238,3 +238,15 @@ _Avoid_: Suspension, pause
 **Disconnect**:
 To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
 _Avoid_: Block, kick, revoke
+
+**Engine**:
+The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.
+_Avoid_: IME, input method, IM
+
+**Composition**:
+Text an **engine** shows in a field before it is final. Accepting inserts it once. Cancelling removes it and leaves the field as it was.
+_Avoid_: Preedit, marked text
+
+**Candidates**:
+The choices an **engine** offers for a **composition**, shown beside the text caret.
+_Avoid_: Suggestions, completions, input popup
