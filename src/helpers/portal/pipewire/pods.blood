@@ -1,0 +1,129 @@
+namespace portal.pipewire
+
+/// SPA POD objects on little-endian Linux. Keys and types from
+/// spa/param/{format,buffers}.h and spa/utils/type.h. Every property
+/// ends at an eight-byte boundary, including four-byte values.
+fn video(w: u32, h: u32) -> [u32; 40] {
+    [
+        152, 15, 0x40003, 3,
+        1, 0, 4, 3, 2, 0,
+        2, 0, 4, 3, 1, 0,
+        0x20001, 0, 4, 3, 12, 0,
+        0x20003, 0, 8, 10, w, h,
+        0x20004, 0, 8, 11, 30, 1,
+        0x20007, 0, 4, 3, 0, 0
+    ]
+}
+
+/// No modifier, open choice, conversion, duplicate key or unreviewed format. PipeWire keeps the choice around a
+/// value that it settled, as SPA_CHOICE_None with that value alone.
+fn accepted(pod: [u32], w: u32, h: u32) -> bool {
+    if pod.len() < 4 || pod[0].to_u64() + 8 != pod.len() * 4 || pod[1] != 15 || pod[2] != 0x40003 || pod[3] != 4 { return false }
+    let fixed = video(w, h)
+    let seen = 0u32
+    let i = 4u64
+    while i < pod.len() {
+        if pod.len() - i < 6 { return false }
+        let value = i + 2
+        if pod[value + 1] == 19 {
+            if pod.len() - i < 10 || pod[value + 2] != 0 || pod[value + 3] != 0 || pod[value + 4] > 8 || pod[value] != pod[value + 4] + 16 { return false }
+            value += 4
+        }
+        let found = false
+        for index in 0..6 {
+            let at = 4 + index * 6
+            if pod[i] != fixed[at] { continue }
+            let bit = 1u32 << index.to_u32()
+            if seen & bit != 0 || pod[i + 1] != 0 || pod[value] != fixed[at + 2] || pod[value + 1] != fixed[at + 3] { return false }
+            if pod[value + 2] != fixed[at + 4] || pod[value] == 8 && pod[value + 3] != fixed[at + 5] { return false }
+            seen = seen | bit
+            found = true
+        }
+        if !found { return false }
+        i = value + 4
+    }
+    seen & 31 == 31
+}
+
+/// Three buffers preferred, range two to four. One packed plane,
+/// SPA_CHOICE_Flags with only SPA_DATA_MemFd. Require header metadata.
+fn buffers(w: u32, h: u32) -> [u32; 50] {
+    [
+        192, 15, 0x40004, 5,
+        1, 0, 28, 19, 1, 0, 4, 4, 3, 2, 4, 0,
+        2, 0, 4, 4, 1, 0,
+        3, 0, 4, 4, w * h * 4, 0,
+        4, 0, 4, 4, w * 4, 0,
+        6, 0, 20, 19, 4, 0, 4, 4, 4, 0,
+        7, 0, 4, 4, 2, 0
+    ]
+}
+
+fn metadata() -> [u32; 16] {
+    [56, 15, 0x40005, 6, 1, 0, 4, 3, 1, 0, 2, 0, 4, 4, 32, 0]
+}
+
+@repr(C) @derive(Copy) struct Buffer { metas: u32, planes: u32, meta: u64, plane: u64 }
+@repr(C) @derive(Copy) struct Meta { kind: u32, size: u32, data: u64 }
+@repr(C) @derive(Copy) struct Plane { kind: u32, flags: u32, fd: i64, offset: u32, capacity: u32, data: u64, chunk: u64 }
+
+fn Plane.valid(p: Plane, bytes: u64) -> bool {
+    p.kind == 2 && p.flags & 2 != 0 && p.flags & 4 == 0 && p.fd >= 0 && p.capacity.to_u64() == bytes &&
+        bytes > 0 && bytes <= wire.capture.MAX_BYTES && p.data != 0 && p.chunk != 0
+}
+
+/// PipeWire adds its own beside the header, such as SPA_META_Busy, which `dequeue` reads.
+const MOST_METAS: u32 = 8
+
+/// The plane, and where its header goes.
+priv fn destination(raw: u64, length: u64) -> Option<(Plane, u64)> needs { std.Unsafe } {
+    let first = std.ffi.Ptr.from_raw<u64>(raw).read()
+    if first == 0 { return .None }
+    let b = std.ffi.Ptr.from_raw<Buffer>(first).read()
+    if b.planes != 1 || b.plane == 0 || b.metas == 0 || b.metas > MOST_METAS || b.meta == 0 { return .None }
+    let plane = std.ffi.Ptr.from_raw<Plane>(b.plane).read()
+    if !plane.valid(length) { return .None }
+    let metas = std.ffi.Ptr.from_raw<Meta>(b.meta)
+    for i in 0..b.metas.to_u64() {
+        let meta = metas.read_at(i)
+        if meta.kind == 1 { return if meta.size == 32 && meta.data != 0 { .Some((plane, meta.data)) } else { .None } }
+    }
+    .None
+}
+
+@derive(Copy, Eq) enum Outcome { Busy, Queued, Failed }
+
+/// No retained buffer pointers. The caller owns the publication lock
+/// through the queue call. An uncertain queue is never retried or returned.
+fn publish(stream: u64, pixels: [u8], width: u32, pts: u64, sequence: u64, current: () -> bool) -> Outcome needs { Client, std.Unsafe } {
+    handoff(pixels, width, pts, sequence, current, { => Client.dequeue(stream) },
+        { raw => let _ = Client.unused(stream, raw) }, { raw => Client.queue(stream, raw) >= 0 })
+}
+
+priv fn handoff(pixels: [u8], width: u32, pts: u64, sequence: u64, current: () -> bool,
+    take: () -> u64, unused: u64 -> (), queue: u64 -> bool) -> Outcome needs { std.Unsafe } {
+    let stride = width.to_u64() * 4
+    if width == 0 || width > 32768 || pixels.is_empty() || pixels.len() > wire.capture.MAX_BYTES { return .Failed }
+    if pixels.len() % stride != 0 || pixels.len() / stride > 32768 || sequence == 0 || pts > std.i64.MAX.to_u64() { return .Failed }
+    if !current() { return .Failed }
+    let raw = take()
+    if raw == 0 { return .Busy }
+    let .Some((p, header)) = destination(raw, pixels.len()) else {
+        unused(raw)
+        return .Failed
+    }
+    let data = std.ffi.MutPtr.from_raw<u8>(p.data)
+    for i in 0..pixels.len() { data.write_at(i, pixels[i]) }
+    let chunk = std.ffi.MutPtr.from_raw<[u32; 4]>(p.chunk)
+    let stamp = std.ffi.MutPtr.from_raw<[u64; 4]>(header)
+    chunk.write([0, p.capacity, width * 4, 0])
+    stamp.write([0, pts, 0, sequence])
+    if !current() {
+        for i in 0..pixels.len() { data.write_at(i, 0) }
+        chunk.write([0; 4])
+        stamp.write([0; 4])
+        unused(raw)
+        return .Failed
+    }
+    if !queue(raw) { .Failed } else { .Queued }
+}

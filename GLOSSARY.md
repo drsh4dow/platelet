@@ -50,6 +50,10 @@ _Avoid_: Window ID, icon
 The desktop-wide collection of **minimized windows**. They belong to no **workspace** until restored.
 _Avoid_: Hidden workspace
 
+**Shared window**:
+The one window a person agreed to show in another app. The app gets that window alone, without what covers it, until the person stops, the window closes or the session locks.
+_Avoid_: Screencast, capture
+
 **Monitor in use**:
 The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard.
 _Avoid_: Active output, focused monitor
