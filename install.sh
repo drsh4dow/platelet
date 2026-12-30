@@ -25,6 +25,7 @@ usr/share/platelet/fonts/Geist-Medium.ttf
 usr/share/platelet/fonts/Geist-SemiBold.ttf
 usr/share/xdg-desktop-portal/platelet-portals.conf
 usr/share/xdg-desktop-portal/portals/platelet-sharing.portal
+usr/lib/platelet/libwgpu_native.so
 usr/lib/platelet/files
 usr/lib/platelet/settings
 usr/share/icons/hicolor/scalable/apps/io.github.drsh4dow.platelet.Files.svg
@@ -205,11 +206,15 @@ build() {
     for helper in shell auth portal; do
         blood build "$helper.main" -o "$tree/usr/lib/platelet/$helper" || stop "the $helper build failed, so nothing was installed."
     done
+    # Both are built in a copy of the workspace, because their toolkit needs our patches.
+    tools/toolkit/prepare "$work/apps" || stop "the toolkit of Files and Settings cannot be prepared, so nothing was installed."
     for app in files:files preferences:settings; do
-        blood build "${app%:*}.main" -o "$tree/usr/lib/platelet/${app#*:}" || stop "the ${app#*:} build failed, so nothing was installed."
+        (cd "$work/apps" && BLOOD_DB=$work/apps-store blood build "${app%:*}.main" -o "$tree/usr/lib/platelet/${app#*:}") ||
+            stop "the ${app#*:} build failed, so nothing was installed."
         cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.svg "$tree/usr/share/icons/hicolor/scalable/apps/"
         cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.desktop "$tree/usr/share/applications/"
     done
+    cp "$work/apps/libwgpu_native.so" "$tree/usr/lib/platelet/" || stop "the graphics library is missing, so nothing was installed."
     ours=src/compositor/platelet/session
     cp "$ours/platelet.service" "$ours/platelet-session.target" "$tree/usr/lib/systemd/user/"
     cp "$ours/platelet.desktop" "$tree/usr/share/wayland-sessions/"

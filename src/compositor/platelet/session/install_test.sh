@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
+# Installs and removes in folders of its own, with stand-ins for `blood` and for tools/toolkit/prepare. Says what went wrong, and ends with 1.
 # The parts share nothing but the stand-ins, so they run at the same time. With arguments only the parts they name.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
@@ -15,6 +15,24 @@ cat > "$work/bin/blood" <<'STANDIN'
 echo "program $VERSION" > "$4"
 chmod 755 "$4"
 STANDIN
+# What the installer reads of the checkout, so that the toolkit can be a stand-in too.
+checkout=$repo
+repo=$base/repo
+mkdir -p "$repo/src/compositor/platelet" "$repo/src/shell/shell" "$repo/tools/toolkit"
+cp -R "$checkout/install.sh" "$checkout/LICENSE" "$checkout/licenses" "$repo/"
+cp -R "$checkout/src/compositor/platelet/session" "$repo/src/compositor/platelet/"
+cp -R "$checkout/src/shell/shell/fonts" "$repo/src/shell/shell/"
+for app in files preferences; do
+    mkdir -p "$repo/src/apps/$app"
+    cp "$checkout/src/apps/$app"/*.desktop "$checkout/src/apps/$app"/*.svg "$repo/src/apps/$app/"
+done
+cat > "$repo/tools/toolkit/prepare" <<'STANDIN'
+#!/bin/sh
+[ "${FAIL_ENTRY:-}" != toolkit ] || exit 1
+mkdir "$1"
+[ "${FAIL_ENTRY:-}" = library ] || echo "library $VERSION" > "$1/libwgpu_native.so"
+STANDIN
+chmod +x "$repo/tools/toolkit/prepare"
 printf '#!/bin/sh\necho "sudo was asked"\nexit 1\n' > "$work/bin/sudo"
 # No test can see whether a file has reached the disk, and waiting for that took most of the time.
 printf '#!/bin/sh\n' > "$work/bin/sync"
@@ -74,9 +92,10 @@ FAIL=1 VERSION=3 run
 check "a failed build says so" says "nothing was installed"
 check "a failed build ends with 1" ended 1
 check "a failed build changes nothing" grep -q 2 "$root/usr/bin/platelet"
+check "updates the graphics library" grep -qx "library 2" "$root/usr/lib/platelet/libwgpu_native.so"
 was=$(sums)
-for entry in desktop shell auth portal files preferences; do
-    FAIL_ENTRY=$entry.main VERSION=3 run
+for entry in desktop.main shell.main auth.main portal.main files.main preferences.main toolkit library; do
+    FAIL_ENTRY=$entry VERSION=3 run
     check "without $entry nothing is installed" ended 1
     check "without $entry it says so" says "nothing was installed"
     check "without $entry nothing changes" [ "$(sums)" = "$was" ]
@@ -96,7 +115,7 @@ part_rollback() {
 # Reuse the exact artifacts in both directions. A failed build must not affect restoration.
 VERSION=before
 new saved
-for helper in shell auth portal files settings; do
+for helper in shell auth portal files settings libwgpu_native.so; do
     check "installs executable $helper" [ -x "$root/usr/lib/platelet/$helper" ]
 done
 check "saved program is the previous version" grep -qx "program before" "$root/usr/bin/platelet"
@@ -145,7 +164,7 @@ while IFS= read -r file; do
 done < "$work/names"
 wait
 [ -z "$(find "$work" -maxdepth 1 -name 'wrong-*')" ] || failed=1
-check "tries every place where an update can stop" [ "$count" = 20 ]
+check "tries every place where an update can stop" [ "$count" = 21 ]
 # Even a matching digest in the union receipt cannot authorize a mode change.
 root=$work/interrupted
 chmod 700 "$root/usr/bin/platelet" || exit 1
@@ -193,11 +212,11 @@ check "removal preserves a locally disabled helper" [ "$(all)" = ./usr/lib/plate
 
 # A program that is gone comes back. One that somebody changed is theirs until they move it away.
 new apps
-for app in files settings; do
+for app in files settings libwgpu_native.so; do
     VERSION=1 run
     rm "$root/usr/lib/platelet/$app"
     run
-    check "a missing $app is put back" grep -qx "program 1" "$root/usr/lib/platelet/$app"
+    check "a missing $app is put back" grep -qE "^(program|library) 1$" "$root/usr/lib/platelet/$app"
     echo mine >> "$root/usr/lib/platelet/$app"
     was=$(sums)
     run
@@ -207,7 +226,7 @@ for app in files settings; do
     rm "$root/usr/lib/platelet/$app"
 done
 run
-check "both programs are back" [ "$before" = "$(all)" ]
+check "all of the apps is back" [ "$before" = "$(all)" ]
 
 new edited
 echo mine >> "$root/usr/lib/systemd/user/platelet.service"
