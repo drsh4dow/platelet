@@ -12,6 +12,14 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Snapped window**:
+A **floating window** that a person dragged to an edge or corner of a monitor, so that it fills that half or quarter. It has no neighbours to resize and keeps its earlier size for when it is pulled away.
+_Avoid_: Tiled window, docked window
+
+**Snap area**:
+The half or quarter of a monitor, or at the top edge all of it, clear of panels, that a window would fill if the person let go of it now. It is marked under that window and over all others for as long as that is so.
+_Avoid_: Drop zone, preview window
+
 **Desktop layout**:
 The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
 _Avoid_: Desktop mode, workspace layout
@@ -49,6 +57,10 @@ _Avoid_: Orphan, moved workspace
 
 **Workspace overflow**:
 **Guests** beyond the ten numbered slots on a monitor. They keep their home labels and can be selected by **workspace lifetime**.
+
+**Workspace card**:
+The card at the bottom of a monitor that shows its workspaces for a moment after it switched to another one, whatever caused the switch. It never takes keys or clicks.
+_Avoid_: Workspace popup, workspace OSD
 
 **Minimized window**:
 A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
@@ -116,9 +128,37 @@ _Avoid_: Panel, desktop environment
 **Quick controls**:
 The part of the **shell** where people can change common settings, such as volume, without opening Settings.
 
+**Charge limit**:
+How full a laptop's battery is allowed to get while it stays plugged in, so that it lasts more years. The firmware sets the percentage, and a person can only turn it on or off.
+_Avoid_: Charge threshold, battery care
+
+**Power mode**:
+One of up to three ways for the computer to trade speed for energy: saver, balanced and performance.
+_Avoid_: Power profile, governor
+
+**Second press**:
+What the **quick controls** wait for before they sign out, restart or shut down. The first press only asks, for three seconds.
+_Avoid_: Confirmation dialog
+
 **Launcher**:
 The part of the **shell** where people can start apps, find windows and switch workspaces.
 _Avoid_: Menu, run dialog, application grid
+
+**Launcher backdrop**:
+Everything behind the **launcher** or a prompt, drawn soft, even and dark, so that the bar and the panel stand out on any picture.
+_Avoid_: Scrim, veil, overlay
+
+**Tip**:
+The small panel with the name of a sign on the bar, which shows while the pointer rests on it.
+_Avoid_: Tooltip, hint
+
+**App tray**:
+The icons at the left of the bar's own signs, one for each app that offers one. It never opens an app by itself, and an app that is gone leaves it.
+_Avoid_: System tray, indicator area, applet
+
+**Attention dot**:
+The small dot on an icon in the **app tray** while that app wants a person to look at it.
+_Avoid_: Badge, counter
 
 **Favorite**:
 An app that a person keeps on the first page of the **launcher**, in an order of their own. While the app isn't installed, its favorite keeps its place and starts nothing.
@@ -306,6 +346,10 @@ _Avoid_: Suspension, pause
 To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
 _Avoid_: Block, kick, revoke
 
+**Acting**:
+What an integration is while it reads or changes the desktop, and for two seconds after that.
+_Avoid_: Working, busy, active
+
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
@@ -325,3 +369,15 @@ _Avoid_: Preedit, marked text
 **Candidates**:
 The choices an **engine** offers for a **composition**, shown beside the text caret.
 _Avoid_: Suggestions, completions, input popup
+
+**Place**:
+A folder that people start from in Files: their home folder and the folders in it that have a fixed purpose, a mounted drive, or the Trash. A folder counts as in the nearest place above it.
+_Avoid_: Bookmark, shortcut, volume
+
+**File label**:
+The readable form of a file's name. The name itself is bytes that need not be text, so two files can have the same label. Platelet shows labels and finds files only by name.
+_Avoid_: Display name, title
+
+**Reading**:
+One request for what is in a folder, from its start to its single end. What it tells is a hint about that moment and never a permission to change a file. After a person goes elsewhere, nothing of an older reading shows.
+_Avoid_: Scan, listing, snapshot

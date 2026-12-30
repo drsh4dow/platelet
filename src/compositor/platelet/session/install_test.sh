@@ -40,7 +40,7 @@ check "installs into a folder that is not there yet" ended 0
 for file in "$repo"/src/compositor/platelet/session/platelet*; do
     check "installs $(basename "$file")" [ -n "$(find "$root" -name "$(basename "$file")" -exec cmp -s "$file" {} \; -print)" ]
 done
-for weight in Regular Medium; do
+for weight in Regular Medium SemiBold; do
     check "installs the font Geist $weight for everyone to read" cmp -s "$repo/src/shell/shell/fonts/Geist-$weight.ttf" "$root/usr/share/platelet/fonts/Geist-$weight.ttf"
     check "Geist $weight is not a program" [ "$(stat -c %a "$root/usr/share/platelet/fonts/Geist-$weight.ttf")" = 644 ]
 done

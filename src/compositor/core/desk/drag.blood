@@ -2,22 +2,35 @@ namespace core.desk
 
 /// A press fixes the window, the pointer offset and the original split tree. A separate
 /// layout decision invalidates the snapshot, even if the window slot was reused.
+///
+/// A drag begins once the pointer is far enough from the press. It can end in two ways. `Desk.drop`, for the
+/// button that began it, leaves the window where it is or snaps it. `Desk.revert`, for all else, puts it back.
 @derive(Eq) pub struct Drag {
     pub window: WindowId
     priv before: Window
     priv origin: core.Rect
+    /// Where the button went down. The window hangs from `from`, because an app can ask for the drag a little later.
+    priv press: (f64, f64)
     priv from: (i32, i32)
     priv last: (i32, i32)
+    priv started: bool = false
+    /// Where the window is for now, and the side by which the pointer came onto that monitor, while it is near it.
+    priv workspace: WorkspaceId
+    priv entered: Option<Side> = .None
+    priv target: Option<Target> = .None
     priv edges: Option<Edges>
     priv revision: u64
 }
+
+/// How far the pointer goes, in a straight line, before a press is more than a click.
+priv const TRAVEL: f64 = 8.0
 
 @derive(Copy, Eq) priv struct Edges { horizontal: Option<Side>, vertical: Option<Side> }
 
 /// Only the compositor shortcut infers edges from the pointer position.
 @derive(Copy, Eq) enum Pickup { Move, Nearest, Resize { horizontal: Option<Side>, vertical: Option<Side> } }
 
-priv fn pixel(p: core.pointer.Pointer) -> Option<(i32, i32)> {
+fn pixel(p: core.pointer.Pointer) -> Option<(i32, i32)> {
     let (x, y) = p.at()?
     .Some((std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32()))
 }
@@ -26,11 +39,14 @@ pub fn Drag.current(g: Drag, d: Desk) -> bool {
     g.revision == d.changes && d.focus() is .Some(w) && w.id == g.window && w.toplevel == g.before.toplevel && w.output.is_some()
 }
 
+/// Only a window that floats goes to an edge, and a dialog stays with its parent.
+fn Drag.can_snap(g: Drag) -> bool { g.edges.is_none() && g.before.placement == .Floating && g.before.chooser.is_none() }
+
 /// An old picture waiting for a different layout cannot authorize changing the new one.
-pub fn Desk.pick_up(mut d: Desk, window: WindowId, pointer: core.pointer.Pointer, operation: Pickup) -> Option<Drag> {
+pub fn Desk.pick_up(mut d: Desk, window: WindowId, pointer: core.pointer.Pointer, press: (f64, f64), operation: Pickup) -> Option<Drag> {
     if d.redirect(window) != window { return .None }
     let before = d.window(window)?
-    if before.full || before.fullscreen || before.maximized { return .None }
+    if before.full || before.fullscreen || before.maximized && operation != .Move { return .None }
     let output = before.output?
     let home = d.plugged(output)?
     let origin = d.homes[home].area
@@ -59,8 +75,10 @@ pub fn Desk.pick_up(mut d: Desk, window: WindowId, pointer: core.pointer.Pointer
     d.original.clear()
     if before.placement == .Tiled { copy(mut d.original, d.workspaces[s].tiles.pieces) }
     copy(mut d.original_saved, d.workspaces[s].saved.pieces)
+    d.landing = .None
     d.preview(output, output)
-    .Some(Drag { window, before, origin, from, last: from, edges, revision: d.changes })
+    let workspace = before.workspace
+    .Some(Drag { window, before, origin, press, from, last: from, workspace, edges, revision: d.changes })
 }
 
 /// A tile at the edge of a monitor can pull the split on its other side.
@@ -69,41 +87,105 @@ priv fn Tiling.edge_for<L>(t: Tiling<L>, w: Window, near: Side) -> Option<Side> 
     if t.line(w.id, near.opposite()).is_some() { .Some(near.opposite()) } else { .None }
 }
 
-/// Cancel puts back the original split shares as well as the visible geometry.
-pub fn Desk.follow_drag(mut d: Desk, mut g: Drag, pointer: core.pointer.Pointer, apps: core.toplevels.Toplevels, cancel: bool) {
+/// The place that the pointer asks for. Nothing before the drag begins. A window that is carried back to where it
+/// was picked up returns to its exact place, which is how the mouse alone cancels.
+priv fn Drag.reach(mut g: Drag, pointer: core.pointer.Pointer) -> Option<(i32, i32)> {
+    let (x, y) = pointer.at()?
+    let (dx, dy) = (x - g.press.0, y - g.press.1)
+    let back = dx * dx + dy * dy < TRAVEL * TRAVEL
+    if back && !g.started { return .None }
+    g.started = true
+    let .Some(edges) = g.edges else { return if back { .Some(g.from) } else { pixel(pointer) } }
+    let at = pixel(pointer)?
+    if edges.horizontal.is_none() { at.0 = g.from.0 }
+    if edges.vertical.is_none() { at.1 = g.from.1 }
+    .Some(at)
+}
+
+/// Shows the window where the pointer has it, and finds the area it would snap to there. Commits neither.
+pub fn Desk.follow_drag(mut d: Desk, mut g: Drag, pointer: core.pointer.Pointer, apps: core.toplevels.Toplevels) {
     if !g.current(d) { return }
-    let at = if cancel { g.from } else { pixel(pointer) ?? g.last }
-    if g.edges is .Some(edges) {
-        if edges.horizontal.is_none() { at.0 = g.from.0 }
-        if edges.vertical.is_none() { at.1 = g.from.1 }
-    }
-    if at == g.last { return }
-    let .Some(i) = d.windows.find_index({ w => w.id == g.window }) else { return }
-    let .Some(source) = d.windows[i].output else { return }
-    let destination: Option<core.OutputId> = if cancel || g.edges.is_some() || g.before.workspace == SCRATCHPAD {
+    let .Some(at) = g.reach(pointer) else { return }
+    let follows = at == g.last || d.carry(mut g, at, pointer, apps)
+    g.target = if follows && at != g.from { d.target(mut g, pointer, apps) } else { .None }
+}
+
+/// False if the window cannot go there. It stays at the last place that it could take.
+priv fn Desk.carry(mut d: Desk, mut g: Drag, at: (i32, i32), pointer: core.pointer.Pointer, apps: core.toplevels.Toplevels) -> bool {
+    let .Some(i) = d.windows.find_index({ w => w.id == g.window }) else { return false }
+    let .Some(source) = d.windows[i].output else { return false }
+    let destination: Option<core.OutputId> = if at == g.from || g.edges.is_some() || g.before.workspace == SCRATCHPAD {
         g.before.output
     } else if pointer.monitor() is .Some(m) && d.device(m) is .Some(h) { d.homes[h].output } else { .None }
-    let .Some(output) = destination else { return }
-    let .Some(h) = d.plugged(output) else { return }
-    if source != output && !d.is_shown(output) { return }
+    let .Some(output) = destination else { return false }
+    let .Some(h) = d.plugged(output) else { return false }
+    if source != output && !d.is_shown(output) { return false }
     // A scratchpad drag moves within the overlay, leaving the workspace beneath it alone.
     let workspace = if g.before.workspace == SCRATCHPAD { SCRATCHPAD } else { d.homes[h].shows() }
-    if source != output && d.filling(workspace).is_some() { return }
+    if source != output && d.filling(workspace).is_some() { return false }
     let area = d.homes[h].area
     // While the window was previewed in another workspace, this one forgot its remembered tile.
     if workspace == g.before.workspace && d.workspaces.find_index({ s => s.id == .Some(workspace) }) is .Some(s) { copy(mut d.workspaces[s].saved.pieces, d.original_saved) }
     if g.before.placement == .Tiled {
-        if !d.drag_tile(g, workspace, at, area) { return }
+        d.windows[i].maximized = g.before.maximized && at == g.from
+        if !d.drag_tile(g, workspace, at, area) { return false }
     } else {
         let most = if apps.get(g.before.toplevel) is .Some(t) { t.now.most } else { core.toplevels.ANY }
         d.windows[i].drag_float(g, at.0 - g.from.0, at.1 - g.from.1, area, d.homes[h].free, most)
     }
+    if source != output { g.entered = if d.plugged(source) is .Some(old) { .Some(seam(d.homes[old].area, area)) } else { .None } }
     d.windows[i].workspace = workspace
     if workspace != SCRATCHPAD { d.use(workspace) }
     d.arrange()
     d.preview(source, output)
     g.last = at
+    g.workspace = workspace
     g.revision = d.changes
+    true
+}
+
+/// The side of `to` that faces `from`.
+priv fn seam(from: core.Rect, to: core.Rect) -> Side {
+    if to.x >= from.x + from.w { return .Left }
+    if to.x + to.w <= from.x { return .Right }
+    if to.y >= from.y + from.h { .Up } else { .Down }
+}
+
+/// Puts the window back where the drag found it, on its own workspace. What else changed since then stays, and
+/// so does the window if something else moved it on. False if there is nothing to undo.
+pub fn Desk.revert(mut d: Desk, g: Drag) -> bool {
+    if g.last == g.from { return false }
+    let was = g.before
+    let .Some(i) = d.windows.find_index({ w => w.id == g.window && w.toplevel == was.toplevel }) else { return false }
+    let (undisturbed, source) = (g.current(d), d.windows[i].output)
+    let focused = d.focus() is .Some(f) && f.id == g.window
+    let returns = d.windows[i].workspace == g.workspace && (was.workspace == SCRATCHPAD || d.home(was.workspace.monitor).is_some())
+    d.windows[i].put_back(was, g.edges.is_some())
+    if returns {
+        d.windows[i].workspace = was.workspace
+        if was.placement == .Tiled { d.put_tiles_back(was.workspace) }
+    }
+    // On a monitor that is gone, its stand-in shows that workspace.
+    if !(returns && focused && was.workspace != SCRATCHPAD && d.show(was.workspace)) { d.arrange() }
+    if undisturbed && source is .Some(from) && was.output is .Some(output) { d.preview(from, output) }
+    true
+}
+
+/// Restores the exact shares, as long as the same windows are tiled there as when the drag began.
+priv fn Desk.put_tiles_back(mut d: Desk, workspace: WorkspaceId) {
+    let .Some(s) = d.workspaces.find_index({ s => s.id == .Some(workspace) }) else { return }
+    let known: u64 = 0
+    for p in d.original {
+        let .Tile(id) = p.kind else { continue }
+        if !d.windows.any({ w => w.id == id && w.workspace == workspace && w.placement == .Tiled }) { return }
+        known += 1
+    }
+    if known != d.windows.count({ w => w.workspace == workspace && w.placement == .Tiled }) { return }
+    copy(mut d.workspaces[s].tiles.pieces, d.original)
+    copy(mut d.workspaces[s].saved.pieces, d.original_saved)
+    for w in d.windows { if w.workspace == workspace { let _ = d.workspaces[s].tiles.limit(w.id, w.least) } }
+    let area = d.workspaces[s].tiles.area
+    d.workspaces[s].tiles.set_area(area)
 }
 
 /// Remove the moving tile before hit testing. On its original workspace restore the exact
@@ -121,7 +203,9 @@ priv fn Desk.drag_tile(mut d: Desk, g: Drag, workspace: WorkspaceId, at: (i32, i
             d.workspaces[s].divided()
             return true
         }
-        if w.area.holds(x.to_f64(), y.to_f64()) { return true }
+        // One that is maximized hides the tile that is still its own.
+        let own = d.workspaces[s].tiles.room(w.id) ?? w.area
+        if at == g.from || own.holds(x.to_f64(), y.to_f64()) { return true }
     }
     if d.workspaces[s].tiles.len() == MOST_TILES && d.workspaces[s].tiles.room(w.id).is_none() { return false }
     let _ = d.workspaces[s].tiles.close(w.id)
@@ -130,37 +214,57 @@ priv fn Desk.drag_tile(mut d: Desk, g: Drag, workspace: WorkspaceId, at: (i32, i
     true
 }
 
+/// Everything that a drag changes about a window that floats.
+fn Window.put_back(mut w: Window, was: Window, resized: bool) {
+    w.float = was.float
+    w.snap = was.snap
+    w.maximized = was.maximized
+    // A resize may already have been drawn. Asking for zero lets the app keep that size.
+    w.requested = if resized && was.snap.is_none() { was.area.room() } else { was.requested }
+    w.keep_right = was.keep_right
+    w.keep_bottom = was.keep_bottom
+    w.wants = was.wants
+}
+
 priv fn Window.drag_float(mut w: Window, g: Drag, dx: i32, dy: i32, area: core.Rect, on: core.Rect, most: Size) {
-    let was = g.before
-    if dx == 0 && dy == 0 {
-        w.float = was.float
-        // A resize may already have been drawn. Asking for zero lets the app keep that size.
-        w.requested = if g.edges.is_some() { was.area.room() } else { was.requested }
-        w.keep_right = was.keep_right
-        w.keep_bottom = was.keep_bottom
-        w.wants = was.wants
+    if dx == 0 && dy == 0 { w.put_back(g.before, g.edges.is_some()); return }
+    let r = g.free(on)
+    if w.wants.w == 0 { w.wants = r.room() }
+    w.snap = .None
+    w.maximized = false
+    let .Some(edges) = g.edges else {
+        w.float = Float.near(core.Rect { x: r.x + dx + g.origin.x - area.x, y: r.y + dy + g.origin.y - area.y, ..r }, on)
+        // Leave no choice to an app that has only just filled a monitor or half of it.
+        if g.before.snap.is_some() || g.before.maximized { w.requested = w.float.place.room() }
         return
     }
-    let r = was.area
-    if w.wants.w == 0 { w.wants = r.room() }
-    if g.edges is .Some(edges) {
-        w.keep_right = edges.horizontal == .Some(.Left)
-        w.keep_bottom = edges.vertical == .Some(.Up)
-        // When an edge starts off screen, keep enough of the window in reach without
-        // pushing the opposite edge along with the pointer.
-        let grip = std.num.min(GRIP, on.w)
-        let across = if w.keep_right { r.x + r.w - on.x - on.w + grip } else { on.x + grip - r.x }
-        let down = if w.keep_bottom { r.y + r.h - on.y - on.h + std.num.min(GRIP, on.h) } else { 1 }
-        let width = if edges.horizontal.is_none() { r.w } else { resized(r.w, if w.keep_right { -dx } else { dx }, w.least.w, most.w, across) }
-        let height = if edges.vertical.is_none() { r.h } else { resized(r.h, if w.keep_bottom { -std.num.max(dy, on.y - r.y) } else { dy }, w.least.h, most.h, down) }
-        let x = if w.keep_right { r.x + r.w - width } else { r.x }
-        let y = if w.keep_bottom { r.y + r.h - height } else { r.y }
-        w.float = Float.near(core.Rect { x, y, w: width, h: height }, on)
-        w.requested = w.float.place.room()
-    } else {
-        w.float = Float.near(core.Rect { x: r.x + dx + g.origin.x - area.x, y: r.y + dy + g.origin.y - area.y, ..r }, on)
-    }
+    w.keep_right = edges.horizontal == .Some(.Left)
+    w.keep_bottom = edges.vertical == .Some(.Up)
+    // When an edge starts off screen, keep enough of the window in reach without
+    // pushing the opposite edge along with the pointer. The lower edge stays in view of a window whose top is not.
+    let grip = std.num.min(GRIP, on.w)
+    let across = if w.keep_right { r.x + r.w - on.x - on.w + grip } else { on.x + grip - r.x }
+    let down = if w.keep_bottom { r.y + r.h - on.y - on.h + std.num.min(GRIP, on.h) } else if r.y < on.y { on.y + on.h - r.y } else { 1 }
+    let width = if edges.horizontal.is_none() { r.w } else { resized(r.w, if w.keep_right { -dx } else { dx }, w.least.w, most.w, across) }
+    let height = if edges.vertical.is_none() { r.h } else { resized(r.h, if w.keep_bottom { -std.num.max(dy, std.num.min(on.y - r.y, 0)) } else { dy }, w.least.h, most.h, down) }
+    let x = if w.keep_right { r.x + r.w - width } else { r.x }
+    let y = if w.keep_bottom { r.y + r.h - height } else { r.y }
+    w.float = Float.near(core.Rect { x, y, w: width, h: height }, on)
+    w.requested = w.float.place.room()
 }
+
+/// The window as it hung from the pointer at the press. One that is snapped or maximized gets its own size back: the
+/// pointer stays at the same share of its width, and as far below its top as that size allows.
+priv fn Drag.free(g: Drag, on: core.Rect) -> core.Rect {
+    let r = g.before.area
+    if g.edges.is_some() || g.before.snap.is_none() && !g.before.maximized || r.is_empty() { return r }
+    let size = g.before.float.place.room()
+    let (w, h) = (std.num.min(size.w, on.w), std.num.min(size.h, on.h))
+    let (x, y) = (g.from.0 - g.origin.x - r.x, g.from.1 - g.origin.y - r.y)
+    core.Rect { x: r.x + x - share(x, w, r.w), y: r.y + y - (if y < h { y } else { share(y, h, r.h) }), w, h }
+}
+
+priv fn share(at: i32, of: i32, whole: i32) -> i32 { (at.to_i64() * of.to_i64() / whole.to_i64()).to_i32() }
 
 /// Zero means the client has no limit. Bound even hostile dimensions before arithmetic.
 priv fn resized(length: i32, delta: i32, least: i32, most: i32, reachable: i32) -> i32 {
