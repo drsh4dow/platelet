@@ -1,0 +1,172 @@
+namespace platelet
+
+/// A person picks a picture from anywhere in the chooser that every app uses. One at a time.
+@derive(bind.Pack) struct PictureQuestion { number: u64 }
+@derive(bind.Pack) struct PictureAnswer { number: u64, choice: settings.PictureChoice }
+
+/// The chooser is a window that a person can leave open. After this long nobody waits for it.
+priv const PERSON_CHOOSES_NS: u64 = 1_800_000_000_000
+priv const CHOOSER_STARTS_NS: u64 = 30_000_000_000
+
+/// The answer has to fit through the line to the owner.
+priv const LONGEST_PICKED: u64 = 4000
+
+priv fn picture_call() -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Call, destination: PORTAL, path: PORTAL_PATH, interface: "org.freedesktop.portal.FileChooser", member: "OpenFile" }
+    m.push_text("")
+    m.push_text("Choose a picture")
+    m.signature.push("a{sv}")
+    wire.dbus.put_array(mut m.payload, 8) { mut out =>
+        wire.dbus.pad(mut out, 8)
+        wire.dbus.put_text(mut out, "filters")
+        wire.dbus.put_signature(mut out, "a(sa(us))")
+        wire.dbus.put_array(mut out, 8) { mut out =>
+            wire.dbus.pad(mut out, 8)
+            wire.dbus.put_text(mut out, "PNG and JPEG")
+            wire.dbus.put_array(mut out, 8) { mut out =>
+                for type in ["image/png", "image/jpeg"] {
+                    wire.dbus.pad(mut out, 8)
+                    out.push_u32_le(1)
+                    wire.dbus.put_text(mut out, type)
+                }
+            }
+        }
+    }
+    m
+}
+
+/// What the portal's answer says. Only a file of this computer can be a wallpaper.
+fn picked_picture(m: wire.dbus.Message) -> settings.PictureChoice {
+    try {
+        let c = m.arguments("ua{sv}")?
+        let code = c.u32()?
+        if code == 1 { return .Nothing }
+        if code != 0 { return .Failed }
+        let end = c.array(8)?
+        while c.before(end)? {
+            c.enter()?
+            let name = c.text()?
+            let kind = c.signature()?
+            if name != "uris" || kind != "as" { c.skip(kind)?; continue }
+            let last = c.array(4)?
+            if !c.before(last)? { return .Failed }
+            return if local_path(c.text()?) is .Some(path) { .Picked(path) } else { .Failed }
+        }
+        .Failed
+    } catch { wire.dbus.Fault.Truncated | wire.dbus.Fault.BadLength | wire.dbus.Fault.BadValue | wire.dbus.Fault.BadDescriptors => .Failed }
+}
+
+/// The path of a `file:` address on this computer.
+fn local_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file:///") { return .None }
+    let path: Vec<u8> = []
+    let i: u64 = 7
+    while i < uri.len() {
+        if uri.byte(i) != '%' { path.push(uri.byte(i)); i += 1; continue }
+        if i + 2 >= uri.len() { return .None }
+        let byte = std.num.parse_u64_radix(uri[i + 1..i + 3], 16) ?? return .None
+        path.push(byte.to_u8())
+        i += 3
+    }
+    if path.len() > LONGEST_PICKED || path.contains(0) || path.contains('\n') { return .None }
+    (try path.to_str()).ok()
+}
+
+/// The chooser that is open, on a connection of its own.
+priv linear struct OpenChooser { bus: bus.Bus, number: u64, serial: u32, request: str = "", sender: str = "", until: u64 }
+
+/// Waits for questions, and for the person while there is one.
+fn serve_pictures(mut helper: os.Helper, path: str) needs { os.Memory, os.SocketSys, std.os.Libc, os.Waiting, os.Polling } fails { events.Sleepless } {
+    // One at most.
+    let open = Vec.new_linear<OpenChooser>()
+    defer open.drain_with { move o => o.close() }
+    let listing = os.Listing.new()
+    while !helper.is_over() {
+        listing.clear()
+        helper.list("the next picture question", mut listing)
+        for o in open.view_linear() { o.bus.watch("the file chooser", mut listing); listing.wake_at("the file chooser", o.until, o.number) }
+        listing.rest(.None)?
+        let next: Option<PictureQuestion> = helper.next()
+        let now = os.Polling.now()
+        if next is .Some(question) {
+            // The owner asks one after the other.
+            if move open.try_remove(0) is .Some(old) { old.close() }
+            match move (try ask_for_picture(path, question.number, now)) { .Ok(o) => open.push_linear(move o), .Err(_) => helper.tell(PictureAnswer { number: question.number, choice: .Failed }) }
+        }
+        let .Some(o) = move open.try_remove(0) else { continue }
+        let number = o.number
+        match o.hear(now) {
+            .None => open.push_linear(move o)
+            .Some(choice) => { o.close(); helper.tell(PictureAnswer { number, choice }) }
+        }
+    }
+}
+
+priv fn ask_for_picture(path: str, number: u64, now: u64) -> OpenChooser needs { os.Memory, std.os.Libc } fails { bus.BusError } {
+    let b = bus.Bus.open(path)?
+    let _ = b.ask_bus("AddMatch", ["type='signal',sender='$PORTAL',interface='$PORTAL_REQUEST',member='Response'"])
+    let serial = b.call(picture_call())
+    OpenChooser { bus: move b, number, serial, until: now.saturating_add(CHOOSER_STARTS_NS) }
+}
+
+priv fn OpenChooser.close(move o: OpenChooser) needs { os.Memory, std.os.Libc } {
+    let OpenChooser { bus: b, .. } = move o
+    b.close()
+}
+
+/// What came of it, once that is known.
+priv fn OpenChooser.hear(mut o: OpenChooser, now: u64) -> Option<settings.PictureChoice> needs { os.SocketSys, std.os.Libc } {
+    if now >= o.until { return .Some(if o.request.is_empty() { .Failed } else { .Nothing }) }
+    for _ in 0..64u64 {
+        let .Ok(next) = move (try o.bus.next_message()) else { return .Some(.Failed) }
+        o.bus.close_descriptors()
+        let .Some(m) = move next else { return .None }
+        if m.reply_to == o.serial && m.kind == .Error { return .Some(.Failed) }
+        if m.reply_to == o.serial && m.kind == .Reply {
+            let .Ok(request) = try object_path(m) else { return .Some(.Failed) }
+            o.request = request
+            o.sender = m.sender.clone()
+            o.until = now.saturating_add(PERSON_CHOOSES_NS)
+        }
+        if m.kind == .Signal && !o.request.is_empty() && m.path == o.request && m.sender == o.sender && m.interface == PORTAL_REQUEST && m.member == "Response" { return .Some(picked_picture(m)) }
+    }
+    .None
+}
+
+/// The owner's end. A window asks, and hears once what came of it.
+struct PictureLine { priv line: Option<os.Caller> = .None, priv asked: u64 = 0, priv waits: bool = false, priv answer: Option<settings.PictureChoice> = .None }
+
+/// Without a session bus nobody can choose.
+fn picture_line(session_bus: str) -> PictureLine needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
+    let line: Option<os.Caller> = if session_bus.is_empty() { .None } else { try start_settings_worker(.Pictures(session_bus.clone())) }
+    PictureLine { line: move line }
+}
+
+fn PictureLine.ask(mut p: PictureLine) -> bool needs { std.os.Libc } {
+    if p.waits { return false }
+    let .Some(line) = std.mem.replace(mut p.line, .None) else { return false }
+    p.asked += 1
+    p.waits = line.order(PictureQuestion { number: p.asked })
+    p.answer = .None
+    p.line = .Some(move line)
+    p.waits
+}
+
+fn PictureLine.take(mut p: PictureLine) -> Option<settings.PictureChoice> { p.answer.take() }
+
+fn PictureLine.list(p: PictureLine, mut into: os.Listing) {
+    if p.line is .Some(line) { line.list("the file chooser", mut into) }
+    if p.answer.is_some() { into.run_now() }
+}
+
+fn PictureLine.hear(mut p: PictureLine) needs { os.Waiting, std.os.Libc } {
+    let .Some(line) = std.mem.replace(mut p.line, .None) else { return }
+    if line.is_behind() { let _ = line.caught_up() }
+    let heard: Option<os.Heard<PictureAnswer>> = line.hear()
+    match heard {
+        .Some(.Stopped { .. }) => { if std.mem.replace(mut p.waits, false) { p.answer = .Some(.Failed) }; return }
+        .Some(.Word(word)) => if p.waits && word.number == p.asked { p.waits = false; p.answer = .Some(word.choice.clone()) }
+        _ => {}
+    }
+    p.line = .Some(move line)
+}
