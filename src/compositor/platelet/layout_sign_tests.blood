@@ -1,0 +1,151 @@
+namespace platelet
+
+/// The shell as Core sees it: it binds its private global, acknowledges what it is told, and once passes on a click on
+/// the sign for the layout. Its messages have the bytes of real ones.
+priv struct SignShell {
+    joined: bool = false
+    /// Whether a person clicks the sign once the shell knows the desk.
+    clicks: bool
+    waiting: std.VecDeque<(u32, u16, std.bytes.Bytes)> = std.VecDeque.with_capacity<(u32, u16, std.bytes.Bytes)>(8)
+    /// What each status said about tiling.
+    tiling: Vec<bool> = []
+}
+
+priv const SIGN_REGISTRY: u32 = 2
+priv const SIGN_SHELL: u32 = 3
+
+priv fn words(all: [u32]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for w in all { body.push_u32_le(w) }
+    body
+}
+
+priv fn SignShell.asks(mut s: SignShell, object: u32, opcode: u16, move body: std.bytes.Bytes) { s.waiting.push_back((object, opcode, move body)) }
+
+priv fn SignShell.hear(mut s: SignShell, event: [u8]) {
+    let (object, opcode) = (event.load_u32_le(0), event.load_u32_le(4) & 0xffff)
+    let name = "platelet_shell_v1"
+    // A global: its name, and the interface as a text with its length and a zero at the end.
+    if object == SIGN_REGISTRY && opcode == 0 && event.load_u32_le(12) == name.len().to_u32() + 1 && event[16..16 + name.len()] == std.bytes.of_str(name).view_of() {
+        let body = words([event.load_u32_le(8), name.len().to_u32() + 1])
+        body.push_str(name)
+        while body.len() % 4 != 0 || body.len() == 8 + name.len() { body.push_byte(0) }
+        for w in [1u32, SIGN_SHELL] { body.push_u32_le(w) }
+        s.asks(SIGN_REGISTRY, 0, move body)
+    }
+    if object != SIGN_SHELL { return }
+    if opcode == 6 { s.tiling.push(event.load_u32_le(12) & 2 != 0) }
+    if opcode == 8 {
+        let serial = event.load_u32_le(8)
+        s.asks(SIGN_SHELL, 0, words([serial]))
+        if std.mem.replace(mut s.clicks, false) { s.asks(SIGN_SHELL, 8, words([serial, 1])) }
+    }
+}
+
+priv layer SignClients(shell: view std.sync.Mutex<SignShell>): core.Clients needs { core.Clients } {
+    fn next(mut message: core.Message) -> Option<core.ClientEvent> {
+        let client = core.ClientId { raw: 1 }
+        shell.with { mut s =>
+            if !std.mem.replace(mut s.joined, true) {
+                s.asks(1, 1, words([SIGN_REGISTRY]))
+                return .Some(.Joined { client, link: .Shell })
+            }
+            let .Some((object, opcode, body)) = move s.waiting.pop_front() else { return .None }
+            message.object = object
+            message.opcode = opcode
+            message.body.clear()
+            message.body.push_bytes(body.view_of())
+            message.descriptors = 0
+            .Some(.Request { client })
+        }
+    }
+    fn send(_client: core.ClientId, event: [u8], _fds: [events.Lent]) { shell.with { mut s => s.hear(event) } }
+    fn drop(_client: core.ClientId) { assert false }
+    ..
+}
+
+/// Wakes the desktop while the shell has something to say.
+priv layer SignSources(shell: view std.sync.Mutex<SignShell>): os.Sources needs { os.Sources } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        if shell.with({ mut s => !s.joined || !s.waiting.is_empty() }) { into.run_now() }
+    }
+    fn hear() { os.Sources.hear() }
+}
+
+/// A desktop for two seconds with this shell. Returns what the shell was told about the layout, in order.
+priv fn desktop_with_sign(move chosen: settings.Settings, clicks: bool) -> (Vec<bool>, u64) needs { settings.Preferences, core.SettingsNews, core.Pads, core.LevelControls, core.Sleep } {
+    let m = std.sync.Mutex.new(Sim.new([(0, .Card(0)), (2 * SECOND, .Signal)]))
+    let listing = std.sync.Mutex.new(os.Listing.new())
+    let shell = std.sync.Mutex.new(SignShell { clicks })
+    let session = core.Session.new(core.Core.new(move chosen, .Still), [gpu_id(0)])
+    let ended = provide { SimKernel(m), SimSignals(m), SimLogin(m), SimCards(m), SimDrawing(m), SimNotices(m), PreferenceKeys, NoApps, NoChecks, NoSharing(), NoInterruptions, SignClients(shell), SignSources(shell), SimRest(listing) } {
+        let ending: Option<core.Ending> = try session.run_desktop(.None)
+        ending
+    }
+    let after = std.sync.Mutex.into_inner(move m)
+    let _ = std.sync.Mutex.into_inner(move listing)
+    assert ended == .Some(.Asked)
+    let heard = std.sync.Mutex.into_inner(move shell)
+    assert heard.joined && heard.waiting.is_empty() && !heard.clicks
+    (heard.tiling.clone(), after.notices.len())
+}
+
+test "a click on the layout sign is saved to the file, and the sign follows only once Core has read that back" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+        let dir = std.r#test.TempDir.with_prefix("layout-sign")?
+        defer dir.close_quiet()
+        let file = "${dir.path()}/platelet.toml"
+        std.sys.write_text(file, "# mine\nanimations = false")?
+        let owner = preference_owner(file)
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        provide { SavedSettings(file), SessionPreferences(owner) } {
+            // The click is out, and the sign still shows windows that float.
+            assert desktop_with_sign(settings.Settings {}, true) == ([false], 0)
+            assert settings.Preferences.status(.Layout).attempted == 1
+            let listing = os.Listing.new()
+            let ready: Option<core.Edit> = .None
+            let deadline = os.Polling.now() + 5 * SECOND
+            while os.Polling.now() < deadline {
+                listing.clear()
+                os.Sources.list(mut listing)
+                listing.rest(.Some(deadline))?
+                os.Sources.hear()
+                if move core.SettingsNews.take() is .Some(edit) { if edit.reading.settings.layout == .Tiling { ready = .Some(move edit) } }
+                if settings.Preferences.status(.Layout).saved == 1 && ready is .Some(e) && core.SettingsNews.latest() == .Some(e.revision) { break }
+            }
+            assert settings.Preferences.status(.Layout).result == .Saved
+            assert std.sys.Fs.read_text(file)? == "layout = \"tiling\"\n# mine\nanimations = false"
+            assert settings.Preferences.status(.Layout).applied == 0
+            let .Some(version) = core.SettingsNews.latest() else { assert false; return }
+            let pending = std.sync.Mutex.new(move ready)
+            let (told, notices) = provide { CompletedLayout(pending) } { desktop_with_sign(settings.Settings {}, false) }
+            assert std.sync.Mutex.into_inner(move pending).is_none()
+            assert told[told.len() - 1] && notices == 0
+            assert settings.Preferences.status(.Layout).applied == version
+        }
+    }
+}
+
+test "a layout that cannot be saved leaves the file, the desktop and the sign as they are" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+        let dir = std.r#test.TempDir.with_prefix("layout-refused")?
+        defer dir.close_quiet()
+        let file = "${dir.path()}/platelet.toml"
+        std.sys.write_text(file, "layout = 'floating' # mine")?
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o444)?
+        let owner = preference_owner(file)
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        provide { SessionPreferences(owner) } {
+            assert desktop_with_sign(settings.Settings {}, true) == ([false], 0)
+            let state = await_layout_save(1)?
+            assert state.result == .Unavailable && state.saved == 0 && state.applied == 0
+            assert std.sys.Fs.read_text(file)? == "layout = 'floating' # mine"
+            // A second click is heard, not swallowed by the first.
+            assert desktop_with_sign(settings.Settings {}, true) == ([false], 0)
+            assert await_layout_save(2)?.result == .Unavailable
+        }
+    }
+}

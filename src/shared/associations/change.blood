@@ -1,0 +1,133 @@
+namespace associations
+
+@derive(Copy, Eq, Show) pub enum ChangeKind {
+    /// One app for one type, whatever happens to its category later.
+    Individual
+    /// One app for the types of a preview.
+    Category
+    /// Takes the person's first choice away. The next one, or the system's, counts again.
+    Reset
+}
+
+/// A type to change, and what the person saw of it: `Catalog.mark`. If that is no longer true, it stays as it is.
+@derive(Eq, Show) pub struct Item { pub type: str, pub seen: str }
+
+@derive(Eq, Show) pub struct Change { pub kind: ChangeKind, pub app: str = "", pub items: Vec<Item> }
+
+@derive(Eq, Show) pub enum Outcome {
+    /// The files were read again, and the app opens the type now.
+    Done
+    /// Somebody else changed the type in between, and that stays.
+    Conflict
+    /// The choice is saved, but the list at this path counts more.
+    Shadowed(str)
+    /// The app is no longer installed.
+    Missing
+    /// The app doesn't open the type, a list removes it there, or nobody can choose an app for the type.
+    Unsupported
+    /// The list can't be read or replaced. Nothing changed.
+    Unavailable
+}
+
+@derive(Eq, Show) pub struct Report { pub type: str, pub outcome: Outcome }
+
+/// Which app opens which files. Files and Settings share it.
+pub service Associations {
+    /// Reads all lists and apps again, because other programs change them too.
+    fn read() -> Catalog
+    /// Changes the person's own list, with one report for each item in its order. An item that fails doesn't hold up
+    /// the others. Asking twice changes nothing the second time.
+    fn change(change: Change) -> Vec<Report>
+}
+
+/// Reads and writes at once, so it belongs on a thread that may wait for a disk.
+pub layer LiveAssociations(places: view Places): Associations needs { std.sys.Fs } {
+    fn read() -> Catalog { Catalog.read(places) }
+    fn change(change: Change) -> Vec<Report> { provide { Replacing.Live } { places.apply(change) } }
+}
+
+/// The most types that one change can name.
+pub const MOST_ITEMS: u64 = 256
+priv const TRIES: u64 = 3
+
+/// What one item does to the list.
+struct Step { key: str, value: str }
+
+/// The first app of the line belongs to Platelet if nothing changed since, and then the next choice replaces it. A
+/// choice of somebody else stays behind the new one, and counts again after a reset.
+priv fn Catalog.step(c: Catalog, own: str, kind: ChangeKind, app: str, item: Item) -> Result<Step, Outcome> {
+    let type = item.type
+    if !is_document(type) || c.types.canonical(type) != type { return .Err(.Unsupported) }
+    if c.mark(type) != item.seen { return .Err(.Conflict) }
+    let line: Option<Line> = .None
+    for l in c.lists {
+        if l.path != own { continue }
+        for x in l.lines { if x.group == .Defaults && x.type == type && (line.is_none() || x.key == type) { line = .Some(x.clone()) } }
+    }
+    if kind == .Reset {
+        let .Some(x) = line else { return .Err(if c.resolve(type).list.is_empty() || item.seen.is_empty() { .Done } else { .Shadowed(c.resolve(type).list) }) }
+        return .Ok(Step { key: x.key, value: rest(x.value) })
+    }
+    if !(if c.app(app) is .Some(a) { a.usable() } else { false }) { return .Err(.Missing) }
+    if !(if kind == .Category { c.supports(app, type) } else { c.candidates(type).contains(app) }) { return .Err(.Unsupported) }
+    let before = if line is .Some(x) && x.key == type { x.value.clone() } else { "" }
+    if ids(before).get_view(0) is .Some(first) && first == app { return .Ok(Step { key: type.clone(), value: before }) }
+    let ours = c.standing(type) is .Category | .Individual
+    let kept = if ours { rest(before) } else { before }
+    .Ok(Step { key: type.clone(), value: "$app.desktop;$kept" })
+}
+
+priv fn Change.all(c: Change, outcome: Outcome) -> Vec<Report> { [Report { type: x.type.clone(), outcome: outcome.clone() } for x in c.items] }
+
+fn Places.apply(p: Places, change: Change) -> Vec<Report> needs { std.sys.Fs, Replacing } {
+    if p.own.is_empty() || change.items.len() > MOST_ITEMS { return change.all(.Unavailable) }
+    if (try std.sys.Fs.make_dir_all(std.path.parent(p.record) ?? "/")).is_err() { return change.all(.Unavailable) }
+    // Files and Settings must not write at the same time. Others don't ask, so the exchange watches for them.
+    let .Ok(held) = move (try std.sys.Fs.try_lock_path("${p.record}.lock")) else { return change.all(.Unavailable) }
+    let .Some(lock) = move held else { return change.all(.Unavailable) }
+    defer lock.release()
+    for _ in 0..TRIES {
+        let c = Catalog.read(p)
+        let .Some(before) = c.own else { return change.all(.Unavailable) }
+        let steps = [c.step(p.own, change.kind, change.app, x) for x in change.items]
+        let edits = [(s.key.clone(), s.value.clone()) for step in steps if step is .Ok(s)]
+        let after = edited(before, edits)
+        match replace(p.own, before, after) {
+            .Done => return p.finish(mut c, change, steps, after)
+            .Changed => {}
+            .Failed => return [Report { type: change.items[i].type.clone(), outcome: if steps[i] is .Err(o) { o.clone() } else { .Unavailable } } for i in 0..steps.len()]
+        }
+    }
+    change.all(.Conflict)
+}
+
+/// Reads everything again to see what the change did, and remembers what Platelet set.
+priv fn Places.finish(p: Places, mut c: Catalog, change: Change, steps: [Result<Step, Outcome>], after: str) -> Vec<Report> needs { std.sys.Fs } {
+    c.put_own(p, after)
+    let now = Catalog.read(p)
+    let before = c.records.clone()
+    let reports: Vec<Report> = []
+    for i in 0..steps.len() {
+        let type = change.items[i].type
+        let outcome = match steps[i] {
+            .Err(o) => o.clone()
+            .Ok(_) => {
+                c.records.retain { r => r.type != type }
+                if change.kind != .Reset { c.records.push(Record { type: type.clone(), whole: change.kind == .Category, mark: c.mark(type) }) }
+                now.outcome(c, change, type)
+            }
+        }
+        reports.push(Report { type: type.clone(), outcome })
+    }
+    // Without this file every choice only looks like somebody else's, which protects it.
+    if c.records != before { std.sys.Fs.write(p.record, std.bytes.of_str(records_text(c.records))) ?? () }
+    reports
+}
+
+/// What came of one type, as the files say now. `expected` is what they said when the change was made.
+priv fn Catalog.outcome(now: Catalog, expected: Catalog, change: Change, type: str) -> Outcome {
+    if now.mark(type) != expected.mark(type) { return .Conflict }
+    if change.kind == .Reset { return .Done }
+    let r = now.resolve(type)
+    if r.app is .Some(id) && id == change.app && r.through == type { .Done } else { .Shadowed(r.list) }
+}
