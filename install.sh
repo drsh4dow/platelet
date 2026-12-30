@@ -22,6 +22,7 @@ usr/lib/systemd/user/platelet-session.target
 usr/share/licenses/platelet/LICENSES
 usr/share/platelet/fonts/Geist-Regular.ttf
 usr/share/platelet/fonts/Geist-Medium.ttf
+usr/share/platelet/fonts/Geist-SemiBold.ttf
 usr/share/xdg-desktop-portal/platelet-portals.conf
 usr/share/wayland-sessions/platelet.desktop'
 sums=usr/lib/platelet/sums
@@ -201,7 +202,7 @@ build() {
     cp "$ours/platelet.service" "$ours/platelet-session.target" "$tree/usr/lib/systemd/user/"
     cp "$ours/platelet.desktop" "$tree/usr/share/wayland-sessions/"
     cp "$ours/platelet-portals.conf" "$tree/usr/share/xdg-desktop-portal/"
-    cp src/shell/shell/fonts/Geist-Regular.ttf src/shell/shell/fonts/Geist-Medium.ttf "$tree/usr/share/platelet/fonts/" || stop "the fonts are missing, so nothing was installed."
+    cp src/shell/shell/fonts/Geist-Regular.ttf src/shell/shell/fonts/Geist-Medium.ttf src/shell/shell/fonts/Geist-SemiBold.ttf "$tree/usr/share/platelet/fonts/" || stop "the fonts are missing, so nothing was installed."
     find LICENSE licenses -type f > "$work/licenses"
     LC_ALL=C sort "$work/licenses" > "$work/sorted"
     while IFS= read -r file; do
