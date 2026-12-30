@@ -1,0 +1,181 @@
+namespace portal
+
+/// Everything that is open. One thread hears all of it, so a stop is never overtaken by a picture.
+linear struct Program {
+    control: os.Packet
+    images: os.Packet
+    line: bus.Bus
+    backend: Backend
+    /// Where PipeWire listens.
+    remote: str
+    priv output: Option<Output> = .None
+    priv heard: u64 = 0
+}
+
+/// The stream of the one window that is shared, and its newest picture.
+priv linear struct Output { stream: wire.capture.Stream, source: portal.pipewire.Source, picture: Option<Picture>, told: bool = false }
+
+/// Memory that nobody can change, and whether the app got it. Platelet draws the next one once it did.
+priv linear struct Picture { image: wire.cast.WindowImage, file: std.os.Fd, fresh: bool = true }
+
+priv fn Picture.close(move p: Picture) needs { std.os.Libc } {
+    let Picture { file, .. } = move p
+    std.os.close_quiet(move file)
+}
+
+priv fn Output.show(mut o: Output, move picture: Picture) needs { std.os.Libc } {
+    if move std.mem.replace(mut o.picture, .Some(move picture)) is .Some(last) { last.close() }
+}
+
+priv fn Output.close(move o: Output) needs { portal.pipewire.Client, os.Memory, std.os.Libc } {
+    let Output { source, picture, .. } = move o
+    source.close()
+    if move picture is .Some(p) { p.close() }
+}
+
+fn Program.close(move p: Program) needs { bus.Host, portal.pipewire.Client } {
+    let Program { control, images, line, output, .. } = move p
+    if move output is .Some(o) { o.close() }
+    control.close()
+    images.close()
+    line.close()
+}
+
+fn Program.begin(mut p: Program) { p.backend.begin(mut p.line) }
+
+fn Program.list(p: Program, mut into: os.Listing) needs { portal.pipewire.Client } {
+    p.line.watch("the session bus", mut into)
+    into.add("Platelet", p.control.fd().raw_fd(), p.heard)
+    into.add("pictures", p.images.fd().raw_fd(), p.heard)
+    if p.output is .Some(o) { into.add("PipeWire", o.source.fd(), p.heard) }
+}
+
+/// Everything that needs no wait. Whoever sleeps after it owes nobody an answer.
+fn Program.turn(mut p: Program) needs { bus.Host, os.Waiting, std.Unsafe, portal.pipewire.Client, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    p.heard += 1
+    p.hear_platelet()?
+    p.hear_bus()?
+    p.hear_images()?
+    p.stream()
+    while p.backend.requests.len() + p.backend.answers.len() > 0 {
+        while p.backend.requests.pop_front() is .Some(r) { p.ask(r)? }
+        while p.backend.answers.pop_front() is .Some(m) { p.line.say(move m) }
+        // Sends them, and takes in what came meanwhile. That can end the stream.
+        p.hear_bus()?
+        p.stream()
+    }
+}
+
+priv fn Program.ask(mut p: Program, r: wire.cast.Request) needs { os.SocketSys } fails { Broken } {
+    let bytes = [0u8; 56]
+    if !r.encode(mut bytes) || !p.control.send(bytes) { fail lost() }
+}
+
+priv fn lost() -> Broken { Broken { reason: "Platelet closed the channel" } }
+
+priv fn Program.hear_platelet(mut p: Program) needs { os.SocketSys, std.os.Libc } fails { Broken } {
+    while true {
+        let (reply, file) = p.control.receive(wire.cast.reply) catch {
+            os.PacketError.Empty => return
+            os.PacketError.Broken => fail lost()
+        }
+        if move file is .Some(fd) { std.os.close_quiet(move fd); fail lost() }
+        p.backend.told(reply)
+    }
+}
+
+priv const MESSAGES_PER_TURN: u64 = 32
+
+priv fn Program.hear_bus(mut p: Program) needs { bus.Host } fails { Broken } {
+    for _ in 0..MESSAGES_PER_TURN {
+        let next = p.line.next_message() catch { e => fail Broken { reason: e.text() } }
+        let .Some(m) = move next else { return }
+        p.line.close_descriptors()
+        if !p.backend.hear(m) { fail Broken { reason: "another program is the portal for Platelet" } }
+    }
+}
+
+priv fn Program.hear_images(mut p: Program) needs { bus.Host, std.Unsafe, portal.pipewire.Client, std.sys.Stdio } fails { Broken } {
+    while true {
+        let (image, file) = p.images.receive(wire.cast.window_image) catch {
+            os.PacketError.Empty => return
+            os.PacketError.Broken => fail lost()
+        }
+        let .Some(fd) = move file else { fail lost() }
+        if !p.backend.expects(image) || !holds(fd, image) { std.os.close_quiet(move fd); continue }
+        p.show(Picture { image, file: move fd })
+    }
+}
+
+/// As many bytes as it says, which nobody can change any more.
+priv fn holds(fd: std.os.Fd, image: wire.cast.WindowImage) -> bool needs { std.os.Libc } {
+    let raw = fd.borrow().raw_fd()
+    let .Some(length) = image.length() else { return false }
+    let seals = std.os.Libc.fcntl(raw, 1034, 0) ?? return false
+    let stat = std.sys.CStat { words: [0; 18] }
+    seals & 15 == 15 && (try std.os.Libc.fstat(raw, mut stat)) == .Ok(0) && std.sys.stat_size(stat) == length.to_i64()
+}
+
+priv fn Program.show(mut p: Program, move picture: Picture) needs { bus.Host, std.Unsafe, portal.pipewire.Client, std.sys.Stdio } {
+    let (stream, size) = (picture.image.stream, picture.image.size)
+    let old = std.mem.replace(mut p.output, .None)
+    if move old is .Some(o) {
+        if o.stream == stream {
+            o.show(move picture)
+            let kept = o.source.resize(size.w, size.h)
+            p.keep(move o)
+            if !kept { p.give_up() }
+            return
+        }
+        o.close()
+    }
+    let opened = try portal.pipewire.Source.open(p.remote, size.w, size.h)
+    match move opened {
+        .Ok(source) => p.keep(Output { stream, source: move source, picture: .Some(move picture) })
+        .Err(portal.pipewire.NoStream { reason }) => {
+            picture.close()
+            std.sys.Stdio.eprintln("portal: $reason")
+            p.backend.broke(stream)
+        }
+    }
+}
+
+priv fn Program.keep(mut p: Program, move o: Output) needs { portal.pipewire.Client, os.Memory, std.os.Libc } {
+    if move std.mem.replace(mut p.output, .Some(move o)) is .Some(last) { last.close() }
+}
+
+priv fn Program.give_up(mut p: Program) needs { bus.Host, portal.pipewire.Client } {
+    let .Some(o) = std.mem.replace(mut p.output, .None) else { return }
+    p.backend.broke(o.stream)
+    o.close()
+}
+
+/// Lets PipeWire work, and gives the app the newest picture if it has room for one.
+priv fn Program.stream(mut p: Program) needs { bus.Host, os.Waiting, std.Unsafe, portal.pipewire.Client, std.sys.Clock } {
+    let .Some(o) = std.mem.replace(mut p.output, .None) else { return }
+    if !p.backend.is_shared(o.stream) { o.close(); return }
+    if !o.source.turn() { p.keep(move o); p.give_up(); return }
+    if !o.told && o.source.node() is .Some(node) && o.picture is .Some(shown) {
+        o.told = true
+        p.backend.started(o.stream, node, shown.image.size)
+    }
+    if o.source.is_new() || o.picture is .Some(shown) && shown.fresh { p.send(mut o) }
+    p.keep(move o)
+}
+
+priv fn Program.send(mut p: Program, mut o: Output) needs { bus.Host, os.Waiting, std.Unsafe, portal.pipewire.Client, std.sys.Clock } {
+    let .Some(shown) = std.mem.replace(mut o.picture, .None) else { return }
+    let control = p.control.fd().raw_fd()
+    // Platelet's next word may be to stop.
+    let sent = o.source.send(shown.file, std.sys.Clock.now(), { => !is_waiting(control) })
+    if sent && shown.fresh {
+        shown.fresh = false
+        p.backend.requests.push_back(.ReadEnded { stream: o.stream, request: shown.image.request, storage: shown.image.storage })
+    }
+    o.show(move shown)
+}
+
+priv fn is_waiting(fd: i32) -> bool needs { os.Waiting } {
+    let one = [std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }]
+    (try os.Waiting.poll(mut one, std.ffi.CNfds.from_u64(1), 0)) != .Ok(0)
+}

@@ -1,129 +1,137 @@
 namespace portal.pipewire
 
-/// All callbacks and the final queue run on this single loop owner.
-/// This fixture only produces the two constants below. No source socket,
-/// desktop, session bus, user-selected data or capture service is opened.
-pub fn fixture() -> u8 needs { Client, os.Memory, os.Waiting, std.Unsafe, std.os.Libc, std.sys.Stdio } {
-    for fd in [3i32, 4] {
-        if (try std.os.Libc.fcntl(fd, 2, 1)).is_err() { return 1 }
-    }
-    let memory = os.Pinned.open(4096) catch { std.os.Errno { .. } => return 1 }
-    defer memory.close()
+struct NoStream { reason: str }
+
+/// One video stream for one window. PipeWire calls back only inside `turn`, on this thread, and keeps the
+/// addresses in `lasting` until `close`.
+linear struct Source {
+    priv lasting: os.Pinned
+    priv scratch: os.Pinned
+    priv handle: u64
+    priv context: u64
+    priv core: u64
+    priv stream: u64
+    priv data: u64
+    priv sequence: u64 = 0
+    /// The app has not got a picture since it began to read, or since the size changed.
+    priv owes: bool = true
+}
+
+/// Two pages hold everything that PipeWire is told at once.
+priv const PAGE: u64 = 4096
+
+fn Source.open(remote: str, w: u32, h: u32) -> Source needs { Client, os.Memory, std.Unsafe, std.os.Libc } fails { NoStream } {
+    let lasting = os.Pinned.open(PAGE) catch { _ => fail NoStream { reason: "no memory for a stream" } }
+    errdefer lasting.close()
+    let scratch = os.Pinned.open(PAGE) catch { _ => fail NoStream { reason: "no memory for a stream" } }
+    errdefer scratch.close()
     Client.init(0, 0)
-    defer Client.deinit()
+    errdefer Client.deinit()
     let handle = Client.new_loop(0)
-    if handle == 0 { return 1 }
-    defer Client.destroy_loop(handle)
+    if handle == 0 { fail NoStream { reason: "PipeWire has no loop for us" } }
+    errdefer Client.destroy_loop(handle)
     Client.enter(handle)
-    defer Client.leave(handle)
-    let fd = Client.descriptor(handle)
-    if fd < 0 { return 1 }
+    errdefer Client.leave(handle)
     let context = Client.context(handle, 0, 0)
-    if context == 0 { return 1 }
-    defer Client.destroy_context(context)
-    // The inherited connected socket is consumed even on failure.
-    let core = Client.remote(context, 3, 0, 0)
-    if core == 0 { return 1 }
-    let result = run(mut memory, handle, fd, core)
-    if Client.detach(core) < 0 { return 1 }
-    result
+    if context == 0 { fail NoStream { reason: "PipeWire has no context for us" } }
+    errdefer Client.destroy_context(context)
+    let socket = std.os.unix_connect_nonblocking(remote) catch { std.os.Errno { code } => fail NoStream { reason: "cannot reach PipeWire: ${std.os.Errno { code }.message()}" } }
+    // PipeWire owns the socket from here on, even if it refuses.
+    let core = Client.remote(context, std.os.into_raw(move socket), 0, 0)
+    if core == 0 { fail NoStream { reason: "PipeWire refused to let us in" } }
+    errdefer { let _ = Client.detach(core) }
+    let reply = lasting.put([lasting.put(buffers(w, h)), lasting.put(metadata())])
+    let data = lasting.put(Observed { generation: 1, width: w, height: h, reply })
+    let stream = begin_stream(mut lasting, mut scratch, core, data, w, h)?
+    Source { lasting: move lasting, scratch: move scratch, handle, context, core, stream, data }
 }
 
-priv fn run(mut memory: os.Pinned, handle: u64, fd: i32, core: u64) -> u8 needs { Client, os.Waiting, std.Unsafe, std.sys.Stdio } {
-    let items = memory.put_all([
-        c"media.type".as_ptr(), c"Video".as_ptr(), c"media.category".as_ptr(), c"Capture".as_ptr(),
-        c"media.role".as_ptr(), c"Screen".as_ptr(), c"media.class".as_ptr(), c"Video/Source".as_ptr()
+/// Other programs must not take it for a camera, and nothing connects it unless an app names it.
+priv fn begin_stream(mut lasting: os.Pinned, mut scratch: os.Pinned, core: u64, data: u64, w: u32, h: u32) -> u64 needs { Client, std.Unsafe } fails { NoStream } {
+    let items = scratch.put_all([
+        c"media.type".as_ptr(), c"Video".as_ptr(), c"media.category".as_ptr(), c"Capture".as_ptr()
+        c"media.role".as_ptr(), c"Screen".as_ptr(), c"media.class".as_ptr(), c"Stream/Output/Video".as_ptr()
+        c"node.name".as_ptr(), c"platelet-window".as_ptr(), c"node.latency".as_ptr(), c"800/48000".as_ptr()
     ])
-    let props = Client.properties(memory.put([4u64 << 32, items]))
-    if props == 0 { return 1 }
-    let stream = Client.stream(core, c"Platelet test pattern", props)
-    if stream == 0 { return 1 }
-    defer Client.destroy(stream)
-    let hook = memory.put([0u64; 6])
-    let callbacks = memory.put(Callbacks { state: Client.state(), param: Client.param(), process: Client.process() })
-    let data = memory.put(Observed { generation: 1, width: 64, height: 32 })
-    Client.listen(stream, hook, callbacks, data)
-    let format = memory.put(video(64, 32))
-    let layout = memory.put(buffers(64, 32))
-    let header = memory.put(metadata())
-    let params = memory.put([layout, header])
+    let props = Client.properties(scratch.put([6u64 << 32, items]))
+    if props == 0 { fail NoStream { reason: "PipeWire has no properties for us" } }
+    let stream = Client.stream(core, c"Shared window", props)
+    if stream == 0 { fail NoStream { reason: "PipeWire has no stream for us" } }
+    let seen = std.ffi.MutPtr.from_raw<Observed>(data)
+    seen.write(Observed { stream, ..seen.read() })
+    let callbacks = lasting.put(Callbacks { state: Client.state(), param: Client.param(), process: Client.process() })
+    Client.listen(stream, lasting.put([0u64; 6]), callbacks, data)
     // Output, PW_ID_ANY, MAP_BUFFERS | NO_CONVERT | DONT_RECONNECT.
-    if Client.connect(stream, 1, std.u32.MAX, 164, memory.put(format), 1) < 0 { return 1 }
-    let status = dispatch(handle, fd, stream, data, params)
-    let ptr = std.ffi.MutPtr.from_raw<Observed>(data)
-    let closed = ptr.read()
-    closed.failed = 1
-    closed.generation = 0
-    closed.demand = 0
-    ptr.write(closed)
-    let flushed = Client.flush(stream, 0)
-    let disconnected = Client.disconnect(stream)
-    if flushed < 0 || disconnected < 0 { return 1 }
-    status
-}
-
-priv fn dispatch(handle: u64, fd: i32, stream: u64, data: u64, params: u64) -> u8 needs { Client, os.Waiting, std.Unsafe, std.sys.Stdio } {
-    let until = os.wait_clock().saturating_add(12_000_000_000)
-    let ptr = std.ffi.MutPtr.from_raw<Observed>(data)
-    let announced = false
-    let sequence = 0u64
-    let pixels = [0u8; 8192]
-    for _ in 0..4096 {
-        if stop_requested() { return stop_result(announced) }
-        if os.wait_clock() >= until || Client.iterate(handle, 0) < 0 { return 1 }
-        let s = ptr.read()
-        if s.generation != 1 || s.failed != 0 { return 1 }
-        if s.state == 3 && !announced { return 1 }
-        if s.state == 2 && !announced {
-            let node = Client.node(stream)
-            if node == std.u32.MAX { return 1 }
-            std.sys.Stdio.write_out("synthetic node $node\n") catch { std.sys.IoError { .. } => return 1 }
-            announced = true
-        }
-        if s.format == 1 {
-            s.format = 2
-            ptr.write(s)
-            if Client.update(stream, params, 2) < 0 { return 1 }
-            continue
-        }
-        if announced && s.state == 3 && s.format == 2 && s.demand != 0 && sequence < 2 {
-            s.demand = 0
-            ptr.write(s)
-            for i in 0..2048 {
-                pixels[i * 4] = (i % 64).to_u8()
-                pixels[i * 4 + 1] = (i / 64).to_u8()
-                pixels[i * 4 + 2] = if sequence == 0 { 37 } else { 193 }
-                pixels[i * 4 + 3] = 255
-            }
-            let outcome = publish(stream, pixels, 64, os.wait_clock(), sequence + 1) { =>
-                let observed = ptr.read()
-                observed.generation == 1 && observed.failed == 0 && observed.state == 3 && os.wait_clock() < until && !stop_requested()
-            }
-            if outcome == .Failed { return 1 }
-            if outcome == .Queued {
-                sequence += 1
-                std.sys.Stdio.write_out("synthetic frame $sequence\n") catch { std.sys.IoError { .. } => return 1 }
-            }
-        }
-        let watched = [std.os.PollFd { fd: 4, events: std.os.POLLIN, revents: 0 }, std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }]
-        let _ = os.Waiting.poll(mut watched, std.ffi.CNfds.from_u64(2), 200) catch { std.os.Errno { .. } => return 1 }
-        if watched[0].revents != 0 {
-            s.failed = 1
-            ptr.write(s)
-            return stop_result(announced)
-        }
-        if watched[1].revents != 0 && watched[1].revents != std.os.POLLIN { return 1 }
+    if Client.connect(stream, 1, std.u32.MAX, 164, scratch.put(scratch.put(video(w, h))), 1) < 0 {
+        Client.destroy(stream)
+        fail NoStream { reason: "PipeWire refused the stream" }
     }
-    1
+    stream
 }
 
-priv fn stop_requested() -> bool needs { os.Waiting } {
-    let watched = [std.os.PollFd { fd: 4, events: std.os.POLLIN, revents: 0 }]
-    (try os.Waiting.poll(mut watched, std.ffi.CNfds.from_u64(1), 0)) != .Ok(0)
+fn Source.close(move s: Source) needs { Client, os.Memory } {
+    let Source { lasting, scratch, handle, context, core, stream, .. } = move s
+    // Nothing that the app has not read yet comes after this.
+    let _ = Client.flush(stream, 0)
+    let _ = Client.disconnect(stream)
+    Client.destroy(stream)
+    let _ = Client.detach(core)
+    Client.destroy_context(context)
+    Client.leave(handle)
+    Client.destroy_loop(handle)
+    Client.deinit()
+    lasting.close()
+    scratch.close()
 }
 
-priv fn stop_result(announced: bool) -> u8 needs { os.Waiting } {
-    let watched = [std.os.PollFd { fd: 4, events: std.os.POLLIN, revents: 0 }]
-    let ready = try os.Waiting.poll(mut watched, std.ffi.CNfds.from_u64(1), 0)
-    if announced && ready == .Ok(1) && watched[0].revents == std.os.POLLIN { 0 } else { 1 }
+fn Source.fd(s: Source) -> i32 needs { Client } { Client.descriptor(s.handle) }
+
+priv fn Source.observed(s: Source) -> std.ffi.MutPtr<Observed> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Observed>(s.data) }
+
+/// The app can find it under this number.
+fn Source.node(s: Source) -> Option<u32> needs { Client, std.Unsafe } {
+    if s.observed().read().state < 2 { return .None }
+    let node = Client.node(s.stream)
+    if node == std.u32.MAX { .None } else { .Some(node) }
+}
+
+/// False once the stream broke.
+fn Source.turn(mut s: Source) -> bool needs { Client, std.Unsafe } {
+    if Client.iterate(s.handle, 0) < 0 { return false }
+    let now = s.observed().read()
+    if now.failed != 0 { return false }
+    if now.state != 3 { s.owes = true }
+    true
+}
+
+/// The app is told, and reads on in the new size.
+fn Source.resize(mut s: Source, w: u32, h: u32) -> bool needs { Client, std.Unsafe } {
+    let now = s.observed().read()
+    if now.width == w && now.height == h { return true }
+    now.width = w
+    now.height = h
+    now.format = 0
+    now.demand = 0
+    s.observed().write(now)
+    std.ffi.MutPtr.from_raw<[u32; 50]>(std.ffi.Ptr.from_raw<u64>(now.reply).read()).write(buffers(w, h))
+    s.owes = true
+    s.scratch.clear()
+    Client.update(s.stream, s.scratch.put(s.scratch.put(video(w, h))), 1) >= 0
+}
+
+/// Whether the app waits for a picture, even for one that others had already.
+fn Source.is_new(s: Source) -> bool { s.owes }
+
+/// Copies the picture into the app's memory if it has room now. `current` has the last word.
+fn Source.send(mut s: Source, picture: std.os.Fd, now_ns: u64, current: () -> bool) -> bool needs { Client, std.Unsafe, os.SocketSys, os.Memory, std.os.Libc } {
+    let now = s.observed().read()
+    if now.state != 3 || now.format != 1 || now.demand == 0 { return false }
+    now.demand = 0
+    s.observed().write(now)
+    let outcome = publish(s.stream, picture.borrow().raw_fd(), now.width, now.height, now_ns, s.sequence + 1, current)
+    if outcome == .Failed { now.failed = 1; s.observed().write(now) }
+    if outcome != .Queued { return false }
+    s.sequence += 1
+    s.owes = false
+    true
 }

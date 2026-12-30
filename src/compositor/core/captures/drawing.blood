@@ -1,0 +1,207 @@
+namespace core
+
+/// Nobody shares a window longer than this without being asked again.
+priv const LONGEST_SHARE_NS: u64 = 86_400_000_000_000
+
+/// Everything about one picture of the shared window. `room` is the window alone, in units from its own corner.
+priv struct Pose {
+    window: core.desk.WindowId
+    on: u64
+    area: Rect
+    picture: core.pictures.PictureId
+    gpu: GpuId
+    projection: core.frame.Projection
+    room: Rect
+    size: wire.capture.Size
+    changed: u64
+    mark: Option<core.frame.Mark> = .None
+}
+
+/// Takes in what the portal and the reader said.
+fn Core.hear_share(mut c: Core, now: u64) needs { Clients, Sharing } {
+    let .Some(news) = c.captures.news.take() else { return }
+    match move news {
+        .Share { stream, cursor } => c.open_share(stream, cursor, now)
+        .Unshare(stream) => if c.captures.bound_window(stream) { c.captures.stop() }
+        .Copied(number) => c.send_copy(number, now)
+        .Unread(number) => if c.finish_reading(number) is .Some(sample) {
+            let _ = c.captures.retire(sample.receipt())
+            c.captures.stop()
+        }
+        .Room { stream, number } => if c.captures.studio.stream == .Some(stream) {
+            // Whoever answers for a picture that it never got is confused.
+            if number != 0 && c.captures.studio.sent == number { c.captures.studio.sent = 0 } else { c.captures.stop() }
+        }
+        _ => {}
+    }
+}
+
+priv fn Core.open_share(mut c: Core, stream: wire.capture.Stream, cursor: wire.capture.Cursor, now: u64) needs { Clients, Sharing } {
+    let free = c.captures.studio.stream.is_none() && !c.captures.studio.is_used()
+    let asked = if free { c.offer_window(stream, now, now.saturating_add(LONGEST_SHARE_NS), cursor) } else { Option<u32>.None }
+    let .Some(request) = asked else { Sharing.answer_share(.Stop(stream)); return }
+    Clients.flush()
+    c.captures.studio.stream = .Some(stream)
+    c.captures.studio.sent = 0
+    Sharing.answer_share(.Asked { stream, request: request.to_u64() })
+}
+
+/// The picture whose reading ended. Nothing uses it any more, and whoever asks for it ends its reservation.
+priv fn Core.finish_reading(mut c: Core, number: u64) -> Option<wire.capture.Sample> {
+    let at = c.captures.studio.stand.clone()?
+    let sample = at.sample?
+    if at.step != .Reading || sample.storage != number { return .None }
+    c.captures.studio.stand = .Some(core.captures.Stand { step: .Ready, sample: .None, ..at })
+    .Some(sample)
+}
+
+/// Decides once more, right before anyone else can have the copy.
+priv fn Core.send_copy(mut c: Core, number: u64, now: u64) needs { Sharing } {
+    let .Some(sample) = c.finish_reading(number) else { return }
+    let allowed = !c.lock.locked && c.stop_visible() && c.captures.hand_over(sample, now)
+    let _ = c.captures.retire(sample.receipt())
+    if !allowed { return }
+    let .Portal(stream) = sample.target else { return }
+    let .Some(size) = sample.actual.source.extent() else { return }
+    if Sharing.send_picture(wire.cast.WindowImage { stream, request: sample.grant.request, storage: number, size }) { c.captures.studio.sent = number } else { c.captures.stop() }
+}
+
+/// Tells whoever asked that it is over, or has the next picture drawn once there is anything new.
+fn Core.advance_share(mut c: Core, now: u64) needs { Painter, Sharing } {
+    let .Some(stream) = c.captures.studio.stream else { c.strike(); return }
+    if !c.captures.bound_window(stream) {
+        c.captures.studio.stream = .None
+        Sharing.answer_share(.Stop(stream))
+        c.strike()
+        return
+    }
+    c.begin_share()
+    if c.captures.studio.sent != 0 || c.captures.studio.stand is .Some(at) && at.step != .Ready { return }
+    let .Some(grant) = c.captures.window_grant(c.apps, c.lock, now) else { return }
+    let .Some(pose) = c.pose_window(grant.selection.source) else { return }
+    // Its newest pixels are still on their way.
+    if !c.pictures.drawable(c.textures, pose.picture, pose.gpu) || c.pictures.pending_edit(pose.picture, pose.gpu) { return }
+    if grant.selection.cursor == .Embedded { pose.mark = c.mark_on(pose.window, pose.area, pose.on, now) }
+    if !(c.captures.studio.stand is .Some(at) && at.gpu == pose.gpu && at.size == pose.size) { c.strike(); c.set_up(pose); return }
+    let revision = wire.capture.Revision { picture: pose.changed, layout: c.captures.studio.looks(core.captures.Look { size: pose.size, mark: pose.mark }) }
+    if c.captures.progress().last is .Some(last) && last.actual.revision == revision { return }
+    c.draw_share(pose, grant, revision, now)
+}
+
+/// The person agreed, so pictures can follow.
+priv fn Core.begin_share(mut c: Core) {
+    let .Some(source) = c.captures.agreed() else { return }
+    if c.window_source(source) is .Some((actual, revision)) { c.captures.accept_window(actual, revision) }
+}
+
+/// Takes the private monitor down, unless someone still uses its picture.
+priv fn Core.strike(mut c: Core) needs { Painter, Sharing } {
+    if c.captures.studio.is_used() { return }
+    let .Some(at) = c.captures.studio.stand.take() else { return }
+    Sharing.take_back_picture()
+    Painter.disconnect(at.output)
+}
+
+priv fn Core.set_up(mut c: Core, pose: Pose) needs { Painter } {
+    let .Some(output) = c.captures.studio.next_output() else { c.captures.stop(); return }
+    Painter.connect(output, "window share", pose.gpu, pose.size.w, pose.size.h, [ROWS])
+    Painter.route(output, .Copied(pose.gpu))
+    Painter.image(output, 0)
+    c.captures.studio.stand = .Some(core.captures.Stand { output, gpu: pose.gpu, size: pose.size })
+}
+
+/// The same window as it is now.
+fn Core.window_source(c: Core, source: wire.capture.Source) -> Option<(wire.capture.Source, wire.capture.Revision)> {
+    let .Window { window, owner, picture, root, .. } = source else { return .None }
+    let pose = c.pose_window(source)?
+    .Some((.Window { window, owner, picture, root, size: pose.size }, wire.capture.Revision { picture: pose.changed }))
+}
+
+/// What people would see of the window if nothing lay on it.
+priv fn Core.pose_window(c: Core, source: wire.capture.Source) -> Option<Pose> {
+    let .Window { window, owner, picture, root, .. } = source else { return .None }
+    let w = c.desk.window(core.desk.WindowId { raw: window })?
+    if w.client.raw != owner || w.picture.key.life != picture || c.pictures.root(w.picture).key.life != root { return .None }
+    let on = c.monitors.all().find_index({ o => w.seen.output == .Some(o.id) })?
+    let (gpu, whole) = (c.monitors.all()[on].artist(), c.monitors.all()[on].projection)
+    if !c.pictures.is_seen(c.textures, w.picture, gpu) { return .None }
+    let shown = c.pictures.shown_size(w.picture)
+    let room = Rect { x: 0, y: 0, w: shown.w, h: shown.h }
+    if room.is_empty() { return .None }
+    let projection = whole.alone(room)
+    let pixels = projection.whole()
+    if pixels.w > MOST_SIDE || pixels.h > MOST_SIDE || pixels.w.to_u64() * pixels.h.to_u64() > core.captures.WINDOW_BYTES / 4 { return .None }
+    .Some(Pose { window: w.id, on, area: w.seen.area, picture: w.picture, gpu, projection, room, size: wire.capture.Size { w: pixels.w.to_u32(), h: pixels.h.to_u32() }, changed: c.pictures.changed(w.picture) })
+}
+
+/// The mouse where it lies on that window, from the window's corner. It counts only while it is the window's own.
+priv fn Core.mark_on(mut c: Core, window: core.desk.WindowId, area: Rect, on: u64, now: u64) -> Option<core.frame.Mark> needs { Painter } {
+    if c.cursors.moved_at.is_none() || core.input.aim(c).window != .Some(window) { return .None }
+    let o = c.monitors.all()[on]
+    let mark = c.cursor_sample(o)?.mark
+    let corner = area.within(o.area)
+    match mark.image {
+        // Its place is in pixels already.
+        .Theme(texture, _) => {
+            if !c.textures.is_on(texture, o.artist()) {
+                let i = c.cursors.themes.find_index({ a => a.texture == texture })?
+                c.textures.upload(texture, o.artist(), c.cursors.themes[i].theme.pixels, Region.NONE, now) ?? return .None
+                return .None
+            }
+            let from = o.projection.project(corner)
+            .Some(core.frame.Mark { to: Rect { x: mark.to.x - from.x, y: mark.to.y - from.y, ..mark.to }, ..mark })
+        }
+        .App(_, _) => .Some(core.frame.Mark { to: Rect { x: mark.to.x - corner.x, y: mark.to.y - corner.y, ..mark.to }, ..mark })
+    }
+}
+
+/// Only the window itself, on black, whatever lies on it and however much shines through it on screen.
+priv fn Core.draw_share(mut c: Core, pose: Pose, grant: wire.capture.Grant, revision: wire.capture.Revision, now: u64) needs { Painter } {
+    let .Some(at) = c.captures.studio.stand.clone() else { return }
+    let .Portal(stream) = grant.recipients else { return }
+    let .Window { window, owner, picture, root, .. } = grant.selection.source else { return }
+    let source: wire.capture.Source = .Window { window, owner, picture, root, size: pose.size }
+    let actual = wire.capture.Selection { source, cursor: grant.selection.cursor, revision }
+    let sample = wire.capture.Sample { grant: grant.clone(), target: .Portal(stream), storage: c.captures.studio.next_picture(), actual, contents: .IsolatedWindow, sampled_ns: now }
+    if !c.captures.reserve(sample, now) { return }
+    let whole = pose.projection.whole()
+    c.captures.studio.stack.begin(.Upright, whole, pose.projection)
+    if pose.mark is .Some(mark) { mark.draw_for(c.pictures, c.textures, pose.gpu, mut c.captures.studio.stack) }
+    c.pictures.draw(c.textures, pose.picture, pose.gpu, pose.room, mut c.captures.studio.stack)
+    c.captures.studio.stack.add(.None, Item { to: whole, seen: whole, fill: .Color(Color { argb: 0xff000000 }) })
+    c.captures.studio.stack.sampled(mut c.buffers, pose.gpu)
+    c.textures.drawing(pose.gpu, c.captures.studio.stack.scene)
+    Painter.paint(at.output, 0, c.captures.studio.stack.scene, Region.of(whole))
+    c.captures.studio.stand = .Some(core.captures.Stand { step: .Drawing, sample: .Some(move sample), ..at })
+}
+
+/// True if the answer is about the private picture, and no monitor's.
+fn Core.share_paint(mut c: Core, e: PaintEvent) -> bool needs { Painter, Sharing } {
+    let output = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output, _ => return false }
+    if output.source() != core.captures.SHARE_SOURCE.to_u64() { return false }
+    let .Some(at) = c.captures.studio.stand.clone() else { return true }
+    if at.output != output { return true }
+    match e {
+        .Made { buffer, .. } if at.step == .Making => {
+            let fits = buffer.w == at.size.w && buffer.h == at.size.h
+            if fits && Sharing.lend_picture(buffer) { c.captures.studio.steps(.Ready) } else { c.captures.stop() }
+        }
+        .Drawn { ready, .. } if at.step == .Drawing => {
+            c.captures.studio.steps(.Reading)
+            if at.sample is .Some(sample) { Sharing.read_picture(sample.storage, ready) }
+        }
+        .Failed { .. } if at.step == .Making && !at.own => {
+            // Without a queue for copies the GPU can still show its own memory.
+            c.captures.studio.stand = .Some(core.captures.Stand { own: true, ..at })
+            Painter.route(output, .Own)
+            Painter.image(output, 0)
+        }
+        .Failed { .. } => {
+            if at.sample is .Some(sample) { let _ = c.captures.retire(sample.receipt()) }
+            c.captures.studio.stand = .Some(core.captures.Stand { step: .Ready, sample: .None, ..at })
+            c.captures.stop()
+        }
+        _ => {}
+    }
+    true
+}
