@@ -10,7 +10,7 @@ release() {
     printf '#!/bin/sh\n[ "$*" = "login --verify-installed" ] && exit 0\necho "%s $*"\n' "$1" > "$program.new"
     chmod 755 "$program.new"
     mv -fT "$program.new" "$program"
-    for helper in shell auth; do
+    for helper in shell auth portal; do
         path=$root/usr/lib/platelet/$helper
         printf '#!/bin/sh\necho "%s %s $*"\n' "$1" "$helper" > "$path.new"
         chmod 755 "$path.new"
@@ -22,7 +22,7 @@ hook() {
     sh -e "$root/hook"
 }
 check_helpers() {
-    for helper in shell auth shell; do
+    for helper in shell auth portal shell; do
         retained=$root/runtime/platelet/programs/$helper
         [ "$(stat -c %a "$retained")" = 700 ]
         [ "$("$retained" retry)" = "$1 $helper retry" ]
@@ -59,7 +59,7 @@ for result in success exit-code signal; do
 done
 
 # Failure at the last copy cannot publish the earlier copies or run stale cleanup.
-rm "$root/usr/lib/platelet/auth"
+rm "$root/usr/lib/platelet/portal"
 if hook ExecStartPre 2>/dev/null; then exit 1; fi
 [ ! -e "$root/runtime/platelet/programs" ] && [ ! -e "$root/runtime/platelet/programs.new" ] || exit 1
 if hook ExecStopPost 2>/dev/null; then exit 1; fi

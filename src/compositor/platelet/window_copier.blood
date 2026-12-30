@@ -1,0 +1,160 @@
+namespace platelet
+
+/// What the thread is asked to do. The descriptors in an order belong to it once the order is on the line.
+@derive(Copy, bind.Pack) enum CopyOrder {
+    Lend(WindowPicture)
+    Read { number: u64, ready: Option<i32> }
+    TakeBack
+}
+
+/// Whoever hears `Copied` owns the descriptor.
+@derive(Copy, bind.Pack) enum CopyWord { Copied { number: u64, copy: i32 }, Unread(u64) }
+
+/// A private picture in plain rows.
+@derive(Copy, bind.Pack) struct WindowPicture { fd: i32, format: u32, modifier: u64, w: u32, h: u32, stride: u32, offset: u32 }
+
+priv const OPAQUE_ROWS: u32 = 0x34325258
+priv const ROWS_WITH_ALPHA: u32 = 0x34325241
+
+fn WindowPicture.bytes(p: WindowPicture) -> u64 { p.w.to_u64() * p.h.to_u64() * 4 }
+priv fn WindowPicture.length(p: WindowPicture) -> u64 { p.offset.to_u64() + p.stride.to_u64() * p.h.to_u64() }
+fn WindowPicture.is_plain(p: WindowPicture) -> bool {
+    p.w > 0 && p.h > 0 && p.modifier == 0 && p.format is OPAQUE_ROWS | ROWS_WITH_ALPHA && p.stride.to_u64() >= p.w.to_u64() * 4 && p.bytes() <= wire.capture.MAX_BYTES
+}
+
+fn CopyOrder.drop(o: CopyOrder) needs { std.os.Libc } {
+    let fd = match o { .Lend(p) => p.fd, .Read { ready: .Some(fence), .. } => fence, _ => return }
+    std.os.close_quiet(std.os.from_raw(fd))
+}
+
+/// The thread's end. It has at most one picture and copies it at most once at a time.
+linear struct WindowCopier {
+    priv picture: Option<Mapped> = .None
+    priv reading: Option<Reading> = .None
+    /// Kept from one copy to the next.
+    priv rows: Vec<u8> = []
+}
+
+fn WindowCopier.new() -> WindowCopier { WindowCopier {} }
+
+@derive(Copy) priv struct Mapped { picture: WindowPicture, map: os.ReadMap }
+@derive(Copy) priv struct Reading { number: u64, ready: Option<i32>, until: u64 }
+
+/// A GPU that takes longer has stopped.
+priv const LONGEST_DRAWING_NS: u64 = 5_000_000_000
+
+/// Serves until the desktop ends.
+fn copy_windows(mut h: os.Helper) needs { os.Memory, os.Shm, os.SocketSys, os.Waiting, os.Threads, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let c = WindowCopier.new()
+    defer c.close()
+    let w = os.Watched.new()
+    h.begin()
+    while true {
+        let limit = c.serve(mut h)
+        if h.is_over() { break }
+        w.clear()
+        h.watch(mut w)
+        if c.reading is .Some(r) && r.ready is .Some(fence) { w.add(fence) }
+        w.sleep(limit)?
+    }
+}
+
+fn WindowCopier.close(move c: WindowCopier) needs { os.Memory, std.os.Libc } {
+    c.give_back()
+    c.end_reading()
+    let WindowCopier { .. } = move c
+}
+
+/// Does everything that needs no wait, and says how many milliseconds there are until the GPU has to be done.
+fn WindowCopier.serve(mut c: WindowCopier, mut h: os.Helper) -> i32 needs { os.Memory, os.Shm, os.SocketSys, os.Waiting, std.os.Libc, std.sys.Clock } {
+    while true {
+        let order: Option<CopyOrder> = h.next()
+        let .Some(o) = move order else { break }
+        c.obey(o, mut h)
+    }
+    c.copy_when_ready(mut h)
+    let .Some(r) = c.reading else { return -1 }
+    ((r.until.saturating_sub(std.sys.Clock.now()) + 999_999) / 1_000_000).to_i32()
+}
+
+priv fn WindowCopier.obey(mut c: WindowCopier, o: CopyOrder, mut h: os.Helper) needs { os.Memory, os.Waiting, std.os.Libc, std.sys.Clock } {
+    match o {
+        .Lend(picture) => {
+            c.give_back()
+            let mapped = try os.ReadMap.open(picture.fd, picture.length())
+            if mapped is .Ok(map) { c.picture = .Some(Mapped { picture, map }) } else { std.os.close_quiet(std.os.from_raw(picture.fd)) }
+        }
+        .Read { number, ready } => {
+            if c.reading is .Some(r) { h.tell(CopyWord.Unread(r.number)) }
+            c.end_reading()
+            c.reading = .Some(Reading { number, ready, until: std.sys.Clock.now().saturating_add(LONGEST_DRAWING_NS) })
+        }
+        .TakeBack => c.give_back()
+    }
+}
+
+priv fn WindowCopier.give_back(mut c: WindowCopier) needs { os.Memory, std.os.Libc } {
+    let .Some(m) = c.picture.take() else { return }
+    m.map.close()
+    std.os.close_quiet(std.os.from_raw(m.picture.fd))
+}
+
+priv fn WindowCopier.end_reading(mut c: WindowCopier) needs { std.os.Libc } {
+    if c.reading.take() is .Some(r) && r.ready is .Some(fence) { std.os.close_quiet(std.os.from_raw(fence)) }
+}
+
+/// Once the GPU is done with the picture.
+priv fn WindowCopier.copy_when_ready(mut c: WindowCopier, mut h: os.Helper) needs { os.Memory, os.Shm, os.SocketSys, os.Waiting, std.os.Libc, std.sys.Clock } {
+    let .Some(r) = c.reading else { return }
+    if r.ready is .Some(fence) && !has_signalled(fence) {
+        if std.sys.Clock.now() < r.until { return }
+        c.end_reading()
+        h.tell(CopyWord.Unread(r.number))
+        return
+    }
+    c.end_reading()
+    let copy: Option<std.os.Fd> = if c.picture is .Some(m) { (try m.copied(mut c.rows)).ok() } else { .None }
+    match move copy {
+        .Some(fd) => h.tell(CopyWord.Copied { number: r.number, copy: std.os.into_raw(move fd) })
+        .None => h.tell(CopyWord.Unread(r.number))
+    }
+}
+
+priv fn has_signalled(fence: i32) -> bool needs { os.Waiting } {
+    let w = os.Watched.with_capacity(1)
+    w.add(fence)
+    (try w.sleep(0)).is_ok() && w.any_ready()
+}
+
+/// Sealed memory with only the pixels of the window, row after row.
+priv fn Mapped.copied(m: Mapped, mut rows: Vec<u8>) -> std.os.Fd needs { os.Shm, os.SocketSys, std.os.Libc } fails { std.os.Errno } {
+    let p = m.picture
+    let across = p.w.to_u64() * 4
+    if rows.len() != p.bytes() { rows = Vec.filled<u8>(p.bytes(), 0) }
+    sync_rows(p.fd, BEGIN_ROWS)?
+    for y in 0..p.h.to_u64() {
+        m.map.read_bytes(p.offset.to_u64() + y * p.stride.to_u64(), mut rows.items.slice_mut(y * across, (y + 1) * across))
+    }
+    sync_rows(p.fd, END_ROWS)?
+    os.published(rows)?
+}
+
+/// The kernel moves what the GPU wrote to where the CPU reads it. Memory that isn't a GPU's needs none of that.
+priv const SYNC_ROWS: u64 = 0x40086200
+priv const BEGIN_ROWS: u8 = 1
+priv const END_ROWS: u8 = 5
+/// ENOTTY.
+priv const NO_GPU_MEMORY: i32 = 25
+priv const MOST_SYNCS: u64 = 100
+
+/// Without it the CPU could read what was there before.
+priv fn sync_rows(fd: i32, what: u8) needs { std.os.Libc } fails { std.os.Errno } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    value.bytes[0] = what
+    for _ in 0..MOST_SYNCS {
+        let .Err(e) = try std.os.Libc.ioctl(fd, SYNC_ROWS, mut value) else { return }
+        if e.code == NO_GPU_MEMORY { return }
+        if e.code != std.os.EINTR && e.code != std.os.EAGAIN { fail e }
+    }
+    fail std.os.Errno { code: std.os.EAGAIN }
+}
