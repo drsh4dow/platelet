@@ -16,6 +16,18 @@ _Avoid_: Normal window, always-on-top window
 The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
 _Avoid_: Desktop mode, workspace layout
 
+**Session choice**:
+Whether a person floated or tiled one window with Super+T or its menu. It goes before the window's **exception** and the **desktop layout** until the person switches back or the window closes.
+_Avoid_: Override, sticky state
+
+**Exception**:
+What a person set in the menu of one window: always float or always tile. It goes before the **desktop layout** and ends when the window closes. Other windows of the same app are not affected.
+_Avoid_: Rule, app rule
+
+**Maximized window**:
+A window that has all the room that panels leave on its monitor. Its tile or its place as a **floating window** stays reserved until it is restored.
+_Avoid_: Fullscreen window
+
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
