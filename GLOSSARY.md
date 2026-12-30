@@ -66,6 +66,10 @@ _Avoid_: Workspace popup, workspace OSD
 A window set aside in the **inventory**. Restoring it brings it to the **workspace** where you invoked the restore.
 _Avoid_: Covered window
 
+**Twin windows**:
+Windows of one app with the same title on one **workspace**. The launcher shows which part of the workspace each one takes.
+_Avoid_: Duplicate, copy
+
 **Inventory entry**:
 One stay of a **minimized window** in **Inventory**. Restoring and minimizing the same window creates a new entry.
 _Avoid_: Window ID, icon
