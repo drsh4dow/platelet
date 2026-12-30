@@ -395,7 +395,7 @@ One window as an integration last saw it: its identity, workspace, place and sta
 _Avoid_: Handle, snapshot, window ID
 
 **File chooser**:
-The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
 **Chooser request**:
