@@ -140,6 +140,10 @@ _Avoid_: Shortcut, hotkey, combo
 The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
 _Avoid_: Shell, compositor
 
+**Preference proposal**:
+A change to one preference that a control such as Settings asks for, together with what the control showed at that time. The desktop refuses it if that preference has changed since, so nobody's newer choice is lost.
+_Avoid_: Draft edit, patch
+
 **Login session**:
 One person's stay at one screen and keyboard, from logging in to logging out, as systemd-logind records it. The **compositor** takes over the display on its behalf.
 _Avoid_: Seat, user session

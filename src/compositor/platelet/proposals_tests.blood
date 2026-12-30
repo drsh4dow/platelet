@@ -1,0 +1,157 @@
+namespace platelet
+
+/// The real owner, writer and watcher over a real file. A reading is adopted as soon as it is complete.
+priv struct FileDesk { file: str, last: Option<std.sys.Stat>, writes: u64 = 0 }
+
+priv fn FileDesk.look(mut d: FileDesk) needs { std.sys.Fs } {
+    let now = (try std.sys.Fs.stat(d.file)).ok()
+    if now != d.last { d.writes += 1; d.last = now }
+}
+
+priv fn FileDesk.settings(d: FileDesk) -> settings.Settings needs { std.sys.Fs } {
+    let checked = read_settings(d.file, true)
+    assert checked.reading.problems.is_empty()
+    checked.reading.settings
+}
+
+priv fn FileDesk.change(mut d: FileDesk, value: settings.PreferenceValue) needs { std.sys.Fs } {
+    let old = settings.Held { value: value.key().value(d.settings()), revision: 0 }
+    let text = (try std.sys.Fs.read_text(d.file)).ok() ?? ""
+    let .Some(edit) = old.edit(value) else { assert false; return }
+    assert edit.patch(text) is .Some(next) && (try std.sys.write_text(d.file, next)).is_ok()
+    d.look()
+}
+
+/// Turns the live loop until every save has its answer and the desktop does what the file says.
+priv fn FileDesk.settle(mut d: FileDesk) needs { settings.Preferences, settings.Proposals, core.SettingsNews, os.Sources, os.Polling, std.sys.Fs } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    let deadline = os.Polling.now() + 5 * SECOND
+    while os.Polling.now() < deadline {
+        d.look()
+        let saved = d.settings()
+        let busy = settings.PREFERENCES.any({ k => settings.Preferences.status(k).result == .Pending })
+        if !busy && settings.PREFERENCES.all({ k => settings.Proposals.held(k) is .Some(h) && h.value == k.value(saved) }) { return }
+        listing.clear()
+        os.Sources.list(mut listing)
+        listing.rest(.Some(deadline))?
+        os.Sources.hear()
+        if core.SettingsNews.take() is .Some(e) {
+            assert e.reading.problems.is_empty()
+            core.SettingsNews.report(e.revision, .Applied)
+        }
+    }
+    assert false
+}
+
+priv fn protect(file: str) needs { std.sys.Fs } {
+    let .Ok(fd) = move (try std.sys.Fs.open(file, .Read)) else { assert false; return }
+    assert (try std.sys.set_file_mode(fd, 0o444)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv layer OverFile(desk: view std.sync.Mutex<FileDesk>): device_cases.DeskRig needs { settings.Preferences, settings.Proposals, core.SettingsNews, os.Sources, os.Polling, std.sys.Fs } {
+    fn settle() { desk.with { mut d => assert (try d.settle()).is_ok() } }
+    fn change(value: settings.PreferenceValue) { desk.with { mut d => d.change(value) } }
+    fn protect_file() { desk.with { mut d => { protect(d.file); d.last = (try std.sys.Fs.stat(d.file)).ok() } } }
+    fn writes() -> u64 { desk.with { mut d => { d.look(); std.mem.replace(mut d.writes, 0) } } }
+    fn saved(key: settings.PreferenceKey) -> settings.PreferenceValue { desk.with { mut d => key.value(d.settings()) } }
+}
+
+test "the session owner keeps the contract with a real file and watcher" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+        for c in device_cases.PROPOSAL_CASES {
+            let dir = std.r#test.TempDir.with_prefix("proposals")?
+            defer dir.close_quiet()
+            let file = "${dir.path()}/platelet.toml"
+            std.sys.write_text(file, "# mine")?
+            let owner = preference_owner(file, settings.Settings {})
+            defer { let _ = std.sync.Mutex.into_inner(move owner) }
+            let desk = std.sync.Mutex.new(FileDesk { file, last: (try std.sys.Fs.stat(file)).ok() })
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            provide { SavedSettings(file), SessionPreferences(owner) } { provide { OverFile(desk) } { c.check_layer() } }
+        }
+    }
+}
+
+test "an owner that can't write refuses every proposal and still says what the desktop does" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+        let owner = preference_owner("", settings.Settings { layout: .Tiling })
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        provide { SessionPreferences(owner) } {
+            assert settings.Proposals.held(.Layout) == .Some(settings.Held { value: .Layout(.Tiling), revision: 0 })
+            assert (try settings.Proposals.propose(settings.Proposal { value: .Layout(.Floating), seen: 0 })).err() == .Some(.Unavailable)
+        }
+    }
+}
+
+/// The next complete reading with that layout, once the save of it has its answer. Core still has to adopt it.
+priv fn next_reading(layout: settings.Layout) -> Option<core.Edit> needs { settings.Preferences, core.SettingsNews, os.Sources, os.Polling } fails { events.Sleepless } {
+    let listing = os.Listing.new()
+    let ready: Option<core.Edit> = .None
+    let deadline = os.Polling.now() + 5 * SECOND
+    while os.Polling.now() < deadline {
+        listing.clear()
+        os.Sources.list(mut listing)
+        listing.rest(.Some(deadline))?
+        os.Sources.hear()
+        if move core.SettingsNews.take() is .Some(edit) {
+            assert edit.reading.problems.is_empty()
+            if edit.reading.settings.layout == layout { ready = .Some(move edit) }
+        }
+        if settings.Preferences.status(.Layout).result != .Pending && ready is .Some(e) && core.SettingsNews.latest() == .Some(e.revision) { return move ready }
+    }
+    .None
+}
+
+priv fn login_layout(folder: str) -> settings.Layout needs { std.sys.Fs, std.sys.Stdio } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", folder)
+        current_settings().layout
+    }
+}
+
+test "Settings and then Super+Y change one saved layout, and the next login starts with it" {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+        let dir = std.r#test.TempDir.with_prefix("one-layout")?
+        defer dir.close_quiet()
+        std.sys.Fs.make_dir_all("${dir.path()}/platelet")?
+        let file = "${dir.path()}/platelet/platelet.toml"
+        std.sys.write_text(file, "# mine\nanimations = false")?
+        let owner = preference_owner(file, read_settings(file, true).reading.settings)
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        provide { SavedSettings(file), SessionPreferences(owner) } {
+            let page = settings.Draft { key: .Layout }
+            assert page.sync() && page.shown() == .Some(.Layout(.Floating))
+            page.choose(.Layout(.Tiling))
+            let _ = page.sync()
+            let first = next_reading(.Tiling)?
+            assert first.is_some() && std.sys.Fs.read_text(file)? == "layout = \"tiling\"\n# mine\nanimations = false"
+            assert login_layout(dir.path()) == .Tiling
+            // It is saved, and the desktop doesn't do it yet.
+            let _ = page.sync()
+            assert page.is_pending() && page.held is .Some(h) && h.value == .Layout(.Floating)
+
+            let ready = std.sync.Mutex.new(move first)
+            provide { CompletedLayout(ready) } { super_y(settings.Settings {}) }
+            assert std.sync.Mutex.into_inner(move ready).is_none()
+            assert page.sync() && !page.is_pending() && page.shown() == .Some(.Layout(.Tiling))
+            // The key's change is on its way, so the page's is refused.
+            page.choose(.Layout(.Floating))
+            assert page.sync() && page.trouble is .Some(t) && t.why == .Conflict && page.shown() == .Some(.Layout(.Tiling))
+
+            let second = next_reading(.Floating)?
+            assert second.is_some() && std.sys.Fs.read_text(file)? == "layout = \"floating\"\n# mine\nanimations = false"
+            assert login_layout(dir.path()) == .Floating
+            let later = std.sync.Mutex.new(move second)
+            provide { CompletedLayout(later) } { run_core(settings.Settings { layout: .Tiling }, [(0, .Card(0)), (SECOND, .Signal)]) }
+            assert std.sync.Mutex.into_inner(move later).is_none()
+            assert page.sync() && page.shown() == .Some(.Layout(.Floating)) && page.trouble.is_none()
+
+            // What the page saw at login is long out of date.
+            let before = std.sys.Fs.stat(file)?
+            assert (try settings.Proposals.propose(settings.Proposal { value: .Layout(.Tiling), seen: 0 })).err() == .Some(.Conflict)
+            let status = settings.Preferences.status(.Layout)
+            assert status.attempted == 2 && status.saved == 2 && std.sys.Fs.stat(file)? == before
+        }
+    }
+}
