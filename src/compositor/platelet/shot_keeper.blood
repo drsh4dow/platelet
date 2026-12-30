@@ -5,10 +5,12 @@ linear struct ShotKeeper {
     priv work: Option<ShotWork> = .None
     priv clips: Vec<Clip> = []
     priv pastes: Vec<Paste> = []
+    /// The one that was saved last.
+    priv file: Option<(core.ShotId, ShotFile)> = .None
 }
 
 /// `source` is ours until the picture was read, and `ready` until it signalled.
-priv struct ShotWork { shot: core.Shot, source: ShotPicture, ready: Option<i32> = .None, until: u64 = 0, drawn: bool = false, png: Vec<u8> = [] }
+priv struct ShotWork { shot: core.Shot, source: ShotPicture, ready: Option<i32> = .None, until: u64 = 0, drawn: bool = false, png: Vec<u8> = [], small: Option<SmallShot> = .None }
 
 /// `offered` until the clipboard moves on. A paste that began by then still gets all of it.
 priv struct Clip { id: core.ShotId, png: Vec<u8>, offered: bool = true }
@@ -26,7 +28,7 @@ priv const PASTE_PART: u64 = 64 * 1024
 fn ShotKeeper.new() -> ShotKeeper { ShotKeeper {} }
 
 /// Serves until the desktop ends.
-fn keep_shots(mut h: os.Helper) needs { os.Memory, os.Pixels, os.Waiting, os.Threads, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.os.Errno } {
+fn keep_shots(mut h: os.Helper) needs { os.Memory, os.Pixels, os.Shm, os.Waiting, os.Threads, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.os.Errno } {
     let k = ShotKeeper.new()
     defer k.close()
     let w = os.Watched.new()
@@ -44,11 +46,16 @@ fn keep_shots(mut h: os.Helper) needs { os.Memory, os.Pixels, os.Waiting, os.Thr
 fn ShotKeeper.close(move k: ShotKeeper) needs { std.os.Libc } {
     k.give_up_work()
     for p in k.pastes { std.os.close_quiet(std.os.from_raw(p.pipe)) }
+    k.forget_file()
     let ShotKeeper { .. } = move k
 }
 
+priv fn ShotKeeper.forget_file(mut k: ShotKeeper) needs { std.os.Libc } {
+    if k.file.take() is .Some((_, f)) { std.os.close_quiet(std.os.from_raw(f.fd)) }
+}
+
 /// Does everything that needs no wait, and says how many milliseconds there are until the next deadline.
-fn ShotKeeper.serve(mut k: ShotKeeper, mut h: os.Helper) -> i32 needs { os.Memory, os.Pixels, os.Waiting, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn ShotKeeper.serve(mut k: ShotKeeper, mut h: os.Helper) -> i32 needs { os.Memory, os.Pixels, os.Shm, os.Waiting, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     while true {
         let order: Option<ShotOrder> = h.next()
         let .Some(o) = move order else { break }
@@ -67,7 +74,7 @@ fn ShotKeeper.watch(k: ShotKeeper, mut w: os.Watched) {
     for p in k.pastes { w.add_room(p.pipe) }
 }
 
-priv fn ShotKeeper.obey(mut k: ShotKeeper, o: ShotOrder, mut h: os.Helper) needs { os.Waiting, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn ShotKeeper.obey(mut k: ShotKeeper, o: ShotOrder, mut h: os.Helper) needs { os.Shm, os.Waiting, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match o {
         .Begin { shot, picture } => { k.give_up_work(); k.work = .Some(ShotWork { shot, source: picture }) }
         .Develop { id, ready } => {
@@ -79,11 +86,16 @@ priv fn ShotKeeper.obey(mut k: ShotKeeper, o: ShotOrder, mut h: os.Helper) needs
             k.work = .Some(move work)
         }
         .Publish(id) => if k.has(id) { k.publish(mut h) }
-        .Discard(id) => if k.has(id) { k.give_up_work(); h.tell(core.ShotNews.Done { id, result: .Discarded }) }
+        .Discard(id) => if k.has(id) { k.give_up_work(); h.tell(ShotWord.News(.Done { id, result: .Discarded })) }
         .Paste { id, pipe } => {
             let known = k.clips.any({ c => c.id == id && c.offered }) && k.pastes.len() < MOST_PASTES
             if !known || (try std.os.fcntl_nonblocking(pipe, true)).is_err() { o.drop(); return }
             k.pastes.push(Paste { id, pipe, until: std.sys.Clock.now().saturating_add(READING_NS) })
+        }
+        .Trash(id) => {
+            let gone = k.file is .Some((mine, f)) && mine == id && f.throw_away()
+            if gone { k.forget_file() }
+            h.tell(ShotWord.News(.Trashed { id, gone }))
         }
         .Forget(id) => { for c in mut k.clips { if c.id == id { c.offered = false } }; k.clean() }
     }
@@ -98,7 +110,7 @@ priv fn ShotKeeper.give_up_work(mut k: ShotKeeper) needs { std.os.Libc } {
 }
 
 /// Once the GPU is done with it.
-priv fn ShotKeeper.develop(mut k: ShotKeeper, mut h: os.Helper) needs { os.Memory, os.Pixels, os.Waiting, std.os.Libc, std.sys.Clock } {
+priv fn ShotKeeper.develop(mut k: ShotKeeper, mut h: os.Helper) needs { os.Memory, os.Pixels, os.Shm, os.Waiting, std.os.Libc, std.sys.Clock } {
     let .Some(w) = k.work.take() else { return }
     if w.ready is .Some(fence) {
         let done = fence_ended(fence)
@@ -115,7 +127,13 @@ priv fn ShotKeeper.develop(mut k: ShotKeeper, mut h: os.Helper) needs { os.Memor
     w.source.fd = -1
     let id = w.shot.id
     match move made {
-        .Ok(png) => { w.png = move png; k.work = .Some(move w); h.tell(core.ShotNews.Prepared(id)) }
+        .Ok(d) => {
+            let Developed { png, small } = move d
+            w.png = move png
+            w.small = move small
+            k.work = .Some(move w)
+            h.tell(ShotWord.News(.Prepared(id)))
+        }
         .Err(e) => { k.work = .Some(move w); k.refuse(e, mut h) }
     }
 }
@@ -124,7 +142,7 @@ priv fn ShotKeeper.refuse(mut k: ShotKeeper, e: core.ShotError, mut h: os.Helper
     let .Some(w) = k.work else { return }
     let id = w.shot.id
     k.give_up_work()
-    h.tell(core.ShotNews.Done { id, result: .Failed(e) })
+    h.tell(ShotWord.News(.Done { id, result: .Failed(e) }))
 }
 
 priv fn fence_ended(fence: i32) -> bool needs { os.Waiting } {
@@ -133,15 +151,31 @@ priv fn fence_ended(fence: i32) -> bool needs { os.Waiting } {
     (try w.sleep(0)).is_ok() && w.any_ready()
 }
 
-priv fn ShotKeeper.publish(mut k: ShotKeeper, mut h: os.Helper) needs { os.Waiting, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn ShotKeeper.publish(mut k: ShotKeeper, mut h: os.Helper) needs { os.Shm, os.Waiting, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let .Some(w) = k.work.take() else { return }
     let id = w.shot.id
     if w.png.is_empty() { k.work = .Some(move w); k.refuse(.Unreadable, mut h); return }
     let result: core.ShotResult = match w.shot.target {
-        .File => match move (try save_shot(w.png)) { .Ok(name) => .Saved(name), .Err(e) => .Failed(e) }
+        .File => match move (try save_shot(w.png)) {
+            .Ok(file) => {
+                let saved = core.ShotResult.Saved { name: file.name.clone(), folder: std.path.file_name(std.path.parent(file.folder) ?? "") ?? "" }
+                if kept(id, file, w.small) is .Some(word) { h.tell(ShotWord.Kept(word)) }
+                k.forget_file()
+                k.file = .Some((id, move file))
+                saved
+            }
+            .Err(e) => .Failed(e)
+        }
         .Clipboard => { k.clips.push(Clip { id, png: std.mem.take(mut w.png) }); .Copied }
     }
-    h.tell(core.ShotNews.Done { id, result })
+    h.tell(ShotWord.News(.Done { id, result }))
+}
+
+/// What the main thread gets of a new file. Without it nobody can open the file from here.
+priv fn kept(id: core.ShotId, f: ShotFile, small: Option<SmallShot>) -> Option<KeptShot> needs { os.Shm, std.os.Libc } {
+    let .Ok(file) = try os.keep(events.Lent.over(f.fd)) else { return .None }
+    let memory: Option<SmallMemory> = if small is .Some(s) && (try os.published(s.rgba)) is .Ok(fd) { .Some(SmallMemory { fd: std.os.into_raw(move fd), w: s.w, h: s.h }) } else { .None }
+    .Some(KeptShot { id, file: std.os.into_raw(move file), small: memory })
 }
 
 /// Forgets what nobody can ask for any more.

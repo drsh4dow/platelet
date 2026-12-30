@@ -40,6 +40,10 @@ check "installs into a folder that is not there yet" ended 0
 for file in "$repo"/src/compositor/platelet/session/platelet*; do
     check "installs $(basename "$file")" [ -n "$(find "$root" -name "$(basename "$file")" -exec cmp -s "$file" {} \; -print)" ]
 done
+for weight in Regular Medium; do
+    check "installs the font Geist $weight for everyone to read" cmp -s "$repo/src/shell/shell/fonts/Geist-$weight.ttf" "$root/usr/share/platelet/fonts/Geist-$weight.ttf"
+    check "Geist $weight is not a program" [ "$(stat -c %a "$root/usr/share/platelet/fonts/Geist-$weight.ttf")" = 644 ]
+done
 (cd "$repo" && find LICENSE licenses -type f) > "$work/licenses"
 while read -r file; do
     grep -qFx -- "==> $file" "$root/usr/share/licenses/platelet/LICENSES" || check "installs $file" false
@@ -58,6 +62,7 @@ run remove
 check "removes" ended 0
 check "removes all of its own and nothing else" [ "$(all)" = ./usr/bin/other ]
 check "removes its folders" gone "$root/usr/lib/platelet"
+check "removes the folders of its fonts" gone "$root/usr/share/platelet"
 run remove
 check "removing twice is fine" says "not installed"
 check "removing twice ends with 0" ended 0
@@ -210,7 +215,7 @@ run remove
 check "a link in place of a file stays" [ "$(all)" = "$(printf './usr/share/wayland-sessions/other.desktop\n./usr/share/wayland-sessions/platelet.desktop')" ]
 
 new broken
-for folder in usr/bin usr/lib/systemd/user usr/share/licenses/platelet usr/share/xdg-desktop-portal; do
+for folder in usr/bin usr/lib/systemd/user usr/share/licenses/platelet usr/share/platelet/fonts usr/share/xdg-desktop-portal; do
     VERSION=$folder; export VERSION
     chmod u-w "$root/$folder"
     run
