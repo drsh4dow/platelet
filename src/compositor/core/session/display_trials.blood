@@ -1,0 +1,192 @@
+namespace core
+
+/// `until_ns` is in the Rest clock. Suspended time moves it earlier, so the
+/// original 15 seconds always count, whatever happens to the question.
+@derive(Copy, Eq, Show) pub struct DisplayTrial {
+    pub id: u64
+    pub until_ns: u64
+}
+
+const TRIAL_NS: u64 = 15_000_000_000
+/// Keep cannot be chosen before this much of the trial is over, so nothing
+/// typed or clicked for the edit itself confirms it.
+const KEEP_AFTER_NS: u64 = 1_500_000_000
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// A begun second counts, so that 0 is never shown.
+fn DisplayTrial.seconds_left(t: DisplayTrial, now_ns: u64) -> i32 { (t.until_ns.saturating_sub(now_ns).saturating_add(SECOND_NS - 1) / SECOND_NS).to_i32() }
+
+fn DisplayTrial.keep_from(t: DisplayTrial) -> u64 { t.until_ns.saturating_sub(TRIAL_NS - KEEP_AFTER_NS) }
+
+@derive(Copy, Eq, Show) pub enum DisplayChoice { Keep, Revert }
+
+/// Why a layout was given up.
+@derive(Copy, Eq, Show) pub enum DisplayEnd { TimedOut, Reverted, Failed, HardwareChanged, Replaced }
+
+/// An accepted flip proves progress, never visibility. Only Keep does that.
+@derive(Copy, Eq, Show) pub enum DisplayStatus {
+    Settled
+    Trying(DisplayTrial)
+    Kept
+    Restoring(DisplayEnd)
+    Restored(DisplayEnd)
+    /// The previous layout did not come back. Every monitor is upright at 100%.
+    Fallback(DisplayEnd)
+    /// Nothing more is tried until the hardware or the request changes.
+    Unresolved(DisplayEnd)
+}
+
+/// An output whose projection changed, and its last submission before that.
+@derive(Copy, Eq) struct ChangedOutput { id: OutputId, before: Submission, shown: bool = false }
+
+@derive(Copy, Eq) struct DisplayAnswer { trial: u64, output: OutputId, choice: DisplayChoice }
+
+@derive(Eq) struct DisplaySafety {
+    trial: Option<DisplayTrial> = .None
+    last: u64 = 0
+    status: DisplayStatus = .Settled
+    recovery: Recovery = .Settled
+    changed: Vec<ChangedOutput> = Vec.with_capacity<ChangedOutput>(MONITOR_ROOM)
+    question: QuestionState = QuestionState {}
+    /// Display reports are still unread, so a failure may precede the answer.
+    behind: bool = false
+    previous: settings.Table<settings.Connector, settings.Monitor> = settings.Table {}
+    /// The last valid save, also while another layout is in effect.
+    requested: settings.Table<settings.Connector, settings.Monitor> = settings.Table {}
+    ignored: Option<settings.Table<settings.Connector, settings.Monitor>> = .None
+    refusals: Vec<DisplayRefusal> = []
+    /// Changed for a monitor that is away. It gets its trial on arrival.
+    untried: Vec<str> = []
+    arrived: bool = false
+    unsaved: bool = false
+    untold: bool = false
+    suspended_ns: u64 = 0
+}
+
+pub fn Core.display_trial(c: Core) -> Option<DisplayTrial> { c.display.trial }
+pub fn Core.display_status(c: Core) -> DisplayStatus { c.display.status }
+
+/// What people hear about the layout, once for each change.
+fn Core.display_news(mut c: Core) -> Option<DisplayStatus> {
+    if std.mem.replace(mut c.display.untold, false) { .Some(c.display.status) } else { .None }
+}
+
+/// Every ordinary frame asks this twice.
+priv fn DisplaySafety.at_rest(d: DisplaySafety) -> bool { d.trial.is_none() && !d.arrived && d.recovery is .Settled | .Exhausted && d.question.answer.is_none() }
+
+fn DisplaySafety.becomes(mut d: DisplaySafety, status: DisplayStatus) {
+    if d.status == status { return }
+    d.status = status
+    d.untold = true
+}
+
+fn Core.display_blocked(c: Core) -> bool {
+    c.monitors.holds_back() || c.controls.suspend is .Sent | .Preparing
+}
+
+fn Core.display_deadline(c: Core) -> Option<u64> {
+    if c.display.trial is .Some(t) {
+        if c.display.question.art.is_none() || !c.question_open() { return .Some(t.until_ns) }
+        let next = t.until_ns.saturating_sub((c.display.question.left - 1).to_u64() * SECOND_NS)
+        return .Some(if c.display.question.ready { next } else { std.num.min(next, t.keep_from()) })
+    }
+    if c.display.recovery is .Checking { until_ns, .. } && !c.display_blocked() { .Some(until_ns) } else { .None }
+}
+
+/// The Rest clock stops during suspension. The deadline does not.
+fn Core.display_slept(mut c: Core, suspended_ns: u64) {
+    // Two clock readings are never simultaneous. Ignore their jitter.
+    let slept = suspended_ns.saturating_sub(c.display.suspended_ns)
+    if slept < 1_000_000 { return }
+    c.display.suspended_ns = suspended_ns
+    if c.display.trial is .Some(t) { c.display.trial = .Some(DisplayTrial { until_ns: t.until_ns.saturating_sub(slept), ..t }) }
+}
+
+/// One answer on any monitor is for the whole layout. Only Core's own
+/// confirmation reaches this. Use the clock at dispatch,
+/// never a timestamp from an input event or the settings file.
+/// True only if this answer ended the trial.
+pub fn Core.answer_display(mut c: Core, id: u64, output: OutputId, choice: DisplayChoice, now_ns: u64) -> bool needs { Clients, Sharing } {
+    c.check_display(now_ns)
+    let ended = c.decide_display(DisplayAnswer { trial: id, output, choice })
+    c.check_display(now_ns)
+    ended
+}
+
+priv fn Core.decide_display(mut c: Core, a: DisplayAnswer) -> bool {
+    let .Some(trial) = c.display.trial else { return false }
+    if trial.id != a.trial || !c.question_open() || c.display_blocked() { return false }
+    if a.choice == .Revert { c.display.revert(.Reverted); return true }
+    // The person must have had this question in front of them, on this monitor.
+    if !c.monitors.all().any({ o => o.id == a.output && o.question_shown == .Some(a.trial) }) { return false }
+    if !c.display.question.ready { return false }
+    c.display.trial = .None
+    c.display.question.reset()
+    c.display.previous = settings.Table {}
+    c.display.forgive()
+    c.display.becomes(.Kept)
+    true
+}
+
+fn DisplaySafety.revert(mut d: DisplaySafety, why: DisplayEnd) {
+    if d.trial.is_none() { return }
+    d.trial = .None
+    d.question.reset()
+    d.recovery = .Waiting(.Previous)
+    d.becomes(.Restoring(why))
+}
+
+/// Only observe events accepted by the monitor owner. A submission from
+/// before the change cannot speak for the new projection.
+fn DisplaySafety.observe(mut d: DisplaySafety, e: ScreenEvent) {
+    match e {
+        .Connected { .. } | .Gone { .. } => {
+            if e is .Gone { output } { d.changed.retain { o => o.id != output } }
+            if d.recovery == .Exhausted { d.recovery = .Settled }
+            d.revert(.HardwareChanged)
+        }
+        .Flipped { output, submission, .. } => {
+            for o in mut d.changed { if o.id == output && submission.raw > o.before.raw { o.shown = true } }
+        }
+        .Failed { output, submission: .Some(id), .. } | .Unknown { output, submission: id } => {
+            if d.changed.any({ o => o.id == output && o.before.raw < id.raw }) { d.revert(.Failed) }
+        }
+        .Failed { output, submission: .None, .. } => {
+            if d.changed.any({ o => o.id == output }) { d.revert(.Failed) }
+        }
+        _ => {}
+    }
+}
+
+fn Core.expire_display(mut c: Core, now_ns: u64) {
+    if c.display.trial is .Some(t) && now_ns >= t.until_ns { c.display.revert(.TimedOut) }
+}
+
+fn Core.check_display(mut c: Core, now_ns: u64) needs { Clients, Sharing } {
+    if c.display.at_rest() && !c.monitors.turning { return }
+    let open = c.question_open()
+    c.expire_display(now_ns)
+    if c.display.trial.is_some() {
+        for o in c.monitors.all() {
+            if (o.paint_failure.is_some() || o.turns || o.refusals > 0) && c.display.changed.any({ changed => changed.id == o.id }) {
+                c.display.revert(.Failed)
+                break
+            }
+        }
+    }
+    if c.display.trial is .Some(t) {
+        if now_ns >= t.keep_from() { c.display.question.ready = true }
+        c.display.question.left = std.num.clamp(t.seconds_left(now_ns), 1, 15)
+    }
+    if c.display.question.answer is .Some(a) && !(a.choice == .Keep && c.display.behind) {
+        c.display.question.answer = .None
+        let _ = c.decide_display(a)
+    }
+    c.recover_display(now_ns)
+    if c.display.arrived && c.display.trial.is_none() && !c.display.recovery.busy() {
+        c.display.arrived = false
+        let _ = c.try_requested(now_ns)
+    }
+    if open != c.question_open() { c.point() }
+}
