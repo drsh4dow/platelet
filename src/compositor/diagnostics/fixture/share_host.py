@@ -129,7 +129,7 @@ def get(s):
 
 
 def cast(tag, arg=0, store=0):
-    return b"CAST" + bytes([1, tag, 0, 0]) + struct.pack("<6Q", 1, 1, 17, 1, arg, store)
+    return b"CAST" + bytes([1, tag, 0, 0]) + struct.pack("<6Q", 17, 1, 1, 1, arg, store)
 
 
 cancel = sys.argv[2] == "cancel"
