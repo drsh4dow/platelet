@@ -125,6 +125,10 @@ _Avoid_: Presentation time
 A terminal that delivered literal arguments and the requested folder to a real child, started in one known way. WezTerm comes first and then Foot, unless a preference says otherwise. It stays one after an update. Platelet opens shells and terminal apps only in one of these. A preference picks among them and can't add one.
 _Avoid_: Default terminal, supported emulator
 
+**Terminal report**:
+What the desktop tells Settings about its choice at one moment: the **tested terminal** that would open, which named one was passed over and why, and which installed ones refuse the way they are started. Asking for it changes nothing.
+_Avoid_: Terminal status, detection result
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
@@ -171,6 +175,10 @@ _Avoid_: Pinned app, bookmark
 **Default app**:
 The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
 _Avoid_: Handler, preferred application
+
+**Web choice**:
+The one app for http and https links and web pages. It changes all three or none.
+_Avoid_: Default browser, link handler
 
 **Category**:
 Types of files that a person can give to one **default app** together: images, audio or videos. An **individual choice** stays when its category changes.
