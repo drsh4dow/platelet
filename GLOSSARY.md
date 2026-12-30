@@ -331,12 +331,20 @@ The time during which a monitor may still be reading an app's image for an accep
 **Screenshot**:
 A still image of one monitor, a region on that monitor or one isolated window. A region uses upright pixels after monitor rotation. A window includes only its own content, even when another window covers it.
 
+**Integration picture**:
+One still image that an integration asked for: a monitor, a region on one monitor or one window, also a covered one or one on no monitor. The integration gets it only if nothing interrupted its access and the monitor or window is still the same. The question and sharing panels and the screenshot picker are never on it.
+_Avoid_: Agent screenshot, inspection, recording
+
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
 
 **Interruption**:
 Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
 _Avoid_: Suspension, pause
+
+**Input gesture**:
+One pointer or keyboard action of an integration, such as a drag or a typed text, until every key and button it pressed is up. All integrations share one line of them. Conflicting input from the person ends the current one at once.
+_Avoid_: Macro, automation, synthetic input
 
 **Disconnect**:
 To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
@@ -345,6 +353,10 @@ _Avoid_: Block, kick, revoke
 **Acting**:
 What an integration is while it reads or changes the desktop, and for two seconds after that.
 _Avoid_: Working, busy, active
+
+**Sight**:
+One window as an integration last saw it: its identity, workspace, place and state. An action on a window that has changed since is refused, and the integration has to look again.
+_Avoid_: Handle, snapshot, window ID
 
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.

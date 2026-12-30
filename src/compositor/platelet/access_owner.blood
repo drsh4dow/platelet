@@ -10,7 +10,16 @@ pub struct AccessOwner {
     shell: i32 = -1
     latest: core.Interruption = core.Interruption {}
     told: core.Interruption = core.Interruption {}
+    /// Calls that Core has not taken, those it has to let go of, and what it answered.
+    calls: Vec<core.AgentCall> = []
+    withdrawn: Vec<u64> = []
+    answers: Vec<AccessAnswer> = []
+    /// Texts on their way from apps, and those that came as a whole.
+    texts: Vec<CopiedText> = []
+    clipped: Vec<core.Clipped> = []
 }
+
+@derive(Copy) priv struct AccessAnswer { number: u64, outcome: wire.agent.Outcome, file: i32 }
 
 /// The supervisor hands over one end of each new shell's link.
 pub service ShellAccess { fn join(socket: i32) }
@@ -43,14 +52,29 @@ pub layer LoginAccessService(owner: view std.sync.Mutex<AccessOwner>): core.Inte
     }
 }
 
+pub layer LoginAccessAgents(owner: view std.sync.Mutex<AccessOwner>): core.Agents needs { os.Shm, std.os.Libc, std.sys.ProcSys } {
+    fn take() -> Option<core.AgentCall> { owner.with { mut o => o.calls.try_remove(0) } }
+    fn withdrawn() -> Option<u64> { owner.with { mut o => o.withdrawn.try_remove(0) } }
+    fn answer(number: u64, answer: core.AgentAnswer) {
+        let told = answered(number, answer)
+        owner.with { mut o => o.end_clip(number); o.answers.push(told); o.push() }
+    }
+    fn clip(number: u64) -> Option<events.Lent> { owner.with { mut o => o.clip(number) } }
+    fn clip_sent(number: u64) { owner.with { mut o => o.clip_sent(number) } }
+    fn clipped() -> Option<core.Clipped> { owner.with { mut o => o.clipped.try_remove(0) } }
+}
+
 pub layer LoginAccessSources(owner: view std.sync.Mutex<AccessOwner>): os.Sources needs { os.Sources, os.Waiting, std.os.Libc } {
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
-        owner.with { mut o => if o.line is .Some(line) { line.list("the integrations", mut into) } }
+        owner.with { mut o => {
+            if o.line is .Some(line) { line.list("the integrations", mut into) }
+            o.list_clips(mut into)
+        } }
     }
     fn hear() {
         os.Sources.hear()
-        owner.with { mut o => o.hear() }
+        owner.with { mut o => o.hear(); o.hear_clips() }
     }
 }
 
@@ -59,16 +83,49 @@ priv fn AccessOwner.forget_shell(mut o: AccessOwner) needs { std.os.Libc } {
     o.shell = -1
 }
 
+/// A sealed copy, so that nothing long ever has to fit on a line.
+priv fn answered(number: u64, answer: core.AgentAnswer) -> AccessAnswer needs { os.Shm, std.os.Libc } {
+    match answer {
+        .Text(words) => {
+            let .Ok(file) = move (try os.published(words)) else { return AccessAnswer { number, outcome: .Refused(.Interrupted), file: -1 } }
+            AccessAnswer { number, outcome: .Given(.Text), file: std.os.into_raw(move file) }
+        }
+        .Picture(lent) => {
+            let .Ok(file) = move (try os.keep(lent)) else { return AccessAnswer { number, outcome: .Refused(.Interrupted), file: -1 } }
+            AccessAnswer { number, outcome: .Given(.Png), file: std.os.into_raw(move file) }
+        }
+        .Refused(r) => AccessAnswer { number, outcome: .Refused(r), file: -1 }
+    }
+}
+
+/// A call that Core has not seen yet ends right here.
+priv fn AccessOwner.heard(mut o: AccessOwner, word: AccessWord) {
+    match word {
+        .Call { number, epoch, ask } => o.calls.push(core.AgentCall { number, epoch, ask: ask.clone() })
+        .Withdrawn(number) => {
+            let .Some(i) = o.calls.find_index({ c => c.number == number }) else { o.withdrawn.push(number); return }
+            let _ = o.calls.try_remove(i)
+            o.answers.push(AccessAnswer { number, outcome: .Refused(.Interrupted), file: -1 })
+        }
+    }
+}
+
 /// A shell's link goes first. Core sees that shell only later, and its arrival
 /// begins another epoch.
 priv fn AccessOwner.push(mut o: AccessOwner) needs { std.os.Libc } {
-    let .Some(line) = std.mem.replace(mut o.line, .None) else { o.forget_shell(); return }
+    let .Some(line) = std.mem.replace(mut o.line, .None) else { o.forget_shell(); o.forget_calls(); return }
     if o.shell >= 0 && line.order(AccessOrder.Shell(o.shell)) { o.shell = -1 }
     if o.shell < 0 && o.told.epoch != o.latest.epoch && line.order(AccessOrder.Interrupted(o.latest.epoch)) {
         o.told = core.Interruption { epoch: o.latest.epoch }
     }
     if o.shell < 0 && o.told.epoch == o.latest.epoch && o.told != o.latest && o.latest.recovered {
         if line.order(AccessOrder.Recovered(o.latest.epoch)) { o.told = o.latest }
+    }
+    // An answer never overtakes the interruption that forbids it.
+    while o.told.epoch == o.latest.epoch && !o.answers.is_empty() {
+        let a = o.answers[0]
+        if !line.order(AccessOrder.Answered { number: a.number, outcome: a.outcome, file: a.file }) { break }
+        let _ = o.answers.try_remove(0)
     }
     o.line = .Some(move line)
 }
@@ -77,11 +134,26 @@ priv fn AccessOwner.push(mut o: AccessOwner) needs { std.os.Libc } {
 priv fn AccessOwner.hear(mut o: AccessOwner) needs { os.Waiting, std.os.Libc } {
     let .Some(line) = std.mem.replace(mut o.line, .None) else { return }
     let room = line.caught_up()
-    while line.hear<bool>() is .Some(word) {
-        if word is .Stopped { .. } { o.push(); return }
+    let asked = o.answers.len()
+    for _ in 0..os.LINE_BATCH {
+        let heard: Option<os.Heard<AccessWord>> = line.hear()
+        let .Some(news) = move heard else { break }
+        match move news {
+            .Word(word) => o.heard(word)
+            .Stopped { .. } => { o.forget_calls(); o.push(); return }
+            .Started { .. } => {}
+        }
     }
     o.line = .Some(move line)
-    if room { o.push() }
+    if room || o.answers.len() != asked { o.push() }
+}
+
+/// Nobody waits for them any more. Core still lets go of what it took.
+priv fn AccessOwner.forget_calls(mut o: AccessOwner) needs { std.os.Libc } {
+    for a in o.answers { if a.file >= 0 { std.os.close_quiet(std.os.from_raw(a.file)) } }
+    o.answers.clear()
+    o.calls.clear()
+    o.end_clips()
 }
 
 /// Called once Core admits no more work. False if the worker did not confirm
@@ -90,11 +162,12 @@ priv fn AccessOwner.hear(mut o: AccessOwner) needs { os.Waiting, std.os.Libc } {
 fn end_access(move owner: std.sync.Mutex<AccessOwner>) -> bool needs { os.Polling, os.Waiting, std.os.Libc } {
     let o = std.sync.Mutex.into_inner(move owner)
     o.forget_shell()
+    o.forget_calls()
     let .Some(line) = std.mem.replace(mut o.line, .None) else { return true }
     let deadline = os.Polling.now().saturating_add(1_000_000_000)
     let asked = line.order(AccessOrder.End)
     while true {
-        while line.hear<bool>() is .Some(word) {
+        while line.hear<AccessWord>() is .Some(word) {
             if word is .Stopped { reason } { return reason == ACCESS_ENDED }
         }
         if !asked && line.caught_up() { asked = line.order(AccessOrder.End) }
