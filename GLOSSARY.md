@@ -374,6 +374,14 @@ _Avoid_: Display name, title
 One request for what is in a folder, from its start to its single end. What it tells is a hint about that moment and never a permission to change a file. After a person goes elsewhere, nothing of an older reading shows.
 _Avoid_: Scan, listing, snapshot
 
+**Look-up**:
+The question where a typed or pasted path leads, asked before a window goes there. A mistake is told in the field and changes nothing else.
+_Avoid_: Validation, resolution
+
+**Eject**:
+To let go of a mounted drive so that it can be pulled out: everything is written, and all drives on the same device go together. Files does it only after a click on the drive's sign, and never by force.
+_Avoid_: Unmount, safely remove, detach
+
 **Wi-Fi network**:
 All access points in reach with one name and one kind of protection. People join it, not one of its access points.
 _Avoid_: SSID, access point, hotspot
