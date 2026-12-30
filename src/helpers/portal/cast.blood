@@ -1,122 +1,51 @@
 namespace portal
 
-/// Bound by the private connection owner at CreateSession. `sender` is the unique
-/// bus owner of the frontend. The app id in later calls is only a consistency check.
-struct Peer {
-    sender: str
-    session: str
-    app: str
-    stream: wire.capture.Stream
-}
-
-@derive(Copy, Eq, Show) enum Phase { Selecting, Starting, Asking, Waiting(u64), Sharing, Closed }
-
+/// One session that an app opened, as the desktop's portal tells us. Only this program numbers it.
 struct Cast {
-    peer: Peer
-    phase: Phase = .Selecting
-    sources: u32 = 0
-    reader: wire.capture.Reader = wire.capture.Reader.new()
-    held: Option<wire.capture.Frame> = .None
+    path: str
+    stream: wire.capture.Stream
+    cursor: wire.capture.Cursor = .Hidden
+    step: Step = .Created
+    /// The call that is answered once there is a picture, or none will come.
+    start: Option<Pending> = .None
 }
 
-/// Only the subset that has a precise meaning here: one monitor or one window,
-/// cursor hidden, no restore token, persistence or virtual outputs.
-priv const MAX_CALL_BYTES: u64 = 8192
-priv const MONITOR: u32 = 1
-priv const DESKTOP: str = "/org/freedesktop/portal/desktop"
+/// `Waiting` and `Sharing` name the question that Platelet asked the person.
+@derive(Copy, Eq, Show) enum Step { Created, Chosen, Asking, Waiting(u64), Sharing(u64), Over }
 
-fn Peer.accepts(p: Peer, message: wire.dbus.Message) -> bool {
-    p.stream.valid() && p.sender.starts_with(":") && p.sender.len() > 1 && message.sender == p.sender &&
-        p.session.starts_with("/org/freedesktop/portal/desktop/session/") && message.kind == .Call &&
-        message.serial != 0 && message.descriptors == 0 && message.payload.len() <= MAX_CALL_BYTES
-}
+/// Closing `request` takes the question back.
+struct Pending { serial: u32, request: str }
 
-/// Returns a request to show the picker. No D-Bus call can start delivery.
-fn Cast.call(mut c: Cast, message: wire.dbus.Message) -> Option<wire.capture.Stream> fails { wire.dbus.Fault } {
-    if !c.peer.accepts(message) { fail .BadValue }
-    if message.path == c.peer.session && message.interface == "org.freedesktop.impl.portal.Session" && message.member == "Close" {
-        if !message.signature.is_empty() || !message.payload.is_empty() { fail .BadValue }
-        c.stop()
-        return .None
-    }
-    if message.path != DESKTOP || message.interface != "org.freedesktop.impl.portal.ScreenCast" { fail .BadValue }
-    let selecting = message.member == "SelectSources" && c.phase is .Selecting
-    if !selecting && !(message.member == "Start" && c.phase is .Starting) { fail .BadValue }
-    let args = message.arguments(if selecting { "oosa{sv}" } else { "oossa{sv}" })?
-    if !args.text()?.starts_with("/org/freedesktop/portal/desktop/request/") { fail .BadValue }
-    if args.text()? != c.peer.session || args.text()? != c.peer.app { fail .BadValue }
-    if !selecting { let _ = args.text()? }
-    let end = args.array(8)?
-    if end != message.payload.len() { fail .BadLength }
-    if selecting {
-        let sources = options(mut args, end)?
-        c.sources = sources
-        c.phase = .Starting
-        return .None
-    }
-    if args.before(end)? { fail .BadValue }
-    c.phase = .Asking
-    .Some(c.peer.stream)
-}
+@derive(Copy, Eq, Show) struct Choice { windows: bool = false, cursor: wire.capture.Cursor = .Hidden }
 
-priv fn options(mut args: wire.dbus.Cursor, end: u64) -> u32 fails { wire.dbus.Fault } {
-    let (types, cursor, multiple): (Option<u32>, bool, bool) = (.None, false, false)
+const WINDOWS: u32 = 2
+const HIDDEN: u32 = 1
+const EMBEDDED: u32 = 2
+
+/// What the app asks for. Apps may ask for more than one window or to be remembered, and get neither. New portals
+/// may send options that nobody knew when this was written.
+fn chosen(mut args: wire.dbus.Cursor, end: u64) -> Choice fails { wire.dbus.Fault } {
+    let c = Choice {}
     while args.before(end)? {
         args.enter()?
         let name = args.text()?
-        let signature = args.signature()?
-        if name == "types" && signature == "u" && types.is_none() {
-            let n = args.u32()?
-            if n == 0 || n > 3 { fail .BadValue }
-            types = .Some(n)
-        } else if name == "cursor_mode" && signature == "u" && !cursor {
-            if args.u32()? != 1 { fail .BadValue }
-            cursor = true
-        } else if name == "multiple" && signature == "b" && !multiple {
-            if args.u32()? != 0 { fail .BadValue }
-            multiple = true
-        } else { fail .BadValue }
+        if name != "types" && name != "cursor_mode" { args.skip("v")?; continue }
+        if args.signature()? != "u" { fail .BadValue }
+        let n = args.u32()?
+        if name == "types" { c.windows = n & WINDOWS != 0; continue }
+        c.cursor = match n { HIDDEN => .Hidden, EMBEDDED => .Embedded, _ => fail .BadValue }
     }
-    types ?? MONITOR
+    c
 }
 
-/// Private responses only. Neither the request number nor the selected content
-/// is taken from Start's arguments.
-fn Cast.asked(mut c: Cast, stream: wire.capture.Stream, number: u64) -> bool {
-    if !(c.phase is .Asking) || c.peer.stream != stream || number == 0 { return false }
-    c.phase = .Waiting(number)
-    true
-}
-
-fn Cast.chosen(mut c: Cast, access: wire.capture.Access) -> bool {
-    let .Waiting(number) = c.phase else { return false }
-    let .Open { grant, current, now_ns, indicator } = access else { c.stop(); return false }
-    if current != grant.selection || grant.request != number || !grant.recipients.matches(.Portal(c.peer.stream)) || indicator != .Some(c.peer.stream) || now_ns >= grant.until_ns { c.stop(); return false }
-    if !wire.cast.allows(c.sources, grant.selection.source) || grant.selection.cursor != .Hidden || grant.selection.source.extent().is_none() || !c.reader.start(grant) { c.stop(); return false }
-    c.phase = .Sharing
-    true
-}
-
-/// Called with private pixels and under the lock that covers revocation. `destination`
-/// is the stream that actually owns `into`. A late callback cannot undo the write.
-fn Cast.deliver(mut c: Cast, move frame: wire.capture.Frame, access: wire.capture.Access, destination: wire.capture.Stream, mut into: [u8]) -> bool {
-    if !(c.phase is .Sharing) { return false }
-    let .Open { grant, now_ns, indicator, .. } = access else { c.stop(); return false }
-    if c.reader.active() != .Some(grant.clone()) || now_ns >= grant.until_ns || indicator != .Some(c.peer.stream) || destination != c.peer.stream { c.stop(); return false }
-    if !c.reader.reserve(frame, now_ns) { return false }
-    if !c.reader.write(frame, access, .Portal(destination), mut into) {
-        let _ = c.reader.retire(frame.sample.receipt())
-        c.stop()
-        return false
+/// A handle from the desktop's portal: its fixed folder, the app's name on the bus and a word that the app chose.
+fn is_handle(path: str, folder: str) -> bool {
+    if !path.starts_with(folder) || path.len() > 512 { return false }
+    let split = false
+    for i in folder.len()..path.len() {
+        let b = path.byte(i)
+        if b == '/' && !split && i > folder.len() && i + 1 < path.len() { split = true }
+        else if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { return false }
     }
-    c.held = .Some(move frame)
-    true
-}
-
-fn Cast.stop(mut c: Cast) { c.phase = .Closed; c.reader.stop() }
-
-fn Cast.retire(mut c: Cast, receipt: wire.capture.Receipt) -> bool {
-    if !c.reader.retire(receipt) { return false }
-    c.held = .None
-    true
+    split
 }
