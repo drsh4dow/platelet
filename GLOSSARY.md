@@ -12,6 +12,10 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Desktop layout**:
+The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
+_Avoid_: Desktop mode, workspace layout
+
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
@@ -88,6 +92,10 @@ _Avoid_: Refresh rate, frame rate
 **Latest safe start**:
 The latest time the **compositor** estimates it can begin the remaining work and still meet the **target refresh**, allowing for uncertainty.
 _Avoid_: Presentation time
+
+**Tested terminal**:
+A terminal that delivered literal arguments and the requested folder to a real child, started in one known way. WezTerm comes first and then Foot, unless a preference says otherwise. It stays one after an update. Platelet opens shells and terminal apps only in one of these. A preference picks among them and can't add one.
+_Avoid_: Default terminal, supported emulator
 
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
@@ -232,8 +240,27 @@ _Avoid_: Flip, refresh, kernel attempt
 **Display read**:
 The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
 
+**Screenshot**:
+A still image of one monitor, a region on that monitor or one isolated window. A region uses upright pixels after monitor rotation. A window includes only its own content, even when another window covers it.
+
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
+
+**Interruption**:
+Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
+_Avoid_: Suspension, pause
+
+**Disconnect**:
+To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
+_Avoid_: Block, kick, revoke
+
+**File chooser**:
+The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
+_Avoid_: File picker, file dialog
+
+**Chooser request**:
+One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
+_Avoid_: Portal session, job
 
 **Engine**:
 The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.

@@ -33,6 +33,8 @@ pub linear struct Bus {
     priv incoming: std.bytes.Bytes
     /// The descriptors that came with the message being read, or with the one handed out last.
     priv descriptors: Vec<std.os.Fd>
+    /// The file of the message that `call_with_file` queued, until it is out.
+    priv enclosed: Vec<std.os.Fd>
     priv reading: Reading
     /// Any app may send us a message, so a larger one is passed over without being kept.
     priv largest: u64
@@ -71,6 +73,7 @@ pub fn Bus.over(move fd: std.os.Fd, largest: u64 = LARGEST_MESSAGE) -> Bus needs
         outbox: Outbox.new()
         incoming: std.bytes.Bytes.new()
         descriptors: Vec.new_linear<std.os.Fd>()
+        enclosed: Vec.new_linear<std.os.Fd>()
         reading: NEXT_MESSAGE
         largest
     }
@@ -79,8 +82,9 @@ pub fn Bus.over(move fd: std.os.Fd, largest: u64 = LARGEST_MESSAGE) -> Bus needs
 }
 
 pub fn Bus.close(move b: Bus) needs { os.Memory, std.os.Libc } {
-    let Bus { stream, descriptors, .. } = move b
+    let Bus { stream, descriptors, enclosed, .. } = move b
     descriptors.drain_with { move fd => std.os.close_quiet(move fd) }
+    enclosed.drain_with { move fd => std.os.close_quiet(move fd) }
     stream.close()
 }
 
@@ -89,7 +93,7 @@ pub fn Bus.fd(b: view Bus) -> std.os.BorrowedFd from { b } { b.stream.fd() }
 /// The read budget ran out before the socket was known empty.
 pub fn Bus.more_reads(b: Bus) -> bool { b.more_reads }
 
-pub fn Bus.wants_write(b: Bus) -> bool { !b.outbox.waiting().is_empty() }
+pub fn Bus.wants_write(b: Bus) -> bool { !b.outbox.next_part().is_empty() }
 
 /// Lists the connection for an event loop. `what` is as in `os.Listing.add`.
 pub fn Bus.watch(b: Bus, what: str, mut into: os.Listing) {
@@ -99,6 +103,13 @@ pub fn Bus.watch(b: Bus, what: str, mut into: os.Listing) {
 
 /// Queues a call and returns its serial, which the answer carries as `reply_to`.
 pub fn Bus.call(mut b: Bus, move m: wire.dbus.Message) -> u32 { b.outbox.call(move m) }
+
+/// As `call`, with `file` for the argument that `Message.push_file(0)` added. Only one file may wait at a time.
+pub fn Bus.call_with_file(mut b: Bus, move m: wire.dbus.Message, move file: std.os.Fd) -> u32 requires b.enclosed.len_linear() == 0 {
+    m.descriptors = 1
+    b.enclosed.push_linear(move file)
+    b.outbox.call_with_file(move m)
+}
 
 /// Reuse a little-endian call from Message.encode, replacing its trailing u32 arguments.
 /// A mandatory call may use the reserve. Refusal consumes neither space nor a serial.
@@ -178,8 +189,12 @@ pub fn Bus.next(mut b: Bus, mut m: wire.dbus.Message) -> bool needs { os.SocketS
         if !b.read(b.reading.wants())? { return false }
         match try { b.reading.got(b.incoming.len() - have, b.incoming, b.largest)? } catch { _ => fail .Garbled } {
             .Part => {}
-            .Unwanted => b.forget()
+            .Unwanted => {
+                b.outbox.hears_answer()
+                b.forget()
+            }
             .Whole => {
+                b.outbox.hears_answer()
                 let read = try m.read(b.incoming, b.descriptors.len_linear())
                 b.empty()
                 if read.is_ok() { return true }
@@ -203,7 +218,8 @@ pub fn Bus.close_descriptors(mut b: Bus) needs { std.os.Libc } {
     while (try b.descriptors.pop_linear()).ok() is .Some(fd) { std.os.close_quiet(move fd) }
 }
 
-priv fn Bus.is_full(b: Bus) -> bool { b.outbox.waiting().len() > MOST_UNSENT }
+/// Calls that wait behind a file go out only once we read on.
+priv fn Bus.is_full(b: Bus) -> bool { b.outbox.waiting().len() > MOST_UNSENT && b.wants_write() }
 
 /// Keeps the room for the next message, unless a picture made it large.
 priv fn Bus.empty(mut b: Bus) { if b.incoming.len() > LARGEST_MESSAGE { b.incoming = std.bytes.Bytes.new() } else { b.incoming.clear() } }
@@ -213,12 +229,15 @@ priv fn Bus.forget(mut b: Bus) needs { std.os.Libc } {
     b.close_descriptors()
 }
 
-priv fn Bus.flush(mut b: Bus) needs { os.SocketSys } fails { BusError } {
+priv fn Bus.flush(mut b: Bus) needs { os.SocketSys, std.os.Libc } fails { BusError } {
     while b.wants_write() {
-        let sent = try { b.stream.send(b.outbox.waiting(), [])? } catch {
+        let with_file = b.outbox.is_at_file()
+        let file: [i32; 1] = [if with_file { b.enclosed.view_linear()[0].borrow().raw_fd() } else { -1 }]
+        let sent = try { b.stream.send(b.outbox.next_part(), file[..if with_file { 1 } else { 0 }])? } catch {
             std.os.Errno { code } if code == std.os.EAGAIN => return
             std.os.Errno { code } => fail lost(code)
         }
+        if with_file && sent > 0 && b.enclosed.try_remove(0) is .Some(fd) { std.os.close_quiet(move fd) }
         b.outbox.sent(sent)
         b.moved += sent
     }

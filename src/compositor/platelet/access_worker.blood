@@ -1,0 +1,174 @@
+namespace platelet
+
+/// From the compositor's thread, in this order on one line. A lost edge cannot
+/// reopen anything: only a recovery with the latest epoch does.
+@derive(Copy, Eq, bind.Pack) enum AccessOrder {
+    /// A new shell's private link, which replaces the one before.
+    Shell(i32)
+    Interrupted(u64)
+    /// The interruption that began this epoch is over, and this shell takes input.
+    Recovered(u64)
+    End
+}
+
+/// Everything that outlives a shell: the pairings, their connections and the
+/// listener. The shell's end of `link` carries questions and choices only.
+linear struct Coordinator {
+    hub: AccessHub
+    link: Option<os.Packet> = .None
+    moved: u64 = 0
+    sent: pairing.Publication = pairing.Publication { revision: 0, view: pairing.View {} }
+    seen: u64 = 0
+    epoch: u64 = 0
+    /// What Core and the shell each said since `epoch` began.
+    core_ready: bool = false
+    shell_ready: bool = false
+}
+
+bundle Pairings = { pairing.Desktop, pairing.Work, pairing.Consent, pairing.Setup, pairing.Interruption, pairing.Activity }
+bundle AccessHost = { std.sys.Fs, std.os.Libc, os.SocketSys, os.Memory }
+
+fn Coordinator.open(runtime: str, folder: str) -> Coordinator needs { std.sys.Fs, std.sys.Random, std.os.Libc } {
+    Coordinator { hub: AccessHub.open(runtime, folder) }
+}
+
+fn Coordinator.close(move c: Coordinator) needs { Pairings, AccessHost } {
+    let Coordinator { hub, link, epoch, .. } = move c
+    pairing.Interruption.interrupt(epoch)
+    hub.close()
+    if move link is .Some(p) { p.close() }
+}
+
+/// Readiness belongs to one interruption and one shell. Losing either starts over.
+priv fn Coordinator.interrupt(mut c: Coordinator, epoch: u64) needs { Pairings, os.SocketSys } {
+    if epoch < c.epoch { return }
+    c.epoch = epoch
+    c.core_ready = false
+    c.shell_ready = false
+    c.hub.refuse_waiting()
+    pairing.Interruption.interrupt(epoch)
+}
+
+/// One at a time, so nothing is there to replace.
+priv fn Coordinator.keep(mut c: Coordinator, move link: os.Packet) needs { os.Memory, std.os.Libc } {
+    if std.mem.replace(mut c.link, .Some(move link)) is .Some(old) { old.close() }
+}
+
+priv fn Coordinator.drop_shell(mut c: Coordinator) needs { Pairings, AccessHost } {
+    if std.mem.replace(mut c.link, .None) is .Some(old) {
+        old.close()
+        c.interrupt(c.epoch)
+    }
+}
+
+fn Coordinator.obey(mut c: Coordinator, order: AccessOrder) needs { Pairings, AccessHost } {
+    match order {
+        .Shell(fd) => {
+            c.drop_shell()
+            c.interrupt(c.epoch)
+            if (try os.Packet.adopt(std.os.from_raw(fd), pairing.LINK_BYTES)) is .Ok(p) { c.keep(move p) }
+            c.sent = pairing.Publication { revision: 0, view: pairing.View {} }
+            c.seen = 0
+        }
+        .Interrupted(epoch) => c.interrupt(epoch)
+        .Recovered(epoch) => {
+            if epoch == c.epoch { c.core_ready = true }
+            c.recover()
+        }
+        .End => {}
+    }
+}
+
+/// Both must speak of the latest interruption.
+priv fn Coordinator.recover(mut c: Coordinator) needs { pairing.Interruption } {
+    if c.link.is_some() && c.core_ready && c.shell_ready { let _ = pairing.Interruption.recover(c.epoch) }
+}
+
+priv fn Coordinator.choose(mut c: Coordinator, word: pairing.ShellWord) needs { Pairings, os.SocketSys } {
+    match word {
+        .Seen(revision) => c.seen = revision
+        .Answer { id, approve } => { let _ = pairing.Consent.answer(id, approve) }
+        .Disconnect(id) => { let _ = pairing.Activity.disconnect(id) }
+        .DisconnectAll => {
+            c.hub.refuse_waiting()
+            let _ = pairing.Activity.disconnect_all()
+        }
+        .Resume(id) => { let _ = pairing.Activity.resume(id) }
+        .Enable(on) => {
+            if !on { c.hub.refuse_waiting() }
+            let _ = pairing.Activity.set_enabled(on)
+        }
+        .Ready(epoch) => {
+            if epoch == c.epoch { c.shell_ready = true }
+            c.recover()
+        }
+    }
+}
+
+/// A few at a time. More keep the link readable, so the next turn follows at once.
+priv fn Coordinator.hear_shell(mut c: Coordinator) needs { Pairings, AccessHost } {
+    for _ in 0..16 {
+        let .Some(link) = std.mem.replace(mut c.link, .None) else { return }
+        let heard: Result<(pairing.ShellWord, Option<std.os.Fd>), os.PacketError> = try link.receive({ bytes, files => if files == 0 { pairing.unseal(bytes) } else { .None } })
+        c.keep(move link)
+        match move heard {
+            .Ok((word, file)) => {
+                if move file is .Some(fd) { std.os.close_quiet(move fd) }
+                c.moved += 1
+                c.choose(word)
+            }
+            .Err(.Empty) => return
+            .Err(.Broken) => { c.drop_shell(); return }
+        }
+    }
+}
+
+/// At most one view is on its way, so this never waits for room.
+priv fn Coordinator.publish(mut c: Coordinator) needs { Pairings, AccessHost } {
+    if c.link.is_none() || c.seen != c.sent.revision { return }
+    let view = pairing.Activity.view()
+    if c.sent.revision != 0 && view == c.sent.view { return }
+    c.sent = pairing.Publication { revision: c.sent.revision + 1, view: move view }
+    let .Some(bytes) = pairing.seal(c.sent) else { c.drop_shell(); return }
+    let .Some(link) = std.mem.replace(mut c.link, .None) else { return }
+    let sent = link.send(bytes)
+    c.keep(move link)
+    if !sent { c.drop_shell() }
+}
+
+/// Orders come first, so no request outruns an interruption that is already here.
+fn Coordinator.turn(mut c: Coordinator, now: u64) needs { Pairings, AccessHost } {
+    c.hear_shell()
+    c.hub.turn(now)
+    c.publish()
+}
+
+fn Coordinator.list(c: Coordinator, mut into: os.Listing) {
+    c.hub.list(mut into)
+    if c.link is .Some(p) { into.add("the shell's integrations", p.fd().raw_fd(), c.moved) }
+}
+
+/// The login's authorization worker. It ends with the login and confirms that
+/// every connection was closed.
+fn serve_access(mut helper: os.Helper, runtime: str, root: str) needs { std.sys.Random, AccessHost, os.Waiting, os.Polling } fails { events.Sleepless } {
+    let folder = account_dir(root)
+    provide { pairing.Session(if folder.is_empty() { "" } else { "$folder/account" }) } {
+        let c = Coordinator.open(runtime, folder)
+        defer c.close()
+        let listing = os.Listing.new()
+        while !helper.is_over() {
+            listing.clear()
+            for i in 0..64u64 {
+                let next: Option<AccessOrder> = helper.next()
+                let .Some(order) = next else { break }
+                if order == .End { return }
+                c.obey(order)
+                if i == 63 { listing.run_now() }
+            }
+            c.turn(os.Polling.now())
+            helper.list("the compositor", mut listing)
+            c.list(mut listing)
+            listing.rest(.None)?
+        }
+    }
+}

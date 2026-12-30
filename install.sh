@@ -21,7 +21,7 @@ usr/lib/systemd/user/platelet.service
 usr/lib/systemd/user/platelet-session.target
 usr/share/licenses/platelet/LICENSES
 usr/share/xdg-desktop-portal/platelet-portals.conf
-usr/share/xdg-desktop-portal/portals/platelet.portal
+usr/share/xdg-desktop-portal/portals/platelet-sharing.portal
 usr/share/wayland-sessions/platelet.desktop'
 sums=usr/lib/platelet/sums
 
@@ -200,7 +200,7 @@ build() {
     cp "$ours/platelet.service" "$ours/platelet-session.target" "$tree/usr/lib/systemd/user/"
     cp "$ours/platelet.desktop" "$tree/usr/share/wayland-sessions/"
     cp "$ours/platelet-portals.conf" "$tree/usr/share/xdg-desktop-portal/"
-    cp "$ours/platelet.portal" "$tree/usr/share/xdg-desktop-portal/portals/"
+    cp "$ours/platelet-sharing.portal" "$tree/usr/share/xdg-desktop-portal/portals/"
     find LICENSE licenses -type f > "$work/licenses"
     LC_ALL=C sort "$work/licenses" > "$work/sorted"
     while IFS= read -r file; do
