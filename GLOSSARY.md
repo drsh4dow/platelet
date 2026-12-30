@@ -17,7 +17,7 @@ A **floating window** that a person dragged to an edge or corner of a monitor, s
 _Avoid_: Tiled window, docked window
 
 **Snap area**:
-The half or quarter of a monitor, clear of panels, that a window would fill if the person let go of it now. It is marked over the windows for as long as that is so.
+The half or quarter of a monitor, or at the top edge all of it, clear of panels, that a window would fill if the person let go of it now. It is marked under that window and over all others for as long as that is so.
 _Avoid_: Drop zone, preview window
 
 **Desktop layout**:
