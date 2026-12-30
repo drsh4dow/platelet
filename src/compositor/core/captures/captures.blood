@@ -1,18 +1,10 @@
 namespace core.captures
 
-/// The trusted endpoint resolves the picker connection. An app's name, PID or request
-/// payload cannot identify the shell.
-@derive(Copy, Eq, Show) pub struct Question { pub number: u64, pub audience: wire.capture.Audience, pub sources: u32 = 0 }
-
-/// This queue is private to the sharing layer. Ordinary Wayland connections cannot post here.
-/// `Chosen` requires a physical choice in the trusted picker. A portal request only asks.
-@derive(Eq) pub enum Event {
-    Ask { stream: wire.capture.Stream, sources: u32 }
-    Chosen { shell: core.ClientId, grant: wire.capture.Grant, indicator: Option<wire.capture.Stream> = .None }
-    Stop { request: u64 }
+/// What the portal and the reader of the private picture say. The layer keeps its connections private, so no
+/// ordinary Wayland connection can post here. Asking gives no access: only a person's answer in the shell does.
+@derive(Copy, Eq) pub enum Event {
+    /// The portal or the reader is gone.
     Lost
-    Ready(wire.capture.Frame)
-    Retired(wire.capture.Receipt)
     /// The portal asks for one window. The person chooses it in the shell.
     Share { stream: wire.capture.Stream, cursor: wire.capture.Cursor }
     /// Whoever asked for it needs it no more.
@@ -24,37 +16,14 @@ namespace core.captures
     Room { stream: wire.capture.Stream, number: u64 }
 }
 
-/// One final attempt with exactly these bytes. Nothing has been published yet.
-pub linear struct Transfer { priv reader: wire.capture.Reader, priv frame: wire.capture.Frame }
-
-/// Even after loss of contact, keep ownership of the private frame until positive retirement.
-pub struct Submission { priv held: Option<wire.capture.Frame>, priv written: Option<wire.capture.Reader> }
-
-pub fn Transfer.decline(move t: Transfer) -> Submission {
-    let Transfer { .. } = move t
-    Submission { held: .None, written: .None }
-}
-
-/// Under the storage owner's lock, check the current grant and the independently resolved
-/// destination immediately before the write. No queued permission survives that check.
-pub fn Transfer.write(move t: Transfer, access: wire.capture.Access, target: wire.capture.Target, mut into: [u8]) -> Submission {
-    let Transfer { reader, frame } = move t
-    if !reader.write(frame, access, target, mut into) { return Submission { held: .None, written: .None } }
-    Submission { held: .Some(move frame), written: .Some(reader) }
-}
-
-/// A worker might have committed. Do not count success, retry, or free either end.
-pub fn Transfer.uncertain(move t: Transfer) -> Submission {
-    let Transfer { frame, .. } = move t
-    Submission { held: .Some(move frame), written: .None }
-}
-
-priv const CHOICE_NS: u64 = 120_000_000_000
-
-@derive(Eq, Show) priv struct Picker {
-    expires: Option<u64> = .None
-    offer: Option<Offer> = .None
-    question: Question
+/// The question that a person is asked, from the first window that it offers to the end of the share.
+@derive(Eq, Show) priv struct Question {
+    number: u64
+    stream: wire.capture.Stream
+    offer: Offer
+    /// An answer counts until then.
+    expires: u64
+    /// Whoever asks the person. The connection decides that, and not an app's name, PID or request.
     shell: core.ClientId
     life: core.apps.Life
     lock: core.lock.Lock
@@ -62,9 +31,8 @@ priv const CHOICE_NS: u64 = 120_000_000_000
 
 @derive(Eq) pub struct Captures {
     priv last: u64 = 0
-    priv picker: Option<Picker> = .None
+    priv question: Option<Question> = .None
     priv reader: wire.capture.Reader = wire.capture.Reader.new()
-    priv held: Option<wire.capture.Frame> = .None
     priv finished: bool = false
     priv waiting: bool = false
     /// News about a shared window for `Core.advance_share`.
@@ -77,18 +45,18 @@ pub fn Captures.new() -> Captures { Captures { studio: Studio.new() } }
 pub fn Captures.progress(c: Captures) -> view wire.capture.Progress { c.reader.progress() }
 pub fn Captures.pending(c: Captures) -> Option<wire.capture.Receipt> { c.reader.pending() }
 pub fn Captures.deadline(c: Captures) -> Option<u64> {
-    let p = c.picker?
+    let q = c.question?
     if c.reader.active() is .Some(g) { return .Some(g.until_ns) }
-    .Some(p.expires ?? 0)
+    .Some(q.expires)
 }
 
 /// Keep a covered window current only while it has a matching grant. A minimized one is not drawn for anybody.
 pub fn Captures.follows(c: Captures, w: core.desk.Window) -> bool {
-    c.picker.is_some() && !w.is_minimized() && c.reader.active() is .Some(g) && g.selection.source is .Window { window, owner, picture, .. } && window == w.id.raw && owner == w.client.raw && picture == w.picture.key.life
+    c.question.is_some() && !w.is_minimized() && c.reader.active() is .Some(g) && is_of(g.selection.source, w)
 }
 
 pub fn Captures.stop(mut c: Captures) {
-    c.picker = .None
+    c.question = .None
     c.reader.stop()
 }
 
@@ -97,92 +65,40 @@ pub fn Captures.cancel_choice(mut c: Captures) { if c.reader.active().is_none() 
 
 pub fn Captures.finish(mut c: Captures) { c.stop(); c.finished = true }
 
-pub fn Captures.ask(mut c: Captures, apps: core.apps.Apps, lock: core.lock.Lock, monitors: core.frame.Monitors, audience: wire.capture.Audience, sources: u32 = 0) -> bool needs { core.Sharing } {
-    if c.finished || c.picker.is_some() || c.pending().is_some() || lock.locked || monitors.are_paused() || c.last == std.u64.MAX { return false }
-    if audience is .Portal(stream) {
-        if !stream.valid() || sources == 0 || sources > 3 { return false }
-    }
-    c.last += 1
-    let question = Question { number: c.last, audience, sources }
-    let .Some(shell) = core.Sharing.choose(question) else { return false }
-    let .Some(life) = apps.picker(shell) else { return false }
-    c.picker = .Some(Picker { question, shell, life, lock })
-    true
-}
-
-/// Loss of the picker or even an intervening lock/unlock invalidates its answer.
+/// Loss of the shell or even an intervening lock/unlock invalidates its answer.
 pub fn Captures.settle(mut c: Captures, apps: core.apps.Apps, lock: core.lock.Lock, monitors: core.frame.Monitors) {
-    let .Some(p) = c.picker else { return }
-    if p.lock != lock || lock.locked || monitors.are_paused() || apps.picker(p.shell) != .Some(p.life) { c.stop() }
+    let .Some(q) = c.question else { return }
+    if q.lock != lock || lock.locked || monitors.are_paused() || apps.picker(q.shell) != .Some(q.life) { c.stop() }
 }
 
 /// Do this before looking at covered windows. Even a lock that comes and goes
 /// between turns invalidates the previous choice.
 pub fn Captures.before_frame(mut c: Captures, apps: core.apps.Apps, lock: core.lock.Lock, monitors: core.frame.Monitors, now: u64) {
-    if c.picker.is_none() { return }
+    if c.question.is_none() { return }
     c.settle(apps, lock, monitors)
-    if c.picker is .Some(p) && p.expires.is_none() { c.picker = .Some(Picker { expires: .Some(now.saturating_add(CHOICE_NS)), ..p }) }
     if c.deadline() is .Some(at) && now >= at { c.stop() }
 }
 
-/// Drain at most one optional sample per turn, after input, disconnects and picture changes.
-/// The layer keeps its wake source ready while anything remains. A stop also closes Access
-/// synchronously, even when an older sample is first in the queue.
-pub fn Captures.turn(mut c: Captures, apps: core.apps.Apps, lock: core.lock.Lock, monitors: core.frame.Monitors, outputs: core.outputs.Outputs, desk: core.desk.Desk, pictures: core.pictures.Pictures, surfaces: core.surfaces.Surfaces, textures: core.frame.Textures, now: u64) needs { core.Sharing } {
-    if c.picker.is_none() && !c.waiting { return }
+/// Takes one event per turn, after input, disconnects and picture changes.
+/// The layer keeps its wake source ready while anything remains.
+pub fn Captures.turn(mut c: Captures, apps: core.apps.Apps, lock: core.lock.Lock, monitors: core.frame.Monitors, desk: core.desk.Desk, now: u64) needs { core.Sharing } {
+    if c.question.is_none() && !c.waiting { return }
     c.before_frame(apps, lock, monitors, now)
     c.check_offer(desk)
     if c.reader.active() is .Some(grant) {
-        match grant.selection.source {
-            .Monitor { output, generation, .. } => if outputs.key(core.OutputId { raw: output }).life != generation { c.stop() }
-            .Window { window, .. } => if !(desk.window(core.desk.WindowId { raw: window }) is .Some(w) && c.follows(w)) { c.stop() }
-        }
+        let kept = desk.window(core.desk.WindowId { raw: grant.selection.source.window }) is .Some(w) && c.follows(w)
+        if !kept { c.stop() }
     }
     if !c.waiting { return }
     c.waiting = false
     let .Some(event) = core.Sharing.capture() else { return }
-    match move event {
-        .Ask { stream, sources } => if c.ask(apps, lock, monitors, .Portal(stream), sources) { c.before_frame(apps, lock, monitors, now) }
-        .Lost => c.stop()
-        .Stop { request } => if request == c.last { c.stop() }
-        .Retired(receipt) => { let _ = c.retire(receipt) }
-        .Share { stream, cursor } => c.news = .Some(.Share { stream, cursor })
-        .Unshare(stream) => c.news = .Some(.Unshare(stream))
-        .Copied(number) => c.news = .Some(.Copied(number))
-        .Unread(number) => c.news = .Some(.Unread(number))
-        .Room { stream, number } => c.news = .Some(.Room { stream, number })
-        .Chosen { shell, grant, indicator } => {
-            let .Some(p) = c.picker else { return }
-            if p.offer.is_some() || grant.request != p.question.number || shell != p.shell || c.reader.active().is_some() { return }
-            if !grant.recipients.matches(p.question.audience) || now >= grant.until_ns || grant.selection.cursor != .Hidden { c.stop(); return }
-            if grant.recipients is .Portal(stream) && (indicator != .Some(stream) || !wire.cast.allows(p.question.sources, grant.selection.source)) { c.stop(); return }
-            if current(grant.selection.source, monitors, outputs, desk, pictures, surfaces, textures) != .Some(grant.selection.revision) || !c.reader.start(grant) { c.stop() }
-        }
-        .Ready(frame) => {
-            let .Some(grant) = c.reader.active() else { return }
-            if frame.sample.grant != grant { return }
-            let actual = frame.sample.actual
-            if actual.source != grant.selection.source || current(actual.source, monitors, outputs, desk, pictures, surfaces, textures) != .Some(actual.revision) { return }
-            if !c.reader.reserve(frame, now) { return }
-            let receipt = frame.sample.receipt()
-            let Submission { held, written } = core.Sharing.deliver(Transfer { reader: c.reader.clone(), frame: move frame })
-            c.held = move held
-            if written is .Some(reader) {
-                c.reader = reader
-                if c.reader.active().is_none() { c.stop() }
-            } else {
-                // Only a positive refusal before submission cancels the reservation.
-                if c.held.is_none() { let _ = c.reader.retire(receipt) }
-                c.stop()
-            }
-        }
-    }
+    if event == .Lost { c.stop() } else { c.news = .Some(event) }
 }
 
 pub fn Captures.window_grant(c: Captures, apps: core.apps.Apps, lock: core.lock.Lock, now_ns: u64) -> Option<wire.capture.Grant> {
-    let picker = c.picker?
-    if picker.lock != lock || apps.picker(picker.shell) != .Some(picker.life) || c.pending().is_some() { return .None }
+    let q = c.question?
+    if q.lock != lock || apps.picker(q.shell) != .Some(q.life) || c.pending().is_some() { return .None }
     let grant = c.reader.active()?
-    if now_ns >= grant.until_ns || !(grant.selection.source is .Window { .. }) { return .None }
+    if now_ns >= grant.until_ns { return .None }
     .Some(grant)
 }

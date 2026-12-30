@@ -204,6 +204,10 @@ _Avoid_: Shortcut, hotkey, combo
 The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
 _Avoid_: Shell, compositor
 
+**Preference proposal**:
+A change to one preference that a control such as Settings asks for, together with what the control showed at that time. The desktop refuses it if that preference has changed since, so nobody's newer choice is lost.
+_Avoid_: Draft edit, patch
+
 **Login session**:
 One person's stay at one screen and keyboard, from logging in to logging out, as systemd-logind records it. The **compositor** takes over the display on its behalf.
 _Avoid_: Seat, user session
@@ -381,3 +385,11 @@ _Avoid_: Display name, title
 **Reading**:
 One request for what is in a folder, from its start to its single end. What it tells is a hint about that moment and never a permission to change a file. After a person goes elsewhere, nothing of an older reading shows.
 _Avoid_: Scan, listing, snapshot
+
+**Wi-Fi network**:
+All access points in reach with one name and one kind of protection. People join it, not one of its access points.
+_Avoid_: SSID, access point, hotspot
+
+**Saved network**:
+A **Wi-Fi network** whose password the computer remembers. It becomes one only once joining it worked, and stops being one when a person forgets it.
+_Avoid_: Known network, connection profile
