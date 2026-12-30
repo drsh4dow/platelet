@@ -1,0 +1,389 @@
+namespace core
+
+/// The one gesture that integrations may have going at a time. All of them share
+/// the person's pointer and keyboard, so the next call waits until this one is over.
+@derive(Eq) struct Hand {
+    priv lead: Option<Lead> = .None
+    priv step: u64 = 0
+    priv due: u64 = 0
+    /// Down now, and this gesture alone lets go of them. The last one goes up first.
+    priv button: Option<u32> = .None
+    priv keys: Vec<u32> = []
+    /// A call that waits for something besides its turn is looked at again then.
+    priv again: Option<u64> = .None
+    /// When a person last did something with a keyboard, and with a mouse or touchpad.
+    priv typed_ns: Option<u64> = .None
+    priv moved_ns: Option<u64> = .None
+}
+
+/// The call that it belongs to. `to` hears its keys.
+@derive(Eq) priv struct Lead { number: u64, ask: wire.agent.Ask, to: core.surfaces.SurfaceId = core.input.NOBODY }
+
+/// When the next step is due. `again` repeats this one, because the app is not ready for it.
+@derive(Copy) priv struct Next { due: u64, again: bool = false }
+
+/// What comes of a call that could be the next gesture.
+priv enum Start { Wait, Over(AgentAnswer), Goes(Lead) }
+
+/// A person who did something this recently is still at it, also between two letters.
+const AT_IT_NS: u64 = 1_000_000_000
+/// How often a call looks whether what it waits for is there.
+priv const LOOK_AGAIN_NS: u64 = 8_000_000
+/// Toolkits take a press for a click, and two for a double click, at any pace up to this one.
+priv const PACE_NS: u64 = 16_000_000
+priv const HOLD_NS: u64 = 24_000_000
+priv const LETTERS_PER_STEP: u64 = 4
+priv const DRAG_MOVES: u64 = 8
+/// How long the app under a drag may take to say whether it wants what is dragged.
+priv const DRAG_WAITS: u64 = 30
+
+fn Hand.wake(h: Hand) -> Option<u64> { if h.lead.is_some() { .Some(h.due) } else { h.again } }
+
+fn Hand.leads(h: Hand, number: u64) -> bool { h.lead is .Some(l) && l.number == number }
+
+fn Hand.button(h: Hand) -> Option<u32> { h.button }
+
+fn uses_hand(ask: wire.agent.Ask) -> bool { ask is .Point { .. } | .Click { .. } | .Scroll { .. } | .Drag { .. } | .Type { .. } | .Press { .. } }
+
+priv fn uses_keys(ask: wire.agent.Ask) -> bool { ask is .Type { .. } | .Press { .. } }
+
+/// The most that a gesture takes if nothing holds it up. It only starts with that much time left.
+priv fn time_for(ask: wire.agent.Ask) -> u64 {
+    match ask {
+        .Click { count, .. } => count.to_u64() * (PACE_NS + HOLD_NS) + PACE_NS
+        .Scroll { right, down, .. } => (std.num.max(right.abs(), down.abs()).to_u64() + 1) * PACE_NS
+        .Drag { .. } => (DRAG_MOVES + DRAG_WAITS + 4) * PACE_NS
+        .Type { text, .. } => (text.len() / LETTERS_PER_STEP + 1) * LOOK_AGAIN_NS
+        _ => PACE_NS + HOLD_NS
+    }
+}
+
+/// Before the desktop or any app hears of what a person does. If it is about the
+/// same thing as the gesture, that one is over first and has let go of everything.
+fn Core.yields(mut c: Core, e: SeatEvent) needs { Clients } {
+    let ends = c.hand.lead is .Some(l) && conflicts(e, l)
+    match e {
+        .Key { code, at_ns, .. } => { if core.input.adjustment(code).is_none() { c.hand.typed_ns = .Some(at_ns) } }
+        .Button { at_ns, .. } | .Move { at_ns, .. } | .Wheel { at_ns, .. } | .Scroll { at_ns, .. } | .ScrollEnd { at_ns } | .SwipeStart { at_ns, .. } | .Swipe { at_ns, .. } | .SwipeEnd { at_ns, .. } => { c.hand.moved_ns = .Some(at_ns) }
+        .Paused | .Resumed => {}
+    }
+    if ends { c.let_go() }
+}
+
+/// Typing goes on while a person moves the mouse or scrolls, and scrolling while
+/// they type. A click moves the keyboard, and a modifier changes what a click means.
+priv fn conflicts(e: SeatEvent, l: Lead) -> bool {
+    let typing = uses_keys(l.ask)
+    match e {
+        .Key { code, down, .. } => {
+            if core.input.adjustment(code).is_some() { return false }
+            typing || down && (code == ESCAPE_KEY || core.input.is_modifier(code) || l.ask is .Click { .. } | .Drag { .. })
+        }
+        .Button { .. } | .Paused => true
+        .Resumed => false
+        _ => !typing
+    }
+}
+
+priv const ESCAPE_KEY: u32 = 1
+
+/// Ends the gesture wherever it is. Whoever heard a key or button go down hears it
+/// go up, and what was dragged goes back instead of being dropped.
+fn Core.let_go(mut c: Core) needs { Clients } {
+    let .Some(l) = std.mem.replace(mut c.hand.lead, .None) else { return }
+    let at_ns = c.hand.due
+    if std.mem.replace(mut c.hand.button, .None) is .Some(code) {
+        if c.data.dragging() { c.data.cancel_drag(mut c.apps) }
+        c.input.drop_button(mut c.apps, mut c.desk, c.pointer, c.toplevels, code, at_ns)
+    }
+    while (try c.hand.keys.pop()) is .Ok(code) { c.input.hand_key(mut c.apps, code, false, at_ns) }
+    c.input.end_hand()
+    c.calls.finish(l.number, .Refused(.Interrupted))
+}
+
+/// Asked whenever it may have changed who hears the keyboard, before anyone new hears it.
+fn Core.keep_hand(mut c: Core, keys: core.surfaces.SurfaceId) -> bool needs { Clients } {
+    let .Some(l) = c.hand.lead else { return true }
+    if !c.lock.locked && !c.monitors.are_paused() && (!uses_keys(l.ask) || l.to == keys) { return true }
+    c.let_go()
+    false
+}
+
+/// Once per turn, after the person's own input and after every call was checked again.
+fn Core.work_hand(mut c: Core, now: u64) needs { Clients, Programs, Sharing } {
+    if c.hand.lead is .Some(l) {
+        if !c.serves(l.number) { c.let_go(); c.point() } else if now >= c.hand.due { c.go_on(now); c.point() }
+    }
+    c.hand.again = .None
+    while c.hand.lead.is_none() {
+        let .Some(i) = c.calls.open.find_index({ s => s.answer.is_none() && s.started && uses_hand(s.asked.ask) }) else { return }
+        let (number, until) = (c.calls.open[i].asked.number, c.calls.open[i].until)
+        let ask = c.calls.open[i].asked.ask.clone()
+        // Its whole gesture has to fit, so that nothing is left half done.
+        if now.saturating_add(time_for(ask)) >= until { c.calls.finish(number, .Refused(.Late)); continue }
+        match c.start(number, ask, now) {
+            .Wait => { c.hand.again = .Some(now + LOOK_AGAIN_NS); return }
+            .Over(answer) => c.calls.finish(number, answer)
+            .Goes(lead) => { c.hand.lead = .Some(lead); c.hand.step = 0; c.hand.due = now; c.go_on(now); c.point() }
+        }
+    }
+}
+
+priv fn recent(at: Option<u64>, now: u64) -> bool { at is .Some(t) && now.saturating_sub(t) < AT_IT_NS }
+
+/// Whether something of the person's own is in the way. Nobody else drags, picks or starts to type here.
+priv fn Core.occupied(c: Core, now: u64, keys: bool) -> bool {
+    if c.agency.handoff != .Free || c.screenshots.picker.is_some() || c.input.dragging().is_some() || c.data.dragging() { return true }
+    if keys { return !c.agency.physical.neutral() || recent(c.hand.typed_ns, now) || c.input.in_hand() || c.input.composes() }
+    c.agency.physical.slides() || c.input.keeps().is_some() || c.input.holds_modifier() || recent(c.hand.moved_ns, now)
+}
+
+priv fn Core.start(mut c: Core, number: u64, ask: wire.agent.Ask, now: u64) -> Start needs { Clients, Programs, Sharing } {
+    // The launcher is about to come up, or X11 to move its focus. What is typed now would go astray.
+    if uses_keys(ask) && (c.early_hearer().is_some() || c.x11.is_focusing()) { return .Wait }
+    if c.occupied(now, uses_keys(ask)) { return .Over(.Refused(.Person)) }
+    c.changed_focus()
+    let lead = Lead { number, ask: ask.clone() }
+    let refusal: Option<wire.agent.Refusal> = match ask {
+        .Point { at } | .Scroll { at, .. } => c.misplaced(at, true)
+        .Click { at, .. } => first(c.misplaced(at, true), c.steals(at, now))
+        .Drag { from, to, .. } => first(c.misplaced(from, true), first(c.misplaced(to, true), c.steals(from, now)))
+        .Press { window, keys } => {
+            let .Some(chord) = settings.Chord.pressed(keys) else { return .Over(.Refused(.Invalid)) }
+            if c.settings.keys.get(chord) is .Some(action) && !(action is .Nothing) { return .Over(c.act_for_hand(action.to_owned(), window)) }
+            if core.input.is_reserved(chord, c.desk.is_empty()) || core.input.adjustment(chord.code).is_some() { return .Over(.Refused(.Impossible)) }
+            match c.listener(window) { .Ok(to) => { lead.to = to; .None }, .Err(r) => .Some(r) }
+        }
+        .Type { window, .. } => match c.listener(window) { .Ok(to) => { lead.to = to; .None }, .Err(r) => .Some(r) }
+        _ => .Some(.Invalid)
+    }
+    if refusal is .Some(r) { return .Over(.Refused(r)) }
+    if uses_keys(ask) { c.input.begin_hand() }
+    .Goes(lead)
+}
+
+/// The desktop's own shortcuts do what they do for the person. Those that change
+/// the focused window need it by name, because another one can have the focus by now.
+priv fn Core.act_for_hand(mut c: Core, action: settings.Action, window: Option<wire.agent.Sight>) -> AgentAnswer needs { Clients, Programs, Sharing } {
+    let of_window = action is .MoveToWorkspace(_) | .Swap(_) | .FlipSplit | .ToggleFloating | .Fullscreen | .CloseWindow | .MoveToScratchpad | .MoveToMonitor(_)
+    if window is .Some(sight) {
+        if !(c.still_seen(sight, of_window) is .Some(w) && c.desk.focus() is .Some(f) && f.id == w.id) { return .Refused(.Stale) }
+    } else if of_window { return .Refused(.Stale) }
+    match c.act(action) {
+        .Done | .Queued => .Text(DONE)
+        .Refused(.Busy) => .Refused(.Busy)
+        _ => .Refused(.Impossible)
+    }
+}
+
+priv fn first(a: Option<wire.agent.Refusal>, b: Option<wire.agent.Refusal>) -> Option<wire.agent.Refusal> { if a.is_some() { a } else { b } }
+
+priv const DONE: str = "Done. Look again to see what came of it."
+
+/// The surface that hears keys, if it belongs to that window, or to a menu of the shell without one.
+priv fn Core.listener(c: Core, window: Option<wire.agent.Sight>) -> Result<core.surfaces.SurfaceId, wire.agent.Refusal> {
+    let keys = core.input.aim(c).keys
+    let panel = c.panels.keyboard(c.desk)
+    if panel is .Some(surface) && c.panels.is_prompt(surface) { return .Err(.Person) }
+    match window {
+        .Some(sight) => {
+            let .Some(w) = c.still_seen(sight, false) else { return .Err(.Stale) }
+            if panel.is_some() || !(c.desk.focus() is .Some(f) && f.id == w.id) { return .Err(.Stale) }
+        }
+        .None => if panel != .Some(keys) { return .Err(.Stale) }
+    }
+    if keys == core.input.NOBODY || c.input.typed_to() != keys || c.input.asks_secret() { return .Err(.Impossible) }
+    let .Some(s) = c.surfaces.get(keys) else { return .Err(.Stale) }
+    if c.input.has_keyboard(s.client) { .Ok(keys) } else { .Err(.Impossible) }
+}
+
+/// A click takes the keyboard along, and a person who types would go on in another window.
+priv fn Core.steals(c: Core, at: wire.agent.Spot, now: u64) -> Option<wire.agent.Refusal> {
+    let stays = at.window is .Some(s) && c.desk.focus() is .Some(f) && f.id.raw == s.id && c.panels.keyboard(c.desk).is_none()
+    if !stays && (recent(c.hand.typed_ns, now) || c.input.in_hand()) { .Some(.Person) } else { .None }
+}
+
+/// Moves nothing. Whether a mouse at that place would be heard by whom the integration means.
+priv fn Core.misplaced(mut c: Core, at: wire.agent.Spot, whole: bool) -> Option<wire.agent.Refusal> {
+    if at.window is .Some(sight) && c.still_seen(sight, whole).is_none() { return .Some(.Stale) }
+    if c.input.captured() { return .Some(.Impossible) }
+    let before = c.pointer.clone()
+    let there = c.stands_at(at)
+    let a = core.input.aim(c)
+    c.pointer = before
+    if !there { return .Some(.Impossible) }
+    c.means(at, a)
+}
+
+/// Whom a press here reaches.
+priv fn Core.means(c: Core, at: wire.agent.Spot, a: core.input.Aim) -> Option<wire.agent.Refusal> {
+    if a.panel is .Some(key) && c.panels.get(key) is .Some(q) && q.is_prompt { return .Some(.Person) }
+    let hits = if at.window is .Some(s) { a.window is .Some(id) && id.raw == s.id } else { a.window.is_none() && a.panel.is_some() }
+    if !hits { return .Some(.Stale) }
+    if a.mouse == core.input.NOBODY { .Some(.Impossible) } else { .None }
+}
+
+/// False if no monitor shows that place. The middle of a pixel is never on an edge.
+priv fn Core.stands_at(mut c: Core, at: wire.agent.Spot) -> bool {
+    let .Some((x, y)) = c.pointer.at() else { return false }
+    let (to_x, to_y) = (at.x.to_f64() + 0.5, at.y.to_f64() + 0.5)
+    c.pointer.move_by((to_x - x).to_f32(), (to_y - y).to_f32(), c.monitors.all())
+    let .Some((now_x, now_y)) = c.pointer.at() else { return false }
+    std.f64.abs(now_x - to_x) < 0.5 && std.f64.abs(now_y - to_y) < 0.5
+}
+
+priv fn Core.moves_hand(mut c: Core, at: wire.agent.Spot, now: u64) needs { Clients } {
+    let .Some((x, y)) = c.pointer.at() else { return }
+    let (dx, dy) = ((at.x.to_f64() + 0.5 - x).to_f32(), (at.y.to_f64() + 0.5 - y).to_f32())
+    c.moves(.Move { dx, dy, raw_dx: dx, raw_dy: dy, at_ns: now })
+    c.input.follow_drag(mut c.desk, c.pointer, c.toplevels)
+    c.point()
+}
+
+/// One step of the gesture. The target is looked at again before each new press,
+/// and never before letting go.
+priv fn Core.go_on(mut c: Core, now: u64) needs { Clients, Sharing } {
+    let .Some(l) = c.hand.lead.clone() else { return }
+    c.changed_focus()
+    let next: Option<Next> = match l.ask {
+        .Point { at } => { c.moves_hand(at, now); .None }
+        .Click { at, button, count } => c.click_on(l, at, code_of(button), count, now)
+        .Scroll { at, right, down } => c.scroll_on(l, at, right, down, now)
+        .Drag { from, to, button } => c.drag_on(l, from, to, code_of(button), now)
+        .Type { window, text } => c.type_on(l, window, text, now)
+        .Press { window, keys } => c.press_on(l, window, keys, now)
+        _ => .None
+    }
+    // It can have ended meanwhile, by what it did itself.
+    if !c.hand.leads(l.number) { return }
+    if next is .Some(n) {
+        c.hand.due = n.due
+        if !n.again { c.hand.step += 1 }
+        return
+    }
+    c.hand.lead = .None
+    c.input.end_hand()
+    c.calls.finish(l.number, .Text(DONE))
+}
+
+priv fn code_of(button: wire.agent.Button) -> u32 { match button { .Left => 272, .Right => 273, .Middle => 274 } }
+
+priv fn Core.presses(mut c: Core, code: u32, now: u64) needs { Clients, Sharing } {
+    c.hand.button = .Some(code)
+    c.input.forget_press()
+    c.activation.cancel()
+    c.clicked()
+    c.input.hand_button(mut c.apps, code, true, now)
+}
+
+/// As when a person lets go: this is what drops, and what ends a move of a window.
+priv fn Core.releases(mut c: Core, code: u32, now: u64) needs { Clients } {
+    c.hand.button = .None
+    let e = SeatEvent.Button { code, down: false, at_ns: now }
+    if c.input.intercept(mut c.desk, c.pointer, c.toplevels, e) { c.point(); return }
+    c.point()
+    if c.data.intercept(mut c.apps, e) { return }
+    c.input.hand_button(mut c.apps, code, false, now)
+}
+
+priv fn Core.click_on(mut c: Core, l: Lead, at: wire.agent.Spot, code: u32, count: u32, now: u64) -> Option<Next> needs { Clients, Sharing } {
+    if c.hand.step == 0 { c.moves_hand(at, now); return .Some(Next { due: now + PACE_NS }) }
+    if c.hand.step % 2 == 0 {
+        c.releases(code, now)
+        return if c.hand.step / 2 >= count.to_u64() { .None } else { .Some(Next { due: now + PACE_NS }) }
+    }
+    // The first click can change the window, such as a double click on its title bar does.
+    if c.misplaced(at, c.hand.step == 1).is_some() { c.let_go(); return .None }
+    c.presses(code, now)
+    .Some(Next { due: now + HOLD_NS })
+}
+
+priv fn Core.scroll_on(mut c: Core, l: Lead, at: wire.agent.Spot, right: i32, down: i32, now: u64) -> Option<Next> needs { Clients } {
+    if c.hand.step == 0 { c.moves_hand(at, now); return .Some(Next { due: now + PACE_NS }) }
+    if c.misplaced(at, true).is_some() { c.let_go(); return .None }
+    let part = c.hand.step.to_i32()
+    c.input.hand_wheel(mut c.apps, notch(right, part), notch(down, part), now)
+    if part >= right.abs() && part >= down.abs() { .None } else { .Some(Next { due: now + PACE_NS }) }
+}
+
+priv fn notch(all: i32, part: i32) -> i32 { if part > all.abs() { 0 } else if all < 0 { -120 } else { 120 } }
+
+priv fn Core.drag_on(mut c: Core, l: Lead, from: wire.agent.Spot, to: wire.agent.Spot, code: u32, now: u64) -> Option<Next> needs { Clients, Sharing } {
+    if c.hand.step == 0 { c.moves_hand(from, now); return .Some(Next { due: now + PACE_NS }) }
+    if c.hand.step == 1 {
+        if c.misplaced(from, true).is_some() { c.let_go(); return .None }
+        c.presses(code, now)
+        return .Some(Next { due: now + HOLD_NS })
+    }
+    // A window that is itself dragged changes its place with each move.
+    if c.input.dragging().is_none() && from.window is .Some(sight) && c.still_seen(sight, true).is_none() { c.let_go(); return .None }
+    let part = c.hand.step - 1
+    if part <= DRAG_MOVES {
+        let (n, all) = (part.to_i64(), DRAG_MOVES.to_i64())
+        c.moves_hand(wire.agent.Spot {
+            x: (from.x.to_i64() + (to.x.to_i64() - from.x.to_i64()) * n / all).to_i32()
+            y: (from.y.to_i64() + (to.y.to_i64() - from.y.to_i64()) * n / all).to_i32()
+        }, now)
+        return .Some(Next { due: now + PACE_NS })
+    }
+    if c.data.dragging() {
+        // Between two apps only a drop counts, and only on the one that was meant.
+        if c.means(to, core.input.aim(c)).is_some() { c.let_go(); return .None }
+        if !c.data.would_drop() {
+            if part < DRAG_MOVES + DRAG_WAITS { return .Some(Next { due: now + PACE_NS }) }
+            c.calls.finish(l.number, .Refused(.Impossible))
+            c.let_go()
+            return .None
+        }
+    } else if part < DRAG_MOVES + 3 { return .Some(Next { due: now + PACE_NS }) }
+    c.releases(code, now)
+    .None
+}
+
+/// Whether the keys still go where they went when this began. Nothing is typed
+/// ahead of an app that doesn't read, so that a person can end it at any time.
+priv fn Core.ready_for_keys(c: Core, l: Lead, window: Option<wire.agent.Sight>) -> Option<bool> needs { Clients } {
+    if !(c.listener(window) is .Ok(to) && to == l.to) { return .None }
+    let .Some(s) = c.surfaces.get(l.to) else { return .None }
+    .Some(!Clients.is_behind(s.client) && !c.x11.is_focusing())
+}
+
+priv fn Core.type_on(mut c: Core, l: Lead, window: Option<wire.agent.Sight>, text: str, now: u64) -> Option<Next> needs { Clients } {
+    let .Some(ready) = c.ready_for_keys(l, window) else { c.let_go(); return .None }
+    if !ready { return .Some(Next { due: now + LOOK_AGAIN_NS, again: true }) }
+    let at = c.hand.step * LETTERS_PER_STEP
+    for i in at..std.num.min(at + LETTERS_PER_STEP, text.len()) {
+        let .Some((code, shift)) = c.input.key_for(text.byte(i)) else { continue }
+        if shift { c.strikes(SHIFT_KEY, true, now) }
+        c.strikes(code, true, now)
+        c.strikes(code, false, now)
+        if shift { c.strikes(SHIFT_KEY, false, now) }
+        if !c.hand.leads(l.number) { return .None }
+    }
+    if at + LETTERS_PER_STEP >= text.len() { .None } else { .Some(Next { due: now + LOOK_AGAIN_NS }) }
+}
+
+priv const SHIFT_KEY: u32 = 42
+
+/// The app hears of a modifier before the key that it changes.
+priv fn Core.strikes(mut c: Core, code: u32, down: bool, now: u64) needs { Clients } {
+    if c.hand.lead.is_none() { return }
+    if down { c.hand.keys.push(code) } else { c.hand.keys.retain { k => k != code } }
+    c.input.hand_key(mut c.apps, code, down, now)
+    c.point()
+}
+
+priv fn Core.press_on(mut c: Core, l: Lead, window: Option<wire.agent.Sight>, keys: str, now: u64) -> Option<Next> needs { Clients } {
+    if c.hand.step > 0 {
+        while c.hand.keys.last() is .Some(code) { c.strikes(code, false, now) }
+        return .None
+    }
+    let .Some(ready) = c.ready_for_keys(l, window) else { c.let_go(); return .None }
+    if !ready { return .Some(Next { due: now + LOOK_AGAIN_NS, again: true }) }
+    let .Some(chord) = settings.Chord.pressed(keys) else { c.let_go(); return .None }
+    for (bit, code) in [(settings.CTRL, 29u32), (settings.ALT, 56), (settings.SHIFT, SHIFT_KEY), (settings.SUPER, 125)] {
+        if chord.held & bit != 0 { c.strikes(code, true, now) }
+    }
+    c.strikes(chord.code, true, now)
+    .Some(Next { due: now + HOLD_NS })
+}
