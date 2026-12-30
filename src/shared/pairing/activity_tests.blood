@@ -1,0 +1,259 @@
+namespace pairing
+
+/// The contract's examples. Each runs in memory and on a real file system,
+/// and access_owner_tests drives the same rules through the live worker.
+priv fn approved(name: str) -> (str, Connection) needs { Setup, Desktop, Consent } {
+    let nobody = Connection { login: "", serial: 0 }
+    let .Some(key) = Setup.issue(name) else { assert false; return ("", nobody) }
+    let .Waiting(id) = Desktop.request(.Use, key) else { assert false; return ("", nobody) }
+    assert Consent.answer(id, true)
+    (key, id)
+}
+
+priv fn number(name: str) -> u64 needs { Activity } {
+    for i in Activity.view().integrations { if i.name == name { return i.id } }
+    0
+}
+
+priv struct Login { pi: str = "", codex: str = "", previous: Option<Connection> = .None }
+
+/// Lift each restriction while another one holds, in turn.
+priv fn restrict(mut login: Login) needs { Desktop, Consent, Setup, Activity, Interruption } {
+    let (pi, a) = approved("Pi")
+    let (codex, c) = approved("Codex")
+    let .Connected(b) = Desktop.request(.Use, pi) else { assert false; return }
+    assert Activity.view().integrations.map({ i => i.connections }) == [2, 1]
+    let (one, two) = (number("Pi"), number("Codex"))
+
+    assert Activity.disconnect(one) && !Activity.disconnect(one)
+    assert Desktop.status(a) == .Denied && Desktop.status(b) == .Denied && Desktop.allowed(c)
+    assert Desktop.request(.Use, pi) is .Suspended
+    assert Activity.set_enabled(false)
+    assert Desktop.status(c) == .Suspended && Desktop.request(.Use, codex) is .Suspended
+    Interruption.interrupt(2)
+    Interruption.interrupt(3)
+    assert Activity.set_enabled(true)
+    assert !Interruption.recover(2) && Desktop.status(c) == .Suspended
+    assert Interruption.recover(3) && Desktop.allowed(c)
+    assert Desktop.request(.Use, pi) is .Suspended
+
+    Interruption.interrupt(4)
+    assert Activity.set_enabled(false) && Interruption.recover(4)
+    assert Desktop.status(c) == .Suspended
+    assert Activity.resume(one) && !Activity.resume(one)
+    assert Desktop.request(.Use, pi) is .Suspended
+    assert Activity.set_enabled(true) && Desktop.allowed(c)
+    assert !Desktop.allowed(a) && !Desktop.allowed(b)
+    let .Connected(fresh) = Desktop.request(.Use, pi) else { assert false; return }
+    assert Consent.pending().is_none()
+
+    // An older number neither closes nor opens anything.
+    Interruption.interrupt(1)
+    assert Desktop.allowed(fresh) && !Interruption.recover(1) && !Interruption.recover(0)
+
+    assert Setup.revoke("Codex")
+    assert !Activity.disconnect(two) && !Activity.resume(two)
+    assert Desktop.status(c) == .Denied && Desktop.request(.Use, codex) is .Denied && Desktop.allowed(fresh)
+    let .Some(replacement) = Setup.issue("Codex") else { assert false; return }
+    let .Waiting(again) = Desktop.request(.Use, replacement) else { assert false; return }
+    assert Consent.answer(again, true)
+    assert number("Codex") != two && !Activity.disconnect(two) && Desktop.allowed(again)
+
+    assert Activity.disconnect_all()
+    assert !Activity.disconnect_all()
+    assert !Activity.view().connected() && Activity.view().integrations.all({ i => i.disconnected })
+    assert Activity.resume(number("Pi"))
+    assert Desktop.request(.Use, replacement) is .Suspended
+    let .Connected(last) = Desktop.request(.Use, pi) else { assert false; return }
+    assert Activity.set_enabled(false)
+    login = Login { pi, codex: replacement, previous: .Some(last) }
+}
+
+/// Restrictions that a person chose outlive the login. Connections do not.
+priv fn next_login(login: Login) needs { Desktop, Consent, Activity, Interruption } {
+    let .Some(previous) = login.previous else { assert false; return }
+    assert Desktop.request(.Use, login.pi) is .Suspended
+    starts()
+    assert !Activity.view().enabled && Desktop.request(.Use, login.pi) is .Suspended
+    assert Activity.set_enabled(true)
+    let .Connected(fresh) = Desktop.request(.Use, login.pi) else { assert false; return }
+    assert Desktop.allowed(fresh) && !Desktop.allowed(previous)
+    assert Desktop.request(.Use, login.codex) is .Suspended
+    assert Activity.resume(number("Codex"))
+    assert Desktop.request(.Use, login.codex) is .Connected(_)
+    assert Consent.pending().is_none()
+}
+
+test "overlapping restrictions never clear each other in memory" {
+    provide { std.sys.MemFs, Sequence } {
+        let login = Login {}
+        provide { Session("/account") } {
+            starts()
+            restrict(mut login)
+        }
+        provide { Session("/account") } { next_login(login) }
+    }
+}
+
+test "overlapping restrictions never clear each other on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pa")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/account"
+        let login = Login {}
+        provide { Session(path) } {
+            starts()
+            restrict(mut login)
+        }
+        provide { Session(path) } { next_login(login) }
+    }
+}
+
+test "an interruption forgets a waiting question even after recovery" {
+    provide { std.sys.MemFs, Sequence } {
+        provide { Session("/account") } {
+            starts()
+            let .Some(key) = Setup.issue("Pi") else { assert false; return }
+            let .Waiting(old) = Desktop.request(.Use, key) else { assert false; return }
+            Interruption.interrupt(2)
+            assert !Consent.answer(old, true) && Consent.pending().is_none()
+            assert Interruption.recover(2)
+            assert !Consent.answer(old, true) && Desktop.status(old) == .Denied
+            let .Waiting(next) = Desktop.request(.Use, key) else { assert false; return }
+            assert Activity.set_enabled(false)
+            assert !Consent.answer(next, true) && Activity.set_enabled(true)
+            let .Waiting(current) = Desktop.request(.Use, key) else { assert false; return }
+            assert Consent.answer(current, true) && Desktop.allowed(current)
+        }
+    }
+}
+
+/// What an executor owes: hold something while it works, let go once when its
+/// operation is cancelled, and deliver only what `finish` permits.
+priv struct Executor { running: Vec<(Operation, bool)> = [], released: Vec<Operation> = [], delivered: u64 = 0 }
+
+priv fn Executor.start(mut e: Executor, id: Connection) -> bool needs { Work } {
+    let .Some(o) = Work.begin(id) else { return false }
+    e.running.push((o, true))
+    true
+}
+
+priv fn Executor.hear(mut e: Executor) needs { Work } {
+    while Work.cancelled() is .Some(o) {
+        for r in mut e.running { if r.0 == o && r.1 { r.1 = false; e.released.push(o) } }
+    }
+}
+
+priv fn Executor.complete(mut e: Executor) needs { Work } {
+    for r in e.running {
+        assert Work.current(r.0) == r.1
+        if Work.finish(r.0) { e.delivered += 1 }
+        assert !Work.finish(r.0) && !Work.current(r.0)
+    }
+    e.running.clear()
+}
+
+priv fn work() needs { Desktop, Consent, Setup, Activity, Interruption, Work } {
+    let (key, a) = approved("Pi")
+    let (_, b) = approved("Codex")
+    let e = Executor {}
+    // Each way to lose authority releases once and discards the late result.
+    for way in 0..5u64 {
+        assert e.start(a) && e.start(a) && e.start(b)
+        let began = e.running.map({ r => r.0 })
+        match way {
+            0 => { Interruption.interrupt(2 + way); assert Interruption.recover(2 + way) }
+            1 => { assert Activity.set_enabled(false) && Activity.set_enabled(true) }
+            2 => { assert Activity.disconnect(number("Pi")) }
+            3 => Desktop.close(a)
+            _ => { assert Setup.revoke("Pi") }
+        }
+        e.hear()
+        e.hear()
+        let lost: u64 = if way < 2 { 3 } else { 2 }
+        assert e.released == began[..lost].to_vec()
+        let before = e.delivered
+        e.complete()
+        assert e.delivered == before + 3 - lost
+        e.released.clear()
+        if way == 2 { assert Activity.resume(number("Pi")) }
+        if way == 2 || way == 3 {
+            let .Connected(next) = Desktop.request(.Use, key) else { assert false; return }
+            a = next
+        }
+    }
+    assert Work.cancelled().is_none() && Work.begin(a).is_none()
+
+    // The last place, refusal, and reuse only after the executor let go.
+    let others: Vec<Connection> = [b.clone()]
+    let (extra, first) = approved("Extra")
+    others.push(first)
+    for _ in 0..7 {
+        let .Connected(id) = Desktop.request(.Use, extra) else { assert false; return }
+        others.push(id)
+    }
+    for i in 0..8u64 {
+        for _ in 0..8 { assert e.start(others[i]) }
+        assert !e.start(others[i])
+        assert Activity.view().integrations.count({ v => v.working }) == std.num.min(i + 1, 2)
+    }
+    assert !e.start(others[8])
+    Interruption.interrupt(9)
+    assert Interruption.recover(9)
+    assert !e.start(b) && !Activity.view().integrations.any({ v => v.working })
+    e.hear()
+    assert e.released.len() == 64
+    e.complete()
+    assert e.start(others[8]) && e.start(b)
+    let before = e.delivered
+    e.complete()
+    assert e.delivered == before + 2
+}
+
+test "work that lost authority releases once and never delivers in memory" {
+    provide { std.sys.MemFs, Sequence } {
+        provide { Session("/account") } {
+            starts()
+            work()
+        }
+    }
+}
+
+test "work that lost authority releases once and never delivers on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pa")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Session("${dir.path()}/account") } {
+            starts()
+            work()
+        }
+    }
+}
+
+test "a restriction that cannot be saved stops everything instead of pretending" {
+    provide { std.sys.MemFs, Sequence } {
+        provide { Session("/account") } {
+            starts()
+            let (key, id) = approved("Pi")
+            let .Some(operation) = Work.begin(id) else { assert false; return }
+            std.sys.Fs.remove("/account")?
+            std.sys.Fs.make_dir_all("/account")?
+            assert !Activity.set_enabled(false)
+            assert !Activity.view().available && !Desktop.allowed(id) && Desktop.request(.Use, key) is .Denied
+            assert Work.cancelled() == .Some(operation) && !Work.finish(operation)
+            assert !Activity.set_enabled(true) && !Interruption.recover(0) && !Desktop.allowed(id)
+        }
+    }
+}
+
+test "an account from before restrictions keeps its approvals" {
+    provide { std.sys.MemFs, Sequence } {
+        let key = std.text.to_hex(std.rand.stream_bytes(7, 32))
+        std.sys.write_text("/account", "Pi:${digest(key)}:1\n")?
+        provide { Session("/account") } {
+            starts()
+            let .Connected(id) = Desktop.request(.Use, key) else { assert false; return }
+            assert Desktop.allowed(id) && Activity.view().enabled
+        }
+    }
+}

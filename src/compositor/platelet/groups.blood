@@ -1,12 +1,18 @@
 namespace platelet
 
 /// The keypress fills a reserved slot. Only the event loop talks to the user's systemd.
-layer Groups(session: view AppSession): core.Programs, core.Shares, os.Sources needs { os.Sources, seat.Host, os.Polling, std.sys.Env, core.Notices, Processes } {
+layer Groups(session: view AppSession): core.Programs, core.Documents, core.Shares, os.Sources needs { os.Sources, seat.Host, os.Polling, std.sys.Env, core.Notices, Processes, Terminals } {
     let starts: std.sync.Mutex<Starts> = app_starts(session)
     let weights: std.sync.Mutex<Weights> = std.sync.Mutex.new(Weights.new())
     defer leave_groups(move starts, move weights)
     fn launch_news() -> Option<core.ProgramNews> { starts.with { mut s => s.news() } }
     fn start(words: [str], app: str, folder: str, target: core.LaunchGroup) fails { core.StartError } { starts.with { mut s => s.queue(words, app, folder, target)? } }
+    fn run(words: [Vec<u8>], app: str, folder: str, target: core.LaunchGroup) fails { core.StartError } {
+        let text = core.text_words(words)?
+        starts.with { mut s => s.queue(text, app, folder, target)? }
+    }
+    fn open(app: str, uris: [str], target: core.LaunchGroup) fails { core.StartError } { starts.with { mut s => s.queue_open(app, uris, target)? } }
+    fn open_file(file: events.Lent, target: core.LaunchGroup) fails { core.StartError } { starts.with { mut s => s.queue_file(file, target)? } }
     fn favor(client: Option<core.ClientId>) { weights.with { mut w => w.focus(client) } }
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
@@ -40,6 +46,7 @@ linear struct Starts {
     priv session: AppSession
     priv slots: Vec<Launch>
     priv count: u64 = 0
+    priv questions: u64 = 0
     priv apps: StartedApps = StartedApps.new()
 }
 
@@ -52,6 +59,9 @@ linear struct Launch {
     priv target: core.LaunchGroup = core.LaunchGroup { request: 0 }
     priv result: Option<core.LaunchOutcome> = .None
     priv args: Arguments
+    priv documents: DocumentRequest
+    /// The desktop file that the settings name, until there is a terminal for this launch.
+    priv terminal: str = std.text.with_capacity(settings.MAX_ID)
     priv bus: Vec<bus.Bus>
     priv heard: wire.dbus.Message = wire.dbus.Message.roomy()
     priv phase: Phase = .Free
@@ -60,18 +70,31 @@ linear struct Launch {
     priv deadline: u64 = 0
 }
 
-@derive(Eq, Show) enum Phase { Free, Queued, Asked(u32), Job { sender: str, path: str } }
+@derive(Eq, Show) enum Phase {
+    Free
+    Terminal
+    Choosing(u64)
+    Queued
+    Asked(u32)
+    Job { sender: str, path: str }
+    Open
+    Calling(u32)
+    OpenFile
+    Asking(u32)
+    Picking { sender: str, request: str }
+}
 
 fn Starts.new(move path: str, move session: AppSession) -> Starts {
     let slots = Vec.new_linear<Launch>()
-    for _ in 0..PLACES { slots.push_linear(Launch { args: Arguments.new(), bus: Vec.new_linear<bus.Bus>() }) }
+    for _ in 0..PLACES { slots.push_linear(Launch { args: Arguments.new(), documents: DocumentRequest.new(), bus: Vec.new_linear<bus.Bus>() }) }
     Starts { path, session, slots: move slots }
 }
 
 fn Starts.close(move s: Starts) needs { seat.Host } {
     let Starts { slots, .. } = move s
     slots.drain_with { move slot => {
-        let Launch { bus, .. } = move slot
+        let Launch { bus, documents, .. } = move slot
+        documents.close()
         bus.drain_with { move b => b.close() }
     } }
 }
@@ -79,14 +102,26 @@ fn Starts.close(move s: Starts) needs { seat.Host } {
 fn Starts.queue(mut s: Starts, words: [str], app: str, folder: str, target: core.LaunchGroup) fails { core.StartError } {
     if words.is_empty() || words[0].is_empty() { fail .NoProgram }
     if words.len() > MOST_WORDS { fail .TooLong }
-    let left = MOST_TEXT
-    for word in words {
+    let terminal = words[0] == core.TERMINAL
+    if terminal && (words.len() == 1 || words[1].len() > settings.MAX_ID || words.len() > 2 && words[2].is_empty()) { fail .NoProgram }
+    let literal = if terminal { words[2..] } else { words }
+    let left = if terminal { MOST_TEXT - MOST_TERMINAL - MOST_OPTIONS } else { MOST_TEXT }
+    for word in literal {
         if word.len() > left { fail .TooLong }
         left -= word.len()
         if word.contains("\0") { fail .NoProgram }
     }
     if folder.len() > MOST_TEXT { fail .TooLong }
     if !folder.is_empty() && !folder.starts_with("/") || folder.contains("\0") { fail .NoFolder }
+    let i = s.admit(target)?
+    s.slots.items[i].args.fill(literal, app, folder)
+    s.slots.items[i].terminal.clear()
+    if terminal { s.slots.items[i].terminal.push(words[1]) }
+    s.slots.items[i].phase = if terminal { .Terminal } else { .Queued }
+}
+
+/// Takes a free place for `target`, which has to come after all before it.
+fn Starts.admit(mut s: Starts, target: core.LaunchGroup) -> u64 fails { core.StartError } {
     if s.path.is_empty() { fail .Unreachable }
     if s.broken { fail .Busy }
     if target.request == 0 || target.group == 0 || target.request < s.last.request ||
@@ -95,9 +130,7 @@ fn Starts.queue(mut s: Starts, words: [str], app: str, folder: str, target: core
         if s.slots.items[i].phase != .Free || s.slots.items[i].result.is_some() { continue }
         s.last = target
         s.slots.items[i].target = target
-        s.slots.items[i].args.fill(words, app, folder)
-        s.slots.items[i].phase = .Queued
-        return
+        return i
     }
     fail .Busy
 }
@@ -106,7 +139,8 @@ fn Starts.watch(s: Starts, mut into: os.Listing) {
     for slot in s.slots.view_linear() {
         match slot.phase {
             .Free => {}
-            .Queued => into.wake_at("starting apps", 0, s.count)
+            .Terminal | .Queued | .Open | .OpenFile => into.wake_at("starting apps", 0, s.count)
+            .Choosing(_) => into.wake_at("starting apps", slot.deadline, s.count)
             _ => {
                 slot.bus.view_linear()[0].watch("starting apps", mut into)
                 into.wake_at("starting apps", slot.deadline, s.count)
@@ -115,8 +149,9 @@ fn Starts.watch(s: Starts, mut into: os.Listing) {
     }
 }
 
-fn Starts.hear(mut s: Starts) -> Vec<(core.LaunchGroup, core.ProgramFailure)> needs { seat.Host, os.Polling } {
+fn Starts.hear(mut s: Starts) -> Vec<(core.LaunchGroup, core.ProgramFailure)> needs { seat.Host, os.Polling, Terminals } {
     let problems: Vec<(core.LaunchGroup, core.ProgramFailure)> = []
+    s.choose(os.Polling.now())
     for i in 0..PLACES {
         if s.slots.items[i].phase == .Free { continue }
         if s.slots.items[i].phase == .Queued { s.count += 1 }
@@ -132,17 +167,38 @@ fn Starts.hear(mut s: Starts) -> Vec<(core.LaunchGroup, core.ProgramFailure)> ne
             let target = s.slots.items[i].target
             problems.push((target, reason))
             let delivery: core.Delivery = match reason {
+                .NoTerminal => .Refused(.NoProgram)
                 .Unreachable => .Refused(.Unreachable)
                 .NoAnswer => .Unconfirmed
                 .Refused | .LaunchFailed => .Failed(reason)
             }
             s.slots.items[i].result = .Some(core.LaunchOutcome { target, delivery })
         } else if s.slots.items[i].phase == .Free {
-            s.apps.record(s.slots.items[i].app, s.slots.items[i].unit)
+            // Only a start of our own has a unit.
+            if !s.slots.items[i].unit.is_empty() { s.apps.record(s.slots.items[i].app, s.slots.items[i].unit) }
             s.slots.items[i].result = .Some(core.LaunchOutcome { target: s.slots.items[i].target, delivery: .Sent })
         }
     }
     problems
+}
+
+/// Nothing is sent before there is an answer, so giving up here can't leave an app behind.
+priv fn Starts.choose(mut s: Starts, now: u64) needs { Terminals } {
+    while Terminals.resolved() is .Some(answer) {
+        for i in 0..PLACES {
+            if s.slots.items[i].phase != .Choosing(answer.number) { continue }
+            if answer.program.is_empty() { s.slots.items[i].deadline = 0; break }
+            s.slots.items[i].args.wrap(answer.program, answer.kind)
+            s.slots.items[i].phase = .Queued
+        }
+    }
+    for i in 0..PLACES {
+        if s.slots.items[i].phase != .Terminal { continue }
+        s.questions += 1
+        let taken = Terminals.resolve(TerminalQuestion { number: s.questions, id: s.slots.items[i].terminal.clone() })
+        s.slots.items[i].deadline = if taken { now.saturating_add(ANSWER_NS) } else { 0 }
+        s.slots.items[i].phase = .Choosing(s.questions)
+    }
 }
 
 fn Starts.news(mut s: Starts) -> Option<core.ProgramNews> {
@@ -159,9 +215,10 @@ fn Starts.news(mut s: Starts) -> Option<core.ProgramNews> {
 /// The session owns the accepted request watermark and app registry. Retire
 /// the dispatch coordinator if its transport breaks. Never transfer a pending
 /// command into the replacement, even if the old writer saw no reply.
-fn Starts.supervise(mut s: Starts) -> Vec<(core.LaunchGroup, core.ProgramFailure)> needs { seat.Host, os.Polling } {
+fn Starts.supervise(mut s: Starts) -> Vec<(core.LaunchGroup, core.ProgramFailure)> needs { seat.Host, os.Polling, Terminals } {
     let problems = s.hear()
     if !s.broken { return problems }
+    s.hurry_portal(os.Polling.now())
     // Each call has its own transport. A healthy peer can still return a
     // definitive result; do not lose it or abort unrelated starts.
     for slot in s.slots.view_linear() {
@@ -170,6 +227,7 @@ fn Starts.supervise(mut s: Starts) -> Vec<(core.LaunchGroup, core.ProgramFailure
     let replacement = Starts.new(s.path.clone(), s.session.clone())
     replacement.last = s.last
     replacement.count = s.count
+    replacement.questions = s.questions
     replacement.inherited = true
     for i in 0..PLACES {
         replacement.slots.items[i].result = s.slots.items[i].result
@@ -204,6 +262,7 @@ priv fn Launch.hear(mut l: Launch, path: str, session: AppSession, count: u64, n
 }
 
 priv fn Launch.progress(mut l: Launch, path: str, session: AppSession, count: u64, now: u64) -> Answer needs { seat.Host } fails { bus.BusError } {
+    if l.phase is .Choosing(_) { return if now >= l.deadline { .Problem(.NoTerminal) } else { .Waiting } }
     if l.phase == .Queued {
         let b = bus.Bus.open(path) ?? return .Problem(.Unreachable)
         l.app = StartedApp { stamp: now, number: count }
@@ -214,10 +273,14 @@ priv fn Launch.progress(mut l: Launch, path: str, session: AppSession, count: u6
         l.phase = .Asked(b.call(session.start(l.unit, l.args)))
         l.bus.push_linear(move b)
     }
+    if (l.phase == .Open || l.phase == .OpenFile) && !l.sends_documents(path, now) {
+        l.documents.close_file()
+        return .Problem(.Unreachable)
+    }
     if deadline(now, l.deadline) is .Problem(reason) { return .Problem(reason) }
     for _ in 0..8 {
         if !l.bus.items[0].next(mut l.heard)? { break }
-        let answer = l.phase.answer(l.unit, l.heard)
+        let answer = if l.unit.is_empty() { l.document_answer(now) } else { l.phase.answer(l.unit, l.heard) }
         if answer != .Waiting { return answer }
     }
     .Waiting
