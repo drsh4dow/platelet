@@ -124,6 +124,18 @@ _Avoid_: Menu, run dialog, application grid
 An app that a person keeps on the first page of the **launcher**, in an order of their own. While the app isn't installed, its favorite keeps its place and starts nothing.
 _Avoid_: Pinned app, bookmark
 
+**Default app**:
+The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
+_Avoid_: Handler, preferred application
+
+**Category**:
+Types of files that a person can give to one **default app** together: images, audio or videos. An **individual choice** stays when its category changes.
+_Avoid_: File group, bulk association
+
+**Individual choice**:
+A **default app** that a person chose for one type of file, even if the **category** would name the same one.
+_Avoid_: Override, exception
+
 **Early keys**:
 What a person types between calling the **launcher** and the moment its panel has the keyboard. The launcher gets them, and no window does.
 _Avoid_: Type-ahead, key buffer
