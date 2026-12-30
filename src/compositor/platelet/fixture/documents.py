@@ -184,6 +184,9 @@ def main(command):
         status = 0
         for checker, check, how in properties.get("ExecStartPreEx", []):
             assert checker == check[0] and how == ["no-env-expand"]
+            # Env stands in for Foot, and only that can check its own options.
+            if check == ["/usr/bin/env", "--config=/dev/null", "--check-config", "--", "true"]:
+                continue
             status = status or service(check, properties["WorkingDirectory"]).returncode
         if status:
             events.append(("failed", status))
