@@ -1,10 +1,18 @@
 namespace platelet
 
 /// The real owner, writer and watcher over a real file. A reading is adopted as soon as it is complete.
-priv struct FileDesk { file: str, last: Option<std.sys.Stat>, writes: u64 = 0 }
+priv struct FileDesk { file: str, last: Option<Contents>, writes: u64 = 0 }
+
+/// Which file it is and when somebody last wrote into it. Taking the place of the old file changes neither again.
+@derive(Copy, Eq) priv struct Contents { inode: u64, modified: std.time.Timestamp }
+
+priv fn contents_of(file: str) -> Option<Contents> needs { std.sys.Fs } {
+    let .Ok(now) = try std.sys.Fs.stat(file) else { return .None }
+    .Some(Contents { inode: now.inode, modified: now.modified })
+}
 
 priv fn FileDesk.look(mut d: FileDesk) needs { std.sys.Fs } {
-    let now = (try std.sys.Fs.stat(d.file)).ok()
+    let now = contents_of(d.file)
     if now != d.last { d.writes += 1; d.last = now }
 }
 
@@ -12,6 +20,24 @@ priv fn FileDesk.settings(d: FileDesk) -> settings.Settings needs { std.sys.Fs }
     let checked = read_settings(d.file, true)
     assert checked.reading.problems.is_empty()
     checked.reading.settings
+}
+
+/// Core has the file with the choices in use on top, or keeps what it has because the file has a mistake.
+priv fn FileDesk.is_settled(d: FileDesk, read: Option<settings.Reading>) -> bool needs { settings.Preferences, settings.Proposals, settings.Unsaved, std.sys.Fs } {
+    if settings.PREFERENCES.any({ k => settings.Preferences.status(k).result == .Pending }) { return false }
+    let now = read_settings(d.file, true).reading
+    order_settings(mut now.settings)
+    let broken = !now.problems.is_empty()
+    let .Some(last) = read else { return false }
+    // Of a file with mistakes the reader tells the first one and nothing else.
+    if broken { if last.problems.is_empty() || last.problems[0] != now.problems[0] { return false } }
+    else if !last.problems.is_empty() || last.settings != now.settings || last.stated != now.stated { return false }
+    if (settings.Unsaved.trouble() is .Some(.Mistake(_))) != broken { return false }
+    settings.PREFERENCES.all { k =>
+        let own = settings.Unsaved.choice(k)
+        let wanted: Option<settings.PreferenceValue> = if own is .Some(c) && c.in_use { .Some(c.value) } else if broken { .None } else { .Some(k.value(now.settings)) }
+        wanted.is_none() || settings.Proposals.held(k) is .Some(h) && Option.Some(h.value) == wanted
+    }
 }
 
 priv fn FileDesk.change(mut d: FileDesk, value: settings.PreferenceValue) needs { std.sys.Fs } {
@@ -22,64 +48,85 @@ priv fn FileDesk.change(mut d: FileDesk, value: settings.PreferenceValue) needs 
     d.look()
 }
 
-/// Turns the live loop until every save has its answer and the desktop does what the file says.
-priv fn FileDesk.settle(mut d: FileDesk) needs { settings.Preferences, settings.Proposals, core.SettingsNews, os.Sources, os.Polling, std.sys.Fs } fails { events.Sleepless } {
+/// Turns the live loop until every save has its answer, the reader has seen the file as it is and the desktop does what
+/// that says.
+priv fn FileDesk.settle(mut d: FileDesk) needs { ReadSoFar, settings.Preferences, settings.Proposals, settings.Unsaved, core.SettingsNews, os.Sources, os.Polling, std.sys.Fs } fails { events.Sleepless } {
     let listing = os.Listing.new()
     let deadline = os.Polling.now() + 5 * SECOND
     while os.Polling.now() < deadline {
         d.look()
-        let saved = d.settings()
-        let busy = settings.PREFERENCES.any({ k => settings.Preferences.status(k).result == .Pending })
-        if !busy && settings.PREFERENCES.all({ k => settings.Proposals.held(k) is .Some(h) && h.value == k.value(saved) }) { return }
+        if d.is_settled(ReadSoFar.last()) { return }
         listing.clear()
         os.Sources.list(mut listing)
         listing.rest(.Some(deadline))?
         os.Sources.hear()
         if core.SettingsNews.take() is .Some(e) {
-            assert e.reading.problems.is_empty()
-            core.SettingsNews.report(e.revision, .Applied)
+            if e.reading.problems.is_empty() { core.SettingsNews.report(e.revision, .Applied) }
         }
     }
     assert false
 }
 
-priv fn protect(file: str) needs { std.sys.Fs } {
+priv fn set_mode(file: str, mode: u32) needs { std.sys.Fs } {
     let .Ok(fd) = move (try std.sys.Fs.open(file, .Read)) else { assert false; return }
-    assert (try std.sys.set_file_mode(fd, 0o444)).is_ok()
+    assert (try std.sys.set_file_mode(fd, mode)).is_ok()
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv layer OverFile(desk: view std.sync.Mutex<FileDesk>): device_cases.DeskRig needs { settings.Preferences, settings.Proposals, core.SettingsNews, os.Sources, os.Polling, std.sys.Fs } {
+/// Keeps what the owner heard last of the file.
+priv layer LastRead(read: view std.sync.Mutex<Option<settings.Reading>>): FileReadings needs { FileReadings } {
+    fn latest() -> Option<u64> { FileReadings.latest() }
+    fn take() -> Option<core.Edit> {
+        let edit = FileReadings.take()
+        if edit is .Some(e) { read.with { mut r => r = .Some(e.reading.clone()) } }
+        move edit
+    }
+    fn report(version: u64, result: core.Adoption) { FileReadings.report(version, result) }
+}
+
+priv service ReadSoFar { fn last() -> Option<settings.Reading> }
+
+priv layer HeardReadings(read: view std.sync.Mutex<Option<settings.Reading>>): ReadSoFar { fn last() -> Option<settings.Reading> { read.with { mut r => r.clone() } } }
+
+priv layer OverFile(desk: view std.sync.Mutex<FileDesk>): device_cases.DeskRig needs { ReadSoFar, settings.Preferences, settings.Proposals, settings.Unsaved, core.SettingsNews, os.Sources, os.Polling, std.sys.Fs } {
     fn settle() { desk.with { mut d => assert (try d.settle()).is_ok() } }
     fn change(value: settings.PreferenceValue) { desk.with { mut d => d.change(value) } }
-    fn protect_file() { desk.with { mut d => { protect(d.file); d.last = (try std.sys.Fs.stat(d.file)).ok() } } }
+    fn write_file(text: str) { desk.with { mut d => { assert (try std.sys.write_text(d.file, text)).is_ok(); d.look() } } }
+    fn protect_file() { desk.with { mut d => set_mode(d.file, 0o444) } }
+    fn unprotect_file() { desk.with { mut d => set_mode(d.file, 0o600) } }
+    fn text() -> str { desk.with { mut d => (try std.sys.Fs.read_text(d.file)).ok() ?? "" } }
     fn writes() -> u64 { desk.with { mut d => { d.look(); std.mem.replace(mut d.writes, 0) } } }
     fn saved(key: settings.PreferenceKey) -> settings.PreferenceValue { desk.with { mut d => key.value(d.settings()) } }
 }
 
 test "the session owner keeps the contract with a real file and watcher" {
-    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings, NoReadings } {
         for c in device_cases.PROPOSAL_CASES {
             let dir = std.r#test.TempDir.with_prefix("proposals")?
             defer dir.close_quiet()
             let file = "${dir.path()}/platelet.toml"
             std.sys.write_text(file, "# mine")?
-            let owner = preference_owner(file, settings.Settings {})
+            let (chosen, login) = start_from(read_settings(file, false), "")
+            let owner = preference_owner(file, chosen, login.names, login.mistake)
             defer { let _ = std.sync.Mutex.into_inner(move owner) }
-            let desk = std.sync.Mutex.new(FileDesk { file: file.clone(), last: (try std.sys.Fs.stat(file)).ok() })
+            let desk = std.sync.Mutex.new(FileDesk { file: file.clone(), last: contents_of(file) })
             defer { let _ = std.sync.Mutex.into_inner(move desk) }
-            let feed = reading_settings(file)
+            let feed = reading_settings(file, "")
             defer stop_reading(move feed)
-            provide { SavedSettingsService(file, feed), SavedSettingsSources(feed), SessionPreferencesService(owner), SessionProposals(owner), SessionArranging(owner), SessionSettingsNews(owner), SessionPreferencesSources(owner) } { provide { OverFile(desk) } { c.check_layer() } }
+            let read: std.sync.Mutex<Option<settings.Reading>> = std.sync.Mutex.new(.None)
+            defer { let _ = std.sync.Mutex.into_inner(move read) }
+            provide { SavedSettingsService(file, feed), SavedSettingsSources(feed) } { provide { LastRead(read), HeardReadings(read) } {
+                provide { SessionPreferencesService(owner), SessionProposals(owner), SessionArranging(owner), SessionUnsaved(owner), SessionSettingsFile(owner), SessionPreferencesSources(owner), SessionSettingsNews(owner) } { provide { OverFile(desk) } { c.check_layer() } }
+            } }
         }
     }
 }
 
 test "an owner that can't write refuses every proposal and still says what the desktop does" {
-    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Threads, SettingsThread, QuietPreferences, FixedSettings, NoReadings } {
         let owner = preference_owner("", settings.Settings { layout: .Tiling })
         defer { let _ = std.sync.Mutex.into_inner(move owner) }
-        provide { SessionPreferencesService(owner), SessionProposals(owner), SessionArranging(owner), SessionSettingsNews(owner), SessionPreferencesSources(owner) } {
+        provide { SessionPreferencesService(owner), SessionProposals(owner), SessionArranging(owner), SessionUnsaved(owner), SessionSettingsFile(owner), SessionPreferencesSources(owner), SessionSettingsNews(owner) } {
             assert settings.Proposals.held(.Layout) == .Some(settings.Held { value: .Layout(.Tiling), revision: 0 })
             assert (try settings.Proposals.propose(settings.Proposal { value: .Layout(.Floating), seen: 0 })).err() == .Some(.Unavailable)
         }
@@ -108,12 +155,12 @@ priv fn next_reading(layout: settings.Layout) -> Option<core.Edit> needs { setti
 priv fn login_layout(folder: str) -> settings.Layout needs { std.sys.Fs, std.sys.Stdio } {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", folder)
-        current_settings().layout
+        current_settings().0.layout
     }
 }
 
 test "Settings and then Super+Y change one saved layout, and the next login starts with it" {
-    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings } {
+    provide { std.sys.Host, std.os.Libc, os.Memory, os.Pairs, os.Slots, os.Waiting, os.Polling.Live, os.Threads, SettingsThread, QuietPreferences, FixedSettings, NoReadings } {
         let dir = std.r#test.TempDir.with_prefix("one-layout")?
         defer dir.close_quiet()
         std.sys.Fs.make_dir_all("${dir.path()}/platelet")?
@@ -121,9 +168,9 @@ test "Settings and then Super+Y change one saved layout, and the next login star
         std.sys.write_text(file, "# mine\nanimations = false")?
         let owner = preference_owner(file, read_settings(file, true).reading.settings)
         defer { let _ = std.sync.Mutex.into_inner(move owner) }
-        let feed = reading_settings(file)
+        let feed = reading_settings(file, "")
         defer stop_reading(move feed)
-        provide { SavedSettingsService(file, feed), SavedSettingsSources(feed), SessionPreferencesService(owner), SessionProposals(owner), SessionArranging(owner), SessionSettingsNews(owner), SessionPreferencesSources(owner) } {
+        provide { SavedSettingsService(file, feed), SavedSettingsSources(feed), SessionPreferencesService(owner), SessionProposals(owner), SessionArranging(owner), SessionUnsaved(owner), SessionSettingsFile(owner), SessionPreferencesSources(owner), SessionSettingsNews(owner) } {
             let page = settings.Draft.new(.Layout)
             assert page.sync() && page.shown() == .Some(.Layout(.Floating))
             page.choose(.Layout(.Tiling))
