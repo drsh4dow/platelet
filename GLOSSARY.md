@@ -93,6 +93,10 @@ _Avoid_: Refresh rate, frame rate
 The latest time the **compositor** estimates it can begin the remaining work and still meet the **target refresh**, allowing for uncertainty.
 _Avoid_: Presentation time
 
+**Tested terminal**:
+A terminal that delivered literal arguments and the requested folder to a real child, started in one known way. WezTerm comes first and then Foot, unless a preference says otherwise. It stays one after an update. Platelet opens shells and terminal apps only in one of these. A preference picks among them and can't add one.
+_Avoid_: Default terminal, supported emulator
+
 **Shell**:
 The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
@@ -244,8 +248,19 @@ _Avoid_: Flip, refresh, kernel attempt
 **Display read**:
 The time during which a monitor may still be reading an app's image for an accepted **display submission**. Several submissions can use the same storage, each with its own read.
 
+**Screenshot**:
+A still image of one monitor, a region on that monitor or one isolated window. A region uses upright pixels after monitor rotation. A window includes only its own content, even when another window covers it.
+
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
+
+**Interruption**:
+Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
+_Avoid_: Suspension, pause
+
+**Disconnect**:
+To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
+_Avoid_: Block, kick, revoke
 
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
