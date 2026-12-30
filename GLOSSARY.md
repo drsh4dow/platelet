@@ -417,3 +417,11 @@ _Avoid_: SSID, access point, hotspot
 **Saved network**:
 A **Wi-Fi network** whose password the computer remembers. It becomes one only once joining it worked, and stops being one when a person forgets it.
 _Avoid_: Known network, connection profile
+
+**Paired device**:
+A Bluetooth device that the computer may connect without asking again. It stays one until a person or the device's own menu ends that, connected or not.
+_Avoid_: Known device, bonded device, trusted device
+
+**Nearby device**:
+A Bluetooth device in reach that the computer is not paired with. It is only looked for while a person looks at the list.
+_Avoid_: Discovered device, scan result
