@@ -250,6 +250,10 @@ A named link between a local integration and one account. Platelet checks the in
 Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
 _Avoid_: Suspension, pause
 
+**Input gesture**:
+One pointer or keyboard action of an integration, such as a drag or a typed text, until every key and button it pressed is up. All integrations share one line of them. Conflicting input from the person ends the current one at once.
+_Avoid_: Macro, automation, synthetic input
+
 **Disconnect**:
 To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
 _Avoid_: Block, kick, revoke
