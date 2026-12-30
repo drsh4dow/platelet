@@ -144,6 +144,14 @@ _Avoid_: Scrim, veil, overlay
 The small panel with the name of a sign on the bar, which shows while the pointer rests on it.
 _Avoid_: Tooltip, hint
 
+**App tray**:
+The icons at the left of the bar's own signs, one for each app that offers one. It never opens an app by itself, and an app that is gone leaves it.
+_Avoid_: System tray, indicator area, applet
+
+**Attention dot**:
+The small dot on an icon in the **app tray** while that app wants a person to look at it.
+_Avoid_: Badge, counter
+
 **Favorite**:
 An app that a person keeps on the first page of the **launcher**, in an order of their own. While the app isn't installed, its favorite keeps its place and starts nothing.
 _Avoid_: Pinned app, bookmark
