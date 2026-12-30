@@ -86,7 +86,7 @@ The latest time the **compositor** estimates it can begin the remaining work and
 _Avoid_: Presentation time
 
 **Tested terminal**:
-A terminal version that delivered literal arguments and the requested folder to a real child, started in one known way. Platelet opens shells and terminal apps only in one of these. A preference picks among them and can't add one.
+A terminal that delivered literal arguments and the requested folder to a real child, started in one known way. WezTerm comes first and then Foot, unless a preference says otherwise. It stays one after an update. Platelet opens shells and terminal apps only in one of these. A preference picks among them and can't add one.
 _Avoid_: Default terminal, supported emulator
 
 **Shell**:
