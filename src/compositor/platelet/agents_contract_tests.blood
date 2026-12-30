@@ -1,0 +1,265 @@
+namespace platelet
+
+/// Both sides around a provider of `core.Agents`: the login worker in front of it, and the
+/// apps whose copied text it reads. The cases below know nothing else about it.
+priv service AgentRig {
+    /// The worker says something. The provider hears it with the next `work`.
+    fn says(word: AccessWord)
+    fn work()
+    /// All that the worker was told since the last time, in order.
+    fn heard() -> Vec<RigNews>
+    /// The app gets its end of the pipe and keeps it until `ends`.
+    fn gets(pipe: events.Lent) -> u64
+    /// False once nobody reads it any more.
+    fn writes(app: u64, bytes: [u8]) -> bool
+    fn ends(app: u64)
+}
+
+@derive(Eq, Show) priv enum RigNews { Interrupted(u64), Recovered(u64), Answer { number: u64, answer: core.AgentAnswer } }
+
+priv struct SimClip { number: u64, bytes: Vec<u8> = [], read: bool = true, ended: bool = false }
+
+/// What Core's own simulation relies on.
+priv struct SimAgents {
+    said: Vec<AccessWord> = []
+    calls: Vec<core.AgentCall> = []
+    withdrawn: Vec<u64> = []
+    told: Vec<RigNews> = []
+    /// An app's end is a place in here.
+    clips: Vec<SimClip> = []
+    clipped: Vec<core.Clipped> = []
+    now: core.Interruption = core.Interruption {}
+}
+
+priv fn SimAgents.hear(mut s: SimAgents) {
+    for word in std.mem.take(mut s.said) {
+        match word {
+            .Call { number, epoch, ask } => s.calls.push(core.AgentCall { number, epoch, ask: ask.clone() })
+            .Withdrawn(number) => {
+                let .Some(i) = s.calls.find_index({ c => c.number == number }) else { s.withdrawn.push(number); continue }
+                let _ = s.calls.try_remove(i)
+                s.told.push(.Answer { number, answer: .Refused(.Interrupted) })
+            }
+        }
+    }
+    for c in mut s.clips {
+        if !c.read || !c.ended && c.bytes.len() <= wire.agent.TEXT_BYTES { continue }
+        c.read = false
+        s.clipped.push(core.Clipped { number: c.number, text: if c.bytes.len() > wire.agent.TEXT_BYTES { .None } else { (try std.text.from_utf8_slice(c.bytes)).ok() } })
+    }
+}
+
+priv layer Simulated(state: view std.sync.Mutex<SimAgents>): core.Agents, core.Interruptions, AgentRig {
+    fn take() -> Option<core.AgentCall> { state.with { mut s => s.calls.try_remove(0) } }
+    fn withdrawn() -> Option<u64> { state.with { mut s => s.withdrawn.try_remove(0) } }
+    fn answer(number: u64, answer: core.AgentAnswer) {
+        state.with { mut s => {
+            for c in mut s.clips { if c.number == number { c.read = false } }
+            s.clipped.retain { c => c.number != number }
+            s.told.push(.Answer { number, answer: answer.clone() })
+        } }
+    }
+    fn clip(number: u64) -> Option<events.Lent> {
+        state.with { mut s => { s.clips.push(SimClip { number }); .Some(events.Lent.made_up((s.clips.len() - 1).to_u32())) } }
+    }
+    fn clip_sent(number: u64) { let _ = number }
+    fn clipped() -> Option<core.Clipped> { state.with { mut s => s.clipped.try_remove(0) } }
+    fn tell(now: core.Interruption) {
+        state.with { mut s => {
+            if s.now.epoch != now.epoch { s.told.push(.Interrupted(now.epoch)) }
+            if now.recovered && s.now != now { s.told.push(.Recovered(now.epoch)) }
+            s.now = now
+        } }
+    }
+    fn says(word: AccessWord) { state.with { mut s => s.said.push(word.clone()) } }
+    fn work() { state.with { mut s => s.hear() } }
+    fn heard() -> Vec<RigNews> { state.with { mut s => std.mem.take(mut s.told) } }
+    fn gets(pipe: events.Lent) -> u64 {
+        state.with { mut s => {
+            for i in 0..s.clips.len() { if events.Lent.made_up(i.to_u32()) == pipe { return i } }
+            0
+        } }
+    }
+    fn writes(app: u64, bytes: [u8]) -> bool {
+        state.with { mut s => {
+            if !s.clips[app].read { return false }
+            for b in bytes { s.clips[app].bytes.push(b) }
+            true
+        } }
+    }
+    fn ends(app: u64) { state.with { mut s => s.clips[app].ended = true } }
+}
+
+/// The other end of the login worker's line, and real pipes.
+priv layer LiveRig(worker: view std.sync.Mutex<os.Helper>): AgentRig needs { os.Sources, os.Waiting, std.os.Libc } {
+    fn says(word: AccessWord) { worker.with { mut w => w.tell(word) } }
+    fn work() { os.Sources.hear() }
+    fn heard() -> Vec<RigNews> {
+        let all: Vec<RigNews> = []
+        while worker.with({ mut w => next_order(mut w) }) is .Some(order) {
+            match order {
+                .Interrupted(epoch) => all.push(.Interrupted(epoch))
+                .Recovered(epoch) => all.push(.Recovered(epoch))
+                .Answered { number, outcome, file } => all.push(.Answer { number, answer: if outcome is .Refused(r) { .Refused(r) } else { .Text(short_text(file)) } })
+                _ => {}
+            }
+        }
+        all
+    }
+    fn gets(pipe: events.Lent) -> u64 {
+        let .Ok(kept) = try os.keep(pipe) else { return 0 }
+        std.os.into_raw(move kept).to_u64()
+    }
+    fn writes(app: u64, bytes: [u8]) -> bool {
+        let n = std.os.Libc.write(app.to_i32(), bytes) catch { std.os.Errno { .. } => return false }
+        n.to_u64() == bytes.len()
+    }
+    fn ends(app: u64) { std.os.close_quiet(std.os.from_raw(app.to_i32())) }
+}
+
+priv fn short_text(file: i32) -> str needs { std.os.Libc } {
+    let fd = std.os.from_raw(file)
+    defer std.os.close_quiet(move fd)
+    let text: [u8; 64] = [0; 64]
+    let n = fd.pread(mut text, 0) catch { std.os.Errno { .. } => return "unreadable" }
+    std.text.from_utf8_slice(text[..n]) ?? "not text"
+}
+
+priv fn calls_in(number: u64) needs { AgentRig } { AgentRig.says(.Call { number, epoch: 5, ask: .ReadClipboard }) }
+
+priv fn takes() -> Vec<u64> needs { core.Agents } {
+    let all: Vec<u64> = []
+    while core.Agents.take() is .Some(c) { all.push(c.number) }
+    all
+}
+
+/// An app that writes for this call.
+priv fn writer(number: u64) -> u64 needs { AgentRig, core.Agents, std.test.Asserts } {
+    let .Some(lent) = core.Agents.clip(number) else { assert false; return 0 }
+    let app = AgentRig.gets(lent)
+    core.Agents.clip_sent(number)
+    app
+}
+
+priv fn reads_whole(number: u64, text: str) needs { AgentRig, core.Agents, std.test.Asserts } {
+    let app = writer(number)
+    assert AgentRig.writes(app, std.bytes.of_str(text))
+    AgentRig.work()
+    assert core.Agents.clipped().is_none()
+    AgentRig.ends(app)
+    AgentRig.work()
+    assert core.Agents.clipped() == .Some(core.Clipped { number, text: .Some(text.clone()) }) && core.Agents.clipped().is_none()
+}
+
+priv fn keeps_order() needs { AgentRig, core.Agents, std.test.Asserts } {
+    for n in 1u64..=3 { calls_in(n) }
+    // Core never sees this one, so the provider answers it.
+    AgentRig.says(.Withdrawn(2))
+    assert takes().is_empty()
+    AgentRig.work()
+    assert takes() == [1u64, 3] && core.Agents.withdrawn().is_none()
+    core.Agents.answer(3, .Text("three"))
+    core.Agents.answer(1, .Refused(.Stale))
+    assert AgentRig.heard() == [RigNews.Answer { number: 2, answer: .Refused(.Interrupted) }, .Answer { number: 3, answer: .Text("three") }, .Answer { number: 1, answer: .Refused(.Stale) }]
+    assert AgentRig.heard().is_empty()
+}
+
+priv fn holds_enough() needs { AgentRig, core.Agents, std.test.Asserts } {
+    for n in 1u64..=core.CALLS { calls_in(n) }
+    for _ in 0..2 { AgentRig.work() }
+    assert takes() == [n for n in 1u64..=core.CALLS]
+    // As much as an answer can hold, and one byte more.
+    let page = Vec.filled<u8>(4096, 'a')
+    for extra in 0u64..2 {
+        let app = writer(1 + extra)
+        for _ in 0..wire.agent.TEXT_BYTES / 4096 { assert AgentRig.writes(app, page); AgentRig.work() }
+        if extra > 0 { assert AgentRig.writes(app, b"a") }
+        AgentRig.ends(app)
+        AgentRig.work()
+        let .Some(clip) = core.Agents.clipped() else { assert false; return }
+        assert clip.number == 1 + extra && (clip.text is .Some(t) && t.len() == wire.agent.TEXT_BYTES) == (extra == 0)
+    }
+}
+
+priv fn cancels() needs { AgentRig, core.Agents, std.test.Asserts } {
+    calls_in(1)
+    calls_in(2)
+    AgentRig.work()
+    assert takes() == [1u64, 2]
+    let (one, two) = (writer(1), writer(2))
+    assert AgentRig.writes(one, b"the sec") && AgentRig.writes(two, b"kept")
+    AgentRig.work()
+    AgentRig.says(.Withdrawn(1))
+    AgentRig.work()
+    assert core.Agents.withdrawn() == .Some(1) && core.Agents.withdrawn().is_none()
+    core.Agents.answer(1, .Refused(.Interrupted))
+    assert !AgentRig.writes(one, b"ret")
+    AgentRig.ends(one)
+    AgentRig.ends(two)
+    AgentRig.work()
+    // Only that one is over.
+    assert core.Agents.clipped() == .Some(core.Clipped { number: 2, text: .Some("kept") }) && core.Agents.clipped().is_none()
+}
+
+/// What was read is discarded with its call, and no answer overtakes the interruption that forbids it.
+priv fn drops_stale() needs { AgentRig, core.Agents, core.Interruptions, std.test.Asserts } {
+    calls_in(1)
+    AgentRig.work()
+    assert takes() == [1u64]
+    let app = writer(1)
+    assert AgentRig.writes(app, b"whole")
+    AgentRig.ends(app)
+    AgentRig.work()
+    core.Interruptions.tell(core.Interruption { epoch: 6 })
+    core.Agents.answer(1, .Refused(.Interrupted))
+    assert core.Agents.clipped().is_none()
+    assert AgentRig.heard() == [RigNews.Interrupted(6), .Answer { number: 1, answer: .Refused(.Interrupted) }]
+}
+
+priv fn comes_back() needs { AgentRig, core.Agents, core.Interruptions, std.test.Asserts } {
+    cancels()
+    let broken = writer(3)
+    assert AgentRig.writes(broken, b"\xff\xfe")
+    AgentRig.ends(broken)
+    AgentRig.work()
+    assert core.Agents.clipped() == .Some(core.Clipped { number: 3, text: .None })
+    let _ = AgentRig.heard()
+    core.Interruptions.tell(core.Interruption { epoch: 7 })
+    core.Interruptions.tell(core.Interruption { epoch: 7, recovered: true })
+    calls_in(4)
+    AgentRig.work()
+    assert takes() == [4u64]
+    reads_whole(4, "grüße")
+    core.Agents.answer(4, .Text("grüße"))
+    assert AgentRig.heard() == [RigNews.Interrupted(7), .Recovered(7), .Answer { number: 4, answer: .Text("grüße") }]
+}
+
+priv const CASES: u64 = 5
+
+priv fn agrees(which: u64) needs { AgentRig, core.Agents, core.Interruptions, std.test.Asserts } {
+    match which { 0 => keeps_order(), 1 => holds_enough(), 2 => cancels(), 3 => drops_stale(), _ => comes_back() }
+}
+
+test "the simulated login worker keeps order, capacity, cancellation, stale results and recovery" {
+    for which in 0..CASES {
+        let state = std.sync.Mutex.new(SimAgents {})
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        provide { Simulated(state) } { agrees(which) }
+    }
+}
+
+test "the live login worker keeps order, capacity, cancellation, stale results and recovery" {
+    provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory, os.Pairs, os.Shm, os.Slots, os.Waiting, NoSources } {
+        // The desktop ignores this signal too, so that an app's or reader's end can't end it.
+        let quiet = std.sys.ignore_sigpipe_scoped()?
+        defer quiet.restore()
+        for which in 0..CASES {
+            let line = os.Caller.open()?
+            let worker = std.sync.Mutex.new(os.Helper.of(line))
+            defer { let _ = std.sync.Mutex.into_inner(move worker) }
+            let owner = std.sync.Mutex.new(AccessOwner { line: .Some(move line) })
+            defer { let o = std.sync.Mutex.into_inner(move owner); if move o.line is .Some(l) { l.close() } }
+            provide { LoginAccessService(owner), LoginAccessAgents(owner), LoginAccessSources(owner) } { provide { LiveRig(worker) } { agrees(which) } }
+        }
+    }
+}
