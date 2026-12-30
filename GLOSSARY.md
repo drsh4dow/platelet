@@ -12,6 +12,10 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Desktop layout**:
+The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
+_Avoid_: Desktop mode, workspace layout
+
 **Layout**:
 The rule that turns the **splits** of a workspace into a place for each **tiled window**.
 _Avoid_: Tiling mode
@@ -45,6 +49,10 @@ _Avoid_: Window ID, icon
 **Inventory**:
 The desktop-wide collection of **minimized windows**. They belong to no **workspace** until restored.
 _Avoid_: Hidden workspace
+
+**Shared window**:
+The one window a person agreed to show in another app. The app gets that window alone, without what covers it, until the person stops, the window closes or the session locks.
+_Avoid_: Screencast, capture
 
 **Monitor in use**:
 The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard.
@@ -238,6 +246,14 @@ _Avoid_: Suspension, pause
 **Disconnect**:
 To end all connections of one **pairing** and refuse new ones until a person resumes it, even across logins. Revoking also forgets the approval.
 _Avoid_: Block, kick, revoke
+
+**File chooser**:
+The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
+_Avoid_: File picker, file dialog
+
+**Chooser request**:
+One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
+_Avoid_: Portal session, job
 
 **Engine**:
 The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.
