@@ -1,0 +1,292 @@
+namespace platelet
+
+/// The program that asks for windows and gets their pictures. Each start of it gets two fresh channels and a
+/// number of its own, so nothing from an earlier one counts. No public socket leads here.
+linear struct Receiver {
+    control: os.Packet
+    images: os.Packet
+    helper: u64
+}
+
+fn Receiver.over(move control: os.Packet, move images: os.Packet, helper: u64) -> Receiver { Receiver { control: move control, images: move images, helper } }
+
+fn Receiver.close(move r: Receiver) needs { os.Memory, std.os.Libc } {
+    let Receiver { control, images, .. } = move r
+    control.close()
+    images.close()
+}
+
+/// The main thread's end of window sharing. Nothing here waits or reads a pixel.
+struct ShareDesk {
+    priv caller: Option<os.Caller> = .None
+    priv receiver: Option<Receiver> = .None
+    /// The thread that starts the portal.
+    priv portal: Option<os.Caller> = .None
+    priv news: std.VecDeque<core.captures.Event> = std.VecDeque.with_capacity<core.captures.Event>(8)
+    priv announced: bool = false
+    /// What the thread was asked to read.
+    priv reading: Option<u64> = .None
+    /// A finished copy that nobody else has yet.
+    priv copy: Option<Finished> = .None
+    priv heard: u64 = 0
+}
+
+priv linear struct Finished { number: u64, file: std.os.Fd }
+
+priv fn Finished.close(move f: Finished) needs { std.os.Libc } {
+    let Finished { file, .. } = move f
+    std.os.close_quiet(move file)
+}
+
+/// Both sides have little to say at any time.
+priv const WORDS_PER_TURN: u64 = 8
+
+fn ShareDesk.over(move caller: os.Caller) -> ShareDesk { ShareDesk { caller: .Some(move caller) } }
+
+/// Without the threads nobody can share a window, and nothing else is missing. `portal` is the program for apps
+/// that ask through the session's bus, or nothing.
+pub fn start_sharing(portal: str) -> std.sync.Mutex<ShareDesk> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc, std.sys.Stdio } {
+    match move (try start_threads(portal)) {
+        .Ok(desk) => std.sync.Mutex.new(move desk)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("platelet: cannot share windows: ${e.message()}. Sign out and in again to retry.")
+            std.sync.Mutex.new(ShareDesk {})
+        }
+    }
+}
+
+priv fn start_threads(portal: str) -> ShareDesk needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } fails { std.os.Errno } {
+    let caller = start_settings_worker(.Windows)?
+    let starter: Option<os.Caller> = if portal.is_empty() { .None } else { .Some(start_settings_worker(.Portal(portal.clone()))?) }
+    ShareDesk { caller: .Some(move caller), portal: move starter }
+}
+
+/// The lines themselves stay open for the threads until the process ends.
+pub fn stop_sharing(move desk: std.sync.Mutex<ShareDesk>) needs { os.Memory, std.os.Libc } {
+    let ShareDesk { receiver, copy, .. } = std.sync.Mutex.into_inner(move desk)
+    if move receiver is .Some(r) { r.close() }
+    if move copy is .Some(f) { f.close() }
+}
+
+/// From now on this program may ask.
+fn ShareDesk.connect(mut d: ShareDesk, move receiver: Receiver) needs { os.Memory, std.os.Libc } {
+    if std.mem.replace(mut d.receiver, .Some(move receiver)) is .Some(old) {
+        old.close()
+        d.news.push_back(.Lost)
+    }
+}
+
+priv fn ShareDesk.keep(mut d: ShareDesk, move receiver: Receiver) needs { os.Memory, std.os.Libc } {
+    if move std.mem.replace(mut d.receiver, .Some(move receiver)) is .Some(old) { old.close() }
+}
+
+/// Whatever it asked for is over.
+fn ShareDesk.hang_up(mut d: ShareDesk) needs { os.Memory, std.os.Libc } {
+    let .Some(r) = std.mem.replace(mut d.receiver, .None) else { return }
+    if d.portal.take() is .Some(caller) {
+        let _ = caller.order(PortalOrder.End(r.helper))
+        d.portal = .Some(move caller)
+    }
+    r.close()
+    d.news.push_back(.Lost)
+}
+
+priv fn ShareDesk.drop_copy(mut d: ShareDesk) needs { std.os.Libc } {
+    if move std.mem.replace(mut d.copy, .None) is .Some(f) { f.close() }
+}
+
+fn ShareDesk.list(d: ShareDesk, mut into: os.Listing) {
+    if !d.news.is_empty() { into.wake_at("window sharing", 0, d.heard) }
+    if d.receiver is .Some(r) { into.add("window sharing", r.control.fd().raw_fd(), d.heard) }
+    if d.portal is .Some(p) { p.list("the portal", mut into) }
+    if d.reading.is_some() && d.caller is .Some(c) { c.list("window copies", mut into) }
+}
+
+fn ShareDesk.hear(mut d: ShareDesk) needs { os.Memory, os.Slots, os.SocketSys, os.Waiting, std.os.Libc } {
+    d.hear_thread()
+    d.hear_portal()
+    d.hear_receiver()
+}
+
+priv fn ShareDesk.hear_thread(mut d: ShareDesk) needs { os.Waiting, std.os.Libc } {
+    if d.reading.is_none() { return }
+    let .Some(caller) = std.mem.replace(mut d.caller, .None) else { return }
+    let _ = caller.caught_up()
+    for _ in 0..WORDS_PER_TURN {
+        let heard: Option<os.Heard<CopyWord>> = caller.hear()
+        match move heard {
+            .None => break
+            .Some(.Started { .. }) => {}
+            .Some(.Word(word)) => d.take_word(word)
+            .Some(.Stopped { .. }) => {
+                while true {
+                    let unread: Option<CopyOrder> = caller.unread()
+                    let .Some(o) = move unread else { break }
+                    o.drop()
+                }
+                if d.reading.take() is .Some(number) { d.news.push_back(.Unread(number)) }
+                break
+            }
+        }
+    }
+    d.caller = .Some(move caller)
+}
+
+/// Each start of the portal is a new receiver, and the last one's share is over.
+priv fn ShareDesk.hear_portal(mut d: ShareDesk) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    let .Some(caller) = d.portal.take() else { return }
+    let _ = caller.caught_up()
+    for _ in 0..WORDS_PER_TURN {
+        let heard: Option<os.Heard<PortalStart>> = caller.hear()
+        match move heard {
+            .None => break
+            .Some(.Started { .. }) => {}
+            .Some(.Word(start)) => { d.heard += 1; d.introduce(start) }
+            .Some(.Stopped { .. }) => { caller.close(); return }
+        }
+    }
+    d.portal = .Some(move caller)
+}
+
+priv fn ShareDesk.introduce(mut d: ShareDesk, start: PortalStart) needs { os.Memory, std.os.Libc } {
+    let (words, pictures) = (std.os.from_raw(start.control), std.os.from_raw(start.images))
+    match move (try os.Packet.adopt(move words, wire.cast.PACKET_BYTES)) {
+        .Err(_) => std.os.close_quiet(move pictures)
+        .Ok(control) => match move (try os.Packet.adopt(move pictures, wire.cast.IMAGE_BYTES)) {
+            .Err(_) => control.close()
+            .Ok(images) => d.connect(Receiver.over(move control, move images, start.helper))
+        }
+    }
+}
+
+priv fn ShareDesk.take_word(mut d: ShareDesk, word: CopyWord) needs { std.os.Libc } {
+    d.heard += 1
+    match word {
+        .Copied { number, copy } => {
+            if move std.mem.replace(mut d.copy, .Some(Finished { number, file: std.os.from_raw(copy) })) is .Some(old) { old.close() }
+            if d.reading == .Some(number) { d.reading = .None; d.news.push_back(.Copied(number)) }
+        }
+        .Unread(number) => if d.reading == .Some(number) { d.reading = .None; d.news.push_back(.Unread(number)) }
+    }
+}
+
+priv fn ShareDesk.hear_receiver(mut d: ShareDesk) needs { os.Memory, os.SocketSys, std.os.Libc } {
+    let .Some(r) = std.mem.replace(mut d.receiver, .None) else { return }
+    let lost = false
+    for _ in 0..WORDS_PER_TURN {
+        let next = next_request(mut r.control) catch { os.PacketError.Empty | os.PacketError.Broken => { lost = true; break } }
+        let .Some(request) = next else { break }
+        d.heard += 1
+        let stream = match request { .Ask { stream, .. } | .ReadEnded { stream, .. } => stream, .Cancel(stream) => stream }
+        if stream.helper != r.helper { lost = true; break }
+        match request {
+            .Ask { sources, cursor, .. } => if sources & 2 != 0 { d.news.push_back(.Share { stream, cursor }) } else if !tell_portal(mut r.control, .Stop(stream)) { lost = true; break }
+            .Cancel(_) => d.news.push_back(.Unshare(stream))
+            .ReadEnded { storage, .. } => d.news.push_back(.Room { stream, number: storage })
+        }
+    }
+    d.keep(move r)
+    if lost { d.hang_up() }
+}
+
+/// No packet to us may carry a file.
+priv fn next_request(mut control: os.Packet) -> Option<wire.cast.Request> needs { os.SocketSys, std.os.Libc } fails { os.PacketError } {
+    let (message, file) = control.receive(wire.cast.request) catch {
+        os.PacketError.Empty => return .None
+        os.PacketError.Broken => fail .Broken
+    }
+    if move file is .Some(fd) { std.os.close_quiet(move fd); fail .Broken }
+    .Some(message)
+}
+
+priv fn tell_portal(mut control: os.Packet, reply: wire.cast.Reply) -> bool needs { os.SocketSys } {
+    let bytes = [0u8; 56]
+    reply.encode(mut bytes) && control.send(bytes)
+}
+
+/// Says once that there is news, until one of it was taken.
+priv fn ShareDesk.announce(mut d: ShareDesk) -> bool {
+    let first = !d.news.is_empty() && !d.announced
+    if first { d.announced = true }
+    first
+}
+
+priv fn ShareDesk.take(mut d: ShareDesk) -> Option<core.captures.Event> { d.announced = false; d.news.pop_front() }
+
+priv fn ShareDesk.reply(mut d: ShareDesk, reply: wire.cast.Reply) needs { os.Memory, os.SocketSys, std.os.Libc } {
+    let .Some(r) = std.mem.replace(mut d.receiver, .None) else { return }
+    let stream = match reply { .Asked { stream, .. } => stream, .Stop(stream) => stream }
+    let sent = stream.helper != r.helper || tell_portal(mut r.control, reply)
+    d.keep(move r)
+    if !sent { d.hang_up() }
+}
+
+priv fn ShareDesk.order(mut d: ShareDesk, o: CopyOrder) -> bool needs { std.os.Libc } {
+    let .Some(caller) = std.mem.replace(mut d.caller, .None) else { o.drop(); return false }
+    let taken = !caller.has_given_up() && caller.order(o)
+    d.caller = .Some(move caller)
+    if !taken { o.drop() }
+    taken
+}
+
+priv fn ShareDesk.lend(mut d: ShareDesk, image: core.DmaBuf) -> bool needs { std.os.Libc } {
+    let picture = WindowPicture { fd: -1, format: image.format, modifier: image.modifier, w: image.w, h: image.h, stride: image.stride, offset: image.offset }
+    if !picture.is_plain() { return false }
+    let .Ok(kept) = try os.keep(image.fd) else { return false }
+    d.order(.Lend(WindowPicture { fd: std.os.into_raw(move kept), ..picture }))
+}
+
+priv fn ShareDesk.read(mut d: ShareDesk, number: u64, ready: Option<events.Lent>) needs { std.os.Libc } {
+    let fence: Option<i32> = .None
+    if ready is .Some(l) {
+        // Nobody could tell when the picture is complete.
+        let .Ok(kept) = try os.keep(l) else { d.news.push_back(.Unread(number)); return }
+        fence = .Some(std.os.into_raw(move kept))
+    }
+    if d.order(.Read { number, ready: fence }) { d.reading = .Some(number) } else { d.news.push_back(.Unread(number)) }
+}
+
+/// The receiver keeps its sealed copy, so the last look at what it said comes right before.
+priv fn ShareDesk.send(mut d: ShareDesk, image: wire.cast.WindowImage) -> bool needs { os.Memory, os.SocketSys, std.os.Libc } {
+    d.hear_receiver()
+    let .Some(f) = std.mem.replace(mut d.copy, .None) else { return false }
+    defer f.close()
+    if f.number != image.storage || d.gives_up(image.stream) { return false }
+    let .Some(r) = std.mem.replace(mut d.receiver, .None) else { return false }
+    let bytes = [0u8; 64]
+    let sent = r.helper == image.stream.helper && image.encode(mut bytes) && r.images.attach(bytes, f.file.borrow())
+    d.keep(move r)
+    if !sent { d.hang_up() }
+    sent
+}
+
+priv fn ShareDesk.gives_up(d: ShareDesk, stream: wire.capture.Stream) -> bool {
+    for i in 0..d.news.len() { if d.news.get(i) is .Some(.Unshare(s)) && s == stream { return true } }
+    false
+}
+
+/// Shared windows, copied on a thread of their own.
+layer LiveSharing(desk: view std.sync.Mutex<ShareDesk>): core.Sharing needs { core.Sharing, os.Memory, os.SocketSys, std.os.Libc } {
+    fn next() -> Option<core.SharingEvent> {
+        if desk.with({ mut d => d.announce() }) { return .Some(.Capture) }
+        core.Sharing.next()
+    }
+    fn capture() -> Option<core.captures.Event> { desk.with { mut d => d.take() } }
+    fn answer_share(reply: wire.cast.Reply) { desk.with { mut d => d.reply(reply) } }
+    fn lend_picture(image: core.DmaBuf) -> bool { desk.with { mut d => d.lend(image) } }
+    fn read_picture(number: u64, ready: Option<events.Lent>) { desk.with { mut d => d.read(number, ready) } }
+    fn send_picture(image: wire.cast.WindowImage) -> bool { desk.with { mut d => d.send(image) } }
+    fn take_back_picture() { desk.with { mut d => d.drop_copy(); let _ = d.order(.TakeBack) } }
+    ..
+}
+
+layer SharingNews(desk: view std.sync.Mutex<ShareDesk>): os.Sources needs { os.Sources, os.Memory, os.Slots, os.SocketSys, os.Waiting, std.os.Libc } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        desk.with { mut d => d.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        desk.with { mut d => d.hear() }
+    }
+}
