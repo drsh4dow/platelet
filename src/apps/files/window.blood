@@ -8,9 +8,9 @@ priv const LONGEST_REST_MS: u64 = 2000
 priv const SHORT_REST_MS: u64 = 16
 priv const MOUNTS: str = "/proc/self/mountinfo"
 
-pub fn main() -> u8 { provide { ui.WindowHost, std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } { show() } }
+pub fn main() -> u8 { provide { ui.WindowHost, std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, bus.Host } { show() } }
 
-priv fn show() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn show() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, bus.Host } {
     let .Some(state) = start() else { std.sys.Process.exit(2); return 2 }
     let sh = ui.Window.open(950.0, 622.0, APP, .Dark, .Standard {})
     if !sh.is_open() { return 2 }
@@ -18,10 +18,14 @@ priv fn show() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sy
     frame.load_fonts(mut sh)
     let ledger = std.sync.Mutex.new(folders.Ledger.new())
     let orders = disk.orders()
+    let ejector = std.sync.Mutex.new(Ejector.new(bus.SYSTEM_BUS))
+    defer { std.sync.Mutex.into_inner(move ejector).close() }
+    let folder = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")
+    let notes = if folder is .Some(f) { "$f/platelet-ejected" } else { "" }
     scope {
         let threads = Vec.new_linear()
         for _ in 0..folders.PLACES { threads.push_linear(fork { disk.work(ledger, orders) }) }
-        provide { disk.Live(ledger, orders) } { run(mut state, mut sh) }
+        provide { disk.Live(ledger, orders), LiveDrives(ejector, "/sys", notes) } { run(mut state, mut sh, ejector) }
         orders.close()
         // Nothing can end a thread that waits for a disk, and it must not keep the program.
         if ledger.with({ mut l => l.at_work() }) > 0 { sh.close(); std.sys.Process.exit(0) }
@@ -31,6 +35,27 @@ priv fn show() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sy
     std.sync.Channel.release(move orders)
     0
 }
+
+/// Wakes the window when the connection to UDisks2 has news. `on` is its descriptor, and a number that tells two apart.
+priv struct Bell { wake: Option<ui.FdWake> = .None, on: Option<(i32, u64)> = .None }
+
+priv fn Bell.follow(mut b: Bell, on: Option<(i32, u64)>, sh: ui.Window) needs { ui.WindowHost } {
+    if on == b.on {
+        if b.wake is .Some(wake) { let _ = wake.rearm() }
+        return
+    }
+    b.close()
+    b.on = on
+    if on is .Some((fd, _)) { b.wake = sh.watch_fd(fd) }
+}
+
+priv fn Bell.close(mut b: Bell) needs { ui.WindowHost } {
+    if std.mem.replace(mut b.wake, .None) is .Some(wake) { wake.close() }
+    b.on = .None
+}
+
+/// The host has no room for another line.
+priv fn Bell.is_missing(b: Bell) -> bool { b.on.is_some() && b.wake.is_none() }
 
 /// `.None` without a home folder.
 priv fn start() -> Option<State> needs { std.sys.Env, std.sys.Fs } {
@@ -44,7 +69,9 @@ priv fn start() -> Option<State> needs { std.sys.Env, std.sys.Fs } {
     .Some(move state)
 }
 
-priv fn run(mut state: State, mut sh: ui.Window) needs { ui.WindowHost, folders.Folders, std.sys.Fs } {
+priv fn run(mut state: State, mut sh: ui.Window, ejector: view std.sync.Mutex<Ejector>) needs { ui.WindowHost, folders.Folders, Drives, std.sys.Fs } {
+    let bell = Bell {}
+    defer bell.close()
     let scene = ui.Scene.new<Message>(950.0, 622.0)
     let moved = false
     let (title, looked): (str, Option<u64>) = ("", .None)
@@ -54,9 +81,10 @@ priv fn run(mut state: State, mut sh: ui.Window) needs { ui.WindowHost, folders.
         if looked is .None || looked is .Some(then) && now - then >= DRIVES_EVERY_NS {
             looked = .Some(now)
             // Without the list nobody knows whether a drive went away, so the last one stays.
-            if (try std.sys.Fs.read(MOUNTS)) is .Ok(mounts) && state.mounted(mounts) { scene.invalidate() }
+            if (try std.sys.Fs.read(MOUNTS)) is .Ok(mounts) && state.look_at_drives(mounts) { scene.invalidate() }
         }
         let news = state.sync(now)
+        if state.sync_drives() { news = true }
         state.fit(mut scene, news)
         if state.pictures.fit(mut sh, wanted) { scene.invalidate() }
         if state.title() != title { title = state.title(); let _ = sh.set_title(title) }
@@ -71,7 +99,12 @@ priv fn run(mut state: State, mut sh: ui.Window) needs { ui.WindowHost, folders.
         // The poll leaves old events in the rest of the buffer.
         for i in 0..32u64 { events[i].kind = 0 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-        let rest = if moving || !state.wishes.is_empty() { SHORT_REST_MS } else { std.num.clamp(state.rest_ns() / 1_000_000, SHORT_REST_MS, LONGEST_REST_MS) }
+        let rest = if moving || state.moved_keys || !state.wishes.is_empty() { SHORT_REST_MS } else { std.num.clamp(state.rest_ns() / 1_000_000, SHORT_REST_MS, LONGEST_REST_MS) }
+        ejector.with { mut e => {
+            bell.follow(e.descriptor(), sh)
+            // Without a line to wake it, the window looks by itself.
+            if e.is_writing() || bell.is_missing() { rest = SHORT_REST_MS }
+        } }
         if !sh.poll_inputs_with(rest, mut into, mut scene, mut state, ui.OutlineText {}, draw, on) { break }
         let _ = state.frame.follow(into, mut scene, header_id(), sh)
         state.keep_keys(mut scene)
@@ -82,11 +115,28 @@ priv fn run(mut state: State, mut sh: ui.Window) needs { ui.WindowHost, folders.
 fn State.fit(mut s: State, mut scene: ui.Scene<Message>, news: bool) {
     let size = scene.vp()
     let resized = size.w != s.size.w || size.h != s.size.h
-    if resized { s.size = size; s.scroll = s.grid().scroll }
+    if resized { s.size = size; s.scroll = s.grid().scroll; s.menu = .None }
     if resized || news { scene.invalidate() }
 }
 
-/// The arrow keys are for the files, unless somebody went elsewhere with Tab. A click on a button leaves them there.
+/// Puts the keyboard where it belongs: in an open field, or else with the files. Somebody who went elsewhere with Tab stays
+/// there. A click on a button, or a menu that closed, gives it back.
 fn State.keep_keys(mut s: State, mut scene: ui.Scene<Message>) {
-    if scene.focused() != page_id() && !scene.focus_visible() { scene.input_with(mut s, .Focus { id: page_id() }, draw, on) }
+    s.follow_caret(mut scene)
+    if s.menu.is_some() { return }
+    // A click into the field of a search takes the keyboard from the files that it found.
+    if !s.moved_keys && scene.focused() == search_field_id() { s.type_again() }
+    let to = if s.typed.is_some() { path_field_id() } else if s.search is .Some(search) && search.is_typing { search_field_id() } else { page_id() }
+    if scene.focused() != to && (s.moved_keys || !scene.focus_visible()) { scene.input_with(mut s, .Focus { id: to }, draw, on) }
+    // A field that isn't on the screen yet can't have the keyboard, so this goes on until it does.
+    if scene.focused() == to { s.moved_keys = false }
+}
+
+/// The toolkit tells of a caret that moved, or of what is selected, only with the next letter. The field here has to know
+/// before something else takes the keyboard, so that it gets both back.
+priv fn State.follow_caret(mut s: State, mut scene: ui.Scene<Message>) {
+    let id = scene.focused()
+    if id.is_none() || id != search_field_id() && id != path_field_id() { return }
+    let (from, to) = if scene.eph.selection is .Some(x) && x.field == id { (x.anchor.to_u64(), x.head.to_u64()) } else if scene.eph.caret is .Some(c) && c.field == id { (c.at.to_u64(), c.at.to_u64()) } else { return }
+    if s.place_caret(from, to) { scene.invalidate() }
 }
