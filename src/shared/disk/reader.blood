@@ -1,0 +1,198 @@
+namespace disk
+
+/// Orders for the threads that read. Close it to end them. A thread that a disk holds goes on until the disk answers,
+/// and nothing can end it before, so a program that wants to end asks `Ledger.at_work` and doesn't wait for those.
+pub fn orders() -> std.sync.Channel<()> { std.sync.Channel.new<()>(folders.PLACES) }
+
+/// Reads folders on a thread of its own, so that a disk that doesn't answer holds up nobody else. There have to be
+/// `folders.PLACES` of these threads.
+pub fn work(ledger: std.sync.Mutex<folders.Ledger>, orders: std.sync.Channel<()>) needs { std.sys.Fs } {
+    while (try std.sync.Channel.recv(orders)) is .Ok(_) {
+        // An order can have waited for the one that was just done.
+        while ledger.with({ mut l => l.take() }) is .Some(order) {
+            let pass = Pass { ledger, reading: order.reading }
+            let end = pass.look(order.path)
+            if end is .Some(what) { let _ = pass.tell(what) }
+            ledger.with { mut l => l.leave(order.reading) }
+        }
+    }
+}
+
+/// `folders.Folders` on the disks of this computer.
+pub layer Live(ledger: view std.sync.Mutex<folders.Ledger>, orders: view std.sync.Channel<()>): folders.Folders {
+    fn read(path: std.path.OsPath) -> folders.Reading fails { folders.Refusal } {
+        let reading = ledger.with { mut l => l.read(path)? }
+        // A full channel has enough orders to get everybody up.
+        let _ = orders.try_send(())
+        reading
+    }
+    fn cancel(reading: folders.Reading) { ledger.with { mut l => l.cancel(reading) } }
+    fn next() -> Option<folders.News> { ledger.with { mut l => l.next() } }
+}
+
+@derive(Copy) priv struct Pass { ledger: view std.sync.Mutex<folders.Ledger>, reading: folders.Reading }
+
+priv fn Pass.tell(p: Pass, what: folders.What) -> bool { p.ledger.with { mut l => l.tell(p.reading, what) } }
+
+priv fn Pass.is_wanted(p: Pass) -> bool { p.ledger.with { mut l => l.is_wanted(p.reading) } }
+
+/// Reads the folder. `.None` if nobody wants the rest.
+priv fn Pass.look(p: Pass, path: std.path.OsPath) -> Option<folders.What> needs { std.sys.Fs } {
+    match try p.read(path) {
+        .Ok(end) => end
+        .Err(e) => .Some(.Failed(problem(e.kind)))
+    }
+}
+
+priv fn Pass.read(p: Pass, path: std.path.OsPath) -> Option<folders.What> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Opening a device can do something, so nothing but a folder is opened.
+    if std.sys.Fs.stat_follow_os(path)?.kind != .Dir { return .Some(.Failed(.NotFolder)) }
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if opened.kind != .Dir { return .Some(.Failed(.NotFolder)) }
+    if !p.tell(.Opened(id(opened))) { return .None }
+    // The kernel's own name for the open folder. It stays right when the path leads elsewhere, and any bytes fit.
+    let held = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    let (risky, sure, left_out) = sorted(std.sys.Fs.list_lossless(held)?)
+    let here = std.path.OsPath.from_str(held)
+    if !p.pages(risky) || !p.files(sure, here)? { return .None }
+    p.ledger.with { mut l => l.answered(p.reading) }
+    if !p.ask(risky, here, path) { return .None }
+    let now = std.sys.Fs.stat_follow_os(path)?
+    .Some(if id(now) == id(opened) { .Done { left_out } } else { .Failed(.Replaced) })
+}
+
+/// The entries that can be on another disk, the others, and how many there are too many.
+priv fn sorted(all: std.os.DirListing) -> (Vec<folders.Entry>, Vec<folders.Entry>, u64) {
+    let (risky, sure): (Vec<folders.Entry>, Vec<folders.Entry>) = ([], [])
+    let total = all.entries.len() + all.invalid.len()
+    for e in all.entries {
+        if risky.len() + sure.len() >= folders.MOST { break }
+        let .Some(name) = folders.Name.from_bytes(std.bytes.of_str(e.name)) else { continue }
+        match e.kind {
+            .Dir => risky.push(folders.Entry { name, kind: .Folder })
+            .Symlink => risky.push(folders.Entry { name, kind: .Link, is_link: true })
+            .File => sure.push(folders.Entry { name, kind: .File })
+            .Other => sure.push(folders.Entry { name, kind: .Special })
+        }
+    }
+    // The listing doesn't say what these are.
+    for raw in all.invalid {
+        if risky.len() + sure.len() >= folders.MOST { break }
+        if folders.Name.from_bytes(raw) is .Some(name) { sure.push(folders.Entry { name, kind: .Special }) }
+    }
+    let told = risky.len() + sure.len()
+    (risky, sure, total - told)
+}
+
+priv fn Pass.pages(p: Pass, entries: [folders.Entry]) -> bool {
+    let at: u64 = 0
+    while at < entries.len() {
+        let end = std.num.min(at + folders.PAGE, entries.len())
+        if !p.tell(.Page(entries[at..end].to_vec())) { return false }
+        at = end
+    }
+    true
+}
+
+/// Tells of files on the disk of the folder itself. False if nobody wants them. One that can't be read is told by its
+/// name, but if none can, the disk is gone.
+priv fn Pass.files(p: Pass, entries: [folders.Entry], here: std.path.OsPath) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let page: Vec<folders.Entry> = []
+    let good = false
+    let problem: Option<std.sys.IoError> = .None
+    for e in entries {
+        match try known(e, here) {
+            .Ok(.Some(full)) => { good = true; page.push(full) }
+            .Ok(.None) => {}
+            .Err(why) => { problem = .Some(why); page.push(e.clone()) }
+        }
+        if page.len() == folders.PAGE && !p.tell(.Page(std.mem.replace(mut page, []))) { return false }
+        if !p.is_wanted() { return false }
+    }
+    if !good && problem is .Some(why) { fail why }
+    page.is_empty() || p.tell(.Page(page))
+}
+
+/// Asks about folders and links, each of which can be on a disk that never answers. False if nobody wants them.
+priv fn Pass.ask(p: Pass, entries: [folders.Entry], here: std.path.OsPath, path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let page: Vec<folders.Entry> = []
+    let busy: Vec<folders.Entry> = []
+    for e in entries {
+        if !p.is_wanted() { return false }
+        if !p.ledger.with({ mut l => l.ask(p.reading, e.name.path_in(path)) }) { busy.push(e.clone()); continue }
+        // What went away, or is on a disk that did, stays as it was told.
+        if (try known(e, here)) is .Ok(.Some(full)) { page.push(full) }
+        p.ledger.with { mut l => l.answered(p.reading) }
+        if page.len() == folders.PAGE && !p.tell(.Page(std.mem.replace(mut page, []))) { return false }
+    }
+    // Another reading asks about these. Most often it is about to be done.
+    for _ in 0..TRIES {
+        if busy.is_empty() { break }
+        let pause = std.sync.WaitFlag.new()
+        let _ = pause.wait_timeout(PAUSE_NS)
+        std.sync.WaitFlag.close(move pause)
+        let left: Vec<folders.Entry> = []
+        for e in busy {
+            if !p.is_wanted() { return false }
+            if !p.ledger.with({ mut l => l.ask(p.reading, e.name.path_in(path)) }) { left.push(e.clone()); continue }
+            if (try known(e, here)) is .Ok(.Some(full)) { page.push(full) }
+            p.ledger.with { mut l => l.answered(p.reading) }
+        }
+        busy = left
+    }
+    p.pages(page)
+}
+
+priv const TRIES: u64 = 10
+priv const PAUSE_NS: u64 = 10_000_000
+
+/// Everything about one entry. `.None` if it is gone.
+priv fn known(e: folders.Entry, here: std.path.OsPath) -> Option<folders.Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = e.name.path_in(here)
+    let st = match try std.sys.Fs.stat_os(path) {
+        .Ok(st) => st
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None
+        // A folder can let people read its names and nothing else.
+        .Err(std.sys.IoError { kind: .Denied, .. }) => return .Some(e.clone())
+        .Err(why) => fail why
+    }
+    let is_link = st.kind == .Symlink
+    let leads = if is_link { (try std.sys.Fs.stat_follow_os(path)).ok() } else { Option.Some(st) }
+    let kind = if leads is .Some(to) { kind_of(to.kind) } else { folders.Kind.Broken }
+    let is_closed = kind == .Folder && leads is .Some(to) && to.mode & EVERYONE != EVERYONE && !opens(path)
+    .Some(folders.Entry { name: e.name.clone(), kind, is_link, is_closed, id: id(st), size: st.len, modified: st.modified.ns, changed: st.changed.ns })
+}
+
+/// The bits of a folder that everyone may read and enter. Such a folder isn't opened to find out, because opening can
+/// mount something.
+priv const EVERYONE: u16 = 0o5
+
+priv fn opens(folder: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.open_os(folder, .ReadNonBlock) {
+        .Ok(fd) => { std.sys.Fs.close_quiet(move fd); true }
+        .Err(e) => e.kind != .Denied
+    }
+}
+
+priv fn kind_of(kind: std.sys.FileKind) -> folders.Kind {
+    match kind { .Dir => .Folder, .File => .File, .Symlink => .Broken, .Other => .Special }
+}
+
+priv fn id(st: std.sys.Stat) -> folders.FileId { folders.FileId { device: st.dev, number: st.inode } }
+
+fn problem(kind: std.sys.IoKind) -> folders.Problem {
+    match kind {
+        .NotFound => .Missing
+        .Denied | .NotPermitted => .Denied
+        .NotDir => .NotFolder
+        .TimedOut | .BrokenPipe => .Disconnected
+        .Other { code } => if GONE.any({ c => c == code }) { .Disconnected } else { .Other(code) }
+        _ => .Other(0)
+    }
+}
+
+/// What a disk or a server that went away answers: EIO, ENXIO, ENODEV, ECONNABORTED, ENOTCONN,
+/// EHOSTDOWN, EHOSTUNREACH and ESTALE. `std` has names for only some of them.
+priv const GONE: [i32; 8] = [5, 6, 19, 103, 107, 112, 113, 116]
