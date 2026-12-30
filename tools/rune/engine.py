@@ -1,8 +1,11 @@
 """Compose with real Fcitx on Platelet. Run by ./engine inside its sandbox."""
 from pathlib import Path
+import os
 import re
+import signal
 import subprocess
 import sys
+import time
 
 if __file__ != "/fixture/engine.py" or not __debug__ or Path.cwd() != Path("/work"):
     sys.exit("use ./engine")
@@ -26,9 +29,14 @@ Layout=
 [GroupOrder]
 0=Default
 """
-RECEIPTS = {"refocus": 40, "cancel": 40, "commit": 41, "hold": 41, "fresh": 42, "duplicate": 55}
+# Without an engine the letters themselves are in the field: 52.
+RECEIPTS = {"refocus": 41, "killed": 41, "absent": 52, "cancel": 40, "commit": 41, "hold": 41, "fresh": 42, "duplicate": 55}
 FRESH = {"fresh": 1, "duplicate": 2}
 RETURN, BACKSPACE = 28, 14
+
+
+def press(*keys):
+    return [line for key in keys for line in (f"key {key}", "wait 300ms")]
 
 
 def script(case, scale):
@@ -38,13 +46,17 @@ def script(case, scale):
                           "until DP-1.windows = 1", "wait 1s", "key Tab", "wait 300ms",
                           "start env VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json /fixture-bin/settings || true",
                           "until DP-1.windows = 2", "wait 1s", "key Super+Shift+Q", "until DP-1.windows = 1",
-                          "wait 500ms", "key Super+Shift+Q", "until programs.running = 0", ""])
+                          "wait 500ms", *press("G", "K", "S", "F9", "Down", "Return"),
+                          "key Super+Shift+Q", "until programs.running = 0", ""])
     keys = ["Tab", "G", "K", "S"]
     keys += ["BackSpace"] * 3 if case == "cancel" else ["F9", "Down"]
     lines = [f"monitor DP-1 {size}@60 scale={scale}", "limit 45s", "wait 2s", "start /fixture/settings.sh",
              "until DP-1.windows = 1", "wait 1s"]
-    for key in keys:
-        lines += [f"key {key}", "wait 300ms"]
+    if case == "killed":
+        # kill_while_composing answers the first letters. The second ones are for the next engine.
+        lines += press("Tab", "G", "K", "S") + ["wait 3s"]
+        keys = keys[1:]
+    lines += press(*keys)
     if case == "hold":
         lines += ["press Return", "wait 1400ms", "release Return", "wait 300ms"]
     elif case != "cancel":
@@ -63,19 +75,28 @@ def keys(trace, interface):
 def main(case, scale):
     config = Path("config/fcitx5")
     config.mkdir(parents=True)
+    Path("bus").write_text(os.environ["DBUS_SESSION_BUS_ADDRESS"])
     for name in ("engine", "cache", "data"):
         Path(name).mkdir(mode=0o700)
     (config / "profile").write_text(PROFILE)
     (config / "config").write_text("[Behavior]\nActiveByDefault=True\n")
     Path("script").write_text(script(case, scale))
-    done = subprocess.run(["/fixture-bin/platelet", "--headless", "/work/script", "--gpu", "none", "--pixels"],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    # Its own output goes to a file, so that nothing waits for a reader.
+    with open("platelet.log", "w") as log:
+        running = subprocess.Popen(["/fixture-bin/platelet", "--headless", "/work/script", "--gpu", "none", "--pixels", "--engine"],
+                                   stdout=log, stderr=subprocess.STDOUT)
+        if case == "killed":
+            kill_while_composing(running)
+        running.wait()
     read = lambda name: Path(name).read_text(errors="replace").replace("@", "#") if Path(name).exists() else ""
-    app, engine = read("trace"), read("engine.log")
+    app, engines = read("trace"), [read(p) for p in sorted(Path().glob("engine.*.log"))]
+    engine = engines[-1] if engines else ""
     try:
-        check(case, done, app, engine)
+        require(len(engines) == {"absent": 0, "killed": 2}.get(case, 1), f"{len(engines)} engines started")
+        require(not subprocess.run(["/usr/bin/pgrep", "-x", "fcitx5"], stdout=subprocess.PIPE).stdout, "an engine outlived the session")
+        check(case, running.returncode, app, engine)
     except Exception:
-        print(done.stdout[-2500:])
+        print(read("platelet.log")[-2500:])
         wanted = r".*(?:zwp_|wl_keyboard#\d+\.(?:key|enter|leave)|display#1\.error).*"
         for name, text in (("engine", engine), ("settings", app)):
             print(f"--- {name}\n" + "\n".join(re.findall(wanted, text)[-70:]))
@@ -83,24 +104,55 @@ def main(case, scale):
         raise
 
 
-def check(case, done, app, engine):
+def kill_while_composing(platelet):
+    """Kills the first engine once Settings shows its text. Nothing else in this sandbox has that number."""
+    while platelet.poll() is None:
+        if Path("trace").exists() and '.preedit_string("한"' in Path("trace").read_text(errors="replace"):
+            os.kill(int(Path("engines").read_text()), signal.SIGKILL)
+            return
+        time.sleep(0.01)
+
+
+def plain(case, app):
+    """What Settings gets without an engine: every key, and no composition."""
+    require(not re.search(r"\.(preedit_string|commit_string)\(", app), "composition without an engine")
+    typed = [code for code, state in keys(app, "wl_keyboard") if state]
+    require([code for code in typed if code in (34, 37, 31, RETURN)] == [34, 37, 31, RETURN], f"Settings got {typed}")
+    receipt = int(Path("receipt").read_text())
+    require(receipt == RECEIPTS[case], f"Settings receipt {receipt}")
+    print(f"PASS {case} receipt={receipt}")
+
+
+def check(case, status, app, engine):
+    require(status == 0, f"script exit {status}")
+    if case == "absent":
+        return plain(case, app)
     private = {"zwp_input_method_manager_v2", "zwp_virtual_keyboard_manager_v1"}
     require(private <= advertised(engine), "engine lacks its managers")
     require("zwp_text_input_manager_v3" in advertised(app) and not private & advertised(app),
             "wrong managers for an ordinary app")
-    require(done.returncode == 0, f"script exit {done.returncode}")
     require("error(" not in "".join(re.findall(r"wl_display#1\.\w+\(", app + engine)), "protocol error")
     client = Settings(app)
     ti = find(app, r"\.get_text_input\(new id (zwp_text_input_v3#\d+)")[1]
     if case == "refocus":
         states = re.findall(rf"{ti}\.(enter|leave|enable)\(", app)
         require(states[:5] == ["enter", "enable", "leave", "enter", "enable"], f"field states {states}")
+        # The same engine composes in the field that got the keyboard back.
+        segment = app[app.rindex(f"{ti}.enable()"):app.index(client.top + ".close(")]
+        composition(ti, segment, "恨")
+        ime_control(ti, segment, "恨")
+        require(engine.count(".activate(") > 1, "the engine heard of one field only")
         require(int(Path("receipt").read_text()) == RECEIPTS[case], "wrong Settings receipt")
         print("PASS refocus")
         return
     require(len(re.findall(rf"{ti}\.enable\(\)", app)) == 1, "one field must be enabled once")
     expected = None if case == "cancel" else "恨"
     segment = app[app.index(f"{ti}.enable()"):app.index(client.top + ".close(")]
+    if case == "killed":
+        # Losing the engine takes its text off the field. The rest is as if it had never composed.
+        lost = find(segment, rf'{ti}\.preedit_string\("", 0, 0\)\n.*{ti}\.done\(')
+        require('.preedit_string("한"' in segment[:lost.start()] and ".commit_string(" not in segment[:lost.end()], "wrong end of the lost text")
+        segment = segment[lost.end():]
     composition(ti, segment, expected)
     ime_control(ti, segment, expected)
     require('.preedit_string("한"' in segment, "no Hangul preedit")
