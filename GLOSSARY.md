@@ -382,6 +382,10 @@ _Avoid_: Working, busy, active
 One window as an integration last saw it: its identity, workspace, place and state. An action on a window that has changed since is refused, and the integration has to look again.
 _Avoid_: Handle, snapshot, window ID
 
+**App control**:
+A button, field, list or text inside a window, as its app describes it on the accessibility bus. An integration names one by its place there and a mark of its role and name. Once either changed, or it is in another window, the name is stale.
+_Avoid_: Widget, element, node
+
 **File chooser**:
 The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
