@@ -12,6 +12,14 @@ _Avoid_: Snapped window
 A window with its own position and size that can overlap other windows. Moving it leaves the layout of **tiled windows** intact.
 _Avoid_: Normal window, always-on-top window
 
+**Snapped window**:
+A **floating window** that a person dragged to an edge or corner of a monitor, so that it fills that half or quarter. It has no neighbours to resize and keeps its earlier size for when it is pulled away.
+_Avoid_: Tiled window, docked window
+
+**Snap area**:
+The half or quarter of a monitor, or at the top edge all of it, clear of panels, that a window would fill if the person let go of it now. It is marked under that window and over all others for as long as that is so.
+_Avoid_: Drop zone, preview window
+
 **Desktop layout**:
 The one saved choice of how windows are placed on every **workspace**, floating or tiling. A window that a person switched alone keeps its own placement.
 _Avoid_: Desktop mode, workspace layout
