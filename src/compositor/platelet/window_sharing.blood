@@ -20,6 +20,8 @@ fn Receiver.close(move r: Receiver) needs { os.Memory, std.os.Libc } {
 struct ShareDesk {
     priv caller: Option<os.Caller> = .None
     priv receiver: Option<Receiver> = .None
+    /// The thread that starts the portal.
+    priv portal: Option<os.Caller> = .None
     priv news: std.VecDeque<core.captures.Event> = std.VecDeque.with_capacity<core.captures.Event>(8)
     priv announced: bool = false
     /// What the thread was asked to read.
@@ -41,10 +43,11 @@ priv const WORDS_PER_TURN: u64 = 8
 
 fn ShareDesk.over(move caller: os.Caller) -> ShareDesk { ShareDesk { caller: .Some(move caller) } }
 
-/// Without the thread nobody can share a window, and nothing else is missing.
-fn start_sharing() -> std.sync.Mutex<ShareDesk> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc, std.sys.Stdio } {
-    match move (try start_file_thread(.Windows)) {
-        .Ok(caller) => std.sync.Mutex.new(ShareDesk.over(move caller))
+/// Without the threads nobody can share a window, and nothing else is missing. `portal` is the program for apps
+/// that ask through the session's bus, or nothing.
+pub fn start_sharing(portal: str) -> std.sync.Mutex<ShareDesk> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc, std.sys.Stdio } {
+    match move (try start_threads(portal)) {
+        .Ok(desk) => std.sync.Mutex.new(move desk)
         .Err(e) => {
             std.sys.Stdio.eprintln("platelet: cannot share windows: ${e.message()}. Sign out and in again to retry.")
             std.sync.Mutex.new(ShareDesk {})
@@ -52,8 +55,14 @@ fn start_sharing() -> std.sync.Mutex<ShareDesk> needs { SettingsThread, os.Memor
     }
 }
 
-/// The line itself stays open for the thread until the process ends.
-fn stop_sharing(move desk: std.sync.Mutex<ShareDesk>) needs { os.Memory, std.os.Libc } {
+priv fn start_threads(portal: str) -> ShareDesk needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } fails { std.os.Errno } {
+    let caller = start_file_thread(.Windows)?
+    let starter: Option<os.Caller> = if portal.is_empty() { .None } else { .Some(start_file_thread(.Portal(portal.clone()))?) }
+    ShareDesk { caller: .Some(move caller), portal: move starter }
+}
+
+/// The lines themselves stay open for the threads until the process ends.
+pub fn stop_sharing(move desk: std.sync.Mutex<ShareDesk>) needs { os.Memory, std.os.Libc } {
     let ShareDesk { receiver, copy, .. } = std.sync.Mutex.into_inner(move desk)
     if move receiver is .Some(r) { r.close() }
     if move copy is .Some(f) { f.close() }
@@ -61,8 +70,10 @@ fn stop_sharing(move desk: std.sync.Mutex<ShareDesk>) needs { os.Memory, std.os.
 
 /// From now on this program may ask.
 fn ShareDesk.connect(mut d: ShareDesk, move receiver: Receiver) needs { os.Memory, std.os.Libc } {
-    d.hang_up()
-    d.keep(move receiver)
+    if std.mem.replace(mut d.receiver, .Some(move receiver)) is .Some(old) {
+        old.close()
+        d.news.push_back(.Lost)
+    }
 }
 
 priv fn ShareDesk.keep(mut d: ShareDesk, move receiver: Receiver) needs { os.Memory, std.os.Libc } {
@@ -72,6 +83,10 @@ priv fn ShareDesk.keep(mut d: ShareDesk, move receiver: Receiver) needs { os.Mem
 /// Whatever it asked for is over.
 fn ShareDesk.hang_up(mut d: ShareDesk) needs { os.Memory, std.os.Libc } {
     let .Some(r) = std.mem.replace(mut d.receiver, .None) else { return }
+    if d.portal.take() is .Some(caller) {
+        let _ = caller.order(PortalOrder.End(r.helper))
+        d.portal = .Some(move caller)
+    }
     r.close()
     d.news.push_back(.Lost)
 }
@@ -83,11 +98,13 @@ priv fn ShareDesk.drop_copy(mut d: ShareDesk) needs { std.os.Libc } {
 fn ShareDesk.list(d: ShareDesk, mut into: os.Listing) {
     if !d.news.is_empty() { into.wake_at("window sharing", 0, d.heard) }
     if d.receiver is .Some(r) { into.add("window sharing", r.control.fd().raw_fd(), d.heard) }
+    if d.portal is .Some(p) { p.list("the portal", mut into) }
     if d.reading.is_some() && d.caller is .Some(c) { c.list("window copies", mut into) }
 }
 
-fn ShareDesk.hear(mut d: ShareDesk) needs { os.Memory, os.SocketSys, os.Waiting, std.os.Libc } {
+fn ShareDesk.hear(mut d: ShareDesk) needs { os.Memory, os.Slots, os.SocketSys, os.Waiting, std.os.Libc } {
     d.hear_thread()
+    d.hear_portal()
     d.hear_receiver()
 }
 
@@ -113,6 +130,33 @@ priv fn ShareDesk.hear_thread(mut d: ShareDesk) needs { os.Waiting, std.os.Libc 
         }
     }
     d.caller = .Some(move caller)
+}
+
+/// Each start of the portal is a new receiver, and the last one's share is over.
+priv fn ShareDesk.hear_portal(mut d: ShareDesk) needs { os.Memory, os.Slots, os.Waiting, std.os.Libc } {
+    let .Some(caller) = d.portal.take() else { return }
+    let _ = caller.caught_up()
+    for _ in 0..WORDS_PER_TURN {
+        let heard: Option<os.Heard<PortalStart>> = caller.hear()
+        match move heard {
+            .None => break
+            .Some(.Started { .. }) => {}
+            .Some(.Word(start)) => { d.heard += 1; d.introduce(start) }
+            .Some(.Stopped { .. }) => { caller.close(); return }
+        }
+    }
+    d.portal = .Some(move caller)
+}
+
+priv fn ShareDesk.introduce(mut d: ShareDesk, start: PortalStart) needs { os.Memory, std.os.Libc } {
+    let (words, pictures) = (std.os.from_raw(start.control), std.os.from_raw(start.images))
+    match move (try os.Packet.adopt(move words, wire.cast.PACKET_BYTES)) {
+        .Err(_) => std.os.close_quiet(move pictures)
+        .Ok(control) => match move (try os.Packet.adopt(move pictures, wire.cast.IMAGE_BYTES)) {
+            .Err(_) => control.close()
+            .Ok(images) => d.connect(Receiver.over(move control, move images, start.helper))
+        }
+    }
 }
 
 priv fn ShareDesk.take_word(mut d: ShareDesk, word: CopyWord) needs { std.os.Libc } {
@@ -236,7 +280,7 @@ layer LiveSharing(desk: view std.sync.Mutex<ShareDesk>): core.Sharing needs { co
     ..
 }
 
-layer SharingNews(desk: view std.sync.Mutex<ShareDesk>): os.Sources needs { os.Sources, os.Memory, os.SocketSys, os.Waiting, std.os.Libc } {
+layer SharingNews(desk: view std.sync.Mutex<ShareDesk>): os.Sources needs { os.Sources, os.Memory, os.Slots, os.SocketSys, os.Waiting, std.os.Libc } {
     fn list(mut into: os.Listing) {
         os.Sources.list(mut into)
         desk.with { mut d => d.list(mut into) }
