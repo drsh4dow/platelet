@@ -1,0 +1,150 @@
+diff --git i/ui/linux/shell_linux.c w/ui/linux/shell_linux.c
+index 38206eb..d0663e0 100644
+--- i/ui/linux/shell_linux.c
++++ w/ui/linux/shell_linux.c
+@@ -1460,6 +1460,12 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
+         return s->kind == UI_SURFACE_WAYLAND ? 1u : 0u;
+     }
+ #endif
++    if (kind == UI_EV_RECORD_KEYS) {
++        if (s->kind != UI_SURFACE_WAYLAND || s->is_panel) return 0u;
++        // Not queued: until the compositor hears of it, a key does what it did before.
++        wayland_record_keys(s, mods != 0u);
++        return 1u;
++    }
+     if (kind == UI_EV_WINDOW_REQUEST) return post_window_ask(s, mods, a);
+     HostEvent ev = { .kind = (uint32_t)kind, .mods = (uint32_t)mods, .a = (int32_t)a, .b = (int32_t)b, .t_ns = mono_ns() };
+     pthread_mutex_lock(&s->mu);
+diff --git i/ui/linux/shell_linux.h w/ui/linux/shell_linux.h
+index 3fecf76..05192a5 100644
+--- i/ui/linux/shell_linux.h
++++ w/ui/linux/shell_linux.h
+@@ -85,6 +85,13 @@
+ #define UI_EV_FIELD_PRIVATE 23u
+ _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
+
++// The app posts UI_EV_RECORD_KEYS to hear whole key chords (mods 1) or no longer (mods 0), on Wayland
++// only and from the thread that polls. It comes back with mods 1 once the compositor holds back its own shortcuts for this window, and
++// with 0 when that is over. In between no key types or does anything here: each press comes as
++// UI_EV_RECORDED_KEY with the kernel's code in a, and with 0 there when only the modifiers changed.
++#define UI_EV_RECORD_KEYS  24u
++#define UI_EV_RECORDED_KEY 25u
++
+ // For apps that draw their own window frame, on Wayland only. The host sends UI_EV_WINDOW_STATE with
+ // these bits in mods whenever the compositor changes them, and first when the window opens.
+ #define UI_EV_WINDOW_STATE   21u
+@@ -203,6 +210,9 @@ typedef struct LinuxShell {
+     int32_t                           ti_preedit_pend_end;
+     UiImeBuf                          ti_commit_pend;
+ #endif
++    struct wl_proxy      *inhibit_mgr;
++    struct wl_proxy      *inhibitor;
++    bool                  recording;   // the compositor holds its shortcuts back
+     struct wl_callback   *frame_cb;
+     bool                  frame_skipped;
+     bool                  configured;
+@@ -378,6 +388,7 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_window_asks(LinuxShell *s);
++UI_LINUX_INTERNAL void     wayland_record_keys(LinuxShell *s, bool want);
+ UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
+ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+diff --git i/ui/linux/wayland_linux.c w/ui/linux/wayland_linux.c
+index e2f9ff7..ae8c38e 100644
+--- i/ui/linux/wayland_linux.c
++++ w/ui/linux/wayland_linux.c
+@@ -752,6 +752,46 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
+     }
+     if (fd >= 0) close(fd);
+ }
++// keyboard-shortcuts-inhibit-unstable-v1, as wayland-scanner writes it.
++static const struct wl_message inhibitor_requests[] = {{ "destroy", "", NULL }};
++static const struct wl_message inhibitor_events[] = {{ "active", "", NULL }, { "inactive", "", NULL }};
++static const struct wl_interface inhibitor_interface = {
++    "zwp_keyboard_shortcuts_inhibitor_v1", 1, 1, inhibitor_requests, 2, inhibitor_events,
++};
++static const struct wl_interface *inhibit_types[] = { &inhibitor_interface, &wl_surface_interface, &wl_seat_interface };
++static const struct wl_message inhibit_mgr_requests[] = {{ "destroy", "", NULL }, { "inhibit_shortcuts", "noo", inhibit_types }};
++static const struct wl_interface inhibit_mgr_interface = {
++    "zwp_keyboard_shortcuts_inhibit_manager_v1", 1, 2, inhibit_mgr_requests, 0, NULL,
++};
++
++static void set_recording(LinuxShell *s, bool on) {
++    if (s->recording == on) return;
++    s->recording = on;
++    s->rep_active = false;
++    ui_linux_push(s, (HostEvent){ .kind = UI_EV_RECORD_KEYS, .mods = on ? 1u : 0u, .t_ns = mono_ns() });
++}
++static void inhibitor_active(void *d, struct wl_proxy *p) { (void)p; set_recording(d, true); }
++static void inhibitor_inactive(void *d, struct wl_proxy *p) { (void)p; set_recording(d, false); }
++static void (*const inhibitor_l[])(void *, struct wl_proxy *) = { inhibitor_active, inhibitor_inactive };
++
++static void stop_recording(LinuxShell *s) {
++    if (s->inhibitor) {
++        wl_proxy_marshal_flags(s->inhibitor, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
++        s->inhibitor = NULL;
++    }
++    set_recording(s, false);
++}
++
++UI_LINUX_INTERNAL void wayland_record_keys(LinuxShell *s, bool want) {
++    if (s->dead) return;
++    if (!want) stop_recording(s);
++    else if (!s->inhibitor && s->inhibit_mgr && s->wl_surf && s->wl_seat) {
++        s->inhibitor = wl_proxy_marshal_flags(s->inhibit_mgr, 1, &inhibitor_interface, 1, 0, NULL, s->wl_surf, s->wl_seat);
++        if (s->inhibitor) wl_proxy_add_listener(s->inhibitor, (void (**)(void))(uintptr_t)inhibitor_l, s);
++    }
++    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++}
++
+ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf, struct wl_array *keys) {
+     (void)k; (void)sf; (void)keys;
+     LinuxShell *s = d;
+@@ -768,6 +808,7 @@ static void reset_keyboard_state(LinuxShell *s) {
+ static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
+     (void)k; (void)ser; (void)sf;
+     LinuxShell *s = d;
++    stop_recording(s);
+     reset_keyboard_state(s);
+     set_focus(s, false);
+ }
+@@ -778,6 +819,10 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
+     uint32_t kc = key + 8u;
+     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+         wl_clip_set_serial(s, ser);
++        if (s->recording) {
++            ui_linux_push(s, (HostEvent){ .kind = UI_EV_RECORDED_KEY, .mods = xkb_mods(s->xkb_st), .a = (int32_t)key, .t_ns = mono_ns() });
++            return;
++        }
+         key_down(s, kc);
+         if (s->xkb_map && s->rep_rate > 0 && xkb_keymap_key_repeats(s->xkb_map, kc)) {
+             s->rep_active = true;
+@@ -795,6 +840,7 @@ static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep,
+     if (s->xkb_st) {
+         xkb_state_update_mask(s->xkb_st, dep, lat, lock, 0, 0, grp);
+         ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .mods = xkb_mods(s->xkb_st), .t_ns = mono_ns() });
++        if (s->recording) ui_linux_push(s, (HostEvent){ .kind = UI_EV_RECORDED_KEY, .mods = xkb_mods(s->xkb_st), .t_ns = mono_ns() });
+     }
+ }
+ static void kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
+@@ -1357,6 +1403,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
+     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
+         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
++    } else if (strcmp(iface, inhibit_mgr_interface.name) == 0 && !s->inhibit_mgr) {
++        s->inhibit_mgr = wl_registry_bind(reg, name, &inhibit_mgr_interface, 1);
+     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
+         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+ #if UI_LINUX_HAS_TEXT_INPUT
+@@ -1476,6 +1524,9 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
+     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
+ #endif
++    if (s->inhibitor) { wl_proxy_marshal_flags(s->inhibitor, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY); s->inhibitor = NULL; }
++    if (s->inhibit_mgr) { wl_proxy_marshal_flags(s->inhibit_mgr, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY); s->inhibit_mgr = NULL; }
++    s->recording = false;
+     WaylandRegistry *reg = wayland_registry(s);
+     destroy_layer(reg);
+     if (reg && reg->manager) {

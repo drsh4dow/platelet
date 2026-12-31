@@ -224,6 +224,12 @@ _Avoid_: Plugin, script
 A key or mouse button together with the modifiers held for it, such as Super+Shift+Q.
 _Avoid_: Shortcut, hotkey, combo
 
+**Shortcut**:
+An action of the desktop that a person can start with a **chord**. It can have none. No two shortcuts share a chord.
+
+**Key recording**:
+The time from a click on a **shortcut** in Settings until its new chord is chosen. The desktop holds its own shortcuts back for that one window while it has the keyboard, so the window hears them as any app hears keys.
+
 **Session coordinator**:
 The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
 _Avoid_: Shell, compositor
@@ -394,8 +400,12 @@ _Avoid_: Working, busy, active
 One window as an integration last saw it: its identity, workspace, place and state. An action on a window that has changed since is refused, and the integration has to look again.
 _Avoid_: Handle, snapshot, window ID
 
+**App control**:
+A button, field, list or text inside a window, as its app describes it on the accessibility bus. An integration names one by its place there and a mark of its role and name. Once either changed, or it is in another window, the name is stale.
+_Avoid_: Widget, element, node
+
 **File chooser**:
-The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
 **Chooser request**:
@@ -433,6 +443,18 @@ _Avoid_: Validation, resolution
 **Eject**:
 To let go of a mounted drive so that it can be pulled out: everything is written, and all drives on the same device go together. Files does it only after a click on the drive's sign, and never by force.
 _Avoid_: Unmount, safely remove, detach
+
+**Transfer**:
+One order to copy files into a folder, from the moment it is given until a person takes it off the list. A single process per login makes them one after the other. It goes on without the window that ordered it.
+_Avoid_: Operation, job, task
+
+**Item**:
+A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
+_Avoid_: Entry, object
+
+**Part**:
+A copy that isn't whole yet. It has a name that no person gives, or the final one on a drive that has no second names for files.
+_Avoid_: Temporary file, partial
 
 **Wi-Fi network**:
 All access points in reach with one name and one kind of protection. People join it, not one of its access points.

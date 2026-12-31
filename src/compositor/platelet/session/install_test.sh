@@ -3,6 +3,8 @@
 # The parts share nothing but the stand-ins, so they run at the same time. With arguments only the parts they name.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+# The installer waits for the disk after each folder. In memory that takes no time.
+if [ -w /dev/shm ]; then export TMPDIR=/dev/shm; fi
 sh "$repo/src/compositor/platelet/session/cleanup_test.sh" || exit 1
 base=$(mktemp -d) || exit 1
 trap 'chmod -R u+w "$base"; rm -rf "$base"' EXIT
@@ -34,9 +36,7 @@ mkdir "$1"
 STANDIN
 chmod +x "$repo/tools/toolkit/prepare"
 printf '#!/bin/sh\necho "sudo was asked"\nexit 1\n' > "$work/bin/sudo"
-# No test can see whether a file has reached the disk, and waiting for that took most of the time.
-printf '#!/bin/sh\n' > "$work/bin/sync"
-chmod +x "$work/bin/blood" "$work/bin/sudo" "$work/bin/sync"
+chmod +x "$work/bin/blood" "$work/bin/sudo"
 PATH=$work/bin:$PATH
 VERSION=1
 export PATH VERSION
@@ -227,6 +227,17 @@ for app in files settings libwgpu_native.so; do
 done
 run
 check "all of the apps is back" [ "$before" = "$(all)" ]
+
+# An installation from before there were apps.
+was=$(sums)
+for file in $(cd "$root" && find usr/lib/platelet/files usr/lib/platelet/settings usr/lib/platelet/libwgpu_native.so usr/share/applications usr/share/icons -type f); do
+    rm "$root/$file"
+    grep -v "  $file$" "$root/usr/lib/platelet/sums" > "$work/older"
+    cat "$work/older" > "$root/usr/lib/platelet/sums"
+done
+check "the older set has no app" [ "$(wc -l < "$root/usr/lib/platelet/sums")" = 13 ]
+run
+check "an older installation gets the apps" [ "$was" = "$(sums)" ]
 
 new edited
 echo mine >> "$root/usr/lib/systemd/user/platelet.service"
