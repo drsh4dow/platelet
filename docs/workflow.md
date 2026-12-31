@@ -15,15 +15,26 @@ Find the owner with `blood map src/shell/shell` or `blood show --callers core.Co
 
 ## Finish
 
-Run `tools/check-markdown "$(git merge-base main HEAD)"` for a branch targeting main, or pass the relevant base commit. The [check](../tools/check-markdown) compares indexed and non-ignored untracked paths with that commit. Limit new Markdown to concise, scoped `AGENTS.md` files. Exercise the check with `tools/test-markdown` (Python 3 and Git).
+One [command](../tools/verdict) runs every mandatory offline check. Keep its folder in memory: it takes up to 14 GB, and a restart empties it.
 
-For code, rerun affected tests on the final edit, run `blood check` and `blood lint`, then build and exercise affected shipping binaries, e.g. `blood build desktop.main -o "$out/platelet"`.
+```sh
+tools/verdict /dev/shm/platelet-check --base "$(git merge-base main HEAD)"
+```
+
+- **A new folder: from nothing**, about 7.5 minutes on a quiet machine and 12 beside two other builds. Everything runs. Do this once per checkout, before you finish and after changes to manifests, assets, locks or scripts.
+- **The same folder again: your edit**, under a minute for an app or the bar and 1.5 for Core, or up to twice that beside other builds. It compares with the last run that passed there, runs every test that the changed sources can reach, and builds and inspects what they can change. The other tests keep their result. The report names each.
+- An edit never runs 33 long Core walks. It says how many are waiting. Before a merge they need a pass from nothing: use a new folder.
+- A failed run changes nothing: fix it and run again. `verdict.json` in the folder has the reasons. The logs are beside it. On a crowded machine add `--limit 1800`: after 900 s a run stops and fails.
+- Two of the simulated days are chosen by the source, so a new edit can meet an old fault. The log gives the seed to repeat it.
+- After changing the command itself, run `tools/test-verdict`. A test that reads sources as text belongs in `READERS`.
+
+It runs in a box without network, session or displays. While you work, `blood test PATH` is quicker. Limit new Markdown to concise, scoped `AGENTS.md` files. The [check](../tools/check-markdown) compares with the base commit; exercise it with `tools/test-markdown`.
 
 | Change | Also check |
 | --- | --- |
-| Production code, manifests, dependencies or purity | `blood run purity.main` checks development builds. Inspect shipping binaries for native changes. |
+| Native code or dependencies | Inspect shipping binaries. |
 | ABI, concurrency, arithmetic limits, performance or budgets | `blood test --release` on affected cases |
-| Shared contracts, compiler or uncertain reach | [Full suite](#bench). Compare inventory, skips, refusals and results. |
+| Shared contracts, compiler or uncertain reach | A check from nothing. Compare inventory, skips, refusals and results. |
 | Generated inputs or tools | [Regenerate](#generated-files) and test consumers. |
 | Proofs, workers, drivers or performance | Run relevant controls, [regression](#bench) and [measurements](#measurement). |
 | Docs only | Verify links, anchors, renamed references and changed commands. |
