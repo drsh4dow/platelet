@@ -18,6 +18,14 @@ class Wrong(Exception):
     pass
 
 
+def check_memory(folder):
+    """An app stops inside every line of its Wayland log that the disk is too busy to take, and then looks as if it hung."""
+    mounts = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    kind = {m[4]: m[m.index("-") + 1] for m in mounts}[str(folder)]
+    if kind != "tmpfs":
+        raise Wrong(f"the apps' logs have to be in memory, and {folder} is on {kind}")
+
+
 class App:
     """One program that the launcher started, and everything that its log says."""
 
@@ -425,6 +433,7 @@ class Desk:
                 f.write(said.replace("\n", " ") + "\n")
 
 
+check_memory(out)
 desk = Desk()
 desk.serve()
 for name in ("ask", "answer"):
