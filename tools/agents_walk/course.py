@@ -23,7 +23,7 @@ class Course:
         end = time.monotonic() + 20
         while True:
             a = self.once(tool, **{k: v() if callable(v) else v for k, v in arguments.items()})
-            if "Nothing was done" not in a.text and "Access" not in a.text or time.monotonic() > end:
+            if "Nothing was done" not in a.text or time.monotonic() > end:
                 break
             time.sleep(0.2)
         if "Nothing was done" in a.text or "Access" in a.text or "ERROR" in a.text:
@@ -204,10 +204,18 @@ class Course:
         if '"windows"' not in first.text:
             raise Lost(f"the first look: {first.text}")
         seen.did("returned")
-        for moment in ("disconnected", "resumed", "revoked"):
+        for moment in ("disconnected", "resumed", "sign", "revoked"):
             seen.turn(moment)
             if moment == "resumed":
                 self.back()
+            elif moment == "sign":
+                # The menu for the end of the session, and away again. The terminal it runs in had the keyboard.
+                self.call("click", x=seen.places["power"][0], y=seen.places["power"][1])
+                # The menu goes as soon as the key is down, so the rest of that press has nobody left to hear it.
+                told = self.once("press", keys="Escape").text
+                if "Done" not in told and "Access was interrupted" not in told:
+                    raise Lost(f"Escape: {told}")
+                self.windows()
             else:
                 time.sleep(1.2)
                 seen.answers[moment] = self.once("look").text
