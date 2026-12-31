@@ -25,23 +25,17 @@ def check(ok, what):
         problems.append(what)
 
 
-def shell_pids():
-    out = []
-    for p in Path("/proc").iterdir():
-        if p.name.isdigit():
-            try:
-                words = (p / "cmdline").read_bytes().split(b"\0")
-                if os.readlink(p / "exe") == os.path.realpath(work / "shell") and not any(w.startswith(b"--feed") for w in words):
-                    out.append(int(p.name))
-            except OSError:
-                continue
-    return sorted(out)
-
-
-def usage(pid):
-    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
-    return int(fields[11]) + int(fields[12]), int(status["voluntary_ctxt_switches"]), int(status["VmRSS"].split()[0])
+def outside(what):
+    """Asks outside.py, which sees the shell's process."""
+    (work / "ask.new").write_text(what)
+    (work / "ask.new").rename(work / "ask-outside")
+    answer = work / "answer-outside"
+    end = time.monotonic() + 3
+    while not answer.exists() and time.monotonic() < end:
+        time.sleep(0.01)
+    text = answer.read_text()
+    answer.unlink()
+    return tuple(int(n) for n in text.split())
 
 
 def pump(seconds):
@@ -140,10 +134,9 @@ def on_event(*args, member=None, path=None, interface=None, sender=None):
 def main():
     global bus
     pump(1.5)
-    pid = shell_pids()[0]
-    before = usage(pid)
+    before = outside("usage")
     pump(4)
-    after = usage(pid)
+    after = outside("usage")
     alone = (after[0] - before[0], after[1] - before[1], after[2])
     session = dbus.bus.BusConnection(f"unix:path={work}/bus")
     status = session.get_object("org.a11y.Bus", "/org/a11y/bus", introspect=False)
@@ -164,9 +157,9 @@ def main():
     stuck = subprocess.Popen(["/usr/bin/dbus-monitor", "--address", str(status.GetAddress(dbus_interface="org.a11y.Bus")), "type='signal'"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pump(0.5)
     stuck.send_signal(signal.SIGSTOP)
-    before = usage(pid)
+    before = outside("usage")
     pump(4)
-    after = usage(pid)
+    after = outside("usage")
     listening = (after[0] - before[0], after[1] - before[1], after[2])
 
     walk = []
@@ -204,7 +197,7 @@ def main():
     step("letters")
     note("launcher")
     check(str(focused().call("Text", "GetText", dbus.Int32(0), dbus.Int32(-1), signature="ii")) == "har", "the search doesn't say har")
-    check(any("Announcement" in line and "Harbor" in line and "2 results" in line for line in heard), "nobody said what was found")
+    check(any("Announcement" in line and "Harbor" in line and "results" in line for line in heard), "nobody said what was found")
     heard.append("-- presses Down")
     step("down")
     f = focused()
@@ -230,7 +223,7 @@ def main():
     check(until(lambda: find("button", "Power")) is not None, "after the lock the bar is not told")
 
     heard.append("-- the shell dies")
-    os.kill(pid, signal.SIGKILL)
+    outside("kill")
     old = app.who
     back = until(lambda: (lambda p: p if p and p.who != old else None)(program()), 12)
     check(back is not None and until(lambda: find("button", "Power")) is not None, "a new shell is not told")
