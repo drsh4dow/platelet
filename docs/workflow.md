@@ -68,7 +68,7 @@ Edit inputs. Compare outputs, check for obsolete files and repeat for stability.
 
 - Wayland: [standalone generator](upgrading.md#two-workspaces). X11: `blood run x11gen.main -- --check`. Omit `-- --check` to write, then recheck.
 - Keyboard: `blood run keymap.main` [checks text and modifiers](../tools/keymap/main.blood).
-- Shaders: `blood run shaders.main` writes files. Compare bytes in a disposable checkout with the intended `glslc`.
+- Shaders: `blood run shaders.main` writes files. Compare bytes in a disposable checkout with the intended `glslc`. To run `scene.comp` without a GPU, use Mesa's lavapipe. SwiftShader looks up `textures[i]` with the index of an idle lane, even where no lane reads a texture, and can crash.
 - Unicode: verify the [input digest](../licenses/unicode/ORIGIN), then compare `blood run letters.main -- composed UnicodeData.txt` stdout with [the table](../src/shell/widgets/text/composed.blood).
 
 ## Measurement
