@@ -74,7 +74,8 @@ class Control:
 
 
 def program(name="Platelet"):
-    apps = Control(("org.a11y.atspi.Registry", ROOT)).children
+    apps = [a for a in Control(("org.a11y.atspi.Registry", ROOT)).children]
+    check(len({a.who for a in apps}) == len(apps), "a program is there twice")
     return next((a for a in apps if a.name == name), None)
 
 
