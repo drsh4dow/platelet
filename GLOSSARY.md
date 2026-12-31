@@ -446,6 +446,18 @@ _Avoid_: Validation, resolution
 To let go of a mounted drive so that it can be pulled out: everything is written, and all drives on the same device go together. Files does it only after a click on the drive's sign, and never by force.
 _Avoid_: Unmount, safely remove, detach
 
+**Transfer**:
+One order to copy files into a folder, from the moment it is given until a person takes it off the list. A single process per login makes them one after the other. It goes on without the window that ordered it.
+_Avoid_: Operation, job, task
+
+**Item**:
+A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
+_Avoid_: Entry, object
+
+**Part**:
+A copy that isn't whole yet. It has a name that no person gives, or the final one on a drive that has no second names for files.
+_Avoid_: Temporary file, partial
+
 **Wi-Fi network**:
 All access points in reach with one name and one kind of protection. People join it, not one of its access points.
 _Avoid_: SSID, access point, hotspot
