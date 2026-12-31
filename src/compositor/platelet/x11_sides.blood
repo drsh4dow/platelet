@@ -1,0 +1,192 @@
+namespace platelet
+
+/// Names in a list of targets that have no `/`, but that apps on both sides know. The first one is how
+/// password managers say that nobody should keep a copy.
+priv const KNOWN_MARKS: [str; 2] = ["x-kde-passwordManagerHint", "UTF8_STRING"]
+/// Every Wayland app knows one of these names for text.
+priv const TEXT_NAMES: [str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+/// What only the two sides of an X11 selection say to each other.
+priv const X11_ONLY: [str; 6] = ["TARGETS", "TIMESTAMP", "MULTIPLE", "INCR", "DELETE", "SAVE_TARGETS"]
+priv const MOST_FORMATS: u64 = 120
+priv const SERVER_ENDS_WITHOUT_US: u32 = 1
+
+fn XServer.tell<R: wire.x11.Request>(mut s: XServer, request: R) -> u64 fails { wire.x11.Refusal } { s.c.tell(request, mut s.out)? }
+
+fn XServer.ask<R: wire.x11.Request + wire.x11.Question>(mut s: XServer, request: R, note: XNote) fails { wire.x11.Refusal } { let _ = s.c.ask(request, note, mut s.out)? }
+
+fn XServer.atom(s: XServer, name: wire.x11.Name) -> u32 { s.c.names.atom(name).id }
+
+fn XServer.selection(s: XServer, kind: core.data_device.Kind) -> wire.x11.Atom { s.c.names.atom(if kind == .Primary { .Primary } else { .Clipboard }) }
+
+/// Hears of what becomes of another app's window and its properties.
+fn XServer.follows(mut s: XServer, window: u32, on: bool) fails { wire.x11.Refusal } {
+    let _ = s.tell(wire.x11.ChangeWindowAttributes { window: wire.x11.Window { id: window }, event_mask: .Some(if on { wire.x11.EVENT_MASK_PROPERTY_CHANGE | wire.x11.EVENT_MASK_STRUCTURE_NOTIFY } else { 0 }) })?
+}
+
+fn X11Carrier.greet(mut k: X11Carrier) fails { wire.x11.Fault, wire.x11.Refused, wire.x11.Refusal } {
+    let at: u64 = 0
+    while k.server.is_none() {
+        match move k.greeting.next<XNote>(k.received.view_of(), mut at)? {
+            .Wait => break
+            .Send(bytes) => k.out.push_bytes(bytes.view_of())
+            .Ready(c) => k.server = .Some(introduced(move c)?)
+        }
+    }
+    k.received.consume(at)
+}
+
+/// Listens to both selections, and asks whether an app was faster. The server still ends after the last app.
+priv fn introduced(move c: wire.x11.Connection<XNote>) -> XServer fails { wire.x11.Refusal } {
+    let .Some((major, _)) = c.version(.Xfixes) else { fail .Missing }
+    if major < 6 { fail .Missing }
+    let owner = wire.x11.Window { id: c.new_id()? }
+    let s = XServer { c: move c, out: std.bytes.Bytes.new(), words: std.bytes.Bytes.new(), owner }
+    let _ = s.tell(wire.x11.XfixesSetClientDisconnectMode { disconnect_mode: SERVER_ENDS_WITHOUT_US })?
+    s.makes(owner, false)?
+    let event_mask = wire.x11.XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER | wire.x11.XFIXES_SELECTION_EVENT_MASK_SELECTION_WINDOW_DESTROY | wire.x11.XFIXES_SELECTION_EVENT_MASK_SELECTION_CLIENT_CLOSE
+    for kind in [core.data_device.Kind.Clipboard, core.data_device.Kind.Primary] {
+        let selection = s.selection(kind)
+        let _ = s.tell(wire.x11.XfixesSelectSelectionInput { window: owner, selection, event_mask })?
+        s.ask(wire.x11.GetSelectionOwner { selection }, .Holder(kind))?
+    }
+    s
+}
+
+/// A window that nobody sees.
+fn XServer.makes(mut s: XServer, window: wire.x11.Window, listens: bool) fails { wire.x11.Refusal } {
+    let event_mask: Option<u32> = if listens { .Some(wire.x11.EVENT_MASK_PROPERTY_CHANGE) } else { .None }
+    let _ = s.tell(wire.x11.CreateWindow { depth: 0, wid: window, parent: s.c.root, x: -1, y: -1, width: 1, height: 1, border_width: 0, class: .InputOnly, visual: 0, override_redirect: .Some(true), event_mask })?
+}
+
+/// Everything that the server said.
+fn X11Carrier.hear(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, now: u64) needs { os.Waiting, std.os.Libc } fails { wire.x11.Fault, wire.x11.Refusal } {
+    let bytes = std.mem.replace(mut k.received, std.bytes.Bytes.new())
+    let at: u64 = 0
+    defer { bytes.consume(at); k.received = move bytes }
+    k.hear_all(mut s, mut h, bytes, mut at, now)?
+}
+
+priv fn X11Carrier.hear_all(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, bytes: std.bytes.Bytes, mut at: u64, now: u64) needs { os.Waiting, std.os.Libc } fails { wire.x11.Fault, wire.x11.Refusal } {
+    while s.c.next(bytes.view_of(), mut at)? is .Some(news) {
+        match news {
+            .Reply { note, message } => k.learns(mut s, mut h, note, .Some(message.read(bytes.view_of())?), now)?
+            .Failed { note: .Some(note), .. } => k.learns(mut s, mut h, note, .None, now)?
+            // A window that went away in the middle.
+            .Failed { note: .None, error } => if error.kind == .Window { k.lost_window(error.bad_value) }
+            .Event { event: .SelectionNotify(e), .. } => k.converted(mut s, e, now)?
+            .Event { event: .SelectionRequest(e), .. } => k.requested(mut s, mut h, e, now)?
+            .Event { event: .XfixesSelectionNotify(e), sent_by_app: false, after } => k.changed(mut s, mut h, e, after, now)?
+            .Event { event: .PropertyNotify(e), sent_by_app: false, .. } => k.moved(mut s, e, now)?
+            .Event { event: .DestroyNotify(e), sent_by_app: false, .. } => k.lost_window(e.window.id)
+            _ => {}
+        }
+    }
+}
+
+priv fn X11Carrier.learns(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, note: XNote, answer: Option<wire.x11.Reply>, now: u64) needs { os.Waiting, std.os.Libc } fails { wire.x11.Refusal } {
+    match note {
+        .Holder(kind) => {
+            let i = k.side(kind)
+            if answer is .Some(.GetSelectionOwner(g)) && g.owner.id != 0 && g.owner != s.owner && k.sides[i].claim == 0 && k.sides[i].took == 0 { k.claims_side(mut s, mut h, i, g.owner.id, wire.x11.TIME_CURRENT_TIME, now)? }
+        }
+        .Atom { kind, offer, at } => {
+            let i = k.side(kind)
+            if k.sides[i].offer == offer && at < k.sides[i].formats.len() && answer is .Some(.InternAtom(a)) { k.sides[i].formats[at].1 = a.atom.id }
+        }
+        .Name { claim, atom } => {
+            let .Some(i) = k.sides.find_index({ x => x.claim == claim && claim != 0 }) else { return }
+            if answer is .Some(.GetAtomName(n)) && k.sides[i].targets.find_index({ t => t.0 == atom }) is .Some(j) { k.sides[i].targets[j].1 = (try std.text.from_utf8_slice(n.name)).ok() ?? "" }
+            k.sides[i].unnamed = k.sides[i].unnamed.saturating_sub(1)
+            if k.sides[i].unnamed == 0 { k.publishes(mut h, i) }
+        }
+        .Part(id) => k.takes_part(mut s, id, if answer is .Some(.GetProperty(p)) { .Some(p) } else { .None }, now)?
+    }
+}
+
+/// Makes us the owner of what Core offers. The server gives the atoms before it can hear of the owner, so no app asks
+/// for one that we don't know yet.
+fn X11Carrier.offers(mut k: X11Carrier, mut s: XServer, i: u64) fails { wire.x11.Refusal } {
+    let (kind, offer) = (k.sides[i].kind, k.sides[i].offer)
+    for j in 0..k.sides[i].formats.len() {
+        let name = std.bytes.of_str(k.sides[i].formats[j].0)
+        s.ask(wire.x11.InternAtom { only_if_exists: false, name }, .Atom { kind, offer, at: j })?
+    }
+    let owner = if k.sides[i].formats.is_empty() { wire.x11.Window { id: 0 } } else { s.owner }
+    k.sides[i].took = s.tell(wire.x11.SetSelectionOwner { owner, selection: s.selection(kind), time: wire.x11.TIME_CURRENT_TIME })?
+    k.sides[i].claim = 0
+    k.sides[i].news = false
+}
+
+/// A selection has another owner. `after` tells whether that was before the last time that we took it.
+priv fn X11Carrier.changed(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, e: wire.x11.XfixesSelectionNotifyEvent, after: u64, now: u64) needs { os.Waiting, std.os.Libc } fails { wire.x11.Refusal } {
+    let i = if e.selection == s.selection(.Clipboard) { k.side(.Clipboard) } else if e.selection == s.selection(.Primary) { k.side(.Primary) } else { return }
+    if after < k.sides[i].took { return }
+    if e.owner == s.owner { k.sides[i].since = e.selection_timestamp; return }
+    if e.owner.id != 0 { k.claims_side(mut s, mut h, i, e.owner.id, e.selection_timestamp, now)?; return }
+    let had = k.sides[i].claim
+    k.sides[i].claim = 0
+    if had != 0 { h.tell(core.X11Clip.Lost { claim: had }); return }
+    // An app emptied ours, unless that was us.
+    if k.sides[i].formats.is_empty() { return }
+    k.claims += 1
+    h.tell(core.X11Clip.Claimed { kind: k.sides[i].kind, claim: k.claims, after: k.sides[i].offer })
+    h.tell(core.X11Clip.Offered { claim: k.claims })
+}
+
+/// An app copied. It says what it has when it is asked for `TARGETS`.
+priv fn X11Carrier.claims_side(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, i: u64, owner: u32, time: u32, now: u64) needs { os.Waiting, std.os.Libc } fails { wire.x11.Refusal } {
+    k.claims += 1
+    let claim = k.claims
+    h.tell(core.X11Clip.Claimed { kind: k.sides[i].kind, claim, after: k.sides[i].offer })
+    k.sides[i].claim = claim
+    k.sides[i].claimant = owner
+    k.sides[i].claimed = time
+    k.sides[i].targets.clear()
+    k.sides[i].mimes.clear()
+    s.follows(owner, true)?
+    if !k.asks_app(mut s, i, s.atom(.Targets), -1, now)? { h.tell(core.X11Clip.Offered { claim }) }
+}
+
+/// The app told its targets, as numbers. Nothing if it has none or gave no sensible answer.
+fn X11Carrier.told_targets(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, claim: u64, atoms: [u8]) needs { os.Waiting, std.os.Libc } fails { wire.x11.Refusal } {
+    let .Some(i) = k.sides.find_index({ x => x.claim == claim }) else { return }
+    for j in 0..std.num.min(atoms.len() / 4, 2 * MOST_FORMATS) {
+        let atom = atoms.load_u32_le(j * 4)
+        if atom == 0 || k.sides[i].targets.any({ t => t.0 == atom }) { continue }
+        k.sides[i].targets.push((atom, ""))
+        s.ask(wire.x11.GetAtomName { atom: wire.x11.Atom { id: atom } }, .Name { claim, atom })?
+    }
+    k.sides[i].unnamed = k.sides[i].targets.len()
+    if k.sides[i].unnamed == 0 { h.tell(core.X11Clip.Offered { claim }) }
+}
+
+/// Tells Core what the app has. Text in UTF-8 gets the names that Wayland apps look for.
+priv fn X11Carrier.publishes(mut k: X11Carrier, mut h: os.Helper, i: u64) needs { os.Waiting, std.os.Libc } {
+    let claim = k.sides[i].claim
+    let mimes = Vec.new<(str, u32)>()
+    let text: u32 = 0
+    for (atom, name) in k.sides[i].targets {
+        if name == "UTF8_STRING" { text = atom }
+        if (name.contains("/") || KNOWN_MARKS.any({ m => m == name })) && name.len() <= LONGEST_MIME && mimes.len() < MOST_FORMATS { mimes.push((name.clone(), atom)) }
+    }
+    if text != 0 { for name in TEXT_NAMES { if !mimes.any({ m => m.0 == name }) { mimes.push((name.clone(), text)) } } }
+    for (mime, _) in mimes { h.tell(core.X11Clip.Format { claim, mime: mime.clone() }) }
+    k.sides[i].mimes = move mimes
+    h.tell(core.X11Clip.Offered { claim })
+}
+
+/// The format of ours that an X11 app means by a target.
+fn XSide.meant(x: XSide, s: XServer, target: u32) -> Option<str> {
+    for (mime, atom) in x.formats { if atom == target && !X11_ONLY.any({ o => o == mime }) { return .Some(mime.clone()) } }
+    if target != s.atom(.Utf8String) { return .None }
+    for name in TEXT_NAMES { if x.formats.any({ f => f.0 == name }) { return .Some(name.clone()) } }
+    .None
+}
+
+/// The answer to `TARGETS`.
+fn XSide.targets_of(x: XSide, s: XServer) -> Vec<u32> {
+    let all: Vec<u32> = [s.atom(.Targets), s.atom(.Timestamp)]
+    if x.meant(s, s.atom(.Utf8String)).is_some() { all.push(s.atom(.Utf8String)) }
+    for (_, atom) in x.formats { if atom != 0 && !all.contains(atom) && x.meant(s, atom).is_some() { all.push(atom) } }
+    all
+}

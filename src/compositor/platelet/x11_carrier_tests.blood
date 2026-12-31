@@ -1,0 +1,443 @@
+namespace platelet
+
+/// An X server that keeps to the rules for the clipboard and for properties, with one X11 app. The app copies `has`,
+/// and pastes into its own window.
+priv struct XTown {
+    sim: wire.x11.Sim = wire.x11.Sim {}
+    from: std.bytes.Bytes = std.bytes.Bytes.new()
+    to: std.bytes.Bytes = std.bytes.Bytes.new()
+    socket: i32
+    owner: u32 = 0
+    properties: Vec<XProperty> = []
+    has: Vec<(str, Vec<u8>)> = []
+    /// The app gives this much at a time, or everything at once if 0.
+    part: u64 = 0
+    /// How many parts it gives before it dies, and what it says its bytes are if not what it was asked for.
+    parts: u64 = std.u64.MAX
+    lies: str = ""
+    giving: Vec<Giving> = []
+    /// The app never takes what it asked for.
+    deaf: bool = false
+    /// The answers to its requests, and what it got with the last one.
+    answers: Vec<bool> = []
+    got: Vec<u8> = []
+    got_kind: str = ""
+    parted: bool = false
+    done: bool = false
+}
+
+@derive(Eq) priv struct XProperty { window: u32, name: u32, kind: u32, format: u8, value: Vec<u8> }
+
+/// What the app still writes into a window of another one.
+@derive(Eq) priv struct Giving { window: u32, property: u32, kind: u32, rest: Vec<u8>, parts: u64, due: bool = false }
+
+priv const APP_WINDOW: u32 = 0x60_0001
+priv const APP_PROPERTY: str = "_NOTES_PASTE"
+
+priv fn numbers(all: [u32]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    for n in all { bytes.push_u32_le(n) }
+    bytes.view_of().to_vec()
+}
+
+/// Takes in what the carrier sent. False if nothing happened.
+priv fn XTown.serve(mut x: XTown) -> bool needs { std.os.Libc } fails { wire.x11.Refusal } {
+    let page: [u8; 65536] = [0; 65536]
+    let moved = false
+    while (try std.os.Libc.read(x.socket, mut page)) is .Ok(n) && n > 0 { x.from.push_bytes(page[..n.to_u64()]); moved = true }
+    // The app takes its time: it writes the next part only once everybody has heard that the last one was taken.
+    if !moved && x.giving.find_index({ g => g.due }) is .Some(i) { x.gives_part(i)? }
+    x.sim.serve(mut x.from, mut x.to)?
+    for a in std.mem.replace(mut x.sim.requests, []) { x.obeys(a)? }
+    while !x.to.is_empty() && (try std.os.Libc.write(x.socket, x.to.view_of())) is .Ok(n) { x.to.consume(n.to_u64()); moved = true }
+    moved
+}
+
+priv fn XTown.obeys(mut x: XTown, a: wire.x11.Asking) fails { wire.x11.Refusal } {
+    let b = a.bytes.view_of()
+    let id = if b.len() >= 8 { b.load_u32_le(4) } else { 0 }
+    match b[0] {
+        17 => { let name = x.sim.name(id); x.sim.answer(a.number, wire.x11.GetAtomNameReply { name: std.bytes.of_str(name) }, mut x.to)? }
+        18 => x.puts(id, b.load_u32_le(8), b.load_u32_le(12), b[16], b[24..24 + b.load_u32_le(20).to_u64() * b[16].to_u64() / 8])?
+        20 => x.reads(a.number, id, b.load_u32_le(8), b[1] != 0, b.load_u32_le(16).to_u64() * 4, b.load_u32_le(20).to_u64() * 4)?
+        22 => if x.sim.name(b.load_u32_le(8)) == "CLIPBOARD" { x.owned_by(id)? }
+        23 => { let owner = if x.sim.name(id) == "CLIPBOARD" { x.owner } else { 0 }; x.sim.answer(a.number, wire.x11.GetSelectionOwnerReply { owner: wire.x11.Window { id: owner } }, mut x.to)? }
+        24 => x.gives(id, b.load_u32_le(12), b.load_u32_le(16))?
+        // The answer to a request of the app.
+        25 => if b[12] & 127 == 31 { x.answers.push(b.load_u32_le(32) != 0); if b.load_u32_le(32) != 0 { x.takes()? } }
+        _ => {}
+    }
+}
+
+priv fn XTown.owned_by(mut x: XTown, owner: u32) fails { wire.x11.Refusal } {
+    x.owner = owner
+    let subtype: wire.x11.XfixesSelectionEvent = if owner == 0 { .SelectionClientClose } else { .SetSelectionOwner }
+    let (window, selection) = (wire.x11.Window { id: 1 }, x.sim.intern("CLIPBOARD"))
+    x.sim.happen(wire.x11.XfixesSelectionNotifyEvent { subtype, window, owner: wire.x11.Window { id: owner }, selection, timestamp: 77, selection_timestamp: 77 }, mut x.to)?
+}
+
+priv fn XTown.puts(mut x: XTown, window: u32, name: u32, kind: u32, format: u8, value: [u8]) fails { wire.x11.Refusal } {
+    x.properties.retain { p => p.window != window || p.name != name }
+    x.properties.push(XProperty { window, name, kind, format, value: value.to_vec() })
+    x.sim.happen(wire.x11.PropertyNotifyEvent { window: wire.x11.Window { id: window }, atom: wire.x11.Atom { id: name }, time: 78, state: .NewValue }, mut x.to)?
+    if window == APP_WINDOW && x.parted { x.takes()? }
+}
+
+priv fn XTown.deletes(mut x: XTown, window: u32, name: u32) fails { wire.x11.Refusal } {
+    x.properties.retain { p => p.window != window || p.name != name }
+    x.sim.happen(wire.x11.PropertyNotifyEvent { window: wire.x11.Window { id: window }, atom: wire.x11.Atom { id: name }, time: 79, state: .Delete }, mut x.to)?
+    for g in mut x.giving { if g.window == window { g.due = true } }
+}
+
+priv fn XTown.reads(mut x: XTown, number: u64, window: u32, name: u32, deletes: bool, from: u64, most: u64) fails { wire.x11.Refusal } {
+    let .Some(i) = x.properties.find_index({ p => p.window == window && p.name == name }) else {
+        x.sim.answer(number, wire.x11.GetPropertyReply { kind: wire.x11.Atom { id: 0 }, format: 0, value: b"", bytes_after: 0 }, mut x.to)?
+        return
+    }
+    let (kind, format, value) = (x.properties[i].kind, x.properties[i].format, x.properties[i].value.clone())
+    let end = std.num.min(from + most, value.len())
+    x.sim.answer(number, wire.x11.GetPropertyReply { kind: wire.x11.Atom { id: kind }, format, value: value.view_of()[from..end], bytes_after: (value.len() - end).to_u32() }, mut x.to)?
+    if deletes && end == value.len() { x.deletes(window, name)? }
+}
+
+/// The app is asked for a target of what it copied.
+priv fn XTown.gives(mut x: XTown, window: u32, target: u32, property: u32) fails { wire.x11.Refusal } {
+    let name = x.sim.name(target)
+    let there = x.owner == APP_WINDOW && (name == "TARGETS" || x.has.any({ h => h.0 == name }))
+    if there && name == "TARGETS" {
+        let atoms = [x.sim.intern("TARGETS").id, x.sim.intern("MULTIPLE").id]
+        let all: Vec<u32> = [a for a in atoms]
+        for (mime, _) in x.has { all.push(x.sim.intern(mime).id) }
+        x.puts(window, property, x.sim.intern("ATOM").id, 32, numbers(all))?
+    } else if there {
+        let kind = if x.lies.is_empty() { target } else { x.sim.intern(x.lies).id }
+        let bytes: Vec<u8> = []
+        for (mime, value) in x.has { if mime == name { bytes = value.clone() } }
+        if x.part == 0 { x.puts(window, property, kind, 8, bytes)? } else {
+            x.giving.push(Giving { window, property, kind, rest: bytes, parts: x.parts })
+            x.puts(window, property, x.sim.intern("INCR").id, 32, numbers([1]))?
+        }
+    }
+    let answer = wire.x11.SelectionNotifyEvent { time: 77, requestor: wire.x11.Window { id: window }, selection: x.sim.intern("CLIPBOARD"), target: wire.x11.Atom { id: target }, property: wire.x11.Atom { id: if there { property } else { 0 } } }
+    x.sim.happen(answer, mut x.to)?
+}
+
+/// The next part, an empty one at the end, or the app's death.
+priv fn XTown.gives_part(mut x: XTown, i: u64) fails { wire.x11.Refusal } {
+    if x.giving[i].parts == 0 {
+        x.giving.clear()
+        x.sim.happen(wire.x11.DestroyNotifyEvent { event: wire.x11.Window { id: APP_WINDOW }, window: wire.x11.Window { id: APP_WINDOW } }, mut x.to)?
+        x.owned_by(0)?
+        return
+    }
+    x.giving[i].parts -= 1
+    x.giving[i].due = false
+    let g = x.giving[i].clone()
+    let end = std.num.min(x.part, g.rest.len())
+    let now = g.rest.view_of()[..end].to_vec()
+    x.giving[i].rest = g.rest.view_of()[end..].to_vec()
+    if now.is_empty() { let _ = x.giving.try_remove(i) }
+    x.puts(g.window, g.property, g.kind, 8, now)?
+}
+
+/// The app reads what it was given, and deletes it.
+priv fn XTown.takes(mut x: XTown) fails { wire.x11.Refusal } {
+    if x.deaf { return }
+    let name = x.sim.intern(APP_PROPERTY).id
+    let .Some(i) = x.properties.find_index({ p => p.window == APP_WINDOW && p.name == name }) else { return }
+    let p = x.properties[i].clone()
+    let kind = x.sim.name(p.kind)
+    if kind == "INCR" { x.parted = true } else {
+        x.got_kind = kind
+        for b in p.value { x.got.push(b) }
+        if !x.parted || p.value.is_empty() { x.done = true; x.parted = false }
+    }
+    x.deletes(APP_WINDOW, name)?
+}
+
+/// The app wants to paste.
+priv fn XTown.asks(mut x: XTown, target: str) fails { wire.x11.Refusal } {
+    x.got = []
+    x.done = false
+    x.parted = false
+    x.answers = []
+    let event = wire.x11.SelectionRequestEvent { time: 80, owner: wire.x11.Window { id: x.owner }, requestor: wire.x11.Window { id: APP_WINDOW }, selection: x.sim.intern("CLIPBOARD"), target: x.sim.intern(target), property: x.sim.intern(APP_PROPERTY) }
+    x.sim.happen(event, mut x.to)?
+}
+
+/// Both ends of the thread's line on one thread, and the server.
+priv linear struct Ferry { desk: X11Desk, helper: os.Helper, k: X11Carrier, town: XTown }
+
+priv bundle FerryNeeds = { os.Pairs, os.SocketSys, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys }
+
+priv fn ferry() -> Ferry needs { FerryNeeds, os.Memory, os.Slots } fails { std.os.Errno, wire.x11.Refusal } {
+    let caller = os.Caller.open()?
+    let helper = os.Helper.of(caller)
+    let (ours, theirs) = std.os.unix_pair_nonblocking()?
+    let k = X11Carrier.new()
+    k.socket = .Some(std.os.into_raw(move ours))
+    let f = Ferry { desk: X11Desk.over(move caller), helper: move helper, k: move k, town: XTown { socket: std.os.into_raw(move theirs) } }
+    errdefer f.close()
+    f.runs()?
+    f
+}
+
+priv fn Ferry.close(move f: Ferry) needs { os.Memory, os.Slots, std.os.Libc } {
+    let Ferry { desk, k, town, .. } = move f
+    k.close()
+    std.os.close_quiet(std.os.from_raw(town.socket))
+    stop_x11_clips(std.sync.Mutex.new(move desk))
+}
+
+/// Until nobody has anything more to say.
+priv fn Ferry.runs(mut f: Ferry) needs { FerryNeeds } fails { wire.x11.Refusal } {
+    let quiet: u64 = 0
+    while quiet < 3 {
+        let _ = f.k.serve(mut f.helper)
+        f.desk.hear()
+        quiet = if f.town.serve()? { 0 } else { quiet + 1 }
+    }
+}
+
+priv fn Ferry.news(mut f: Ferry) -> Vec<core.X11Clip> {
+    let all = Vec.new<core.X11Clip>()
+    while f.desk.take() is .Some(n) { all.push(move n) }
+    all
+}
+
+/// The number of the one request that Core hears of, and the format in it.
+priv fn Ferry.asked(mut f: Ferry) -> (u64, str) needs { std.test.Asserts } {
+    let all = f.news()
+    assert all.len() == 1
+    if all[0] is .Asked { request, mime, .. } { (request, mime.clone() ?? "") } else { assert false; (0, "") }
+}
+
+/// Core has a Wayland app write `bytes` for the request, at that app's own pace.
+priv fn Ferry.writes(mut f: Ferry, request: u64, bytes: [u8], pace: u64) needs { FerryNeeds, std.test.Asserts } fails { std.os.Errno, wire.x11.Refusal } {
+    let .Some(lent) = f.desk.pipe(request) else { assert false; return }
+    let pipe = std.os.into_raw(os.keep(lent)?)
+    f.desk.answer(request, true)
+    {
+        defer std.os.close_quiet(std.os.from_raw(pipe))
+        std.os.fcntl_nonblocking(pipe, true)?
+        let (at, turns) = (0u64, 0u64)
+        while at < bytes.len() {
+            turns += 1
+            assert turns < 100_000
+            if (try std.os.Libc.write(pipe, bytes[at..std.num.min(at + pace, bytes.len())])) is .Ok(n) { at += n.to_u64() }
+            f.runs()?
+        }
+    }
+    f.runs()?
+}
+
+/// Bytes in which every misplaced part shows.
+priv fn letter(size: u64) -> Vec<u8> { [((i * 7 + i / 251) % 256).to_u8() for i in 0..size] }
+
+/// A pipe as a Wayland app hands it over: we get the end that the copy goes into.
+priv fn Ferry.pastes(mut f: Ferry, claim: u64, mime: str) -> std.os.Fd needs { FerryNeeds } fails { std.os.Errno, wire.x11.Refusal } {
+    let (reader, writer) = std.os.unix_pair_nonblocking()?
+    f.desk.paste(claim, mime, events.Lent.over(writer.borrow().raw_fd()))
+    std.os.close_quiet(move writer)
+    errdefer std.os.close_quiet(move reader)
+    f.runs()?
+    reader
+}
+
+/// What arrives until the end of it. The time is up if there is no end.
+priv fn Ferry.reads(mut f: Ferry, reader: std.os.Fd) -> (Vec<u8>, bool) needs { FerryNeeds } fails { wire.x11.Refusal } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..2000u64 {
+        if pipe_ended(reader.borrow(), mut got) { return (got.view_of().to_vec(), true) }
+        f.runs()?
+    }
+    (got.view_of().to_vec(), false)
+}
+
+priv fn Ferry.copies(mut f: Ferry, has: [(str, Vec<u8>)]) -> u64 needs { FerryNeeds, std.test.Asserts } fails { wire.x11.Refusal } {
+    f.town.has = [(h.0.clone(), h.1.clone()) for h in has]
+    f.town.owned_by(APP_WINDOW)?
+    f.runs()?
+    let all = f.news()
+    assert all.len() >= 2
+    if all[0] is .Claimed { claim, .. } { assert all[all.len() - 1] == .Offered { claim }; claim } else { assert false; 0 }
+}
+
+priv const WORDS: str = "text/plain;charset=utf-8"
+
+test "an X11 app gets every byte of what a Wayland app copied, at once or in parts" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Waiting } {
+        let f = ferry()?
+        defer f.close()
+        assert f.news().is_empty()
+        f.desk.offer(.Clipboard, 1, [WORDS, "x-special/gnome-copied-files", "TARGETS"])
+        f.runs()?
+        f.town.asks("TARGETS")?
+        f.runs()?
+        let (about, none) = f.asked()
+        assert none.is_empty() && f.town.answers.is_empty()
+        f.desk.answer(about, true)
+        f.runs()?
+        let names = [f.town.sim.name(f.town.got.view_of().load_u32_le(i * 4)) for i in 0..f.town.got.len() / 4]
+        assert f.town.answers == [true] && f.town.got_kind == "ATOM" && names == ["TARGETS", "TIMESTAMP", "UTF8_STRING", WORDS, "x-special/gnome-copied-files"]
+        for (size, pace) in [(0u64, 1u64), (5, 1), (PART - 1, 5000), (PART, 65536), (PART + 1, 65536), (3 * PART + 17, 9999)] {
+            f.town.asks("UTF8_STRING")?
+            f.runs()?
+            let (request, mime) = f.asked()
+            assert mime == WORDS
+            let bytes = letter(size)
+            f.writes(request, bytes, pace)?
+            assert f.town.answers == [true] && f.town.done && f.town.got_kind == "UTF8_STRING" && f.town.got == bytes
+        }
+        assert f.k.exports.is_empty()
+    }
+}
+
+test "a Wayland app gets every byte of what an X11 app copied, and the mark of a password manager" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Waiting } {
+        let f = ferry()?
+        defer f.close()
+        let big = letter(4 * PART + 3)
+        f.town.has = [("UTF8_STRING", letter(9)), ("x-kde-passwordManagerHint", b"secret".to_vec()), ("image/png", big.clone()), ("STRING", letter(3))]
+        f.town.owned_by(APP_WINDOW)?
+        f.runs()?
+        let claim = 1u64
+        let formats = [core.X11Clip.Format { claim, mime: m.clone() } for m in ["UTF8_STRING", "x-kde-passwordManagerHint", "image/png", WORDS, "text/plain"]]
+        let told = f.news()
+        assert told[0] == .Claimed { kind: .Clipboard, claim, after: 0 } && told[told.len() - 1] == .Offered { claim }
+        assert told.view_of()[1..told.len() - 1].to_vec() == formats
+        for part in [0u64, 10_000, PART + 4] {
+            f.town.part = part
+            for (mime, bytes) in [("text/plain", letter(9)), ("x-kde-passwordManagerHint", b"secret".to_vec()), ("image/png", big.clone())] {
+                let reader = f.pastes(claim, mime)?
+                defer std.os.close_quiet(move reader)
+                let (got, ended) = f.reads(reader)?
+                assert ended && got == bytes
+            }
+        }
+        assert f.k.imports.is_empty()
+        // Never told, so never given.
+        let reader = f.pastes(claim, "STRING")?
+        defer std.os.close_quiet(move reader)
+        assert f.reads(reader)? == ([], true)
+    }
+}
+
+test "an app that dies, lies or has something newer gives nothing that looks whole or old" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Waiting } {
+        let f = ferry()?
+        defer f.close()
+        let first = f.copies([(WORDS, letter(50_000))])?
+        let second = f.copies([(WORDS, letter(50_001))])?
+        let old = f.pastes(first, WORDS)?
+        defer std.os.close_quiet(move old)
+        assert f.reads(old)? == ([], true)
+        f.town.lies = "image/png"
+        let wrong = f.pastes(second, WORDS)?
+        defer std.os.close_quiet(move wrong)
+        assert f.reads(wrong)? == ([], true)
+        f.town.lies = ""
+        f.town.part = 10_000
+        f.town.parts = 3
+        let short = f.pastes(second, WORDS)?
+        defer std.os.close_quiet(move short)
+        // No timer: the end of the app is the end of the copy.
+        let (got, ended) = f.reads(short)?
+        assert ended && got.len() == 30_000
+        assert f.news() == [.Lost { claim: second }]
+        let late = f.pastes(second, WORDS)?
+        defer std.os.close_quiet(move late)
+        assert f.reads(late)? == ([], true)
+    }
+}
+
+test "a reader or writer that stops is given up, and delays nobody else" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Waiting } { provide { std.sys.Clock.Test } {
+        let f = ferry()?
+        defer f.close()
+        let claim = f.copies([(WORDS, letter(40 * PART)), ("text/html", letter(12))])?
+        f.town.part = PART
+        let stuck = f.pastes(claim, WORDS)?
+        defer std.os.close_quiet(move stuck)
+        let gone = f.pastes(claim, WORDS)?
+        std.os.close_quiet(move gone)
+        let other = f.pastes(claim, "text/html")?
+        defer std.os.close_quiet(move other)
+        assert f.reads(other)? == (letter(12), true)
+        assert f.k.imports.len() == 1
+        std.sys.Clock.TestControl.advance(std.time.seconds(31))
+        f.runs()?
+        assert f.k.imports.is_empty()
+        // Now an X11 app that never takes what it asked for, and a Wayland app that never writes.
+        f.desk.offer(.Clipboard, 1, [WORDS])
+        f.town.deaf = true
+        f.runs()?
+        let _ = f.news()
+        f.town.asks(WORDS)?
+        f.runs()?
+        let (request, _) = f.asked()
+        let .Some(lent) = f.desk.pipe(request) else { assert false; return }
+        let silent = os.keep(lent)?
+        defer std.os.close_quiet(move silent)
+        f.desk.answer(request, true)
+        f.runs()?
+        assert f.k.exports.len() == 1 && f.town.answers.is_empty()
+        std.sys.Clock.TestControl.advance(std.time.seconds(31))
+        f.runs()?
+        assert f.k.exports.is_empty() && f.town.answers == [false]
+        assert f.k.serve(mut f.helper) == -1
+    } }
+}
+
+test "Core's no reaches the X11 app, and so does the end of an offer" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Waiting } {
+        let f = ferry()?
+        defer f.close()
+        f.desk.offer(.Clipboard, 1, [WORDS])
+        f.runs()?
+        f.town.asks(WORDS)?
+        f.runs()?
+        let (request, _) = f.asked()
+        let _ = f.desk.pipe(request)
+        f.desk.answer(request, false)
+        f.runs()?
+        assert f.town.answers == [false] && f.town.got.is_empty()
+        f.town.asks("text/html")?
+        f.runs()?
+        assert f.town.answers == [false] && f.news().is_empty()
+        let ours = f.town.owner
+        f.desk.offer(.Clipboard, 2, [])
+        f.runs()?
+        assert ours != 0 && f.town.owner == 0 && f.news().is_empty()
+        // An app takes it, and Core takes it back.
+        let claim = f.copies([(WORDS, letter(3))])?
+        f.desk.offer(.Clipboard, 3, [WORDS])
+        f.runs()?
+        assert f.town.owner == ours && f.news().is_empty()
+        let old = f.pastes(claim, WORDS)?
+        defer std.os.close_quiet(move old)
+        assert f.reads(old)? == ([], true)
+    }
+}
+
+test "the end of Xwayland ends every copy, and the next one starts afresh" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, os.Memory, os.Pairs, os.Slots, os.SocketSys, os.Waiting } {
+        let f = ferry()?
+        defer f.close()
+        let claim = f.copies([(WORDS, letter(40 * PART))])?
+        f.town.part = PART
+        let reader = f.pastes(claim, WORDS)?
+        defer std.os.close_quiet(move reader)
+        std.os.close_quiet(std.os.from_raw(f.town.socket))
+        let (ours, theirs) = std.os.unix_pair_nonblocking()?
+        let next = std.os.into_raw(move ours)
+        f.town = XTown { socket: std.os.into_raw(move theirs) }
+        f.runs()?
+        assert f.news() == [.Ended] && f.k.imports.is_empty() && f.k.socket.is_none()
+        let got = std.bytes.Bytes.new()
+        assert pipe_ended(reader.borrow(), mut got) && got.len() < 40 * PART
+        f.k.socket = .Some(next)
+        f.runs()?
+        assert f.copies([(WORDS, letter(3))])? == claim + 1
+    }
+}

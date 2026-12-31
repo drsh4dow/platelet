@@ -1,0 +1,208 @@
+namespace platelet
+
+/// An X11 app of our own that owns a selection for the Wayland side, and asks other X11 apps for theirs. It has its own
+/// connection, so that a long copy never holds up the window manager. Bytes go between a property and a pipe, one part
+/// at a time, and the next one only once the last one was taken.
+linear struct X11Carrier {
+    priv socket: Option<i32> = .None
+    priv greeting: wire.x11.Greeting = wire.x11.Greeting {}
+    priv received: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    server: Option<XServer> = .None
+    sides: Vec<XSide>
+    exports: Vec<Export> = []
+    imports: Vec<Import> = []
+    /// Pastes that no app was asked for yet: which selection, whose copy, the target and the pipe.
+    wanted: Vec<(core.data_device.Kind, u64, u32, i32)> = []
+    claims: u64 = 0
+    requests: u64 = 0
+    /// One read of a pipe or the socket.
+    room: Vec<u8>
+}
+
+/// The connection after its greeting, and what it has to send.
+struct XServer { c: wire.x11.Connection<XNote>, out: std.bytes.Bytes, words: std.bytes.Bytes, owner: wire.x11.Window }
+
+/// What a question was about.
+@derive(Copy, Eq) enum XNote { Holder(core.data_device.Kind), Atom { kind: core.data_device.Kind, offer: u64, at: u64 }, Name { claim: u64, atom: u32 }, Part(u64) }
+
+/// One selection as the X11 server has it.
+struct XSide {
+    kind: core.data_device.Kind
+    /// What Core offers, with the atom of each format, or 0. `complete` once Core told all of them.
+    offer: u64 = 0
+    formats: Vec<(str, u32)> = []
+    complete: bool = false
+    /// The server has yet to hear of that.
+    news: bool = false
+    /// The request that gave us the selection, and when that was in the server's time.
+    took: u64 = 0
+    since: u32 = 0
+    /// The copy of an app that has it, or 0.
+    claim: u64 = 0
+    claimant: u32 = 0
+    claimed: u32 = 0
+    /// What that app has: each target with its name, which is empty until the server told it.
+    targets: Vec<(u32, str)> = []
+    unnamed: u64 = 0
+    mimes: Vec<(str, u32)> = []
+}
+
+/// The most in one property or one read. No request to an X server can be much longer, and some apps cannot take a copy
+/// in parts: GTK 4 on X11 never finishes one.
+const PART: u64 = 250_000
+/// A side that does nothing for this long isn't coming back.
+const IDLE_NS: u64 = 30_000_000_000
+/// In each direction. The next one is refused.
+const MOST_COPIES: u64 = 16
+/// Copies wait while the server takes nothing.
+priv const MOST_UNSENT: u64 = 4 * PART
+priv const MOST_RECEIVED: u64 = 4 * PART
+
+fn X11Carrier.new() -> X11Carrier {
+    X11Carrier { sides: [XSide { kind: .Clipboard }, XSide { kind: .Primary }], room: Vec.filled<u8>(PART, 0) }
+}
+
+/// Serves until the desktop ends.
+fn carry_x11_clips(mut h: os.Helper) needs { os.SocketSys, os.Threads, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Process } fails { std.os.Errno } {
+    let k = X11Carrier.new()
+    defer k.close()
+    let w = os.Watched.new()
+    h.begin()
+    while true {
+        let limit = k.serve(mut h)
+        if h.is_over() { break }
+        w.clear()
+        h.watch(mut w)
+        k.watch(mut w)
+        w.sleep(limit)?
+    }
+}
+
+fn X11Carrier.close(move k: X11Carrier) needs { std.os.Libc } {
+    k.hang_up()
+    let X11Carrier { .. } = move k
+}
+
+/// Does everything that needs no wait, and says how many milliseconds there are until the next deadline.
+fn X11Carrier.serve(mut k: X11Carrier, mut h: os.Helper) -> i32 needs { os.SocketSys, os.Waiting, std.os.Libc, std.sys.Clock, std.sys.Process } {
+    while true {
+        let order: Option<X11Order> = h.next()
+        let .Some(o) = move order else { break }
+        k.obey(move o, mut h)
+    }
+    let now = std.sys.Clock.now()
+    if (try k.converse(mut h, now)).is_err() { k.leave(mut h) }
+    let due: Option<u64> = .None
+    for e in k.exports { due = events.sooner(due, .Some(e.until)) }
+    for i in k.imports { due = events.sooner(due, .Some(i.until)) }
+    let .Some(at) = due else { return -1 }
+    std.num.min((at.saturating_sub(std.sys.Clock.now()) + 999_999) / 1_000_000, 60_000).to_i32()
+}
+
+fn X11Carrier.watch(k: X11Carrier, mut w: os.Watched) {
+    let .Some(socket) = k.socket else { return }
+    let unsent = if k.server is .Some(s) { s.out.len() } else { k.out.len() }
+    if unsent > 0 { w.add_both_ways(socket) } else { w.add(socket) }
+    if unsent <= MOST_UNSENT { for e in k.exports { if e.reads() { w.add(e.pipe) } } }
+    for i in k.imports { if i.writes() { w.add_room(i.pipe) } }
+}
+
+/// The connection is of no use after a failure.
+@derive(Copy) enum HungUp { HungUp }
+
+priv fn X11Carrier.converse(mut k: X11Carrier, mut h: os.Helper, now: u64) needs { os.SocketSys, os.Waiting, std.os.Libc, std.sys.Process } fails { HungUp } {
+    let .Some(socket) = k.socket else { return }
+    k.receive(socket)?
+    if k.server.is_none() { k.greet() ?? fail .HungUp }
+    if std.mem.take(mut k.server) is .Some(s) {
+        let heard: Option<()> = try k.hear(mut s, mut h, now)
+        let done = heard.is_some() && (try k.advance(mut s, mut h, now)).is_ok()
+        k.server = .Some(move s)
+        if !done { fail .HungUp }
+    }
+    // What is left of the greeting goes first.
+    if !send_all(socket, mut k.out)? { return }
+    let .Some(s) = std.mem.take(mut k.server) else { return }
+    let sent = try send_all(socket, mut s.out)
+    k.server = .Some(move s)
+    let _ = sent?
+}
+
+/// False while the socket is full.
+priv fn send_all(socket: i32, mut out: std.bytes.Bytes) -> bool needs { os.SocketSys } fails { HungUp } {
+    while !out.is_empty() {
+        match try os.send_directly(socket, out.view_of()) {
+            .Ok(n) => { if n == 0 { return false }; out.consume(n) }
+            .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return false } else { fail .HungUp }
+        }
+    }
+    true
+}
+
+priv fn X11Carrier.receive(mut k: X11Carrier, socket: i32) needs { std.os.Libc } fails { HungUp } {
+    while k.received.len() < MOST_RECEIVED {
+        match try std.os.Libc.read(socket, mut k.room) {
+            .Ok(n) => {
+                if n <= 0 { fail .HungUp }
+                k.received.push_bytes(k.room.view_of()[..n.to_u64()])
+            }
+            .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return } else { fail .HungUp }
+        }
+    }
+}
+
+priv fn X11Carrier.obey(mut k: X11Carrier, move o: X11Order, mut h: os.Helper) needs { os.Waiting, std.os.Libc } {
+    match move o {
+        .Open(path) => {
+            k.leave(mut h)
+            // This waits only if a hundred others are at the door, and nobody waits for this thread.
+            let .Ok(fd) = try std.os.unix_connect(path) else { return }
+            if (try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)).is_err() { std.os.close_quiet(move fd); return }
+            k.socket = .Some(std.os.into_raw(move fd))
+        }
+        .Offer { kind, offer } => {
+            let i = k.side(kind)
+            k.sides[i].offer = offer
+            k.sides[i].complete = false
+            k.sides[i].formats.clear()
+        }
+        .Formats { kind, mimes } => { let i = k.side(kind); for m in mimes { k.sides[i].formats.push((m.clone(), 0)) } }
+        .Offered(kind) => {
+            let i = k.side(kind)
+            k.sides[i].complete = true
+            k.sides[i].news = true
+        }
+        .Answer { request, yes, pipe } => {
+            if k.exports.find_index({ e => e.request == request && e.answer == .Awaited }) is .Some(i) {
+                k.exports[i].answer = if yes { .Yes } else { .No }
+                k.exports[i].pipe = pipe ?? -1
+            } else if pipe is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) }
+        }
+        .Paste { claim, mime, pipe } => if !k.pastes(claim, mime, pipe) { std.os.close_quiet(std.os.from_raw(pipe)) }
+    }
+}
+
+fn X11Carrier.side(k: X11Carrier, kind: core.data_device.Kind) -> u64 { if k.sides[0].kind == kind { 0 } else { 1 } }
+
+/// Forgets the connection and every copy on it. Whoever still reads one finds its end.
+priv fn X11Carrier.hang_up(mut k: X11Carrier) needs { std.os.Libc } {
+    for e in k.exports { e.close() }
+    for i in k.imports { i.close() }
+    for (_, _, _, pipe) in k.wanted { std.os.close_quiet(std.os.from_raw(pipe)) }
+    k.wanted.clear()
+    k.exports.clear()
+    k.imports.clear()
+    if std.mem.replace(mut k.socket, .None) is .Some(fd) { std.os.close_quiet(std.os.from_raw(fd)) }
+    k.greeting = wire.x11.Greeting {}
+    k.received.clear()
+    k.out.clear()
+    k.server = .None
+    k.sides = [XSide { kind: .Clipboard }, XSide { kind: .Primary }]
+}
+
+priv fn X11Carrier.leave(mut k: X11Carrier, mut h: os.Helper) needs { os.Waiting, std.os.Libc } {
+    if k.socket.is_none() { return }
+    k.hang_up()
+    h.tell(core.X11Clip.Ended)
+}
