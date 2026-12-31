@@ -390,6 +390,21 @@ class Desk:
             for row in look[kind]:
                 print(self.step, kind, json.dumps(row), file=sys.stderr, flush=True)
 
+    def doing(self):
+        """What each app was doing when an answer was wrong: one that hangs can't hear that it lost the keyboard."""
+        for name, app in self.names.items():
+            print(f"{name}: ended with {app.child.poll()}, last heard {time.time() - os.stat(app.log).st_mtime:.1f} s ago", file=sys.stderr)
+            for task in sorted(Path(f"/proc/{app.child.pid}/task").glob("*")):
+                try:
+                    stat = (task / "stat").read_text().rsplit(")", 1)[1].split()
+                    waits = (task / "wchan").read_text()
+                    call = (task / "syscall").read_text().split()[0]
+                    if stat[0] != "S" or task.name == str(app.child.pid) or int(stat[11]) > 50:
+                        print(f"  {task.name} {(task / 'comm').read_text().strip()} {stat[0]} in {waits}, call {call}, cpu {int(stat[11]) + int(stat[12])}", file=sys.stderr)
+                except OSError:
+                    pass
+        print("load", open("/proc/loadavg").read().strip(), file=sys.stderr, flush=True)
+
     # ---- the line to the script
 
     def answer(self):
@@ -401,6 +416,7 @@ class Desk:
                 said = "ok"
             except Exception as e:
                 said = f"{self.step}: {' '.join(words)}: {e if isinstance(e, Wrong) else repr(e)}"
+                self.doing()
             if said != "ok" and os.environ.get("WALK_SURVEY"):
                 print("wrong:", said, file=sys.stderr, flush=True)
                 said = "ok"
