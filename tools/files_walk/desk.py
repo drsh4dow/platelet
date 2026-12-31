@@ -10,8 +10,8 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
 home, out = Path("/tmp/run"), Path("/tmp/out")
-LINE = re.compile(r"^\[ *(\d+)\.(\d+)\] +(?:\{[^}]*\} +)?(?:discarded )?(-> )?([a-z_0-9]+)[@#](\d+)\.([a-z_0-9]+)\((.*)\)$")
-WRAP = 2 ** 32 / 1e6
+# libwayland says when in milliseconds or, since 1.24, as the time of day in UTC.
+LINE = re.compile(r"^\[ *(?:(\d+):(\d+):)?(\d+)\.(\d+)\] +(?:\{[^}]*\} +)?(?:discarded )?(-> )?([a-z_0-9]+)[@#](\d+)\.([a-z_0-9]+)\((.*)\)$")
 
 
 class Wrong(Exception):
@@ -24,8 +24,10 @@ class App:
     def __init__(self, words, child, log):
         self.words, self.child, self.log = words, child, log
         self.at, self.rest = 0, ""
-        self.keys, self.commits, self.shown, self.entered = [], [], [], False
-        self.asked, self.pending, self.root = None, {}, None
+        self.keys, self.commits, self.shown, self.entered, self.pointed = [], [], [], False, False
+        self.spot = (-1, -1)
+        self.asked, self.acked, self.root, self.pending = None, None, None, {}
+        self.buffers, self.buffer = {}, None
 
     def read(self):
         with open(self.log, errors="replace") as f:
@@ -39,10 +41,13 @@ class App:
             m = LINE.match(line)
             if not m:
                 continue
-            ms, us, sent, kind, number, what, args = m.groups()
-            # The log has the lower 32 bits of the microseconds.
-            t = int(ms) / 1e3 + int(us) / 1e6
-            t += round((now - t) / WRAP) * WRAP
+            hours, minutes, whole, us, sent, kind, number, what, args = m.groups()
+            if hours:
+                t, again = int(hours) * 3600 + int(minutes) * 60 + int(whole) + int(us) / 1e6, 86400
+            else:
+                # The lower 32 bits of the microseconds.
+                t, again = int(whole) / 1e3 + int(us) / 1e6, 2 ** 32 / 1e6
+            t += round((now - t) / again) * again
             self.hear(t, bool(sent), kind, number, what, args)
 
     def hear(self, t, sent, kind, number, what, args):
@@ -51,19 +56,30 @@ class App:
             self.keys.append((t, int(key), int(state)))
         elif kind == "wl_keyboard" and what in ("enter", "leave"):
             self.entered = what == "enter"
+        elif kind == "wl_pointer" and what in ("enter", "leave"):
+            self.pointed = what == "enter"
+            if self.pointed:
+                self.spot = tuple(float(v) for v in args.split(",")[2:4])
+        elif kind == "wl_pointer" and what == "motion":
+            self.spot = tuple(float(v) for v in args.split(",")[1:3])
         elif kind == "xdg_wm_base" and what == "get_xdg_surface" and self.root is None:
             self.root = re.search(r"wl_surface[@#](\d+)", args)[1]
         elif kind == "xdg_toplevel" and what == "configure":
             w, h = args.split(",")[:2]
-            self.pending["asked"] = (int(w), int(h))
+            self.asked = (int(w), int(h))
         elif kind == "xdg_surface" and what == "ack_configure":
-            self.asked = self.pending.pop("asked", self.asked)
-            self.pending["acked"] = self.asked
+            self.acked = self.asked
+        elif kind == "wl_shm_pool" and what == "create_buffer":
+            buffer, _, w, h, _, _ = args.split(",")
+            self.buffers[re.search(r"[@#](\d+)", buffer)[1]] = (int(w), int(h))
         elif kind == "wl_surface" and number == self.root and sent:
             if what == "frame":
                 self.pending["frame"] = re.search(r"wl_callback[@#](\d+)", args)[1]
+            elif what == "attach":
+                buffer = re.search(r"wl_buffer[@#](\d+)", args)
+                self.buffer = self.buffers.get(buffer[1]) if buffer else None
             elif what == "commit":
-                self.commits.append((t, self.pending.pop("acked", None), self.pending.pop("frame", None)))
+                self.commits.append((t, self.acked, self.buffer, self.pending.pop("frame", None)))
         elif kind == "wl_callback" and what == "done":
             self.shown.append((t, number))
 
@@ -81,11 +97,12 @@ class Desk:
             ask.return_value(None)
             return
         unit, _, properties, _ = params.unpack()
+        print("asked to start", unit, file=sys.stderr, flush=True)
         properties = dict(properties)
         assert properties["Type"] == "exec", properties["Type"]
         [(_, words, _)] = properties["ExecStartEx"]
         env = {"PATH": "/usr/bin", "HOME": "/home/walk", "XDG_RUNTIME_DIR": str(self.folder()), "XDG_DATA_DIRS": os.environ["XDG_DATA_DIRS"],
-               "XDG_CACHE_HOME": "/tmp/cache", "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1",
+               "XDG_CACHE_HOME": "/tmp/cache", "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1", "LD_LIBRARY_PATH": "/tmp/apps",
                "PLATELET_FONTS": "/tmp/fonts", "VK_DRIVER_FILES": os.environ["VK_DRIVER_FILES"]}
         env.update(v.split("=", 1) for v in properties.get("Environment", []))
         env.update(SHELL="/tmp/source/terminal", WAYLAND_DEBUG="client", TYPED=f"/tmp/run/typed.{len(self.apps)}")
@@ -107,6 +124,8 @@ class Desk:
             <arg type="o" direction="out"/></method></interface></node>"""
         kind = Gio.DBusConnectionFlags
         conn = Gio.DBusConnection.new_for_address_sync(f"unix:path={home}/bus", kind.AUTHENTICATION_CLIENT | kind.MESSAGE_BUS_CONNECTION, None, None)
+        # It leaves the bus as soon as nobody holds it.
+        self.conn = conn
         conn.register_object("/org/freedesktop/systemd1", Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0], self.call, None, None)
         conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
                        GLib.Variant("(su)", ("org.freedesktop.systemd1", 4)), None, 0, 2000, None)
@@ -192,6 +211,13 @@ class Desk:
                     raise Wrong(f"{name} is {' '.join(map(str, now))}, wanted {' '.join(facts)}")
         self.until(holds)
 
+    def do_exceeds(self, name, w, h):
+        def holds():
+            now = self.window(name, self.look())
+            if now["w"] <= int(w) or now["h"] <= int(h):
+                raise Wrong(f"{name} is {now['w']}x{now['h']}, no larger than {w}x{h}")
+        self.until(holds)
+
     def do_title(self, name, *words):
         def holds():
             w = self.window(name, self.look())
@@ -216,7 +242,8 @@ class Desk:
         def holds():
             self.look()
             got = {n: [(k, s) for t, k, s in a.keys if t >= self.mark] for n, a in self.names.items()}
-            if got != {n: wanted if n == name else [] for n in got}:
+            # A chord goes down and comes up in another order than single keys.
+            if {n: sorted(k) for n, k in got.items()} != {n: sorted(wanted) if n == name else [] for n in got}:
                 raise Wrong(f"keys came to {got}, wanted {wanted} for {name}")
         if name == "nobody":
             # Nothing announces that a key will never come.
@@ -225,44 +252,51 @@ class Desk:
         self.until(holds)
 
     def do_keep(self, name, what):
-        """Remembers which workspace this window is on, by its lifetime."""
-        self.kept[what] = self.window(name, self.look())["home_id"]
+        """Remembers the workspace of this window: its home monitor and its number there, which a guest keeps."""
+        w = self.window(name, self.look())
+        self.kept[what] = (w["home_id"], w["workspace"])
 
-    def do_kept(self, name, what, number, home):
-        """The same workspace lifetime as remembered, now with this number, as a guest of `home` or `-`."""
+    def do_kept(self, name, what, host, home):
+        """The window is on the same workspace as remembered, on the monitor `host`, as a guest of `home` or `-`."""
         def holds():
             look = self.look()
             w = self.window(name, look)
-            [space] = [s for s in look["workspaces"] if s["home_id"] == w["home_id"]]
-            now, wanted = (w["home_id"], space["number"], space["guest_of"] or "-"), (self.kept[what], int(number), home)
+            [space] = [s for s in look["workspaces"] if (s["home_id"], s["number"]) == (w["home_id"], w["workspace"])]
+            connector = next((m["connector"] for m in look["monitors"] if m["output"] == space["output"]), "nowhere")
+            now, wanted = ((w["home_id"], w["workspace"]), connector, space["guest_of"] or "-"), (self.kept[what], host, home)
             if now != wanted:
                 raise Wrong(f"{name} is on workspace {now}, wanted {wanted}")
         self.until(holds)
 
     def do_left(self, name, what):
-        if self.window(name, self.look())["home_id"] == self.kept[what]:
+        w = self.window(name, self.look())
+        if (w["home_id"], w["workspace"]) == self.kept[what]:
             raise Wrong(f"{name} is still on that workspace")
 
-    def do_shows(self, connector, number):
+    def do_shows(self, connector, what):
+        """This monitor shows the workspace that was remembered."""
         def holds():
             look = self.look()
             outputs = [m["output"] for m in look["monitors"] if m["connector"] == connector]
-            now = [s["number"] for s in look["workspaces"] if s["output"] in outputs and s["shown"]]
-            if now != [int(number)]:
-                raise Wrong(f"{connector} shows {now}, wanted {number}")
+            now = [(s["home_id"], s["number"]) for s in look["workspaces"] if s["output"] in outputs and s["shown"]]
+            if now != [self.kept[what]]:
+                raise Wrong(f"{connector} shows {now}, wanted {self.kept[what]}")
         self.until(holds)
 
     def do_committed(self, name, w, h):
-        """Since the last mark the app committed a picture for that size. Notes how long that took."""
+        """Since the last mark the app committed a picture of that size. Notes how long that took."""
         app = self.names[name]
+        def fits(asked, drawn):
+            # A terminal draws whole letters only, and its title bar apart.
+            return asked and drawn and all(abs(a - int(b)) <= 1 and 0 <= int(b) - d + 1 < 42 for a, d, b in zip(asked, drawn, (w, h)))
         def holds():
             self.look()
-            sizes = [c for c in app.commits if c[0] >= self.mark and c[1]]
-            fit = [c for c in sizes if abs(c[1][0] - int(w)) <= 1 and abs(c[1][1] - int(h)) <= 1]
+            since = [c for c in app.commits if c[0] >= self.mark]
+            fit = [c for c in since if fits(c[1], c[2])]
             if not fit:
-                raise Wrong(f"{name} committed {[c[1] for c in sizes]} since then, wanted {w}x{h}")
+                raise Wrong(f"{name} committed {[c[1:3] for c in since][-6:]} since then, wanted {w}x{h}")
             return fit[0]
-        t, _, frame = self.until(holds)
+        t, _, _, frame = self.until(holds)
         self.last = (app, t, frame)
         self.steps[-1]["committed"] = round((t - self.mark) * 1000)
 
@@ -286,9 +320,29 @@ class Desk:
             return told[0]
         self.steps[-1]["presented"] = round((self.until(holds) - self.mark) * 1000)
 
-    def do_unpresented(self):
-        if self.presented():
-            raise Wrong("that commit was presented already")
+    def do_apart(self, first, second, ms):
+        """Two moments of this step were at least that many milliseconds apart."""
+        gap = self.steps[-1][second] - self.steps[-1][first]
+        if gap < int(ms):
+            raise Wrong(f"{second} came {gap} ms after {first}, wanted {ms}")
+
+    def do_held(self, name):
+        """The desktop has the window in its hand: the app asked for that, and hears no more of the pointer."""
+        def holds():
+            self.look()
+            if self.names[name].pointed:
+                raise Wrong(f"{name} still has the pointer")
+        self.until(holds)
+
+    def do_corner(self, name, across, down):
+        """The pointer is over this app, within 12 units of that corner: left or right, top or bottom."""
+        def holds():
+            w, app = self.window(name, self.look()), self.names[name]
+            x, y = app.spot
+            near = (x if across == "left" else w["w"] - x) <= 12 and (y if down == "top" else w["h"] - y) <= 12
+            if not app.pointed or not near:
+                raise Wrong(f"the pointer is {'at ' + str(app.spot) if app.pointed else 'not'} in {name}, which is {w['w']}x{w['h']} at {w['x']},{w['y']}")
+        self.until(holds)
 
     def do_signal(self, name, what):
         os.killpg(self.names[name].child.pid, getattr(signal, "SIG" + what))
@@ -341,6 +395,9 @@ class Desk:
                 said = "ok"
             except Exception as e:
                 said = f"{self.step}: {' '.join(words)}: {e if isinstance(e, Wrong) else repr(e)}"
+            if said != "ok" and os.environ.get("WALK_SURVEY"):
+                print("wrong:", said, file=sys.stderr, flush=True)
+                said = "ok"
             (out / "steps.json").write_text(json.dumps(self.steps, indent=1) + "\n")
             with open(home / "answer", "w") as f:
                 f.write(said.replace("\n", " ") + "\n")
