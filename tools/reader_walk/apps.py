@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 import time
 
+import dbus
+
 sys.path.insert(0, str(Path(__file__).parent))
 from atspi import check, find, focused, heard, listen, note, outside, problems, program, pump, turn_on, until, walk
 
@@ -19,18 +21,24 @@ def step(name, said):
     pump(0.6)
 
 
-def at_rest():
-    """What Files costs in 4 s in which nothing happens: ticks of the processor, wakeups, and its memory in kB."""
-    before = outside(run, "usage")
-    pump(4)
-    after = outside(run, "usage")
-    return after[0] - before[0], after[1] - before[1], after[2]
+def at_rest(who):
+    """What Files and Settings cost in the same 6 s in which nothing happens: ticks of the processor, wakeups, and memory in kB."""
+    names = ("files", "settings")
+    before = [outside(run, f"usage /tmp/apps/{n}") for n in names]
+    pump(6)
+    after = [outside(run, f"usage /tmp/apps/{n}") for n in names]
+    for n, x, y in zip(names, before, after):
+        costs.append(f"{n}, 6 s at rest, {who}: {y[0] - x[0]} ticks, {y[1] - x[1]} wakeups, {y[2]} kB")
+    return [y[1] - x[1] for x, y in zip(before, after)]
+
+
+costs = []
 
 
 def main():
-    step("files", "Files starts, and there is no reader yet")
+    step("files", "Files and Settings start, and there is no reader yet")
     pump(4)
-    alone = at_rest()
+    alone = at_rest("no reader")
     _, switch = turn_on("unix:path=/tmp/run/bus")
     pump(0.5)
     check(program("Files") is None, "Files is on the accessibility bus although no reader is on")
@@ -38,9 +46,12 @@ def main():
     check(until(program) is not None, "the shell is not told")
     listen()
     pump(2)
-    heard_by = at_rest()
-    (out / "costs.txt").write_text("".join(f"Files, 4 s at rest, {who}: {ticks} ticks, {wakes} wakeups, {memory} kB\n" for who, (ticks, wakes, memory) in (("no reader", alone), ("a reader", heard_by))))
-    check(heard_by[1] <= alone[1] + 2, f"a reader wakes Files {heard_by[1]} times in 4 s, and without one it wakes {alone[1]} times")
+    with_reader = at_rest("a reader")
+    (out / "costs.txt").write_text("\n".join(costs) + "\n")
+    for name, x, y in zip(("Files", "Settings"), alone, with_reader):
+        check(y <= x + 2, f"a reader wakes {name} {y} times in 6 s, and without one it wakes {x} times")
+    step("away", "closes Settings")
+    check(until(lambda: program("Settings") is None, 6), "a closed window is still told")
     check(until(lambda: program("Files") and find("button", "Downloads", app="Files"), 30), "Files is not told")
     pump(1)
     note("Files, home", "Files")
@@ -57,6 +68,20 @@ def main():
     check(until(invoice, 6) is not None, "a press on Downloads didn't open it")
     note("Files, Downloads", "Files")
     check(program("Files").children[0].name == "Downloads", f"the window is called {program('Files').children[0].name}")
+    heard.append("-- the reader selects Invoice.pdf, and an old one of another folder is gone")
+    file = find("list item", "Invoice.pdf", app="Files")
+    check(file.act("select"), "Invoice.pdf can't be selected")
+    check(until(lambda: "selected" in find("list item", "Invoice.pdf", app="Files").states, 4), "Invoice.pdf doesn't say that it is selected")
+    heard.append("-- the reader opens Scans")
+    check(find("list item", "Scans", app="Files").act("open"), "Scans can't be opened")
+    check(until(lambda: program("Files").children[0].name == "Scans", 5), "the reader's press on Scans didn't open it")
+    try:
+        check(not file.act("open"), "a file of the last folder can still be opened")
+    except dbus.DBusException:
+        pass
+    find("button", "Back", app="Files").press()
+    check(until(lambda: program("Files").children[0].name == "Downloads", 5), "Back doesn't lead back")
+    pump(0.5)
     step("down", "presses Down twice")
     f = focused("Files")
     check(f is not None and f.role == "list item" and f.name in ("Invoice.pdf", "Concert.flac", "Scans", "Outline.odt") and "selected" in f.states, f"after Down the focus is on {f and (f.role, f.name)}")
@@ -91,6 +116,18 @@ def main():
         check("selected" in entry.states, f"{name} doesn't say that it is open")
         check(program("Settings").children[0].name == f"Settings, {name}", f"the window doesn't say that {name} is open")
     check(seen >= 8, f"only {seen} pages were found")
+    find("button", "Touchpad", app="Settings").press()
+    slider = lambda: next((c for _, c in program("Settings").walk() if c.role == "slider" and "enabled" in c.states), None)
+    check(until(slider, 4) is not None, "Touchpad has no slider")
+    for to in (57, 3, 99):
+        heard.append(f"-- the reader sets the scroll speed to {to}")
+        slider().value = to
+        check(until(lambda: slider() and slider().value == to, 4), f"the scroll speed is {slider() and slider().value} and not {to}")
+    try:
+        slider().value = 250
+        check(False, "a slider took 250 of 100")
+    except dbus.DBusException:
+        pass
     entry = next((c for _, c in program("Settings").walk() if c.name == "Appearance" and "Action" in c.offers), None)
     if entry:
         entry.press()

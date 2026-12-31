@@ -6,12 +6,10 @@ import sys
 import time
 
 work = Path(sys.argv[1])
-# The program, by its path. Without one it is the shell beside this file.
-name = Path(sys.argv[2]) if len(sys.argv) > 2 else work / "shell"
-program = os.fsencode(os.path.realpath(name))
 
 
-def pid():
+def pid(name):
+    program = os.fsencode(os.path.realpath(name))
     for p in sorted((int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit()), reverse=True):
         try:
             words = Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0")
@@ -23,8 +21,8 @@ def pid():
             return p
 
 
-def usage():
-    p = pid()
+def usage(name):
+    p = pid(name)
     fields = Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()
     status = dict(line.split(":", 1) for line in Path(f"/proc/{p}/status").read_text().splitlines() if ":" in line)
     return f"{int(fields[11]) + int(fields[12])} {int(status['voluntary_ctxt_switches'])} {int(status['VmRSS'].split()[0])}"
@@ -33,14 +31,16 @@ def usage():
 while True:
     ask = work / "ask-outside"
     if ask.exists():
-        what = ask.read_text()
+        # What to do, and to which program by its path. Without one it is the shell beside this file.
+        what, _, name = ask.read_text().partition(" ")
+        name = Path(name) if name else work / "shell"
         ask.unlink()
         try:
             if what == "kill":
-                os.kill(pid(), signal.SIGKILL)
+                os.kill(pid(name), signal.SIGKILL)
                 answer = "0 0 0"
             else:
-                answer = usage()
+                answer = usage(name)
         except (OSError, TypeError) as error:
             answer = f"cannot: {error}"
         (work / "answer.new").write_text(answer)

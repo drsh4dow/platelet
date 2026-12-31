@@ -80,6 +80,13 @@ class Control:
     def press(self):
         return bool(self.call("Action", "DoAction", dbus.Int32(0), signature="i"))
 
+    def act(self, name):
+        """The action called so, or False."""
+        names = [str(a[0]) for a in self.call("Action", "GetActions")] if "Action" in self.offers else []
+        return name in names and bool(self.call("Action", "DoAction", dbus.Int32(names.index(name)), signature="i"))
+
+    value = property(lambda c: float(c.get("Value", "CurrentValue")), lambda c, to: c.thing.Set(A + "Value", "CurrentValue", dbus.Double(to, variant_level=1), dbus_interface="org.freedesktop.DBus.Properties", timeout=3))
+
     def walk(self, depth=0):
         yield depth, self
         for c in self.children:
