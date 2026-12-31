@@ -73,6 +73,14 @@ class Course:
                 return
         raise Lost(f"{folder} never opened")
 
+    def closes(self, **window):
+        """Escape, and what it is for goes as soon as the key is down. That is no interruption."""
+        end = time.monotonic() + 20
+        while "The person is using it" in (told := self.once("press", keys="Escape", **window).text) and time.monotonic() < end:
+            time.sleep(0.2)
+        if "Done. The target is gone now" not in told:
+            raise Lost(f"Escape: {told}")
+
     def control(self, title, name, role):
         rows = self.call("controls", window=self.named(title), role=role).data()["controls"]
         found = [c for c in rows if c["name"] == name]
@@ -211,11 +219,13 @@ class Course:
             elif moment == "sign":
                 # The menu for the end of the session, and away again. The terminal it runs in had the keyboard.
                 self.call("click", x=seen.places["power"][0], y=seen.places["power"][1])
-                # The menu goes as soon as the key is down, so the rest of that press has nobody left to hear it.
-                told = self.once("press", keys="Escape").text
-                if "Done" not in told and "Access was interrupted" not in told:
-                    raise Lost(f"Escape: {told}")
-                self.windows()
+                self.closes()
+                # The same with a window of a real app.
+                self.call("open", app="Tax note")
+                note = self.settled("Tax note")
+                self.closes(window=note["window"])
+                if any(w["title"] == "Tax note" for w in self.windows()):
+                    raise Lost("the note is still there")
             else:
                 time.sleep(1.2)
                 seen.answers[moment] = self.once("look").text
