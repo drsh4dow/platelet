@@ -413,7 +413,7 @@ A button, field, list or text inside a window, as its app describes it on the ac
 _Avoid_: Widget, element, node
 
 **File chooser**:
-The window in which a person picks files for an app that asked through the desktop portal. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
 **Chooser request**:
