@@ -90,6 +90,10 @@ _Avoid_: Window ID, icon
 The desktop-wide collection of **minimized windows**. They belong to no **workspace** until restored.
 _Avoid_: Hidden workspace
 
+**Inventory strip**:
+The icons of all **minimized windows** on every bar, the one that left first in front. Three dots at its end stand for those without room and open a menu.
+_Avoid_: Taskbar, dock
+
 **Shared window**:
 The one window a person agreed to show in another app. The app gets that window alone, without what covers it, until the person stops, the window closes or the session locks.
 _Avoid_: Screencast, capture
