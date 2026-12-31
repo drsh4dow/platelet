@@ -27,6 +27,19 @@ def pump(seconds):
         time.sleep(0.005)
 
 
+def outside(work, what):
+    """Asks outside.py, which sees the processes."""
+    (work / "ask.new").write_text(what)
+    (work / "ask.new").rename(work / "ask-outside")
+    answer = work / "answer-outside"
+    end = time.monotonic() + 3
+    while not answer.exists() and time.monotonic() < end:
+        time.sleep(0.01)
+    text = answer.read_text()
+    answer.unlink()
+    return tuple(int(n) for n in text.split())
+
+
 def until(so, seconds=6):
     end = time.monotonic() + seconds
     while time.monotonic() < end:

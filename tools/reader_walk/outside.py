@@ -1,4 +1,4 @@
-"""Runs beside the desktop, where its processes can be seen: says what the shell costs, or ends it, when the reader asks by a file."""
+"""Runs beside the desktop, where its processes can be seen: says what a program costs, or ends it, when the reader asks by a file."""
 import os
 from pathlib import Path
 import signal
@@ -6,7 +6,9 @@ import sys
 import time
 
 work = Path(sys.argv[1])
-shell = os.fsencode(os.path.realpath(work / "shell"))
+# The program, by its path. Without one it is the shell beside this file.
+name = Path(sys.argv[2]) if len(sys.argv) > 2 else work / "shell"
+program = os.fsencode(os.path.realpath(name))
 
 
 def pid():
@@ -17,7 +19,7 @@ def pid():
             above = Path(f"/proc/{parent}/cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-        if words[0] in (shell, os.fsencode(work / "shell")) and above[0] != words[0]:
+        if words[0] in (program, os.fsencode(name)) and above[0] != words[0]:
             return p
 
 

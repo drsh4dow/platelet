@@ -5,7 +5,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).parent))
-from atspi import check, find, focused, heard, listen, note, problems, program, pump, turn_on, until, walk
+from atspi import check, find, focused, heard, listen, note, outside, problems, program, pump, turn_on, until, walk
 
 out, run = Path("/tmp/out"), Path("/tmp/run")
 
@@ -19,15 +19,28 @@ def step(name, said):
     pump(0.6)
 
 
+def at_rest():
+    """What Files costs in 4 s in which nothing happens: ticks of the processor, wakeups, and its memory in kB."""
+    before = outside(run, "usage")
+    pump(4)
+    after = outside(run, "usage")
+    return after[0] - before[0], after[1] - before[1], after[2]
+
+
 def main():
-    pump(1)
+    step("files", "Files starts, and there is no reader yet")
+    pump(4)
+    alone = at_rest()
     _, switch = turn_on("unix:path=/tmp/run/bus")
     pump(0.5)
+    check(program("Files") is None, "Files is on the accessibility bus although no reader is on")
     switch(True)
     check(until(program) is not None, "the shell is not told")
     listen()
-    pump(0.5)
-    step("files", "finds Files in the launcher, and it starts")
+    pump(2)
+    heard_by = at_rest()
+    (out / "costs.txt").write_text("".join(f"Files, 4 s at rest, {who}: {ticks} ticks, {wakes} wakeups, {memory} kB\n" for who, (ticks, wakes, memory) in (("no reader", alone), ("a reader", heard_by))))
+    check(heard_by[1] <= alone[1] + 2, f"a reader wakes Files {heard_by[1]} times in 4 s, and without one it wakes {alone[1]} times")
     check(until(lambda: program("Files") and find("button", "Downloads", app="Files"), 30), "Files is not told")
     pump(1)
     note("Files, home", "Files")

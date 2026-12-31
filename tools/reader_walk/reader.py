@@ -11,23 +11,10 @@ import dbus
 
 sys.path.insert(0, str(Path(__file__).parent))
 import atspi
-from atspi import A, check, find, focused, heard, listen, note, problems, program, pump, turn_on, until, walk
+from atspi import A, check, find, focused, heard, listen, note, outside, problems, program, pump, turn_on, until, walk
 
 work = Path(sys.argv[1])
 home = Path(os.environ["HOME"])
-
-
-def outside(what):
-    """Asks outside.py, which sees the shell's process."""
-    (work / "ask.new").write_text(what)
-    (work / "ask.new").rename(work / "ask-outside")
-    answer = work / "answer-outside"
-    end = time.monotonic() + 3
-    while not answer.exists() and time.monotonic() < end:
-        time.sleep(0.01)
-    text = answer.read_text()
-    answer.unlink()
-    return tuple(int(n) for n in text.split())
 
 
 def step(name):
@@ -41,9 +28,9 @@ def step(name):
 
 def main():
     pump(1.5)
-    before = outside("usage")
+    before = outside(work, "usage")
     pump(4)
-    after = outside("usage")
+    after = outside(work, "usage")
     alone = (after[0] - before[0], after[1] - before[1], after[2])
     where, switch = turn_on(f"unix:path={work}/bus")
     pump(0.7)
@@ -58,9 +45,9 @@ def main():
     stuck = subprocess.Popen(["/usr/bin/dbus-monitor", "--address", where, "type='signal'"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pump(0.5)
     stuck.send_signal(signal.SIGSTOP)
-    before = outside("usage")
+    before = outside(work, "usage")
     pump(4)
-    after = outside("usage")
+    after = outside(work, "usage")
     listening = (after[0] - before[0], after[1] - before[1], after[2])
 
     note("bar")
@@ -112,7 +99,7 @@ def main():
     check(until(lambda: find("button", "Power")) is not None, "after the lock the bar is not told")
 
     heard.append("-- the shell dies")
-    outside("kill")
+    outside(work, "kill")
     old = app.who
     back = until(lambda: (lambda p: p if p and p.who != old else None)(program()), 12)
     check(back is not None and until(lambda: find("button", "Power")) is not None, "a new shell is not told")
