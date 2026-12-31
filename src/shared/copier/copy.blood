@@ -1,0 +1,242 @@
+namespace copier
+
+/// One transfer at work. `step` does one small piece, so whoever asks can pause or stop it between any two. It holds
+/// the folders that it works in open: their numbers stay right that way, and a path that leads elsewhere meanwhile
+/// takes nothing with it.
+pub linear struct Copy {
+    id: transfers.Id
+    sources: Vec<std.path.OsPath>
+    into: std.path.OsPath
+    report: transfers.Report = transfers.Report {}
+    stage: Stage = .Begin
+    /// The folders that it is in, the innermost last. The first is one that the order named.
+    frames: Vec<Frame> = []
+    /// Orders still to do, as frames of the first kind. The last comes first.
+    ahead: Vec<Frame> = []
+    /// The two folders of the last frame.
+    pair: Option<Pair> = .None
+    open: Option<Open> = .None
+    /// Bytes of it that are copied.
+    copied: u64 = 0
+    /// Half copies that the drive kept, the one that was looked at last, and the look at it.
+    left: Vec<Left> = []
+    checked: Option<u64> = .None
+    check: Option<Check> = .None
+    /// The last number that a name of `part_of` got, and those that may still be in the folder here.
+    parts: u64 = 2
+    spent: Vec<u64> = []
+    /// Folders that are done, where the drive kept some of them.
+    unswept: Vec<(Side, Vec<u64>)> = []
+    /// The last folder that `Marks` heard of.
+    marked: std.path.OsPath = std.path.OsPath.new()
+    /// Of the folder for the copies and all folders above it. None of them can be copied into it.
+    above: Vec<folders.FileId> = []
+    /// What `Retry` tries again.
+    failed: Vec<Frame> = []
+    /// The drive can give a finished file its name without writing over another one. If not, it is written under it.
+    can_link: bool = true
+    /// Files in a row that the drive couldn't read.
+    broken: u64 = 0
+    buffer: std.bytes.Bytes
+}
+
+@derive(Copy) enum Stage { Begin, Counting, Copying, Over }
+
+struct Side { path: std.path.OsPath, id: folders.FileId }
+
+struct Frame {
+    from: Side
+    into: Side
+    names: Vec<folders.Name>
+    next: u64 = 0
+    /// For a folder that was made here.
+    made: Option<Made> = .None
+}
+
+/// What the original of a folder was like, and the name that the copy got.
+struct Made { of: std.sys.Stat, called: folders.Name }
+
+linear struct Pair { from: std.os.Fd, into: std.os.Fd }
+
+/// A file that is half copied.
+linear struct Open { from: std.os.Fd, to: std.os.Fd, before: std.sys.Stat, name: folders.Name, part: Vec<u8> }
+
+@derive(Copy) pub enum Step {
+    More
+    /// Every further item would meet the same.
+    Blocked(transfers.Block)
+    Over
+}
+
+/// Why an item, or the whole transfer, can't go on.
+@derive(Copy) enum Trouble { Item(transfers.Why), All(transfers.Block) }
+
+/// Bytes between two looks at whether it is still wanted.
+const PIECE: u64 = 1 << 20
+/// Entries that are counted in one step.
+const LOOKS: u64 = 256
+/// More second names than this don't get tried.
+const NAMES: u64 = 1000
+/// Files in a row that can't be read before the drive counts as gone.
+const BROKEN: u64 = 3
+/// Failed items that can be tried again.
+const AGAIN: u64 = 50_000
+
+pub fn Copy.new(id: transfers.Id, order: transfers.Order) -> Copy {
+    Copy { id, sources: order.sources.clone(), into: order.into.clone(), buffer: std.bytes.Bytes.new() }
+}
+
+pub fn Copy.report(c: Copy) -> transfers.Report { c.report.clone() }
+
+/// The name of what is half copied. Nobody else makes one like it. The numbers 0 and 1 are for trying things.
+pub fn part_of(id: transfers.Id, n: u64) -> Vec<u8> { std.bytes.of_str(".platelet-${id.maker}-${id.number}-$n.part") }
+
+/// Whether a file has such a name.
+pub fn is_part(name: [u8], id: transfers.Id) -> bool {
+    let (from, to) = (std.bytes.of_str(".platelet-${id.maker}-${id.number}-"), std.bytes.of_str(".part"))
+    if name.len() <= from.len() + to.len() || !std.bytes.eq(name[0..from.len()], from) || !std.bytes.eq(name[name.len() - to.len()..name.len()], to) { return false }
+    for b in name[from.len()..name.len() - to.len()] { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Clears what is half done. What is copied stays.
+pub fn Copy.close(move c: Copy) needs { std.sys.Fs } {
+    c.end_check(false)
+    c.drop_open()
+    c.leave_folders()
+    c.sweep_all()
+    let Copy { pair, open, check, .. } = move c
+    if move check is .Some(k) { k.close() }
+    if move pair is .Some(p) { p.close() }
+    if move open is .Some(o) { o.close() }
+}
+
+/// Before it goes on after `Blocked`, or to try again what failed.
+pub fn Copy.again(mut c: Copy) {
+    if !(c.stage is .Over) { return }
+    // Those that are left were told of as items of their own.
+    c.report.items.total -= c.left.len()
+    c.stage = .Copying
+    c.report.failed = 0
+    c.report.failures = []
+    c.broken = 0
+    c.checked = .None
+    c.marked = std.path.OsPath.new()
+    c.ahead = std.mem.replace(mut c.failed, [])
+}
+
+pub fn Copy.step(mut c: Copy) -> Step needs { std.sys.Fs, Traits, Marks } {
+    let went = try {
+        match c.stage {
+            .Begin => c.begin()?
+            .Counting => c.count()
+            .Copying => c.go_on()?
+            .Over => {}
+        }
+    }
+    match went {
+        .Ok(()) => if c.stage is .Over { .Over } else { .More }
+        .Err(.All(why)) => {
+            c.end_check(false)
+            c.drop_open()
+            // The folders of a full drive stay open, because they are still the right ones.
+            if why is .Full { c.sweep_here() } else { c.leave_folders() }
+            .Blocked(why)
+        }
+        .Err(.Item(why)) => { c.fail_item(why); .More }
+    }
+}
+
+fn Pair.close(move p: Pair) needs { std.sys.Fs } {
+    let Pair { from, into } = move p
+    std.sys.Fs.close_quiet(move from)
+    std.sys.Fs.close_quiet(move into)
+}
+
+fn Open.close(move o: Open) needs { std.sys.Fs } {
+    let Open { from, to, .. } = move o
+    std.sys.Fs.close_quiet(move from)
+    std.sys.Fs.close_quiet(move to)
+}
+
+fn Copy.leave_folders(mut c: Copy) needs { std.sys.Fs } {
+    c.sweep_here()
+    if std.mem.replace(mut c.pair, .None) is .Some(p) { p.close() }
+}
+
+/// Copies that have their name don't need the first one any more. Those go together, because some drives write out
+/// everything they have for the next file after one went. Once a few have come together, and before another folder.
+const SPENT: u64 = 256
+
+fn Copy.sweep_here(mut c: Copy) needs { std.sys.Fs } {
+    if c.spent.is_empty() || c.frames.is_empty() { return }
+    let all = std.mem.replace(mut c.spent, [])
+    // The one that is still being written stays, for when it goes on.
+    if c.can_link && c.open.is_some() { let _ = try all.pop(); c.spent.push(c.parts) }
+    let left = if c.pair is .Some(p) { swept(p.into, c.id, all) } else { all }
+    if !left.is_empty() { c.unswept.push((c.frames[c.frames.len() - 1].into.clone(), left)) }
+}
+
+/// Takes away the parts with these numbers. Returns those that the drive kept.
+fn swept(folder: std.os.Fd, id: transfers.Id, parts: [u64]) -> Vec<u64> needs { std.sys.Fs } {
+    let left: Vec<u64> = []
+    for n in parts { if (try std.sys.Fs.remove_os(below(folder, part_of(id, n)))) is .Err(e) && e.kind != .NotFound { left.push(n) } }
+    left
+}
+
+/// Once more at the end, for the folders where the drive refused it then.
+fn Copy.sweep_all(mut c: Copy) needs { std.sys.Fs } {
+    for (side, parts) in std.mem.replace(mut c.unswept, []) {
+        let .Some(folder) = move same_folder(side) else { continue }
+        let _ = swept(folder, c.id, parts)
+        std.sys.Fs.close_quiet(move folder)
+    }
+}
+
+/// Forgets the file that is half copied and takes it away, if what is there is still that one. The item is next again.
+fn Copy.drop_open(mut c: Copy) needs { std.sys.Fs } {
+    let .Some(o) = std.mem.replace(mut c.open, .None) else { return }
+    c.report.bytes.done -= c.copied
+    let is_gone = false
+    if c.pair is .Some(p) && (try std.sys.Fs.stat_fd(o.to)) is .Ok(ours) {
+        let path = below(p.into, o.part)
+        if (try std.sys.Fs.stat_os(path)) is .Ok(there) && id(there) == id(ours) { is_gone = (try std.sys.Fs.remove_os(path)).is_ok() }
+    }
+    if !is_gone && !c.can_link && !c.frames.is_empty() {
+        let f = c.frames[c.frames.len() - 1]
+        c.left.push(Left { from: f.from.clone(), into: f.into.clone(), original: o.name.clone(), name: o.part.clone() })
+    }
+    o.close()
+}
+
+fn Copy.fail_item(mut c: Copy, why: transfers.Why) needs { std.sys.Fs } {
+    c.drop_open()
+    if c.frames.is_empty() { return }
+    let f = c.frames[c.frames.len() - 1]
+    if f.next >= f.names.len() { return }
+    let name = f.names[f.next].clone()
+    c.report.failed += 1
+    if c.report.failures.len() < transfers.TOLD { c.report.failures.push(transfers.Failure { name: name.clone(), why }) }
+    if c.failed.len() < AGAIN { c.failed.push(Frame { from: f.from.clone(), into: f.into.clone(), names: [name] }) }
+    c.frames[c.frames.len() - 1].next += 1
+}
+
+fn Copy.done_item(mut c: Copy) {
+    c.report.items.done += 1
+    c.broken = 0
+    c.frames[c.frames.len() - 1].next += 1
+}
+
+fn Copy.lose(mut c: Copy, name: folders.Name, lost: [transfers.Lost]) {
+    if !lost.is_empty() { c.report.lossy += 1 }
+    for what in lost {
+        if c.report.losses.len() < transfers.TOLD { c.report.losses.push(transfers.Loss { name: name.clone(), what: what.clone() }) }
+    }
+}
+
+fn id(st: std.sys.Stat) -> folders.FileId { folders.FileId { device: st.dev, number: st.inode } }
+
+/// The path of what is in an open folder. The kernel follows the folder itself, wherever it is by now.
+fn below(folder: std.os.Fd, name: [u8]) -> std.path.OsPath { std.path.OsPath.from_str(held(folder)).join(name) }
+
+fn held(folder: std.os.Fd) -> str { "/proc/self/fd/${folder.borrow().raw_fd()}" }

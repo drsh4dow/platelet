@@ -2,6 +2,8 @@
 # Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+# The installer waits for the disk after each folder. In memory that takes no time.
+if [ -w /dev/shm ]; then export TMPDIR=/dev/shm; fi
 sh "$repo/src/compositor/platelet/session/cleanup_test.sh" || exit 1
 work=$(mktemp -d) || exit 1
 trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
