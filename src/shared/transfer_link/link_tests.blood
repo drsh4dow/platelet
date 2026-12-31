@@ -1,0 +1,141 @@
+namespace transfer_link
+
+/// Counts how often somebody wanted the process.
+priv layer Counted(starts: view std.sync.Mutex<u64>, works: bool): Starter { fn start() -> bool { starts.with { mut n => { n += 1 } }; works } }
+
+/// A runtime folder with the sockets of two desktops.
+priv fn runtime() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("runtime")?
+    errdefer { let _ = try dir.close() }
+    for name in ["wayland-1", "wayland-2"] { std.sys.write_text("${dir.path()}/$name", "")? }
+    dir
+}
+
+/// Makes a folder of exactly these rights, whatever this process holds back.
+priv fn folder(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove_tree(path)
+    std.sys.Fs.create_dir_mode(path, mode)?
+}
+
+test "every login has a folder of its own, and a shell that starts again finds the same one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = runtime()?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let (first, second) = (Login.find(root, "wayland-1"), Login.find(root, "wayland-2"))
+        assert first is .Some(a) && second is .Some(b) && a.dir != b.dir
+        assert Login.find(root, "wayland-1") is .Some(again) && first is .Some(a) && again.dir == a.dir
+        assert Login.find(root, "$root/wayland-1") is .Some(whole) && first is .Some(a) && whole.dir == a.dir
+        // The next login gets the same name for its socket, and not the folder of the one before.
+        std.sys.Fs.remove("$root/wayland-1")?
+        std.sys.write_text("$root/wayland-1", "")?
+        assert Login.find(root, "wayland-1") is .Some(next) && first is .Some(a) && next.dir != a.dir
+        for (runtime, display) in [(root.clone(), ""), (root.clone(), "wayland-9"), ("", "wayland-2"), ("run", "wayland-2")] { assert Login.find(runtime, display).is_none() }
+    }
+}
+
+test "a folder that others could enter, or that is something else, is not used" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = runtime()?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let .Some(login) = Login.find(root, "wayland-1") else { assert false; return }
+        for mode in [0o755u32, 0o750, 0o701] { folder(login.dir, mode)?; assert Login.find(root, "wayland-1").is_none() }
+        std.sys.Fs.remove_tree(login.dir)?
+        std.sys.Fs.create_dir_mode("$root/elsewhere", 0o700)?
+        std.sys.Fs.symlink("$root/elsewhere", login.dir)?
+        assert Login.find(root, "wayland-1").is_none()
+        std.sys.Fs.remove(login.dir)?
+        std.sys.write_text(login.dir, "")?
+        assert Login.find(root, "wayland-1").is_none()
+        // Of another person: this one belongs to the system.
+        assert !is_private("/usr")
+    }
+}
+
+test "a state that is damaged, too large, a link or of another version isn't believed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = runtime()?
+        defer { let _ = try dir.close() }
+        let .Some(login) = Login.find(dir.path(), "wayland-1") else { assert false; return }
+        assert login.state().is_none()
+        let good = transfers.Listing { run: 3, revision: 4 }.write().view_of().to_vec()
+        std.sys.Fs.write("${login.dir}/state", good)?
+        assert login.state() == .Some(transfers.Listing { run: 3, revision: 4 })
+        let other = good.clone()
+        other[4] += 1
+        for bad in [good[0..good.len() - 1].to_vec(), other, []] { std.sys.Fs.write("${login.dir}/state", bad)?; assert login.state().is_none() }
+        std.sys.Fs.write("${login.dir}/state", good)?
+        let fd = std.sys.Fs.open("${login.dir}/state", .ReadWrite)?
+        let grown = try std.sys.Fs.truncate(fd, transfers.RECORD + 1)
+        std.sys.Fs.close_quiet(move fd)
+        assert grown.is_ok() && login.state().is_none()
+        std.sys.Fs.write("${login.dir}/else", good)?
+        std.sys.Fs.remove("${login.dir}/state")?
+        std.sys.Fs.symlink("${login.dir}/else", "${login.dir}/state")?
+        assert login.state().is_none()
+    }
+}
+
+priv fn started(order: transfers.Order) -> transfers.Id needs { transfers.Transfers } { (try transfers.Transfers.start(order)).ok() ?? transfers.Id {} }
+
+test "an order waits for the process, and is taken back if nothing can start it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = runtime()?
+        defer { let _ = try dir.close() }
+        let .Some(login) = Login.find(dir.path(), "wayland-1") else { assert false; return }
+        let order = transfers.Order { sources: [std.path.OsPath.from_str("/a/x")], into: std.path.OsPath.from_str("/b") }
+        let starts = std.sync.Mutex.new(0u64)
+        let client = std.sync.Mutex.new(Client.new(.Some(login.clone())))
+        provide { Counted(starts, false) } { provide { Live(client) } {
+            assert (try transfers.Transfers.start(order)).err() == .Some(.Unavailable)
+            assert login.asks().is_empty()
+        } }
+        provide { Counted(starts, true) } { provide { Live(client) } {
+            let first = started(order)
+            let second = started(order)
+            let asks = login.asks()
+            assert first != second && asks.len() == 2
+            for (name, id) in [(asks[0].clone(), first), (asks[1].clone(), second)] {
+                let bytes = read_record("${login.dir}/asks/$name") ?? []
+                assert (try transfers.Ask.read(bytes)) is .Ok(.Start(told, back)) && told == id && back == order
+            }
+            assert starts.with({ mut n => n }) == 2
+            // One that runs isn't started.
+            let lock = login.lock()
+            let _ = started(order)
+            assert lock.is_some()
+            if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            assert starts.with({ mut n => n }) == 2 && login.asks().len() == 3
+        } }
+        let _ = std.sync.Mutex.into_inner(move client)
+        let _ = std.sync.Mutex.into_inner(move starts)
+    }
+}
+
+test "a process that died is replaced, also if it had only just been asked to start" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = runtime()?
+        defer { let _ = try dir.close() }
+        let .Some(login) = Login.find(dir.path(), "wayland-1") else { assert false; return }
+        let order = transfers.Order { sources: [std.path.OsPath.from_str("/a/x")], into: std.path.OsPath.from_str("/b") }
+        let running = transfers.Transfer { id: transfers.Id { maker: 1, number: 1 }, from: std.path.OsPath.from_str("/a"), into: order.into.clone(), phase: .Running, is_held: true }
+        std.sys.Fs.write("${login.dir}/state", transfers.Listing { run: 3, revision: 4, transfers: [running] }.write().view_of().to_vec())?
+        let starts = std.sync.Mutex.new(0u64)
+        let client = std.sync.Mutex.new(Client.new(.Some(login.clone())))
+        provide { Counted(starts, true) } { provide { Live(client) } {
+            let _ = started(order)
+            assert starts.with({ mut n => n }) == 1
+            // Nobody took the lock, so this one died at once. The transfer is over for now, and says so.
+            assert transfers.Transfers.list().transfers[0].phase == .Interrupted
+            let until = std.perf.now_ns() + 5_000_000_000
+            while starts.with({ mut n => n }) < 2 && std.perf.now_ns() < until {
+                rest(10_000_000)
+                assert transfers.Transfers.list().transfers[0].phase == .Interrupted
+            }
+            assert starts.with({ mut n => n }) == 2
+        } }
+        let _ = std.sync.Mutex.into_inner(move client)
+        let _ = std.sync.Mutex.into_inner(move starts)
+    }
+}
