@@ -35,6 +35,17 @@ def at_rest(who):
 costs = []
 
 
+def longest_wait(app, seconds):
+    """How long the app keeps a reader waiting at most, in ms, in the time after something was asked of it."""
+    window, worst, end = program(app).children[0], 0.0, time.monotonic() + seconds
+    while time.monotonic() < end:
+        began = time.monotonic()
+        window.role
+        worst = max(worst, time.monotonic() - began)
+        pump(0.01)
+    return round(worst * 1000)
+
+
 def main():
     step("files", "Files and Settings start, and there is no reader yet")
     pump(4)
@@ -103,7 +114,7 @@ def main():
     step("tab", "presses Tab twice")
     check(focused("Settings") is not None, "Tab leads nowhere")
     pages = ["Appearance", "Displays", "Sound", "Power", "Keyboard", "Touchpad", "Terminal", "Default apps", "Desktop control", "Wi-Fi", "Bluetooth"]
-    seen = 0
+    seen, waits = 0, {}
     for name in pages:
         entry = next((c for _, c in program("Settings").walk() if c.name == name and "Action" in c.offers), None)
         if entry is None:
@@ -111,10 +122,12 @@ def main():
         seen += 1
         heard.append(f"-- the reader presses {name}")
         check(entry.press(), f"{name} can't be pressed")
-        pump(0.7)
+        waits[name] = longest_wait("Settings", 1.2)
         note(f"Settings, {name}", "Settings")
         check("selected" in entry.states, f"{name} doesn't say that it is open")
         check(program("Settings").children[0].name == f"Settings, {name}", f"the window doesn't say that {name} is open")
+    with (out / "costs.txt").open("a") as f:
+        f.write("longest wait of a reader in the 1.2 s after a page of Settings was opened, in ms: " + ", ".join(f"{n} {w}" for n, w in waits.items()) + "\n")
     check(seen >= 8, f"only {seen} pages were found")
     find("button", "Touchpad", app="Settings").press()
     slider = lambda: next((c for _, c in program("Settings").walk() if c.role == "slider" and "enabled" in c.states), None)
