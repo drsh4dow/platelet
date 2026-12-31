@@ -290,6 +290,18 @@ _Avoid_: Screen recording, video
 Running the desktop decisions again from the observations in a **session trace** and comparing the results with the original decisions.
 _Avoid_: Video playback
 
+**Simulated day**:
+Eight awake hours of one session on a clock that exists only in memory, made from a seed. The compositor, the shell and Files are the real ones, and everything around them is simulated. Suspension is not part of the eight hours.
+_Avoid_: Soak test, stress test
+
+**Chapter**:
+One piece of work in a **simulated day**, such as putting a window away and bringing it back. It ends when its result can be seen, and leaves the desk as it found it.
+_Avoid_: Step, scenario
+
+**Checkpoint**:
+A moment of a **simulated day** when nothing is under way, at which everything that the desktop holds is counted. With the same windows open, every checkpoint has the same counts.
+_Avoid_: Snapshot
+
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay

@@ -1,0 +1,119 @@
+namespace day
+
+/// A connection to the compositor. An app writes `to_core` and reads `inbox` itself. What the shell writes and reads goes
+/// over a real pair of sockets, see `Shop.carry`.
+struct Line {
+    number: u32
+    key: Option<u64> = .None
+    to_core: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Descriptors on their way to the compositor, each with the byte it goes with.
+    rights: Vec<(u64, i32)> = []
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Descriptors that came with `inbox`.
+    given: Vec<i32> = []
+    is_closed: bool = false
+}
+
+/// The numbers of sockets. They are no descriptors of this program, unlike all others here.
+priv const SOCKET: i32 = 1_000_000
+
+priv fn socket(number: u32) -> std.os.Fd { std.os.from_raw(-SOCKET - number.to_i32()) }
+priv fn number_of(fd: std.os.Fd) -> u32 { (-SOCKET - fd.borrow().raw_fd()).to_u32() }
+
+fn Line.is_readable(l: Line) -> bool { l.key.is_some() && (l.is_closed || !l.to_core.is_empty()) }
+
+fn World.line(w: World, number: u32) -> Option<u64> { w.lines.find_index { l => l.number == number } }
+
+/// A new connection, with what the compositor gets of it.
+fn World.connects(mut w: World) -> (u32, std.os.Fd) {
+    w.last_line += 1
+    w.lines.push(Line { number: w.last_line })
+    (w.last_line, socket(w.last_line))
+}
+
+/// The program at the other end is gone, and with it what the compositor didn't read yet.
+fn World.hangs_up(mut w: World, number: u32) needs { std.os.Libc } {
+    let .Some(i) = w.line(number) else { return }
+    w.lines[i].is_closed = true
+    w.lines[i].to_core.clear()
+    for (_, fd) in std.mem.take(mut w.lines[i].rights) { std.os.close_quiet(std.os.from_raw(fd)) }
+    for fd in std.mem.take(mut w.lines[i].given) { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+fn World.asks_core<M: wire.wl.Message>(mut w: World, number: u32, message: wire.wl.Addressed<M>, fd: Option<i32> = .None) {
+    let .Some(i) = w.line(number) else { return }
+    if fd is .Some(raw) { w.lines[i].rights.push((w.lines[i].to_core.len(), raw)) }
+    let fits = (try wire.wl.encode(message, mut w.lines[i].to_core)).is_ok()
+    w.must(fits, { => "an app wrote a message that is too long" })
+}
+
+priv fn World.reads(mut w: World, number: u32, max: u64, mut into: std.bytes.Bytes, mut fds: Vec<std.os.Fd>) -> u64 fails { clients.SocketError } {
+    let i = w.line(number) ?? fail .Gone
+    let n = std.num.min(max, w.lines[i].to_core.len())
+    if n == 0 && !w.lines[i].is_closed { fail .NotNow }
+    into.push_bytes(w.lines[i].to_core.view_range(0, n))
+    w.tell(1, number.to_u64(), std.hash.wyhash(w.lines[i].to_core.view_range(0, n), 0))
+    w.lines[i].to_core.consume(n)
+    let later: Vec<(u64, i32)> = []
+    for (at, fd) in w.lines[i].rights { if at < n { fds.push_linear(std.os.from_raw(fd)) } else { later.push((at - n, fd)) } }
+    w.lines[i].rights = later
+    n
+}
+
+/// Everything fits, because every program here reads. A program looks a moment later.
+priv fn World.gets(mut w: World, number: u32, bytes: [u8], fds: [i32]) -> u64 needs { std.os.Libc } fails { clients.SocketError } {
+    let to = w.strays(number, bytes)
+    let i = w.line(to) ?? fail .Gone
+    if w.lines[i].is_closed { fail .Gone }
+    w.lines[i].inbox.push_bytes(bytes)
+    for fd in fds { w.lines[i].given.push(std.os.Libc.fcntl(fd, COPY, 0) catch { std.os.Errno { .. } => fail .NoRoom }) }
+    w.asks(2, to.to_u64(), std.hash.wyhash(bytes, fds.len()))
+    if w.apps.find_index({ a => a.line == to }) is .Some(a) { w.apps[a].wakes_ns = .Some(w.apps[a].wakes_ns ?? w.now + READS_NS) }
+    else { w.shell_ns = events.sooner(w.shell_ns, .Some(w.now + READS_NS)) }
+    bytes.len()
+}
+
+/// `F_DUPFD_CLOEXEC`.
+const COPY: i32 = 1030
+/// How long a program takes to look at what came.
+const READS_NS: u64 = 700_000
+
+layer Sockets(world: view std.sync.Mutex<World>): clients.Sockets needs { std.os.Libc } {
+    fn accept() -> Option<clients.Caller> { .None }
+    fn mind_door(_on: bool) {}
+    fn watch(fd: std.os.Fd, key: u64) { world.with { mut w => if w.line(number_of(fd)) is .Some(i) { w.lines[i].key = .Some(key) } } }
+    fn watch_room(_fd: std.os.Fd, _key: u64, _on: bool) {}
+    fn look(mut into: Vec<os.Ready>) {
+        world.with { mut w =>
+            into.clear()
+            for l in w.lines { if l.is_readable() && l.key is .Some(key) { into.push(os.Ready { key, readable: true, writable: false }) } }
+        }
+    }
+    fn receive(fd: std.os.Fd, max: u64, mut into: std.bytes.Bytes, mut fds: Vec<std.os.Fd>) -> u64 fails { clients.SocketError } { world.with { mut w => w.reads(number_of(fd), max, mut into, mut fds)? } }
+    fn send(fd: std.os.Fd, bytes: [u8], fds: [i32]) -> u64 fails { clients.SocketError } { world.with { mut w => w.gets(number_of(fd), bytes, fds)? } }
+    fn copy(fd: events.Lent) -> std.os.Fd fails { clients.SocketError } { std.os.from_raw(std.os.Libc.fcntl(fd.raw(), COPY, 0) catch { std.os.Errno { .. } => fail .NoRoom }) }
+    fn close(move fd: std.os.Fd) { ends(world, move fd) }
+    fn hang_up(move socket: std.os.Fd) { ends(world, move socket) }
+}
+
+priv fn ends(world: view std.sync.Mutex<World>, move fd: std.os.Fd) needs { std.os.Libc } {
+    if fd.borrow().raw_fd() >= 0 { std.os.close_quiet(move fd); return }
+    let number = number_of(fd)
+    let _ = std.os.into_raw(move fd)
+    world.with { mut w =>
+        w.hangs_up(number)
+        w.lines.retain { l => l.number != number }
+    }
+}
+
+/// `clients.Live`, and what each turn took in.
+layer Counted(world: view std.sync.Mutex<World>): core.Clients needs { core.Clients } {
+    fn next(mut message: core.Message) -> Option<core.ClientEvent> {
+        let e = core.Clients.next(mut message)?
+        let size = if e is .Request { .. } { message.body.len() + 8 } else { 0 }
+        world.with { mut w => { w.events += 1; w.bytes += size } }
+        if e is .Left { client, reason } && reason != .Closed { world.with { mut w => w.must(false, { => "$client had to leave: $reason" }) } }
+        .Some(e)
+    }
+    ..
+}
