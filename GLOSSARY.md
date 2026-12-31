@@ -224,6 +224,12 @@ _Avoid_: Plugin, script
 A key or mouse button together with the modifiers held for it, such as Super+Shift+Q.
 _Avoid_: Shortcut, hotkey, combo
 
+**Shortcut**:
+An action of the desktop that a person can start with a **chord**. It can have none. No two shortcuts share a chord.
+
+**Key recording**:
+The time from a click on a **shortcut** in Settings until its new chord is chosen. The desktop holds its own shortcuts back for that one window while it has the keyboard, so the window hears them as any app hears keys.
+
 **Session coordinator**:
 The part of the desktop that keeps track of preference changes and app launch outcomes across **shell** restarts.
 _Avoid_: Shell, compositor
