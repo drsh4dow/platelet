@@ -430,6 +430,10 @@ _Avoid_: Display name, title
 One request for what is in a folder, from its start to its single end. What it tells is a hint about that moment and never a permission to change a file. After a person goes elsewhere, nothing of an older reading shows.
 _Avoid_: Scan, listing, snapshot
 
+**Followed folder**:
+A folder whose **reading** goes on after everything in it was told, with what changes there. The system can lose changes, and then all of it is told again while the old rows stay usable. If it can't be followed, Files says that it is not updating.
+_Avoid_: Watched folder, live folder, subscription
+
 **Look-up**:
 The question where a typed or pasted path leads, asked before a window goes there. A mistake is told in the field and changes nothing else.
 _Avoid_: Validation, resolution
