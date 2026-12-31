@@ -299,8 +299,20 @@ One piece of work in a **simulated day**, such as putting a window away and brin
 _Avoid_: Step, scenario
 
 **Checkpoint**:
-A moment of a **simulated day** when nothing is under way, at which everything that the desktop holds is counted. With the same windows open, every checkpoint has the same counts.
+A moment of a **simulated day** when nothing is under way, at which everything that the desktop holds is counted. With the same windows open, every checkpoint has the same **holdings**.
 _Avoid_: Snapshot
+
+**Holding**:
+How much of one kind of thing an app, the shell, a monitor or the desktop has at a **checkpoint**, such as descriptors, textures or **display reads**. It belongs to one generation of its owner, so what an earlier shell left behind can be told from what the new one has.
+_Avoid_: Resource usage
+
+**Chosen day**:
+A **simulated day** whose seed comes from the source and its configuration, so that other code lives other days. It is lived besides the one day that is always the same.
+_Avoid_: Random seed, fuzz run
+
+**Regression**:
+A failure of a **simulated day**, kept as the shortest day that was found to fail for the same reason and about the same app or resource.
+_Avoid_: Repro, minimized case
 
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
