@@ -9,32 +9,33 @@ priv const SLEEP_MS: i32 = 3_600_000
 /// `IN_MOVED_TO`: an ask gets its name when it is whole.
 priv const MOVED_TO: u32 = 0x80
 
-/// Copies for one login until nothing is left to do. Returns at once if another process does that already. `marks` is
-/// a folder of this person that is still there after the computer was off. It says where something is half copied.
-pub fn serve(login: transfer_link.Login, marks: str) needs { std.sys.Fs, std.tasks.Tasks, Traits, Shifts } {
+/// Copies for one login until nothing is left to do. Returns at once if another process does that already. `kept` is
+/// a folder of this person that is still there after the computer was off. It has the journals.
+pub fn serve(login: transfer_link.Login, kept: str) needs { std.sys.Fs, std.tasks.Tasks, Traits, Volumes, Shifts } {
     while true {
         let lock = login.lock() ?? return
-        duty(login, marks)
+        duty(login, kept)
         std.sys.Fs.close_quiet(move lock)
         // Whoever asked before that saw the lock and counts on this process.
         if login.asks().is_empty() || !transfer_link.is_private(login.dir) { return }
     }
 }
 
-priv fn duty(login: transfer_link.Login, marks: str) needs { std.sys.Fs, std.tasks.Tasks, Traits, Shifts } {
+priv fn duty(login: transfer_link.Login, kept: str) needs { std.sys.Fs, std.tasks.Tasks, Traits, Volumes, Shifts } {
     // Before the first look at the asks, so that none slips through between.
     let watch = open_watch("${login.dir}/asks")
     defer { if watch is .Some(w) { std.sys.pal_watch_linux_close(w.ifd, w.ep) } }
     let before = login.state() ?? transfers.Listing {}
     let ledger = transfers.Ledger.after(std.num.max(std.perf.now_ns(), before.run + 1), before)
-    let _ = try std.sys.Fs.make_dir_all(marks)
-    clear_marks(login, marks, mut ledger)
-    let bench = std.sync.Mutex.new(Bench.new(move ledger))
+    let _ = try std.sys.Fs.make_dir_all(kept)
+    let own = Bench.new(move ledger)
+    own.find_journals(kept)
+    let bench = std.sync.Mutex.new(move own)
     let orders = orders()
     scope {
         let threads = Vec.new_linear()
-        for _ in 0..WORKERS { threads.push_linear(fork { provide { Noted(login.dir, marks) } { work(bench, orders) } }) }
-        attend(login, watch, bench, orders)
+        for _ in 0..WORKERS { threads.push_linear(fork { work(bench, orders) }) }
+        attend(login, kept, watch, bench, orders)
         orders.close()
         threads.drain_with { move t => t.join_ok() }
     }
@@ -42,13 +43,13 @@ priv fn duty(login: transfer_link.Login, marks: str) needs { std.sys.Fs, std.tas
     std.sync.Channel.release(move orders)
 }
 
-priv fn attend(login: transfer_link.Login, watch: Option<std.sys.LinuxWatchHandles>, bench: std.sync.Mutex<Bench>, orders: std.sync.Channel<()>) needs { std.sys.Fs } {
+priv fn attend(login: transfer_link.Login, kept: str, watch: Option<std.sys.LinuxWatchHandles>, bench: std.sync.Mutex<Bench>, orders: std.sync.Channel<()>) needs { std.sys.Fs, Volumes } {
     let told: Option<u64> = .None
     let idle_since: Option<u64> = .None
     while true {
         let done: Vec<str> = []
         let asks = login.asks()
-        for name in asks { if hear(login, name, bench) { done.push(name.clone()) } }
+        for name in asks { if hear(login, kept, name, bench) { done.push(name.clone()) } }
         // All from one look. What ends after it is found by the next one, which comes soon while anybody works.
         let (listing, is_busy, is_idle) = bench.with { mut b => { b.tidy(); (b.ledger.list(), !b.ledger.is_settled(0), b.ledger.is_idle()) } }
         if told != .Some(listing.revision) && tell(login, listing) { told = .Some(listing.revision) }
@@ -56,7 +57,7 @@ priv fn attend(login: transfer_link.Login, watch: Option<std.sys.LinuxWatchHandl
         for name in done { let _ = try std.sys.Fs.remove("${login.dir}/asks/$name") }
         for _ in 0..WORKERS { let _ = orders.try_send(()) }
         // Without its folder nobody can ask it anything: the login is over.
-        if !transfer_link.is_private(login.dir) { bench.with { mut b => b.ledger.stop_all() }; return }
+        if !transfer_link.is_private(login.dir) { bench.with { mut b => b.ledger.interrupt() }; return }
         let now = std.perf.now_ns()
         idle_since = if is_idle && done.is_empty() { .Some(idle_since ?? now) } else { .None }
         if idle_since is .Some(since) && now - since >= LINGER_NS { return }
@@ -82,12 +83,13 @@ priv fn wait(watched: Option<std.sys.LinuxWatchHandles>, longest_ms: i32) needs 
 }
 
 /// Does what is asked. False if it has to wait for a place.
-priv fn hear(l: transfer_link.Login, name: str, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs } {
+priv fn hear(l: transfer_link.Login, kept: str, name: str, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs, Volumes } {
     let .Some(bytes) = transfer_link.read_record("${l.dir}/asks/$name") else { return true }
     match try transfers.Ask.read(bytes) {
-        .Ok(.Start(id, order)) => bench.with({ mut b => (try b.ledger.accept(id, order)).err() }) != .Some(.Busy)
+        .Ok(.Start(id, order)) => take_in(kept, id, order, bench)
         // Too late is no news for the one who asked: the state says why.
         .Ok(.Act(id, act)) => { bench.with { mut b => { let _ = try b.ledger.act(id, act) } }; true }
+        .Ok(.Place(id, folder)) => { bench.with { mut b => { let _ = try b.ledger.place(id, folder) } }; true }
         // Damaged, or from another version. There is nothing in it to go by.
         .Err(_) => true
     }
@@ -95,36 +97,116 @@ priv fn hear(l: transfer_link.Login, name: str, bench: std.sync.Mutex<Bench>) ->
 
 priv fn tell(l: transfer_link.Login, listing: transfers.Listing) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_atomic("${l.dir}/state", listing.write())).is_ok() }
 
-/// Marks are files, one for each transfer.
-priv layer Noted(login: str, marks: str): Marks needs { std.sys.Fs } {
-    fn mark(id: transfers.Id, folder: std.path.OsPath, name: [u8], is_ours: bool) {
-        let half = transfers.Half { login: std.path.OsPath.from_str(login), id, path: folder.join(name), is_ours }
-        let _ = try std.sys.Fs.write_atomic("$marks/${id.maker}-${id.number}", half.write())
+/// An order is written down before anybody takes it up. False if it has to wait for a place.
+priv fn take_in(kept: str, id: transfers.Id, order: transfers.Order, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs, Volumes } {
+    let (is_known, has_room) = bench.with { mut b => (b.ledger.knows(id), b.ledger.has_room()) }
+    if is_known { return true }
+    if !has_room { return false }
+    let log = Log.create(kept, id, order)
+    bench.with { mut b =>
+        let is_kept = log.is_open()
+        b.waiting.push_linear(Kept { log: move log, is_old: false })
+        if (try b.ledger.accept(id, order)).is_ok() && is_kept { b.ledger.kept(id) }
     }
-    fn unmark(id: transfers.Id) { let _ = try std.sys.Fs.remove("$marks/${id.maker}-${id.number}") }
+    true
 }
 
-/// After a crash, or a session that ended meanwhile: takes away what is half copied under a name that only this
-/// program gives. What has a name of its own already can be somebody's by now, so it stays and the transfer tells of it.
-priv fn clear_marks(l: transfer_link.Login, marks: str, mut ledger: transfers.Ledger) needs { std.sys.Fs } {
-    for e in std.sys.Fs.list(marks) ?? [] {
-        let path = "$marks/${e.name}"
-        let .Some(bytes) = transfer_link.read_record(path) else { continue }
-        // Another version can still have a use for it.
-        let .Ok(half) = try transfers.Half.read(bytes) else { continue }
-        let owner = transfer_link.Login { dir: half.login.to_str() ?? "" }
-        if owner.dir != l.dir && owner.is_served() { continue }
-        let name = half.path.file_name() ?? []
-        if half.is_ours {
-            // It stays marked if the drive is away or doesn't let go of one.
-            if !is_part(name, half.id) || !clear_folder(std.path.OsPath.from_bytes(half.path.parent() ?? []), half.id) { continue }
-        } else if folders.Name.from_bytes(name) is .Some(n) { ledger.found_half(half.id, n) }
-        let _ = try std.sys.Fs.remove(path)
+/// After a crash, or a login that ended meanwhile: what is written down of transfers that nobody works on. It takes away
+/// what is half copied under a name that only this program gives, and leaves everything else to the person.
+priv fn Bench.find_journals(mut b: Bench, kept: str) needs { std.sys.Fs, Volumes } {
+    let (mounts, boot) = (Volumes.mounts(), Volumes.boot())
+    for e in std.sys.Fs.list(kept) ?? [] {
+        if !is_log(e.name) || !b.ledger.has_room() { continue }
+        let .Some((log, past)) = move Log.open("$kept/${e.name}") else { continue }
+        let is_clean = look_over(mut past, mounts, boot)
+        if past.is_stopped { Kept { log: move log, is_old: true }.close(is_clean); continue }
+        b.ledger.restore(past.told(), past.order)
+        b.waiting.push_linear(Kept { log: move log, is_old: true })
     }
+}
+
+/// Clears what is half copied, and sees which originals of a move are gone after all. Only on drives that surely are the
+/// right ones, and that answer. False if something half copied may be left.
+priv fn look_over(mut past: transfers.Past, mounts: [transfers.Mounted], boot: str) -> bool needs { std.sys.Fs } {
+    for i in 0..past.places.len() {
+        let spot = past.places[i]
+        let .Here(path) = spot.volume.find(mounts, boot, spot.path) else { return false }
+        if spot.volume.is_far() { return false }
+        past.places[i].path = path
+    }
+    let is_clean = true
+    for path in unfinished(past) { if !clear_folder(path, past.id) { is_clean = false } }
+    for (folder, name, item) in past.unsure() {
+        let what = seen_as(past, folder, name, item)
+        if what == .Some(item.what) { continue }
+        if past.take(folder, name) is .Some(i) && what is .Some(now) { past.keep(folder, name, transfers.PastItem { what: now, ..i }) }
+    }
+    for h in std.mem.replace(mut past.halves, []) {
+        let (_, into) = past.paths_of(h.folder)
+        if !is_gone(try std.sys.Fs.stat_os(h.called.path_in(into))) { past.halves.push(h.clone()) }
+    }
+    if past.order.kind is .Move { find_alike(mut past) }
+    is_clean
+}
+
+/// After a power cut the end of the journal can be missing. So a file of a move can have its copy, and nobody wrote that down.
+priv fn find_alike(mut past: transfers.Past) needs { std.sys.Fs } {
+    let groups = past.order.groups()
+    for i in 1..past.folders.len() {
+        if past.folders[i].is_finished { continue }
+        let folder = i.to_u32()
+        let (from, into) = past.paths_of(folder)
+        let names = if i <= groups.len() { groups[i - 1].names.clone() } else { names_in(from) ?? [] }
+        for (name, called) in all_alike(from, into, names) {
+            if past.item(folder, name).is_none() { past.keep(folder, name, transfers.PastItem { what: .Alike, called: called.clone() }) }
+        }
+        for name in past.names_in(folder) {
+            // The folder was made, and the end of the journal that says so is missing with all that came after it.
+            if past.item(folder, name) is .Some(item) && item.what is .Making {
+                let inner = name.path_in(from)
+                for (n, _) in all_alike(inner, item.called.path_in(into), names_in(inner) ?? []) { past.alike.push(n.clone()) }
+            }
+        }
+    }
+}
+
+/// Those of the names whose files have one like them in `into`, and its name.
+priv fn all_alike(from: std.path.OsPath, into: std.path.OsPath, names: [folders.Name]) -> Vec<(folders.Name, folders.Name)> needs { std.sys.Fs } {
+    let there = Set.new<folders.Name>()
+    for name in names_in(into) ?? [] { let _ = there.insert(name.clone()) }
+    let all: Vec<(folders.Name, folders.Name)> = []
+    for name in names { if there.contains(name) && alike(from, into, name) is .Some(called) { all.push((name.clone(), called)) } }
+    all
+}
+
+/// The name of a file or link in `into` that has the size and the time of the original.
+priv fn alike(from: std.path.OsPath, into: std.path.OsPath, name: folders.Name) -> Option<folders.Name> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat_os(name.path_in(from))).ok()?
+    if st.kind != .File && st.kind != .Symlink { return .None }
+    for n in 1..=NAMES {
+        let called = transfers.name_at(name, n, false)
+        let there = (try std.sys.Fs.stat_os(called.path_in(into))).ok()?
+        if there.kind == st.kind && there.len == st.len && is_near(there.modified.ns, st.modified.ns) { return .Some(called) }
+    }
+    .None
+}
+
+/// What an item is by what stands on both drives. `.None` if there is no copy of it after all.
+priv fn seen_as(past: transfers.Past, folder: u32, name: folders.Name, item: transfers.PastItem) -> Option<transfers.What> needs { std.sys.Fs } {
+    let (from, into) = past.paths_of(folder)
+    let (from_steady, into_steady) = (past.places[past.top_of(folder).to_u64()].volume.is_steady(), past.places[0].volume.is_steady())
+    let original = try std.sys.Fs.stat_os(name.path_in(from))
+    // A power cut can bring an original back, and the process can have ended right after it went.
+    if item.what is .Gone { return if original is .Ok(st) && is_untouched(item.of, st, from_steady) { .Some(.Copied) } else { .Some(.Gone) } }
+    let copy = try std.sys.Fs.stat_os(item.called.path_in(into))
+    if copy is .Err(e) && !is_gone(copy) || copy is .Ok(st) && is_same(item.copy, st, into_steady) {
+        return if past.order.kind is .Move && is_gone(original) { .Some(.Gone) } else { .Some(item.what) }
+    }
+    .None
 }
 
 /// Takes away every part of this transfer in the folder. False if one stays, or if the folder isn't there.
-priv fn clear_folder(path: std.path.OsPath, of: transfers.Id) -> bool needs { std.sys.Fs } {
+fn clear_folder(path: std.path.OsPath, of: transfers.Id) -> bool needs { std.sys.Fs } {
     let .Ok(folder) = move (try open_folder(path)) else { return false }
     defer std.sys.Fs.close_quiet(move folder)
     let .Ok(names) = try names_of(folder) else { return false }
@@ -132,7 +214,10 @@ priv fn clear_folder(path: std.path.OsPath, of: transfers.Id) -> bool needs { st
     for n in names {
         if !is_part(n.view_of(), of) { continue }
         let at = below(folder, n.view_of())
-        if (try std.sys.Fs.stat_os(at)) is .Ok(st) && st.kind == .File && (try std.sys.Fs.remove_os(at)).is_err() { is_clean = false }
+        match try std.sys.Fs.stat_os(at) {
+            .Ok(st) => if st.kind == .File && (try std.sys.Fs.remove_os(at)).is_err() { is_clean = false }
+            .Err(e) => if e.kind != .NotFound { is_clean = false }
+        }
     }
     is_clean
 }
