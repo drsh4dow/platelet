@@ -19,10 +19,6 @@ def step(name, said):
     pump(0.6)
 
 
-def rows(app):
-    return [c for _, c in program(app).walk() if c.role == "list item"]
-
-
 def main():
     pump(1)
     _, switch = turn_on("unix:path=/tmp/run/bus")
@@ -31,13 +27,15 @@ def main():
     check(until(program) is not None, "the shell is not told")
     listen()
     pump(0.5)
-    step("files", "opens Files from the launcher")
-    check(until(lambda: program("Files") and find("list item", "Downloads", app="Files"), 30), "Files is not told")
+    step("files", "finds Files in the launcher, and it starts")
+    check(until(lambda: program("Files") and find("button", "Downloads", app="Files"), 30), "Files is not told")
     pump(1)
     note("Files, home", "Files")
     window = program("Files").children[0]
     check("active" in window.states, "the window of Files doesn't say that it is active")
-    downloads = find("list item", "Downloads", app="Files") or find("button", "Downloads", app="Files")
+    f = focused("Files")
+    check(f is not None and f.name, "the keyboard is on something without a name")
+    downloads = find("button", "Downloads", app="Files")
     heard.append("-- the reader presses Downloads")
     check(downloads.press(), "Downloads can't be pressed")
     invoice = lambda: next((c for _, c in program("Files").walk() if "Invoice" in c.name), None)
@@ -48,7 +46,7 @@ def main():
     check(program("Files").children[0].name == "Downloads", f"the window is called {program('Files').children[0].name}")
     step("down", "presses Down twice")
     f = focused("Files")
-    check(f is not None and f.role in ("list item", "button"), f"after Down the focus is on {f and (f.role, f.name)}")
+    check(f is not None and f.role == "list item" and f.name in ("Invoice.pdf", "Concert.flac", "Scans", "Outline.odt") and "selected" in f.states, f"after Down the focus is on {f and (f.role, f.name)}")
     step("search", "Ctrl+F, types inv")
     f = focused("Files")
     check(f is not None and f.role == "entry" and str(f.call("Text", "GetText", -1 + 1, -1, signature="ii")) == "inv", f"the search is {f and (f.role, f.name)}")
@@ -58,8 +56,10 @@ def main():
     check([c.name for c in program().children] == ["Locked"], "more than the lock is told")
     step("unlock", "types the password")
     check(until(lambda: program("Files"), 8), "Files doesn't come back after the lock")
-    step("settings", "opens Settings from the launcher")
-    check(until(lambda: program("Settings") and len(rows("Settings")) + len(program("Settings").children) > 1, 30), "Settings is not told")
+    at = len(heard)
+    step("settings", "finds Settings in the launcher, and it starts")
+    check(until(lambda: program("Settings") and find("button", "Appearance", app="Settings"), 30), "Settings is not told")
+    check(any("Deactivate" in line and "Downloads" in line for line in heard[at:]), "Files doesn't say that the launcher took the keyboard")
     pump(1.5)
     note("Settings, first page", "Settings")
     step("tab", "presses Tab twice")
