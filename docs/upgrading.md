@@ -4,14 +4,14 @@ Pin the exact [latest published stable release](https://github.com/anomalyco/blo
 
 ## Two workspaces
 
-[Install Blood](https://github.com/anomalyco/blood#readme) and use `blood toolchain install X.Y.Z` for a missing pin. Set `version` to the [root toolchain](../workspace.blood) without `v`. The [standalone generator](../tools/protogen/workspace.blood) has its own lock and the same pin. Use one dependency owner and change both pairs together. From the root, set `out` to a private absolute directory outside this worktree. Give each workspace its own store with a single writer:
+[Install Blood](https://github.com/anomalyco/blood#readme) and use `blood toolchain install X.Y.Z` for a missing pin. Set `version` to the [root toolchain](../workspace.blood) without `v`. The [standalone generator](../tools/protogen/workspace.blood) has its own lock and the same pin. Use one dependency owner and change both pairs together. From the root, set `out` to a private absolute directory outside this worktree. Blood gives each workspace its own store in one cache:
 
 ```sh
 unset BLOOD_TOOLCHAIN
-export BLOOD_DB="${out:?}/root" BLOOD_PKG_CACHE="$out/packages"
+unset BLOOD_DB
+export BLOOD_CACHE_DIR="${out:?}/cache" BLOOD_PKG_CACHE="$out/packages"
 blood --version && blood pkg fetch && (
   cd tools/protogen || exit 1
-  export BLOOD_DB="$out/protogen"
   blood --version && blood pkg fetch && blood run protogen.main -- --check
 )
 ```

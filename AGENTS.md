@@ -8,4 +8,4 @@ Linux Wayland desktop in Blood. Start with the affected `package.blood`, operati
 - Express invariants near the code. Enforce deterministic project rules with lints or checks. Reserve concise local `AGENTS.md` files for guidance that requires judgment.
 - Exercise production code in simulation or an isolated live session. Verify the outcome at the actual receiver, including a negative case. Never test only mocks.
 - For UI changes, run `unslop-ui` and attach screenshots of the rendered UI inline in the PR.
-- Check for concurrent edits. Run the [checks for your change](docs/workflow.md#finish) and report any gaps. Keep operational evidence in the PR.
+- Check for concurrent edits. After each edit run [`tools/verdict`](docs/workflow.md#finish) in the same folder, about a minute. Before you finish run it in a new one. Report any gaps. Keep operational evidence in the PR.
