@@ -504,6 +504,10 @@ _Avoid_: Cut and paste, relocate
 To mark files for a **move**. They stay where they are, and look pale, until a person pastes them somewhere or copies something else.
 _Avoid_: Remove, clip
 
+**Journal**:
+What is written down of one **transfer** while it runs: the order, which drives it was for, and what is done. It is still there after a crash or the next login, so the transfer can go on when a person says so.
+_Avoid_: Log, checkpoint, mark
+
 **Item**:
 A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
 _Avoid_: Entry, object

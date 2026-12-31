@@ -1,0 +1,135 @@
+namespace copier
+
+/// The folder of the login, as the process that copies sees it, and the time. Something that can't be looked at right now
+/// says nothing of what is there.
+pub service Desk {
+    /// What is asked, the oldest first.
+    fn asks() -> Vec<str> fails { transfer_link.Unseen }
+    /// `.None` for one that is damaged for good, or of another version.
+    fn read(name: str) -> Option<transfers.Ask> fails { transfer_link.Unseen }
+    /// It was heard. False if it is still there.
+    fn put_away(name: str) -> bool
+    fn tell(listing: transfers.Listing) -> bool
+    /// The login ended, and took its folder with it.
+    fn is_over() -> bool fails { transfer_link.Unseen }
+    /// Until `watch` tells of something asked, at most so long. What came before the call counts, if nobody waited since.
+    /// Without a watch it is over soon.
+    fn wait(watch: Option<std.sys.LinuxWatchHandles>, longest_ms: i32)
+    fn now_ns() -> u64
+}
+
+/// How long it stays after there is nothing left to do.
+priv const LINGER_NS: u64 = 5_000_000_000
+/// How often the progress is told, and how soon it looks again at what it couldn't see.
+priv const SOON_MS: i32 = 100
+/// The longest sleep. Something asked, or a stop from outside, ends it earlier.
+priv const SLEEP_MS: i32 = 3_600_000
+/// It looks less and less often at a folder that can't be read, but never less than this.
+priv const BLIND_MS: i32 = 5_000
+
+pub layer FolderDesk(login: transfer_link.Login): Desk needs { std.sys.Fs } {
+    fn asks() -> Vec<str> fails { transfer_link.Unseen } { login.asks()? }
+    fn read(name: str) -> Option<transfers.Ask> fails { transfer_link.Unseen } {
+        let .Some(bytes) = transfer_link.seen_record("${login.dir}/asks/$name")? else { return .None }
+        (try transfers.Ask.read(bytes)).ok()
+    }
+    fn put_away(name: str) -> bool { match try std.sys.Fs.remove("${login.dir}/asks/$name") { .Ok(_) => true, .Err(e) => e.kind == .NotFound } }
+    fn tell(listing: transfers.Listing) -> bool { (try std.sys.Fs.write_atomic("${login.dir}/state", listing.write())).is_ok() }
+    fn is_over() -> bool fails { transfer_link.Unseen } { !transfer_link.is_standing(login.dir)? }
+    fn wait(watch: Option<std.sys.LinuxWatchHandles>, longest_ms: i32) { wait_for(watch, longest_ms) }
+    fn now_ns() -> u64 { std.perf.now_ns() }
+}
+
+/// After it let go of the login: whether something was asked in the last moment. If that can't be seen, it is taken for a yes.
+fn is_needed() -> bool needs { Desk } {
+    if (try Desk.is_over()) is .Ok(true) { return false }
+    match try Desk.asks() { .Ok(all) => !all.is_empty(), .Err(_) => true }
+}
+
+/// One look at everything that is asked. `has_left` if something has to wait for a place, and `is_blind` if something
+/// couldn't be seen.
+struct Look { done: Vec<str> = [], has_left: bool = false, is_blind: bool = false }
+
+priv fn look_at_asks(kept: str, bench: std.sync.Mutex<Bench>, heard: Vec<str>) -> Look needs { Desk, std.sys.Fs, Volumes } {
+    let l = Look {}
+    let .Ok(asks) = try Desk.asks() else { l.is_blind = true; return l }
+    for name in asks {
+        if heard.contains(name) { l.done.push(name.clone()); continue }
+        match try Desk.read(name) {
+            // It stays, and so do those after it: they can be about this one.
+            .Err(_) => { l.is_blind = true; return l }
+            // There is nothing in it to go by.
+            .Ok(.None) => l.done.push(name.clone())
+            .Ok(.Some(ask)) => if hear(ask, kept, bench) { l.done.push(name.clone()) } else { l.has_left = true }
+        }
+    }
+    l
+}
+
+fn attend(kept: str, bench: std.sync.Mutex<Bench>, orders: std.sync.Channel<()>, watch: Option<std.sys.LinuxWatchHandles>) needs { Desk, std.sys.Fs, Volumes } {
+    let told: Option<u64> = .None
+    let idle_since: Option<u64> = .None
+    // Asks that were heard and couldn't be taken away. They mustn't count twice.
+    let heard: Vec<str> = []
+    let blind_ms = SOON_MS
+    while true {
+        let l = look_at_asks(kept, bench, heard)
+        let now = Desk.now_ns()
+        // All from one look. What ends after it is found by the next one, which comes soon while anybody works.
+        let (listing, is_busy, is_idle, has_room) = bench.with { mut b => { b.tidy(); (b.ledger.list(), !b.ledger.is_settled(0), b.ledger.is_idle(), b.ledger.has_room()) } }
+        if told != .Some(listing.revision) && Desk.tell(listing) { told = .Some(listing.revision) }
+        // Only now, because after a crash an ask that is still there counts again, and one that is gone doesn't.
+        heard = [name.clone() for name in l.done if !Desk.put_away(name)]
+        for _ in 0..WORKERS { let _ = orders.try_send(()) }
+        // Without its folder nobody can ask it anything.
+        if (try Desk.is_over()) is .Ok(true) { bench.with { mut b => b.ledger.interrupt() }; return }
+        idle_since = if is_idle && l.done.is_empty() && !l.is_blind && !l.has_left { .Some(idle_since ?? now) } else { .None }
+        if idle_since is .Some(since) && now - since >= LINGER_NS { return }
+        let is_blind = l.is_blind || !heard.is_empty()
+        blind_ms = if is_blind { std.num.min(blind_ms * 2, BLIND_MS) } else { SOON_MS }
+        // A place can have become free after somebody asked for one in vain.
+        let is_soon = is_busy || told != .Some(listing.revision) || l.has_left && has_room
+        Desk.wait(watch, if is_blind { blind_ms / 2 } else if is_soon { SOON_MS } else if is_idle { (LINGER_NS / 1_000_000).to_i32() } else { SLEEP_MS })
+    }
+}
+
+/// Does what is asked. False if it has to wait for a place.
+priv fn hear(ask: transfers.Ask, kept: str, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs, Volumes } {
+    match ask {
+        .Start(id, order) => take_in(kept, id, order, bench)
+        // Too late is no news for the one who asked: the state says why.
+        .Act(id, act) => { bench.with { mut b => { let _ = try b.ledger.act(id, act) } }; true }
+        .Place(id, folder) => { bench.with { mut b => { let _ = try b.ledger.place(id, folder) } }; true }
+    }
+}
+
+/// An order is written down before anybody takes it up. False if it has to wait for a place.
+priv fn take_in(kept: str, id: transfers.Id, order: transfers.Order, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs, Volumes } {
+    let (is_known, has_room) = bench.with { mut b => (b.ledger.knows(id), b.ledger.has_room()) }
+    if is_known { return true }
+    if !has_room { return false }
+    let log = Log.create(kept, id, order)
+    bench.with { mut b =>
+        let is_kept = log.is_open()
+        b.waiting.push_linear(Kept { log: move log, is_old: false })
+        if (try b.ledger.accept(id, order)).is_ok() && is_kept { b.ledger.kept(id) }
+    }
+    true
+}
+
+/// `.None` if this person has no watch left. Then it has to look by itself now and again.
+fn open_watch(folder: str) -> Option<std.sys.LinuxWatchHandles> needs { std.sys.Fs } {
+    let w = (try std.sys.pal_watch_linux_open()).ok()?
+    if std.sys.pal_watch_linux_add_watch(w.ifd, std.bytes.of_str(folder), MOVED_TO) >= 0 { return .Some(w) }
+    std.sys.pal_watch_linux_close(w.ifd, w.ep)
+    .None
+}
+
+priv fn wait_for(watched: Option<std.sys.LinuxWatchHandles>, longest_ms: i32) needs { std.sys.Fs } {
+    let .Some(watch) = watched else { transfer_link.rest(std.num.min(longest_ms, SOON_MS).to_u64() * 1_000_000); return }
+    let came = std.sys.pal_watch_linux_wait(watch.ep, longest_ms) catch { std.sys.IoError { .. } => { transfer_link.rest(SOON_MS.to_u64() * 1_000_000); false } }
+    if !came { return }
+    let events = Vec.filled<u8>(4096, 0)
+    // What came is seen in the folder.
+    let _ = std.sys.pal_watch_linux_read(watch.ifd, mut events)
+}

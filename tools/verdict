@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Every mandatory offline check in one command, with one verdict at the end.
+
+tools/verdict WORK [--base COMMIT] [--limit SECONDS]
+
+WORK is a folder outside the checkout. A new one makes the run cold: no store, no compiled object and no program of ours is
+there yet. A folder from an earlier run makes it warm. Nothing in it can turn into a passed test: every test runs again.
+
+Blood checks again what a test selection or a program reaches, so there are few calls, and each one gets every core:
+  source   check, then lint, the shipped set and the programs side by side, then purity
+  heavy    tests of the compositor and the simulated day, optimized. They walk whole state spaces, three to five times as
+           fast like this, which is more than the longer build costs. Every check stays: arithmetic, bounds and budgets too
+  rest     all other tests
+At the end comes the session with a real terminal, alone on the machine.
+A test that is listed and not run, skipped, answered from a cache or out of time is a failure, and so is a missing part.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HEAVY = ("src/compositor/", "tools/day/")
+# Without a seed the whole simulated day would be skipped, and a skipped test fails here.
+DAY = "249"
+GENERATOR = "tools/protogen"
+# Without a display server these tests return at once. tools/test-x11 gives them one, so here they prove nothing.
+UNPROVEN = "src/compositor/platelet/xclient_tests.blood"
+TEST_LIMIT_S = 240
+BUILDERS = 5
+# These take longest, so they start first.
+SLOW = ["diagnostics", "desktop", "bench", "files", "preferences", "scenes"]
+
+
+def judge(listed, reports):
+    """What is wrong with these test reports, given the names that have to be in exactly one of them."""
+    wrong, seen = [], {}
+    for lane, report in reports.items():
+        for choice in report["choices"]:
+            name, end = choice["name"], choice["observation"] or {}
+            if name in seen:
+                wrong.append(f"{name}: ran in both {seen[name]} and {lane}")
+            seen[name] = lane
+            if choice["cached"]:
+                wrong.append(f"{name}: not run, an earlier answer was used")
+            elif end.get("stop") != "Complete":
+                wrong.append(f"{name}: {end.get('stop') or choice.get('refusal') or 'not run'}")
+            elif end["budget_reached"] or not choice["cases"] or end["ran"] != choice["cases"]:
+                wrong.append(f"{name}: ran {end['ran']} of {choice['cases']} cases")
+        # `omitted` counts tests of other lanes that reach these files. The list below finds one that no lane has.
+        if not report["ok"] or report["exit_code"] or report["failed"] or report["refused"] or report["skipped"]:
+            wrong.append(f"{lane}: Blood reports failed={report['failed']} refused={report['refused']} skipped={report['skipped']}")
+        if report["picked"] != len(report["choices"]):
+            wrong.append(f"{lane}: {report['picked']} tests picked, {len(report['choices'])} reported")
+    for name in sorted(set(listed) - set(seen)):
+        wrong.append(f"{name}: listed and in no part")
+    for name in sorted(set(seen) - set(listed)):
+        wrong.append(f"{name}: ran and is not listed")
+    if len(set(listed)) != len(listed) or not listed:
+        wrong.append("the list of tests is empty or has a name twice")
+    return wrong
+
+
+def report(path):
+    """A report of `blood --json test`, or why there is none: Blood can end with an error object, or in the middle."""
+    try:
+        with open(path) as file:
+            found = json.load(file)
+    except (OSError, ValueError):
+        return None, "no complete report"
+    if not isinstance(found, dict) or not isinstance(found.get("choices"), list):
+        return None, f"no report: {found.get('error', '')[:300] if isinstance(found, dict) else ''}"
+    return found, None
+
+
+class Run:
+    def __init__(self, work, base, limit):
+        self.work, self.base, self.end = work, base, time.monotonic() + limit
+        self.steps, self.reports, self.wrong, self.lock = [], {}, [], threading.Lock()
+        self.memory = tempfile.mkdtemp(prefix="pv", dir="/dev/shm")
+        self.running = set()
+
+    def step(self, name, store, *command, folder=".", output=None):
+        """Runs one part. Installers and sockets work in memory: a short path, and nobody waits for a disk."""
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_DB=f"{self.work}/{store}", BLOOD_CACHE_DIR=f"{self.work}/objects",
+                   BLOOD_PKG_CACHE=PACKAGES, TMPDIR=tempfile.mkdtemp(dir=self.memory), DAY=DAY)
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"):
+            env.pop(key, None)
+        log = f"{self.work}/{name}.log"
+        for old in (log, f"{log}.time", output):
+            if old and os.path.exists(old):
+                os.remove(old)
+        began = time.monotonic()
+        if began >= self.end:
+            with self.lock:
+                self.wrong.append(f"{name}: not started, the time was up")
+            return False
+        # No network, no way to the desktop this runs on, and nothing in it outlives it.
+        box = ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc", "--tmpfs", "/run", "--dir", "/run/user", "--",
+               "bash", "-c", 'TIMEFORMAT="%U %S"; { time "$@" 2>&3; } 3>&2 2>"$0"', f"{log}.time"]
+        with open(log, "ab") as err, open(output or log, "ab") as out:
+            child = subprocess.Popen(box + list(command), env=env, cwd=folder, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            with self.lock:
+                self.running.add(child)
+            timer = threading.Timer(max(0, self.end - began), child.kill)
+            timer.start()
+            child.wait()
+            timer.cancel()
+        try:
+            with open(f"{log}.time") as used:
+                processor = round(sum(map(float, used.read().split())), 1)
+        except (OSError, ValueError):
+            processor = None  # It was stopped.
+        with self.lock:
+            self.running.discard(child)
+            self.steps.append(dict(name=name, seconds=round(time.monotonic() - began, 1), processor=processor, code=child.returncode))
+            if child.returncode:
+                late = " when the time was up" if time.monotonic() >= self.end else ""
+                self.wrong.append(f"{name}: ended with {child.returncode}{late}, see {log}")
+        return child.returncode == 0
+
+    def tests(self, lane, *arguments, folder="."):
+        output = f"{self.work}/{lane}.json"
+        self.step(lane, lane, "blood", "--json", "--frozen", "test", *arguments, "--timeout", str(TEST_LIMIT_S), folder=folder, output=output)
+        found, why = report(output)
+        if found:
+            self.reports[lane] = found
+        else:
+            self.wrong.append(f"{lane}: {why}")
+
+    def source(self):
+        """A store has one writer, and a copy of a checked one costs nothing on a file system that shares blocks."""
+        if not self.step("check", "source", "blood", "--frozen", "check"):
+            return
+        stores = ["lint", "shipping"] + [f"programs{n}" for n in range(BUILDERS)]
+        for store in stores:
+            shutil.rmtree(f"{self.work}/{store}", ignore_errors=True)
+            subprocess.run(["cp", "-a", "--reflink=auto", f"{self.work}/source", f"{self.work}/{store}"], check=True)
+        self.beside(
+            lambda: self.step("lint", "lint", "blood", "--frozen", "lint"),
+            lambda: self.step("installed", "shipping", "tools/test-shipping", "--install"),
+            self.programs)
+
+    def programs(self):
+        """Purity looks at every program and misses one that is not here, so this list need not be trusted."""
+        made = f"{self.work}/programs"
+        shutil.rmtree(made, ignore_errors=True)
+        os.makedirs(made)
+        left = [(name, "--dev", name) for name in program_names()] + [("portal", "--release", "portal-release")]
+        left.sort(key=lambda each: SLOW.index(each[0]) if each[0] in SLOW else len(SLOW))
+
+        def builder(store):
+            while True:
+                with self.lock:
+                    if not left:
+                        return
+                    name, mode, file = left.pop(0)
+                self.step(f"build-{file}", store, "blood", "--frozen", "build", f"{name}.main", mode, "-o", f"{made}/{file}")
+
+        self.beside(*[lambda n=n: builder(f"programs{n}") for n in range(BUILDERS)])
+        self.beside(lambda: self.step("purity", "programs0", f"{made}/purity", made),
+                    lambda: self.step("commands", "programs1", "tools/test-shipping", "--programs", made))
+
+    def generator(self):
+        self.tests("generator", folder=GENERATOR)
+        # From Blood, not from the arguments of the other lanes: a file that nobody named shows here.
+        self.step("list", "list", "blood", "--json", "--frozen", "test", "--list", output=f"{self.work}/list.json")
+        self.step("generated", "generator", "blood", "--frozen", "run", "protogen.main", "--", "--check", folder=GENERATOR)
+        self.step("markdown", "generator", "tools/check-markdown", self.base)
+        self.step("whitespace", "generator", "git", "diff", "--check", self.base)
+
+    def everything(self, heavy, rest):
+        self.beside(self.source, self.generator, lambda: self.tests("heavy", "--release", *heavy), lambda: self.tests("rest", *rest))
+        # The session has the machine for itself: it takes the pinned proofs from the report and measures nothing but input.
+        made = f"{self.work}/programs"
+        self.step("session", "session", f"{made}/bench", "regression", "--made", f"{made}/diagnostics", f"{self.work}/heavy.json")
+
+    def beside(self, *lanes):
+        threads = [threading.Thread(target=self.guard, args=(lane,)) for lane in lanes]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    def guard(self, lane):
+        try:
+            lane()
+        except Exception as problem:  # A lane that breaks must never look like one that passed.
+            self.wrong.append(f"{type(problem).__name__}: {problem}")
+
+
+def text(*command):
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def program_names():
+    manifests = text("git", "ls-files", "*/package.blood").split()
+    found = [re.search(r'^    entry: "(\w+)\.main"', open(path).read(), re.M) for path in manifests]
+    return [match[1] for match in found if match]
+
+
+def test_files():
+    found = text("git", "grep", "-lE", r'^ *(@[a-z].*)?test "', "--", "*.blood", f":!{GENERATOR}").split()
+    return [f for f in found if f.startswith(HEAVY)], [f for f in found if not f.startswith(HEAVY)]
+
+
+PACKAGES = os.environ.get("BLOOD_PKG_CACHE") or os.path.expanduser("~/.cache/blood/v1/pkgs")
+
+
+def main():
+    options = argparse.ArgumentParser(usage="tools/verdict WORK [--base COMMIT] [--limit SECONDS]")
+    options.add_argument("work")
+    options.add_argument("--base", default="origin/main")
+    options.add_argument("--limit", type=float, help="120 for a new WORK, 30 for one from an earlier run")
+    given = options.parse_args()
+    began = time.monotonic()
+    os.chdir(text("git", "rev-parse", "--show-toplevel").strip())
+    work = os.path.realpath(given.work)
+    if work == os.getcwd() or work.startswith(os.getcwd() + "/"):
+        sys.exit("verdict: choose a folder outside the checkout")
+    cold = not os.path.exists(work)
+    if not cold and not os.path.exists(f"{work}/verdict.json"):
+        sys.exit("verdict: this folder is not from an earlier run")
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    before = {} if cold else json.load(open(f"{work}/verdict.json"))
+    limit = given.limit or (120 if cold else 30)
+    changes = subprocess.run(["git", "diff", "--binary", "HEAD"], check=True, capture_output=True).stdout
+    source = dict(commit=text("git", "rev-parse", "HEAD").strip(), tree=text("git", "rev-parse", "HEAD^{tree}").strip(),
+                  changes=hashlib.sha256(changes).hexdigest() if changes else "", untracked=text("git", "ls-files", "--others", "--exclude-standard").split("\n")[:-1])
+
+    run = Run(work, given.base, limit)
+    heavy, rest = test_files()
+    for old in ("list", "heavy", "rest", "generator"):  # A part that never starts must not leave an earlier report.
+        if os.path.exists(f"{work}/{old}.json"):
+            os.remove(f"{work}/{old}.json")
+    try:
+        run.everything(heavy, rest)
+    finally:
+        shutil.rmtree(run.memory, ignore_errors=True)
+    listing, why = report(f"{work}/list.json")
+    listed = [choice["name"] for choice in listing["choices"]] if listing else []
+    if why:
+        run.wrong.append(f"list: {why}")
+    wrong = run.wrong + judge(listed, run.reports)
+    seconds = round(time.monotonic() - began, 1)
+    if seconds > limit:
+        wrong.append(f"{seconds} s, and {limit:g} s is the limit")
+    if not cold and before.get("source") == source:
+        wrong.append("nothing changed since the last run in this folder, so this says nothing about a warm run")
+    result = dict(ok=not wrong, seconds=seconds, limit=limit, state="cold" if cold else "warm", source=source,
+                  toolchain=text("blood", "--version").strip(), cores=os.cpu_count(), load=os.getloadavg(),
+                  tests=dict(listed=len(listed), run=sum(len(r["choices"]) for r in run.reports.values())),
+                  unproven=[UNPROVEN], steps=sorted(run.steps, key=lambda step: -step["seconds"]), wrong=wrong)
+    with open(f"{work}/verdict.json", "w") as out:
+        json.dump(result, out, indent=1)
+    for step in result["steps"]:
+        print(f"{step['seconds']:7.1f} s  {step['processor'] if step['processor'] is not None else 'stopped':>7} s processor  {step['name']}")
+    for problem in wrong[:40]:
+        print(problem, file=sys.stderr)
+    print(f"{'PASSED' if not wrong else 'FAILED'} {result['state']} in {seconds} s of {limit:g}, {result['tests']['run']} of {len(listed)} tests, "
+          f"{len(wrong)} problems. Not proven here: {UNPROVEN}. {work}/verdict.json")
+    sys.exit(bool(wrong))
+
+
+if __name__ == "__main__":
+    main()
