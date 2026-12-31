@@ -1,7 +1,7 @@
 namespace platelet
 
 /// The service that keeps the switch, on a session bus of its own.
-priv struct FakeSwitch { listener: i32, peer: i32 = -1, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), greeted: bool = false, began: bool = false, on: bool = false, sets: Vec<bool> = [], refuses: bool = false, silent: bool = false }
+priv struct FakeSwitch { listener: i32, peer: i32 = -1, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), greeted: bool = false, began: bool = false, on: bool = false, sets: Vec<bool> = [], watched: bool = false, refuses: bool = false, silent: bool = false }
 
 priv fn fake_switch(path: str, on: bool) -> FakeSwitch needs { std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.unix_listen_with_mode(path, 8, 0o600)?
@@ -16,6 +16,7 @@ priv fn FakeSwitch.drop_peer(mut f: FakeSwitch) needs { std.os.Libc } {
     f.bytes.clear()
     f.greeted = false
     f.began = false
+    f.watched = false
 }
 
 priv fn FakeSwitch.work(mut f: FakeSwitch) needs { std.os.Libc } fails { std.os.Errno, wire.dbus.Fault } {
@@ -37,83 +38,221 @@ priv fn FakeSwitch.work(mut f: FakeSwitch) needs { std.os.Libc } fails { std.os.
         if f.bytes.len() < size { return }
         let q = wire.dbus.Message.decode(f.bytes.view_of()[..size], 0)?
         f.bytes.consume(size)
-        if q.member == "Hello" || f.silent { continue }
+        if q.member == "AddMatch" { f.watched = true }
+        if q.destination == bus.NAME || f.silent { continue }
         assert_switch(q.path, q.destination)
-        let r = wire.dbus.Message { kind: .Reply, reply_to: q.serial, serial: 1 }
+        let r = wire.dbus.Message { kind: .Reply, reply_to: q.serial, serial: 1, sender: ":1.9" }
         if f.refuses { r.kind = .Error; r.error = "org.freedesktop.DBus.Error.UnknownObject" }
         else if q.member == "Get" { r.push_any_bool(f.on) }
         else {
             let c = q.arguments("ssv")?
             let _ = (c.text()?, c.text()?, c.signature()?)
-            f.on = c.boolean()?
-            f.sets.push(f.on)
+            let on = c.boolean()?
+            f.sets.push(on)
+            f.changes(on, ":1.9")
         }
-        let _ = std.os.Libc.write(f.peer, r.encode().view_of())?
+        f.sends(r)
     }
+}
+
+priv fn FakeSwitch.sends(f: FakeSwitch, m: wire.dbus.Message) needs { std.os.Libc } { let _ = try std.os.Libc.write(f.peer, m.encode().view_of()) }
+
+/// Someone sets it, and whoever watches hears of that, as from at-spi-bus-launcher.
+priv fn FakeSwitch.changes(mut f: FakeSwitch, on: bool, sender: str) needs { std.os.Libc } {
+    if sender == ":1.9" { if f.on == on { return }; f.on = on }
+    if f.peer < 0 || !f.watched { return }
+    let m = wire.dbus.Message { kind: .Signal, serial: 2, sender: sender.clone(), path: "/org/a11y/bus", interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged" }
+    m.push_text("org.a11y.Status")
+    m.signature.push("a{sv}as")
+    wire.dbus.put_array(mut m.payload, 8) { mut out => {
+        for (name, value) in [("Other", true), ("IsEnabled", on)] {
+            wire.dbus.pad(mut out, 8)
+            wire.dbus.put_text(mut out, name)
+            wire.dbus.put_signature(mut out, "b")
+            wire.dbus.pad(mut out, 4)
+            out.push_u32_le(if value { 1 } else { 0 })
+        }
+    } }
+    wire.dbus.put_array(mut m.payload, 4) { mut out => { let _ = out.len() } }
+    f.sends(m)
 }
 
 priv fn assert_switch(path: str, name: str) requires path == "/org/a11y/bus" && name == "org.a11y.Bus" {}
 
-/// One login's switch: whether integrations want controls, step by step, and whether apps could be asked by then.
-/// It ends without a word, as in a crash.
-priv fn lives(mut f: FakeSwitch, folder: str, note: str, allowed: bool, steps: [(bool, u64)]) -> Vec<bool> needs { bus.Host, std.sys.Fs, std.test.Asserts } fails { std.os.Errno, wire.dbus.Fault } {
-    let s = ControlsSwitch { session_bus: "$folder/bus", note: note.clone(), allowed }
+/// What happens to one login's switch, in order.
+@derive(Copy, Eq, Show) priv enum SwitchEvent {
+    /// Whether integrations want controls, and when.
+    Wanted(bool, u64)
+    /// The person sets it.
+    Person(bool)
+    /// Another app says that it is off.
+    Liar
+}
+
+/// Whether apps could be asked after each event. The login ends without a word, as in a crash.
+priv fn lives(mut f: FakeSwitch, folder: str, note: str, events: [SwitchEvent]) -> Vec<bool> needs { bus.Host, std.sys.Fs } fails { std.os.Errno, wire.dbus.Fault } {
+    let s = ControlsSwitch { session_bus: "$folder/bus", note: note.clone() }
     defer s.close()
     let ready: Vec<bool> = []
-    for (wanted, now) in steps {
+    let (wanted, now) = (false, 1u64)
+    for e in events {
+        match e {
+            .Wanted(want, at) => { wanted = want; now = at }
+            .Person(on) => f.changes(on, ":1.9")
+            .Liar => f.changes(false, ":1.66")
+        }
         for _ in 0..12 { s.turn(wanted, now); f.work()? }
         ready.push(s.is_ready(now))
-        assert s.is_at_rest()
     }
     ready
 }
 
-test "the accessibility switch is on while integrations want controls, and then as the person had it, also after a crash" {
+test "the switch is on while integrations want controls, and afterwards, after a crash or at the next login it is as the person has it" {
     provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory } {
         let quiet = std.sys.ignore_sigpipe_scoped()?
         defer quiet.restore()
-        for on in [false, true] {
-            let dir = std.r#test.TempDir.with_prefix("pa")?
-            defer std.r#test.TempDir.close_quiet(move dir)
-            let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
-            defer std.os.close_quiet(move root)
-            let folder = "/proc/self/fd/${root.borrow().raw_fd()}"
-            let note = "$folder/note"
-            let f = fake_switch("$folder/bus", on)?
-            defer { f.drop_peer(); std.os.close_quiet(std.os.from_raw(f.listener)) }
-            let _ = lives(mut f, folder, note, true, [(false, 1)])?
-            assert f.peer < 0 && f.sets.is_empty()
-            // Apps get a moment to hear of it.
-            let ready = lives(mut f, folder, note, true, [(true, 2), (true, 2 + NOTICE_NS)])?
-            assert ready == [on, true] && f.on && (std.sys.Fs.exists(note)?) == !on
-            assert f.sets.len() == (if on { 0u64 } else { 1 })
-            // The next login finds the note.
-            let _ = lives(mut f, folder, note, true, [(false, 1)])?
-            assert f.on == on && !(std.sys.Fs.exists(note)?) && f.sets.len() == (if on { 0u64 } else { 2 })
-            // And in the usual way.
-            let _ = lives(mut f, folder, note, true, [(true, 1), (true, 1 + NOTICE_NS), (false, 2 + NOTICE_NS)])?
-            assert f.on == on && !(std.sys.Fs.exists(note)?) && f.sets.len() == (if on { 0u64 } else { 4 })
+        let late = 2 + NOTICE_NS
+        // What the person had, what happens, what it ends as, how often we set it, and whether the file stays.
+        let cases: [(bool, Vec<SwitchEvent>, bool, u64, bool); 12] = [
+            (false, [.Wanted(false, 1)], false, 0, false)
+            (true, [.Wanted(false, 1)], true, 0, false)
+            // An app has time to notice only after the switch.
+            (false, [.Wanted(true, 2), .Wanted(true, late)], true, 1, true)
+            (false, [.Wanted(true, 2), .Wanted(true, late), .Wanted(false, late)], false, 2, false)
+            (true, [.Wanted(true, 2), .Wanted(false, late)], true, 0, false)
+            // Twice in one login.
+            (false, [.Wanted(true, 2), .Wanted(false, late), .Wanted(true, late), .Wanted(false, 2 * late)], false, 4, false)
+            // The person turns it off, and it stays off for this integration.
+            (false, [.Wanted(true, 2), .Person(false), .Wanted(true, late)], false, 1, false)
+            // The person wants it on for themselves, which begins with turning it off.
+            (false, [.Wanted(true, 2), .Person(false), .Person(true), .Wanted(false, late)], true, 1, false)
+            (true, [.Wanted(true, 2), .Person(false), .Wanted(false, late)], false, 0, false)
+            (true, [.Wanted(true, 2), .Person(false), .Person(true), .Wanted(false, late)], true, 0, false)
+            // Nobody else speaks for the service.
+            (false, [.Wanted(true, 2), .Liar, .Wanted(true, late)], true, 1, true)
+            (false, [.Wanted(true, 2), .Liar, .Wanted(false, late)], false, 2, false)
+        ]
+        for (had, events, ends, sets, stays) in cases {
+            // The next login: nothing happened meanwhile, or the person turned it off.
+            for meanwhile in 0..2 {
+                let dir = std.r#test.TempDir.with_prefix("pa")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
+                defer std.os.close_quiet(move root)
+                let folder = "/proc/self/fd/${root.borrow().raw_fd()}"
+                let note = "$folder/note"
+                let f = fake_switch("$folder/bus", had)?
+                defer { f.drop_peer(); std.os.close_quiet(std.os.from_raw(f.listener)) }
+                let _ = lives(mut f, folder, note, events)?
+                assert f.on == ends && f.sets.len() == sets && (std.sys.Fs.exists(note)?) == stays
+                f.drop_peer()
+                if meanwhile == 1 { f.on = false }
+                let expected = if stays || meanwhile == 1 { false } else { ends }
+                let _ = lives(mut f, folder, note, [.Wanted(false, 1)])?
+                assert f.on == expected && !(std.sys.Fs.exists(note)?)
+                assert f.sets.len() == sets + (if stays && meanwhile == 0 { 1u64 } else { 0 })
+            }
         }
     }
 }
 
-test "the switch stays untouched if the change can't be remembered, is refused or is not allowed" {
+test "apps are asked once they had time to notice, or at once if the switch is not ours to change" {
     provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory } {
-        for reason in 0..4 {
+        let quiet = std.sys.ignore_sigpipe_scoped()?
+        defer quiet.restore()
+        // Ready, as the person had it off. Then: on, no place for the file, no such place, and a service that refuses.
+        for reason in 0..5 {
             let dir = std.r#test.TempDir.with_prefix("pa")?
             defer std.r#test.TempDir.close_quiet(move dir)
             let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
             defer std.os.close_quiet(move root)
             let folder = "/proc/self/fd/${root.borrow().raw_fd()}"
-            let f = fake_switch("$folder/bus", false)?
+            let f = fake_switch("$folder/bus", reason == 1)?
             defer { f.drop_peer(); std.os.close_quiet(std.os.from_raw(f.listener)) }
-            f.refuses = reason == 2
-            let note = if reason == 0 { "" } else if reason == 1 { "$folder/missing/note" } else { "$folder/note" }
-            // The controls that are there without it can be read.
-            assert lives(mut f, folder, note, reason != 3, [(true, 1)])? == [true]
-            assert f.sets.is_empty() && !f.on && !(std.sys.Fs.exists("$folder/note")?) && (reason != 3 || f.peer < 0)
+            f.refuses = reason == 4
+            let note = if reason == 2 { "" } else if reason == 3 { "$folder/missing/note" } else { "$folder/note" }
+            let ready = lives(mut f, folder, note, [.Wanted(true, 1), .Wanted(true, NOTICE_NS), .Wanted(true, 1 + NOTICE_NS)])?
+            assert ready == (if reason == 0 { [false, false, true] } else { [true, true, true] })
+            if reason != 0 { assert f.sets.is_empty() && f.on == (reason == 1) && !(std.sys.Fs.exists("$folder/note")?) }
         }
     }
 }
 
-test "the owner has not allowed the switch yet" { assert !may_switch_controls() }
+/// tools/test-accessibility runs this with the real service on private buses.
+test "the real service keeps the switch as the simulated one does" {
+    provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory, os.Waiting, os.Polling.Live } {
+        let path = std.sys.Env.var("PLATELET_TEST_ACCESSIBILITY") ?? return
+        let dir = std.r#test.TempDir.with_prefix("pa")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let note = "${dir.path()}/note"
+        for had in [false, true] {
+            sets_switch(path, had)?
+            assert switch_is(path)? == had
+            real_login(path, note, [(true, true)])?
+            assert (std.sys.Fs.exists(note)?) == !had
+            // That login died. The next one puts it back before anybody asks for controls.
+            real_login(path, note, [(false, had)])?
+            assert !(std.sys.Fs.exists(note)?)
+            real_login(path, note, [(true, true), (false, had)])?
+            assert !(std.sys.Fs.exists(note)?)
+        }
+        // The person turns it off and on while an integration uses it.
+        sets_switch(path, false)?
+        let s = ControlsSwitch { session_bus: path.clone(), note: note.clone() }
+        defer s.close()
+        comes_to(mut s, path, true, true)?
+        sets_switch(path, false)?
+        comes_to(mut s, path, true, false)?
+        assert !(std.sys.Fs.exists(note)?)
+        sets_switch(path, true)?
+        comes_to(mut s, path, false, true)?
+        std.sys.Stdio.eprintln("the real service: all steps passed")
+    }
+}
+
+priv fn real_login(path: str, note: str, steps: [(bool, bool)]) needs { bus.Host, os.Polling, std.sys.Fs, std.test.Asserts } fails { bus.BusError, events.Sleepless, wire.dbus.Fault } {
+    let s = ControlsSwitch { session_bus: path.clone(), note: note.clone() }
+    defer s.close()
+    for (wanted, is) in steps { comes_to(mut s, path, wanted, is)? }
+}
+
+/// The service says so on another connection, and stays with it for a moment.
+priv fn comes_to(mut s: ControlsSwitch, path: str, wanted: bool, is: bool) needs { bus.Host, os.Polling, std.sys.Fs, std.test.Asserts } fails { bus.BusError, events.Sleepless, wire.dbus.Fault } {
+    let until = os.Polling.now() + 700_000_000
+    let listing = os.Listing.new()
+    while os.Polling.now() < until {
+        s.turn(wanted, os.Polling.now())
+        listing.clear()
+        s.list(mut listing)
+        listing.rest(.Some(std.num.min(until, os.Polling.now() + 20_000_000)))?
+    }
+    assert switch_is(path)? == is
+}
+
+priv fn switch_is(path: str) -> bool needs { bus.Host, os.Polling } fails { bus.BusError, events.Sleepless, wire.dbus.Fault } {
+    let m = asks_service(path, "Get", false)?
+    let c = m.arguments("v")?
+    let _ = c.signature()?
+    c.boolean()?
+}
+
+priv fn sets_switch(path: str, on: bool) needs { bus.Host, os.Polling } fails { bus.BusError, events.Sleepless, wire.dbus.Fault } { let _ = asks_service(path, "Set", on)? }
+
+priv fn asks_service(path: str, member: str, on: bool) -> wire.dbus.Message needs { bus.Host, os.Polling } fails { bus.BusError, events.Sleepless, wire.dbus.Fault } {
+    let b = bus.Bus.open(path)?
+    defer b.close()
+    let q = wire.dbus.Message { kind: .Call, destination: "org.a11y.Bus", path: "/org/a11y/bus", interface: "org.freedesktop.DBus.Properties", member: member.clone() }
+    q.push_text("org.a11y.Status")
+    q.push_text("IsEnabled")
+    if member == "Set" { q.push_any_bool(on) }
+    let serial = b.call(move q)
+    let until = os.Polling.now() + 5_000_000_000
+    let listing = os.Listing.new()
+    while os.Polling.now() < until {
+        while b.next_message()? is .Some(m) { if m.reply_to == serial && m.kind == .Reply { return m } }
+        listing.clear()
+        b.watch("the service", mut listing)
+        listing.rest(.Some(until))?
+    }
+    fail .Truncated
+}
