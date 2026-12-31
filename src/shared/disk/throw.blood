@@ -1,0 +1,180 @@
+namespace disk
+
+/// More names than anybody has of one thing in the Trash.
+priv const NAMES: u64 = 1000
+
+/// What a move under a new name came to.
+priv enum Moved {
+    /// What is there now, if anybody could look.
+    Yes(Option<folders.Entry>)
+    /// Something has that name.
+    Taken
+}
+
+/// Gives `was` another name in another folder, through the one door that never writes over anything. If the answer isn't
+/// clear, what is there decides. Somebody can put another thing in the place of `was` right before. That goes back then.
+priv fn carry(from: std.path.OsPath, name: folders.Name, to: std.path.OsPath, called: folders.Name, was: folders.FileId) -> Moved needs { std.sys.Fs, Renames } fails { folders.Why } {
+    let error: Option<std.sys.IoKind> = .None
+    match try Renames.rename(name.path_in(from), called.path_in(to)) { .Ok(_) => {}, .Err(e) => { error = .Some(e.kind) } }
+    let there = left(to, called)
+    if there is .Some(e) && e.id == was { return .Yes(there) }
+    if error is .Some(kind) {
+        if kind is .Exists { return .Taken }
+        // It went, and nobody can look at it now.
+        if there.is_none() && (try std.sys.Fs.stat_os(name.path_in(from))) is .Err(std.sys.IoError { kind: .NotFound, .. }) && !(kind is .NotFound) { return .Yes(.None) }
+        fail why(kind)
+    }
+    if there.is_none() { return .Yes(.None) }
+    let _ = try Renames.rename(called.path_in(to), name.path_in(from))
+    fail .Changed
+}
+
+/// One job of throwing things away, all from one folder.
+fn throw_all(work: Work, folder: folders.Spot, items: [folders.Entry], g: Grounds) -> Vec<(folders.Stamp, folders.Stamp)> needs { std.sys.Fs, Renames } {
+    match try throw_from(work, folder, items, g) {
+        .Ok(touched) => touched
+        .Err(why) => { for i in 0..items.len() { work.became(i, .Kept(why)) }; [] }
+    }
+}
+
+/// Fails only before the first item.
+priv fn throw_from(work: Work, folder: folders.Spot, items: [folders.Entry], g: Grounds) -> Vec<(folders.Stamp, folders.Stamp)> needs { std.sys.Fs, Renames } fails { folders.Why } {
+    let fd = open_spot(folder)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let around = stamp(std.sys.Fs.stat_fd(fd) catch { e => fail why(e.kind) })
+    if around.id != folder.id { fail .NoFolder }
+    let bin = bin_for(held(fd), folder.path, around.id.device, g)?
+    defer Bin.close(move bin)
+    // Nothing that has the Trash in it can go there.
+    let above = folders_above(held(bin.files))
+    let origin = if bin.top is .Some(top) { on_drive(folder.path, top) } else { Option.Some(folder.path.view_of().to_vec()) }
+    let .Some(from) = origin else { fail .NoTrash }
+    let touched: Vec<(folders.Stamp, folders.Stamp)> = []
+    for i in 0..items.len() {
+        if work.is_stopping() { work.became(i, .Left); continue }
+        match try throw_one(held(fd), from, items[i], bin, above, g.ahead) {
+            .Err(why) => work.became(i, .Kept(why))
+            .Ok((thrown, was)) => {
+                touched.push((was, thrown.entry.stamp()))
+                let t = folders.Thrown { from: .Some(items[i].name.path_in(folder.path)), ..thrown }
+                work.became(i, .Thrown(t))
+            }
+        }
+    }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) { touched.push((around, stamp(st))) }
+    touched
+}
+
+priv fn folders_above(here: std.path.OsPath) -> Vec<folders.FileId> needs { std.sys.Fs } {
+    let all: Vec<folders.FileId> = []
+    let at = here.clone()
+    while (try std.sys.Fs.stat_follow_os(at)) is .Ok(st) && !all.contains(id(st)) { all.push(id(st)); at = under(at, "..") }
+    all
+}
+
+priv fn throw_one(here: std.path.OsPath, from: [u8], e: folders.Entry, bin: Bin, above: [folders.FileId], ahead: i64) -> (folders.Thrown, folders.Stamp) needs { std.sys.Fs, Renames } fails { folders.Why } {
+    let was = seen_at(here, e.name)?
+    if was.id != e.id { fail .Changed }
+    if was.id.device != bin.spot.id.device || above.to_vec().contains(was.id) { fail .Unfit }
+    let path = if from.is_empty() { e.name.view_of().to_vec() } else { std.path.OsPath.from_bytes(from).join(e.name.view_of()).view_of().to_vec() }
+    let (files, notes) = (held(bin.files), held(bin.notes))
+    for n in 1..=NAMES {
+        let called = folders.trash_name(e.name, n)
+        // Something without a note can have the name.
+        if (try std.sys.Fs.stat_os(called.path_in(files))).is_ok() { continue }
+        // The note comes first, so that nothing is ever in the Trash without one. The kernel gives each name to one only.
+        let .Some(note) = write_note(folders.note_name(called).path_in(notes), path, ahead)? else { continue }
+        match try carry(here, e.name, files, called, was.id) {
+            .Ok(.Yes(there)) => {
+                let entry = there ?? folders.Entry { name: called, ..e }
+                return (folders.Thrown { bin: bin.spot.clone(), note, entry }, was)
+            }
+            .Ok(.Taken) => drop_note(notes, called, note)
+            .Err(why) => {
+                // It says where the thing belongs, in case that did go after all.
+                if (try std.sys.Fs.stat_os(called.path_in(files))) is .Err(std.sys.IoError { kind: .NotFound, .. }) { drop_note(notes, called, note) }
+                fail if why == .OtherDrive || why == .Unfit { folders.Why.NoTrash } else { why }
+            }
+        }
+    }
+    fail .Taken
+}
+
+/// `.None` if there is one with this name.
+priv fn write_note(at: std.path.OsPath, path: [u8], ahead: i64) -> Option<folders.FileId> needs { std.sys.Fs } fails { folders.Why } {
+    let fd = match move (try std.sys.Fs.open_mode_os(at, .CreateNew, 0o600)) {
+        .Ok(fd) => move fd
+        .Err(e) => { if e.kind is .Exists { return .None }; fail no_bin(e.kind) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    match try fill_note(fd, path, ahead) {
+        .Ok(id) => .Some(id)
+        .Err(e) => { let _ = try std.sys.Fs.remove_os(at); fail no_bin(e.kind) }
+    }
+}
+
+/// The time is the one that the drive gave to the new file, so no other clock is needed.
+priv fn fill_note(fd: std.os.Fd, path: [u8], ahead: i64) -> folders.FileId needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    std.sys.Fs.write_all(fd, folders.note(path, st.modified, ahead))?
+    id(st)
+}
+
+/// Only the one with this number. A note that stays leads nowhere and does no harm.
+fn drop_note(notes: std.path.OsPath, name: folders.Name, note: folders.FileId) needs { std.sys.Fs } {
+    let at = folders.note_name(name).path_in(notes)
+    if note != (folders.FileId {}) && (try std.sys.Fs.stat_os(at)) is .Ok(st) && st.kind == .File && id(st) == note { let _ = try std.sys.Fs.remove_os(at) }
+}
+
+/// The folder with the notes for the open folder with the things.
+fn open_notes(files: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails { folders.Why } {
+    std.sys.Fs.open_os(under(files, "../info"), .ReadNonBlockNoFollow) catch { e => fail why(e.kind) }
+}
+
+fn restore_all(work: Work, items: [folders.Thrown], way: folders.Way) -> Vec<(folders.Stamp, folders.Stamp)> needs { std.sys.Fs, Renames } {
+    let touched: Vec<(folders.Stamp, folders.Stamp)> = []
+    for i in 0..items.len() {
+        if work.is_stopping() { work.became(i, .Left); continue }
+        match try restore(items[i], way, mut touched) { .Ok(fate) => work.became(i, fate), .Err(why) => work.became(i, .Kept(why)) }
+    }
+    touched
+}
+
+/// It stays in the Trash with its note until it is somewhere else.
+priv fn restore(t: folders.Thrown, way: folders.Way, mut touched: Vec<(folders.Stamp, folders.Stamp)>) -> folders.Fate needs { std.sys.Fs, Renames } fails { folders.Why } {
+    let bin = open_spot(t.bin)?
+    defer std.sys.Fs.close_quiet(move bin)
+    if id(std.sys.Fs.stat_fd(bin) catch { e => fail why(e.kind) }) != t.bin.id { fail .NoFolder }
+    let was = seen_at(held(bin), t.entry.name)?
+    if was.id != t.entry.id { fail .Changed }
+    let (path, name) = match way {
+        .To(folder) => (folder.clone(), t.name())
+        _ => {
+            let .Some(from) = t.from else { fail .NoFolder }
+            let .Some(parent) = from.parent() else { fail .NoFolder }
+            (std.path.OsPath.from_bytes(parent), t.name())
+        }
+    }
+    if way is .Again { make_folders(path, 0o777) catch { e => fail no_folder(e.kind) } }
+    let into = open_target(path)?
+    defer std.sys.Fs.close_quiet(move into)
+    let around = stamp(std.sys.Fs.stat_fd(into) catch { e => fail why(e.kind) })
+    let many = way is .Beside | .To(_)
+    for n in 1..=if many { NAMES } else { 1u64 } {
+        let called = if n == 1 { name.clone() } else { folders.numbered(name, n) }
+        let .Yes(there) = carry(held(bin), t.entry.name, held(into), called, was.id)? else { continue }
+        if (try open_notes(held(bin))) is .Ok(notes) { drop_note(held(notes), t.entry.name, t.note); std.sys.Fs.close_quiet(move notes) }
+        let entry = there ?? folders.Entry { name: called, ..t.entry }
+        touched.push((was, entry.stamp()))
+        if (try std.sys.Fs.stat_fd(into)) is .Ok(st) { touched.push((around, stamp(st))) }
+        return .Restored { folder: folders.Spot { path, id: around.id }, entry }
+    }
+    .Taken(left(held(into), name))
+}
+
+/// A folder that things come back to. A link to one is fine, because people have such.
+priv fn open_target(path: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails { folders.Why } {
+    let st = std.sys.Fs.stat_follow_os(path) catch { e => fail no_folder(e.kind) }
+    if st.kind != .Dir { fail .NoFolder }
+    std.sys.Fs.open_os(path, .ReadNonBlock) catch { e => fail no_folder(e.kind) }
+}
