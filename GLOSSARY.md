@@ -192,6 +192,10 @@ _Avoid_: Highlight, picked rows
 Files that go to one installed app because a person asked for it. The desktop looks up the app and starts it. Each file ends as handed over, not sent, or uncertain, and nobody sends an uncertain one again without a person.
 _Avoid_: Launch request, open command
 
+**App entry**:
+What an installed app says of itself in its desktop file: its name, its icon, how it starts and how it takes files. The launcher, the shell and the desktop read it by the same rules.
+_Avoid_: Launcher item, desktop entry parser
+
 **Default app**:
 The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
 _Avoid_: Handler, preferred application
