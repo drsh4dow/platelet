@@ -1,0 +1,265 @@
+namespace spoken_link
+
+/// The way from one program to the screen readers of the login. On the session bus it only waits for the
+/// accessibility switch, and nothing wakes it until that changes. While the switch is on, it is also on the
+/// accessibility bus, answers readers and tells them what changed. It never waits for anyone.
+pub linear struct Line {
+    priv path: str
+    priv session: Option<bus.Bus> = .None
+    priv controls: Option<bus.Bus> = .None
+    priv teller: spoken.Teller
+    /// Who answers for the switch, so that no other program can speak for it.
+    priv owner: str = ""
+    priv is_on: bool = false
+    /// The registry knows us.
+    priv joined: bool = false
+    /// Our name on the accessibility bus.
+    priv me: str = ""
+    /// The numbers of the questions whose answers matter. 0 if there is none.
+    priv asked_owner: u32 = 0
+    priv asked_switch: u32 = 0
+    priv asked_address: u32 = 0
+    priv asked_join: u32 = 0
+    priv asked_listeners: u32 = 0
+    priv looks: u32 = 0
+    priv look_at: Option<u64>
+}
+
+priv const SERVICE: str = "org.a11y.Bus"
+priv const REGISTRY: str = "org.a11y.atspi.Registry"
+/// Every question of a reader fits.
+priv const LARGEST: u64 = 65_536
+/// Whoever is far behind on this is stuck. Then we leave, and join again later with everything as it is by then.
+priv const MOST_UNSENT: u64 = 200_000
+/// How many messages one turn takes, so that a busy reader leaves time for the window.
+priv const TURN: u64 = 64
+priv const MOST_LOOKS: u32 = 6
+priv const FIRST_WAIT: u64 = 1_000_000_000
+
+/// `path` is the session bus, or empty if there is none.
+pub fn Line.new(app: str, path: str) -> Line { Line { path: path.clone(), teller: spoken.Teller.new(app), look_at: if path.is_empty() { .None } else { .Some(0) } } }
+
+pub fn Line.end(move l: Line) needs { bus.Host } {
+    let Line { session, controls, .. } = move l
+    if move session is .Some(b) { b.close() }
+    if move controls is .Some(b) { b.close() }
+}
+
+pub fn Line.wanted(l: Line) -> bool { l.is_on && l.joined }
+
+pub fn Line.tell(mut l: Line, tree: [spoken.Control]) needs { bus.Host } { if l.wanted() { l.teller.tell(tree.to_vec()); l.post() } }
+
+pub fn Line.say(mut l: Line, text: str, urgency: spoken.Urgency) needs { bus.Host } { if l.wanted() { l.teller.say(text, urgency); l.post() } }
+
+pub fn Line.wishes(mut l: Line) -> Vec<spoken.Wish> { l.teller.wishes() }
+
+pub fn Line.list(l: Line, mut into: os.Listing) {
+    if l.look_at is .Some(at) { into.wake_at("the bus of the screen reader", at, l.looks.to_u64()) }
+    if l.session is .Some(b) { b.watch("the accessibility switch", mut into) }
+    if l.controls is .Some(b) { b.watch("the screen reader", mut into) }
+}
+
+/// The connections that an event loop without `list` waits for, whether something still has to go out, and when to look again.
+pub fn Line.descriptors(l: Line) -> (Option<i32>, Option<i32>) {
+    (if l.session is .Some(b) { .Some(b.fd().raw_fd()) } else { .None }, if l.controls is .Some(b) { .Some(b.fd().raw_fd()) } else { .None })
+}
+pub fn Line.is_writing(l: Line) -> bool { (if l.session is .Some(b) { b.wants_write() } else { false }) || (if l.controls is .Some(b) { b.wants_write() } else { false }) }
+pub fn Line.wake(l: Line) -> Option<u64> { l.look_at }
+
+/// Takes in what came and sends what waits, as far as that goes at once.
+pub fn Line.hear(mut l: Line, now: u64) needs { bus.Host } {
+    if l.look_at is .Some(at) && now >= at {
+        l.look_at = .None
+        l.looks += 1
+        if l.session.is_none() { l.open(now) } else if l.is_on && l.controls.is_none() { l.ask_address() }
+    }
+    if move std.mem.replace(mut l.session, .None) is .Some(b) {
+        if (try l.watch_switch(mut b, now)).is_ok() { keep(mut l.session, move b) } else {
+            b.close()
+            l.leave()
+            l.is_on = false
+            l.look_later(now)
+        }
+    }
+    if move std.mem.replace(mut l.controls, .None) is .Some(b) {
+        let went_well = (try l.converse(mut b)).is_ok()
+        if went_well && l.is_on && b.waiting().len() <= MOST_UNSENT { keep(mut l.controls, move b); return }
+        b.close()
+        l.leave()
+        if l.is_on { l.look_later(now) }
+    }
+}
+
+priv fn keep(mut place: Option<bus.Bus>, move b: bus.Bus) needs { bus.Host } { if move std.mem.replace(mut place, .Some(move b)) is .Some(old) { old.close() } }
+
+priv fn Line.look_later(mut l: Line, now: u64) { l.look_at = if l.looks < MOST_LOOKS { .Some(now.saturating_add(FIRST_WAIT << l.looks)) } else { .None } }
+
+/// Nobody is told anything any more.
+priv fn Line.leave(mut l: Line) needs { bus.Host } {
+    if move std.mem.replace(mut l.controls, .None) is .Some(b) { b.close() }
+    l.teller.end()
+    l.joined = false
+    l.me = ""
+    l.asked_address = 0
+    l.asked_join = 0
+    l.asked_listeners = 0
+}
+
+priv fn Line.open(mut l: Line, now: u64) needs { bus.Host } {
+    match move (try bus.Bus.open(l.path, LARGEST)) {
+        .Err(_) => l.look_later(now)
+        .Ok(b) => {
+            let _ = b.ask_bus("AddMatch", ["type='signal',sender='$SERVICE',path='/org/a11y/bus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.a11y.Status'"])
+            let _ = b.ask_bus("AddMatch", [owner_rule(SERVICE)])
+            // Asking the service itself would start it, in a login where nobody needs it.
+            l.asked_owner = b.ask_bus("GetNameOwner", [SERVICE])
+            keep(mut l.session, move b)
+        }
+    }
+}
+
+priv fn owner_rule(name: str) -> str { "type='signal',sender='${bus.NAME}',path='/org/freedesktop/DBus',interface='${bus.NAME}',member='NameOwnerChanged',arg0='$name'" }
+
+/// Who has the name now, if this is the bus saying that it changed hands.
+priv fn new_owner(m: wire.dbus.Message, name: str) -> Option<str> {
+    if m.kind != .Signal || !bus.Bus.sent(m) || m.member != "NameOwnerChanged" { return .None }
+    let c = m.arguments("sss") ?? return .None
+    if (c.text() ?? "") != name { return .None }
+    let _ = c.text() ?? return .None
+    (try c.text()).ok()
+}
+
+priv fn Line.watch_switch(mut l: Line, mut b: bus.Bus, now: u64) needs { bus.Host } fails { bus.BusError } {
+    for _ in 0..TURN {
+        let m = b.next_message()? ?? return
+        b.close_descriptors()
+        let answers = m.kind is .Reply | .Error
+        if new_owner(m, SERVICE) is .Some(name) { l.owner = name; l.ask_switch(mut b) }
+        else if answers && m.reply_to == l.asked_owner && l.asked_owner != 0 {
+            l.asked_owner = 0
+            l.owner = if m.kind == .Reply { first_text(m) } else { "" }
+            l.ask_switch(mut b)
+        }
+        else if m.kind == .Signal && !l.owner.is_empty() && m.sender == l.owner { l.ask_switch(mut b) }
+        else if answers && m.reply_to == l.asked_switch && l.asked_switch != 0 && m.sender == l.owner {
+            l.asked_switch = 0
+            l.looks = 0
+            l.turn(m.kind == .Reply && (switched_on(m) ?? false), mut b)
+        }
+        else if answers && m.reply_to == l.asked_address && l.asked_address != 0 && m.sender == l.owner {
+            l.asked_address = 0
+            if l.is_on { l.reach(first_text(m), now) }
+        }
+    }
+}
+
+priv fn first_text(m: wire.dbus.Message) -> str {
+    let c = m.arguments("s") ?? return ""
+    c.text() ?? ""
+}
+
+priv fn Line.ask_switch(mut l: Line, mut b: bus.Bus) needs { bus.Host } {
+    if l.owner.is_empty() { l.asked_switch = 0; l.is_on = false; l.leave(); return }
+    let m = wire.dbus.Message { kind: .Call, destination: l.owner.clone(), path: "/org/a11y/bus", interface: "org.freedesktop.DBus.Properties", member: "GetAll" }
+    m.push_text("org.a11y.Status")
+    l.asked_switch = b.call(move m)
+}
+
+/// Newer versions of the service tell of a screen reader apart from other programs.
+priv fn switched_on(m: wire.dbus.Message) -> bool fails { wire.dbus.Fault } {
+    let c = m.arguments("a{sv}")?
+    let end = c.array(8)?
+    let on = false
+    while c.before(end)? {
+        c.enter()?
+        let name = c.text()?
+        let kind = c.signature()?
+        if kind == "b" { if c.boolean()? && (name == "IsEnabled" || name == "ScreenReaderEnabled") { on = true } } else { c.skip(kind)? }
+    }
+    on
+}
+
+priv fn Line.turn(mut l: Line, on: bool, mut b: bus.Bus) needs { bus.Host } {
+    if on == l.is_on { return }
+    l.is_on = on
+    if on { l.ask_address_on(mut b) } else { l.leave() }
+}
+
+priv fn Line.ask_address(mut l: Line) needs { bus.Host } {
+    if move std.mem.replace(mut l.session, .None) is .Some(b) { l.ask_address_on(mut b); keep(mut l.session, move b) }
+}
+
+priv fn Line.ask_address_on(mut l: Line, mut b: bus.Bus) {
+    l.asked_address = b.call(wire.dbus.Message { kind: .Call, destination: l.owner.clone(), path: "/org/a11y/bus", interface: "org.a11y.Bus", member: "GetAddress" })
+}
+
+/// Only a socket in the file system, as every version of the service has it.
+fn socket_of(address: str) -> str {
+    if !address.starts_with("unix:path=/") || address.contains(";") || address.contains("%") { return "" }
+    address.split(",")[0][10..].clone()
+}
+
+priv fn Line.reach(mut l: Line, address: str, now: u64) needs { bus.Host } {
+    let path = socket_of(address)
+    if path.is_empty() { l.look_later(now); return }
+    match move (try bus.Bus.open(path, LARGEST)) {
+        .Err(_) => l.look_later(now)
+        .Ok(b) => {
+            let _ = b.ask_bus("AddMatch", [owner_rule(REGISTRY)])
+            let _ = b.ask_bus("AddMatch", ["type='signal',sender='$REGISTRY',interface='$REGISTRY'"])
+            keep(mut l.controls, move b)
+        }
+    }
+}
+
+priv fn Line.converse(mut l: Line, mut b: bus.Bus) needs { bus.Host } fails { bus.BusError } {
+    for _ in 0..TURN {
+        let m = b.next_message()? ?? break
+        b.close_descriptors()
+        if m.kind == .Call { b.say(l.teller.answer(m)) }
+        // The bus greets us with our name.
+        else if l.me.is_empty() && m.kind == .Reply && bus.Bus.sent(m) && first_text(m).starts_with(":") { l.me = first_text(m); l.teller.meet(l.me); l.join(mut b) }
+        else if new_owner(m, REGISTRY) is .Some(name) { if !name.is_empty() && !l.me.is_empty() { l.join(mut b) } }
+        else if m.kind == .Signal && m.interface == REGISTRY && m.member.starts_with("EventListener") { l.ask_listeners(mut b) }
+        else if m.kind is .Reply | .Error && m.reply_to == l.asked_join && l.asked_join != 0 { l.welcome(m) }
+        else if m.kind == .Reply && m.reply_to == l.asked_listeners && l.asked_listeners != 0 { l.asked_listeners = 0; l.teller.listen(has_any(m) ?? false) }
+    }
+    // What comes meanwhile stays for the next turn, and wakes us for it.
+    b.flush()?
+}
+
+/// Tells the registry where our windows are, so that readers find them.
+priv fn Line.join(mut l: Line, mut b: bus.Bus) {
+    let m = wire.dbus.Message { kind: .Call, destination: REGISTRY.clone(), path: spoken.ROOT.clone(), interface: "org.a11y.atspi.Socket", member: "Embed", signature: "(so)" }
+    wire.dbus.put_text(mut m.payload, l.me)
+    wire.dbus.put_text(mut m.payload, spoken.ROOT)
+    l.asked_join = b.call(move m)
+    l.ask_listeners(mut b)
+}
+
+priv fn Line.welcome(mut l: Line, m: wire.dbus.Message) {
+    l.asked_join = 0
+    let c = m.arguments("(so)") ?? return
+    let _ = try c.enter()
+    let (program, path) = (c.text() ?? return, c.text() ?? return)
+    l.teller.join(program, path)
+    l.joined = true
+    l.looks = 0
+}
+
+priv fn Line.ask_listeners(mut l: Line, mut b: bus.Bus) {
+    l.asked_listeners = b.call(wire.dbus.Message { kind: .Call, destination: REGISTRY.clone(), path: "/org/a11y/atspi/registry", interface: REGISTRY.clone(), member: "GetRegisteredEvents" })
+}
+
+priv fn has_any(m: wire.dbus.Message) -> bool fails { wire.dbus.Fault } {
+    let c = m.arguments("a(ss)")?
+    c.array(8)? > c.place()
+}
+
+/// `hear` finds out if the bus is gone or stuck.
+priv fn Line.post(mut l: Line) needs { bus.Host } {
+    let .Some(b) = move std.mem.replace(mut l.controls, .None) else { return }
+    for m in l.teller.take() { b.say(m.clone()) }
+    let _ = try b.flush()
+    keep(mut l.controls, move b)
+}
