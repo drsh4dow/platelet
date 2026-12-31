@@ -5,17 +5,21 @@ namespace copier
 pub const WORKERS: u64 = 4
 
 /// What the threads share: which transfer may run, those that rest half done, and the journals of those that nobody
-/// worked for yet. `is_old` tells which of them another process wrote.
-pub linear struct Bench { ledger: transfers.Ledger, resting: Vec<Copy>, waiting: Vec<Kept> }
+/// worked for yet, or that are over and can be undone. `is_old` tells which of them say more than the order. `held` are
+/// journals that somebody else has, and `login` is the folder of this login.
+pub linear struct Bench { ledger: transfers.Ledger, resting: Vec<Copy>, waiting: Vec<Kept>, login: str, held: Vec<str> = [] }
 
-linear struct Kept { log: Log, is_old: bool }
+/// `is_fresh` if whoever ordered it wrote that down, and nobody took it up yet.
+linear struct Kept { log: Log, is_old: bool, is_fresh: bool = false }
 
-pub fn Bench.new(move ledger: transfers.Ledger) -> Bench { Bench { ledger, resting: Vec.new_linear<Copy>(), waiting: Vec.new_linear<Kept>() } }
+pub fn Bench.new(move ledger: transfers.Ledger, move login: str = "") -> Bench { Bench { ledger, resting: Vec.new_linear<Copy>(), waiting: Vec.new_linear<Kept>(), login } }
 
-pub fn Bench.close(move b: Bench) needs { std.sys.Fs } {
-    let Bench { resting, waiting, .. } = move b
+/// `is_out` if the login is over. What can only be undone goes with it.
+pub fn Bench.close(move b: Bench, is_out: bool = false) needs { std.sys.Fs } {
+    let Bench { ledger, resting, waiting, .. } = move b
+    let all = ledger.list().transfers
     resting.drain_with { move c => c.close() }
-    waiting.drain_with { move k => k.close(false) }
+    waiting.drain_with { move k => { let is_over = is_out && all.any({ t => t.id == k.log.id && t.has_ended() && t.failed == 0 }); k.close(is_over) } }
 }
 
 fn Kept.close(move k: Kept, is_over: bool) needs { std.sys.Fs } {
@@ -51,7 +55,7 @@ fn Bench.tidy(mut b: Bench) needs { std.sys.Fs } {
     }
     for _ in 0..b.waiting.len_linear() {
         let .Some(k) = move b.waiting.try_remove(0) else { return }
-        if b.ledger.knows(k.log.id) { b.waiting.push_linear(move k) } else { k.close(true) }
+        if b.ledger.needs(k.log.id) { b.waiting.push_linear(move k) } else { k.close(true) }
     }
 }
 
@@ -65,14 +69,34 @@ priv fn taken_up(bench: std.sync.Mutex<Bench>, job: transfers.Work) -> Copy need
         if !job.is_wanted { return c }
         // First, because an answer about a name is no wish to try again what failed.
         c.take_up(bench)
+        if job.is_undo && !c.undo.is_on { return c.turned() }
         c.again(job.answer)
         // Whatever stands there now isn't what it had open.
-        return if c.is_cut_off && c.log.is_open() && !c.stands() { c.renewed() } else { c }
+        return if c.is_cut_off && c.log.is_open() && (c.undo.is_on || !c.stands()) { c.renewed() } else { c }
     }
-    let .Some(kept) = move bench.with({ mut b => b.journal(job.id) }) else { return Copy.new(job.id, job.order) }
-    let Kept { log, is_old } = move kept
-    if is_old && log.read() is .Some(past) { return Copy.resumed(move log, past) }
+    let (found, login) = bench.with { mut b => (b.journal(job.id), b.login.clone()) }
+    let .Some(kept) = move found else { return if job.is_undo { Copy.undoing(Log.none(job.id), transfers.Past.of(job.id, job.order)) } else { Copy.new(job.id, job.order) } }
+    let Kept { log, is_old, .. } = move kept
+    if is_old && log.read() is .Some(past) {
+        // What it does from here on can be undone in this login.
+        if past.login != login { log.note(.For { login }) }
+        return if job.is_undo { Copy.undoing(move log, past) } else { Copy.resumed(move log, past) }
+    }
     Copy.logged(move log, transfers.Past.of(job.id, job.order))
+}
+
+/// Everything that it did is taken back from here on. What it still knew of that is in its journal.
+priv fn Copy.turned(move c: Copy) -> Copy needs { std.sys.Fs } {
+    let (id, order) = (c.id, c.past.order.clone())
+    let (log, _) = c.part_with()
+    let past = log.read() ?? transfers.Past.of(id, order)
+    Copy.undoing(move log, move past)
+}
+
+/// Whether it did something that its journal can take back.
+fn Copy.can_undo(c: Copy, end: transfers.End, r: transfers.Report) -> bool {
+    if !c.log.is_open() || !c.log.is_whole || !(end is .Done | .Cleared) { return false }
+    if c.undo.is_on { end is .Cleared && r.items.done < r.items.total } else { r.items.done > 0 }
 }
 
 fn run(bench: std.sync.Mutex<Bench>, job: transfers.Work) needs { std.sys.Fs, Traits, Volumes, Shifts, Bins } {
@@ -90,13 +114,23 @@ fn run(bench: std.sync.Mutex<Bench>, job: transfers.Work) needs { std.sys.Fs, Tr
             }
         }
         let report = c.report()
+        report.can_undo = c.can_undo(end, report)
         let is_over = end is .Cleared || end is .Done && report.failed == 0
-        if is_over {
+        if is_over && !report.can_undo {
             c.close(true)
             bench.with { mut b => b.ledger.leave(job.id, end, report) }
             return
         }
-        if end is .Done { c.note_end(job.order.kind) }
+        if end is .Done | .Cleared { c.note_end(job.order.kind, if end is .Done { .Done } else { .Stopped }, report.can_undo) }
+        if is_over {
+            let (log, is_clean) = c.part_with()
+            if !is_clean { log.note(.Stopped, true) }
+            bench.with { mut b =>
+                b.waiting.push_linear(Kept { log: move log, is_old: true })
+                b.ledger.leave(job.id, end, report)
+            }
+            return
+        }
         bench.with { mut b =>
             b.resting.push_linear(move c)
             b.ledger.leave(job.id, end, report)
@@ -106,13 +140,14 @@ fn run(bench: std.sync.Mutex<Bench>, job: transfers.Work) needs { std.sys.Fs, Tr
     c.close()
 }
 
-/// Everything was tried, and what failed can be tried again, also after the next login.
-priv fn Copy.note_end(mut c: Copy, kind: transfers.Kind) needs { std.sys.Fs } {
+/// Everything was tried, or a person stopped it. What failed can be tried again, also after the next login, and what was
+/// done can be undone for as long as this one lasts.
+priv fn Copy.note_end(mut c: Copy, kind: transfers.Kind, phase: transfers.Phase, can_undo: bool) needs { std.sys.Fs } {
     let r = c.report()
     let from = if c.places.len() > 1 { c.places[1].path.clone() } else { std.path.OsPath.new() }
     let told = transfers.Transfer {
-        id: c.id, kind, from, into: c.places[0].path.clone(), phase: .Done, items: r.items, bytes: r.bytes, is_counted: r.is_counted
-        failed: r.failed, failures: r.failures.clone(), lossy: r.lossy, losses: r.losses.clone(), is_kept: true
+        id: c.id, kind, from, into: c.places[0].path.clone(), phase, items: r.items, bytes: r.bytes, is_counted: r.is_counted
+        failed: r.failed, failures: r.failures.clone(), lossy: r.lossy, losses: r.losses.clone(), is_kept: true, can_undo, is_undo: c.undo.is_on
     }
     c.log.note(.Ended { told }, true)
 }
