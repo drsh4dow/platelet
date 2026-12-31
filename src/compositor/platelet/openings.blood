@@ -1,10 +1,22 @@
 namespace platelet
 
-/// What other programs of this user asked for through `desk_link.Openings`: a terminal in a folder. A thread looks at the
-/// folder first, because its disk may never answer, and then Core starts the terminal with everything else that it starts.
-struct OpeningOwner { line: Option<os.Caller> = .None, next: u64 = 0, rows: Vec<OpeningRow> = [] }
+/// What other programs of this user asked for through `desk_link.Openings`: a terminal in a folder, files in apps, or a page
+/// of Settings. A thread looks at the folder, the files and the apps first, because their disk may never answer. Then Core
+/// starts everything with what else it starts.
+struct OpeningOwner { line: Option<os.Caller> = .None, next: u64 = 0, calls: u64 = 0, rows: Vec<OpeningRow> = [] }
 
-struct OpeningRow { number: u64, folder: Vec<u8>, stage: OpeningStage = .Waiting }
+struct OpeningRow {
+    number: u64
+    what: desk_link.Opening
+    stage: OpeningStage = .Waiting
+    since_ns: u64 = 0
+    calls: Vec<RowCall> = []
+    lacks: desk_link.Undelivered = desk_link.Undelivered {}
+}
+
+struct RowCall { number: u64, call: core.DocumentCall, stage: CallStage = .Waiting }
+
+@derive(Copy, Eq, Show) enum CallStage { Waiting, Handed, Over }
 
 @derive(Copy, Eq, Show) enum OpeningStage {
     Waiting
@@ -12,30 +24,32 @@ struct OpeningRow { number: u64, folder: Vec<u8>, stage: OpeningStage = .Waiting
     Looking
     /// It is a folder, and Core may start.
     Ready
+    /// Core gets its calls, one after the other for each app.
+    Handing
     Over(desk_link.Opened)
 }
 
-@derive(Eq, Show, bind.Pack) struct FolderQuestion { number: u64, folder: Vec<u8> }
-/// `.None`: a program can start there.
-@derive(Copy, Eq, Show, bind.Pack) struct FolderAnswer { number: u64, problem: Option<desk_link.Opened> }
+@derive(Eq, Show, bind.Pack) struct OpeningQuestion { number: u64, what: desk_link.Opening }
 
 /// Requests of all programs that are under way, and how many finished ones are remembered.
 priv const MOST_UNDER_WAY: u64 = 8
 const MOST_OVER: u64 = 16
+/// Whoever asked stops waiting soon after this, so nothing may start any more.
+const LAST_START_NS: u64 = 50_000_000_000
 
 fn opening_owner() -> std.sync.Mutex<OpeningOwner> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc } {
-    let line: Option<os.Caller> = try start_settings_worker(.Folders)
+    let line: Option<os.Caller> = try start_settings_worker(.Openings)
     std.sync.Mutex.new(OpeningOwner { line: move line })
 }
 
 priv fn OpeningRow.is_over(r: OpeningRow) -> bool { r.stage is .Over(_) }
 
 fn OpeningOwner.open(mut o: OpeningOwner, what: desk_link.Opening) -> u64 fails { desk_link.Opened } {
-    if !what.is_good() { fail .NoFolder }
+    if !what.is_good() { fail if what is .Terminal { .. } { desk_link.Opened.NoFolder } else { desk_link.Opened.Refused } }
     if o.line.is_none() || o.next == std.u64.MAX || o.rows.count({ r => !r.is_over() }) >= MOST_UNDER_WAY { fail .Refused }
     if o.rows.count({ r => r.is_over() }) >= MOST_OVER && o.rows.find_index({ r => r.is_over() }) is .Some(i) { let _ = o.rows.try_remove(i) }
     o.next += 1
-    match what { .Terminal { folder } => o.rows.push(OpeningRow { number: o.next, folder: folder.clone() }) }
+    o.rows.push(OpeningRow { number: o.next, what: what.clone(), since_ns: std.perf.now_ns() })
     o.next
 }
 
@@ -44,36 +58,45 @@ fn OpeningOwner.opened(o: OpeningOwner, request: u64) -> desk_link.Opened {
     .Uncertain
 }
 
-/// One folder at a time.
+/// One request at a time.
 fn OpeningOwner.list(mut o: OpeningOwner, mut into: os.Listing) needs { std.os.Libc } {
     let .Some(line) = std.mem.replace(mut o.line, .None) else { return }
     if !o.rows.any({ r => r.stage == .Looking }) && o.rows.find_index({ r => r.stage == .Waiting }) is .Some(i) {
-        if line.order(FolderQuestion { number: o.rows[i].number, folder: o.rows[i].folder.clone() }) { o.rows[i].stage = .Looking }
+        if line.order(OpeningQuestion { number: o.rows[i].number, what: o.rows[i].what.clone() }) { o.rows[i].stage = .Looking }
     }
-    line.list("the folder for a terminal", mut into)
+    line.list("what to open for another program", mut into)
     o.line = .Some(move line)
 }
 
 fn OpeningOwner.hear(mut o: OpeningOwner) needs { os.Waiting, std.os.Libc } {
     let .Some(line) = std.mem.replace(mut o.line, .None) else { return }
     if line.is_behind() { let _ = line.caught_up() }
-    let heard: Option<os.Heard<FolderAnswer>> = line.hear()
-    match move heard {
-        // Nothing was started for those that it had not looked at.
-        .Some(.Stopped { .. }) => { for r in mut o.rows { if r.stage == .Waiting || r.stage == .Looking { r.stage = .Over(.Refused) } }; return }
-        .Some(.Word(answer)) => o.found(answer)
-        _ => {}
+    while true {
+        let heard: Option<os.Heard<OpeningAnswer>> = line.hear()
+        match move heard {
+            // Nothing was started for those that it had not looked at.
+            .Some(.Stopped { .. }) => { for r in mut o.rows { if r.stage == .Waiting || r.stage == .Looking { r.stage = .Over(.Refused) } }; return }
+            .Some(.Word(answer)) => o.found(move answer)
+            .Some(.Started { .. }) => {}
+            .None => break
+        }
     }
     o.line = .Some(move line)
 }
 
-fn OpeningOwner.found(mut o: OpeningOwner, answer: FolderAnswer) {
-    for r in mut o.rows { if r.number == answer.number && r.stage == .Looking { r.stage = if answer.problem is .Some(why) { .Over(why) } else { .Ready } } }
+fn OpeningOwner.found(mut o: OpeningOwner, move answer: OpeningAnswer) {
+    let .Some(i) = o.rows.find_index({ r => r.number == answer.number && r.stage == .Looking }) else { return }
+    match move answer.found {
+        .Folder(problem) => { o.rows[i].stage = if problem is .Some(why) { .Over(why) } else { .Ready } }
+        .Call(call) => { o.calls += 1; o.rows[i].calls.push(RowCall { number: o.calls, call: call.to_core() }) }
+        .Files(lacks) => { o.rows[i].lacks = lacks; o.rows[i].stage = .Handing; o.rows[i].settle() }
+        .NoApp => { o.rows[i].stage = .Over(.NoApp) }
+    }
 }
 
 /// The folder that Core starts a terminal in next.
 fn OpeningOwner.ready(o: OpeningOwner) -> Option<str> {
-    for r in o.rows { if r.stage == .Ready { return (try std.text.from_utf8_slice(r.folder)).ok() } }
+    for r in o.rows { if r.stage == .Ready && r.what is .Terminal { folder } { return (try std.text.from_utf8_slice(folder)).ok() } }
     .None
 }
 
@@ -92,6 +115,57 @@ fn OpeningOwner.finish(mut o: OpeningOwner, delivery: core.Delivery) {
     for r in mut o.rows { if r.stage == .Ready { r.stage = .Over(result); return } }
 }
 
+/// The next call for Core. An app gets one after the other, so that its files stay in order, and no app waits for another.
+fn OpeningOwner.next_call(mut o: OpeningOwner, now: u64) -> Option<(u64, core.DocumentCall)> {
+    for i in 0..o.rows.len() {
+        if o.rows[i].stage != .Handing { continue }
+        if now.saturating_sub(o.rows[i].since_ns) >= LAST_START_NS { o.rows[i].drop_waiting(.None); continue }
+        for k in 0..o.rows[i].calls.len() {
+            if o.rows[i].calls[k].stage != .Waiting { continue }
+            let app = o.rows[i].calls[k].call.app.clone()
+            if o.rows.any({ r => r.calls.any({ c => c.stage == .Handed && c.call.app == app }) }) { continue }
+            o.rows[i].calls[k].stage = .Handed
+            return .Some((o.rows[i].calls[k].number, o.rows[i].calls[k].call.clone()))
+        }
+    }
+    .None
+}
+
+/// What became of that.
+fn OpeningOwner.finish_call(mut o: OpeningOwner, number: u64, delivery: core.Delivery) {
+    if delivery == .Pending { return }
+    let .Some(i) = o.rows.find_index({ r => r.calls.any({ c => c.number == number && c.stage == .Handed }) }) else { return }
+    o.rows[i].finish_call(number, delivery)
+}
+
+/// An app that didn't start doesn't get the rest of its files either.
+priv fn OpeningRow.finish_call(mut r: OpeningRow, number: u64, delivery: core.Delivery) {
+    let .Some(k) = r.calls.find_index({ c => c.number == number }) else { return }
+    r.calls[k].stage = .Over
+    let unsure = delivery is .Unconfirmed | .Failed(.NoAnswer)
+    if r.what is .DefaultApp { .. } { r.stage = .Over(if delivery == .Sent { .Started } else if unsure { .Uncertain } else if delivery is .Refused(_) { .Refused } else { .Failed }); return }
+    let (app, items) = (r.calls[k].call.app.clone(), r.calls[k].call.items)
+    if delivery == .Sent { r.settle(); return }
+    if unsure { r.lacks.unsure |= items } else { r.lacks.failed |= items }
+    r.drop_waiting(.Some(app))
+}
+
+/// These were never sent, so they can be sent again without a doubt.
+priv fn OpeningRow.drop_waiting(mut r: OpeningRow, app: Option<str>) {
+    for c in mut r.calls {
+        if c.stage != .Waiting || app is .Some(a) && a != c.call.app { continue }
+        c.stage = .Over
+        r.lacks.failed |= c.call.items
+    }
+    r.settle()
+}
+
+priv fn OpeningRow.settle(mut r: OpeningRow) {
+    if r.stage != .Handing || r.calls.any({ c => c.stage != .Over }) { return }
+    r.calls = []
+    r.stage = .Over(if r.what is .DefaultApp { .. } { .Refused } else if r.lacks == (desk_link.Undelivered {}) { .Started } else { .Partly(r.lacks) })
+}
+
 layer SessionOpenings(owner: view std.sync.Mutex<OpeningOwner>): desk_link.Openings {
     fn open(what: desk_link.Opening) -> u64 fails { desk_link.Opened } { owner.with { mut o => o.open(what)? } }
     fn opened(request: u64) -> desk_link.Opened { owner.with { mut o => o.opened(request) } }
@@ -108,23 +182,13 @@ layer SessionOpeningsSources(owner: view std.sync.Mutex<OpeningOwner>): os.Sourc
     }
 }
 
-/// Core hears of the folders with its other notices. All of those pass through.
+/// Core hears of them with its other notices. All of those pass through.
 layer OpeningKeys(owner: view std.sync.Mutex<OpeningOwner>): core.Notices needs { core.Notices } {
     fn terminal_folder() -> Option<str> { owner.with { mut o => o.ready() } }
     fn terminal_opened(delivery: core.Delivery) { owner.with { mut o => o.finish(delivery) } }
+    fn next_document() -> Option<(u64, core.DocumentCall)> { owner.with { mut o => o.next_call(std.perf.now_ns()) } }
+    fn document_opened(number: u64, delivery: core.Delivery) { owner.with { mut o => o.finish_call(number, delivery) } }
     ..
-}
-
-/// The thread's side. It opens the folder itself, so a path that leads to anything else is refused here.
-fn answer_folders(mut helper: os.Helper) needs { std.sys.Fs, std.os.Libc, os.Waiting, os.Polling } fails { events.Sleepless } {
-    let listing = os.Listing.new()
-    while !helper.is_over() {
-        listing.clear()
-        helper.list("the next folder for a terminal", mut listing)
-        listing.rest(.None)?
-        let next: Option<FolderQuestion> = helper.next()
-        if next is .Some(q) { helper.tell(FolderAnswer { number: q.number, problem: folder_problem(std.path.OsPath.from_bytes(q.folder)) }) }
-    }
 }
 
 fn folder_problem(path: std.path.OsPath) -> Option<desk_link.Opened> needs { std.sys.Fs } {
