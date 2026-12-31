@@ -505,8 +505,12 @@ To mark files for a **move**. They stay where they are, and look pale, until a p
 _Avoid_: Remove, clip
 
 **Journal**:
-What is written down of one **transfer** while it runs: the order, which drives it was for, and what is done. It is still there after a crash or the next login, so the transfer can go on when a person says so.
+What is written down of one **transfer** while it runs: the order, which drives it was for, and what is done. It is still there after a crash or the next login, so the transfer can go on when a person says so. Once the transfer is over, its journal stays until the login ends, for an **undo of a transfer**.
 _Avoid_: Log, checkpoint, mark
+
+**Undo of a transfer**:
+Takes back what one **transfer** did in this login. Originals come back before copies go, old versions come back out of the Trash, and whatever somebody changed since stays and is named.
+_Avoid_: Revert, roll back
 
 **Item**:
 A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
