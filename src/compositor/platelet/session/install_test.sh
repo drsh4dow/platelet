@@ -16,7 +16,9 @@ echo "program $VERSION" > "$4"
 chmod 755 "$4"
 STANDIN
 printf '#!/bin/sh\necho "sudo was asked"\nexit 1\n' > "$work/bin/sudo"
-chmod +x "$work/bin/blood" "$work/bin/sudo"
+# No test can see whether a file has reached the disk, and waiting for that took most of the time.
+printf '#!/bin/sh\n' > "$work/bin/sync"
+chmod +x "$work/bin/blood" "$work/bin/sudo" "$work/bin/sync"
 PATH=$work/bin:$PATH
 VERSION=1
 export PATH VERSION
