@@ -21,14 +21,14 @@ One [command](../tools/verdict) runs every mandatory offline check. Keep its fol
 tools/verdict /dev/shm/platelet-check --base "$(git merge-base main HEAD)"
 ```
 
-- **A new folder: from nothing**, about 7.5 minutes on a quiet machine and 12 beside two other builds. Everything runs. Do this once per checkout, before you finish and after changes to manifests, assets, locks or scripts.
-- **The same folder again: your edit**, under a minute for an app or the bar and 1.5 for Core, or up to twice that beside other builds. It compares with the last run that passed there, runs every test that the changed sources can reach, and builds and inspects what they can change. The other tests keep their result. The report names each.
+- **A new folder: from nothing**, at most about 7.5 minutes on a quiet machine, and 12 beside two other builds. Everything runs. Do this once per checkout, before you finish and after changes to manifests, assets, locks or scripts.
+- **The same folder again: your edit**, under a minute for an app or the bar and at most about 85 seconds for Core, or up to twice that beside other builds. It compares with the last run that passed there, runs every test that the changed sources can reach, and builds and inspects what they can change. The other tests keep their result. The report names each.
 - An edit never runs 33 long Core walks. It says how many are waiting. Before a merge they need a pass from nothing: use a new folder.
 - A failed run changes nothing: fix it and run again. `verdict.json` in the folder has the reasons. The logs are beside it. On a crowded machine add `--limit 1800`: after 900 s a run stops and fails.
 - Two of the simulated days are chosen by the source, so a new edit can meet an old fault. The log gives the seed to repeat it.
 - After changing the command itself, run `tools/test-verdict`. A test that reads sources as text belongs in `READERS`.
 
-It runs in a box without network, session or displays. While you work, `blood test PATH` is quicker. Limit new Markdown to concise, scoped `AGENTS.md` files. The [check](../tools/check-markdown) compares with the base commit; exercise it with `tools/test-markdown`.
+It runs in a box without network, session, displays or devices, and one run at a time per folder. An edit while it runs makes it fail. At the end it names the tests that need a real program and the tool that runs each: they return at once here and prove nothing. It also names tests that the base has and the checkout doesn't. While you work, `blood test PATH` is quicker. Limit new Markdown to concise, scoped `AGENTS.md` files. The [check](../tools/check-markdown) compares with the base commit; exercise it with `tools/test-markdown`.
 
 | Change | Also check |
 | --- | --- |
@@ -43,7 +43,7 @@ Review `git status --short`, new files and `git diff --check`. Report commands, 
 
 ## Bench
 
-Build once: `blood build bench.main --dev -o "$out/bench"`.
+Build once: `blood build bench.main --dev -o "$out/bench"`. `tools/verdict` already includes the pinned proofs and the `foot` session, but no comparison with an earlier build.
 
 - `"$out/bench" verify full` permits cached passes. Use `verify fresh` to execute every test.
 - `"$out/bench" regression` runs pinned proofs and a GPU-free `foot` session in development mode. See [prerequisites](../tools/terminal) except Vulkan. The [session](../tools/bench/regression.blood) checks allocating turns only during typing and idle. It misses buffer copies. Input-to-socket timing ends before display.

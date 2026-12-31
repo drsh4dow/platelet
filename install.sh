@@ -207,9 +207,11 @@ build() {
         blood build "$helper.main" -o "$tree/usr/lib/platelet/$helper" || stop "the $helper build failed, so nothing was installed."
     done
     # Both are built in a copy of the workspace, because their toolkit needs our patches.
+    # The packages are the ones that tools/toolkit/prepare fetched and patched.
+    packages=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}
     tools/toolkit/prepare "$work/apps" || stop "the toolkit of Files and Settings cannot be prepared, so nothing was installed."
     for app in files:files preferences:settings; do
-        (cd "$work/apps" && BLOOD_DB=$work/apps-store blood build "${app%:*}.main" -o "$tree/usr/lib/platelet/${app#*:}") ||
+        (cd "$work/apps" && BLOOD_CACHE_DIR=$work/apps-store BLOOD_PKG_CACHE=$packages blood build "${app%:*}.main" -o "$tree/usr/lib/platelet/${app#*:}") ||
             stop "the ${app#*:} build failed, so nothing was installed."
         cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.svg "$tree/usr/share/icons/hicolor/scalable/apps/"
         cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.desktop "$tree/usr/share/applications/"

@@ -8,7 +8,6 @@ Pin the exact [latest published stable release](https://github.com/anomalyco/blo
 
 ```sh
 unset BLOOD_TOOLCHAIN
-unset BLOOD_DB
 export BLOOD_CACHE_DIR="${out:?}/cache" BLOOD_PKG_CACHE="$out/packages"
 blood --version && blood pkg fetch && (
   cd tools/protogen || exit 1
