@@ -1,0 +1,218 @@
+"""What the stand-in model does, one call after another. It knows the task, and where Files keeps its folders.
+
+`desk.turn(NAME)` waits until the script lets it go on, and `desk.did(NAME)` tells the script how far it is.
+"""
+import json, time
+
+LETTERS = 1000
+
+
+class Lost(Exception):
+    """What came back is not what the course needs."""
+
+
+class Course:
+    def __init__(self, desk, model):
+        self.desk, self.model = desk, model
+
+    def once(self, tool, **arguments):
+        return self.model.call("desktop_" + tool, **arguments)
+
+    def call(self, tool, **arguments):
+        """As a model would: after a refusal it looks again. It never repeats a call that was interrupted."""
+        end = time.monotonic() + 20
+        while True:
+            a = self.once(tool, **{k: v() if callable(v) else v for k, v in arguments.items()})
+            if "Nothing was done" not in a.text and "Access" not in a.text or time.monotonic() > end:
+                break
+            time.sleep(0.2)
+        if "Nothing was done" in a.text or "Access" in a.text or "ERROR" in a.text:
+            raise Lost(f"{tool}: {a.text}")
+        return a
+
+    def windows(self):
+        return self.call("look").data()["windows"]
+
+    def window(self, title, limit=20):
+        """The window as it is now. A name of a window is good only for that moment."""
+        end = time.monotonic() + limit
+        while True:
+            all = self.windows()
+            found = [w for w in all if title in (w["title"], w["app"])]
+            if len(found) == 1:
+                return found[0]
+            if time.monotonic() > end:
+                raise Lost(f"{len(found)} windows called {title}: {[(w['title'], w['app']) for w in all]}")
+            time.sleep(0.3)
+
+    def named(self, title):
+        return lambda: self.window(title)["window"]
+
+    def settled(self, title):
+        """Its first size can still change right after it opened. A harness changes its title all the time."""
+        before = self.window(title)
+        while True:
+            time.sleep(0.4)
+            now = self.window(title)
+            if now["window"] == before["window"]:
+                return now
+            before = now
+
+    def click(self, title, x, y, count=1):
+        """A place inside the window."""
+        w = self.window(title)
+        self.call("click", window=self.named(title), x=w["x"] + x, y=w["y"] + y, count=count)
+
+    def opens(self, title, folder, x, y):
+        """A double click, and a look at what came of it. Drawing in memory can hold the desktop for longer than two clicks may be apart."""
+        for tries in range(1, 6):
+            self.click(title, x, y, count=2)
+            time.sleep(1)
+            if self.window(title)["title"] == folder:
+                self.desk.note("double clicks", tries)
+                return
+        raise Lost(f"{folder} never opened")
+
+    def control(self, title, name, role):
+        rows = self.call("controls", window=self.named(title), role=role).data()["controls"]
+        found = [c for c in rows if c["name"] == name]
+        if len(found) != 1:
+            raise Lost(f"{len(found)} of {role} {name}: {self.call('controls', window=self.named(title)).text[:3000]}")
+        return found[0]["control"]
+
+    # ---- the task
+
+    def live(self):
+        files, note, seen = "io.github.drsh4dow.platelet.files", "Tax note", self.desk
+        first = self.once("look")
+        if '"windows"' not in first.text:
+            raise Lost(f"the first look: {first.text}")
+        seen.did("access")
+
+        seen.turn("open")
+        self.call("open", app="Files")
+        self.settled(files)
+        self.call("move", window=self.named(files), x=470, y=60)
+        self.call("resize", window=self.named(files), w=940, h=640)
+        self.settled(files)
+        seen.did("open")
+
+        seen.turn("files")
+        self.call("focus", window=self.named(files))
+        self.opens(files, "Documents", *seen.places["documents"])
+        self.call("press", window=self.named(files), keys="Ctrl+Shift+N")
+        time.sleep(0.5)
+        self.call("type", window=self.named(files), text="Taxes\n")
+        seen.until_there("Documents/Taxes")
+        self.call("press", window=self.named(files), keys="Ctrl+L")
+        self.call("type", window=self.named(files), text="~/Downloads/Invoice.pdf\n")
+        self.window("Downloads")
+        time.sleep(0.7)
+        seen.did("chosen")
+        seen.turn("move")
+        self.call("press", window=self.named(files), keys="Ctrl+X")
+        self.call("press", window=self.named(files), keys="Ctrl+L")
+        self.call("type", window=self.named(files), text="~/Documents/Taxes\n")
+        self.window("Taxes")
+        self.call("press", window=self.named(files), keys="Ctrl+V")
+        seen.until_there("Documents/Taxes/Invoice.pdf")
+        seen.did("moved")
+
+        seen.turn("note")
+        self.call("open", app="Tax note")
+        self.settled(note)
+        self.call("move", window=self.named(note), x=500, y=300)
+        self.settled(note)
+        amount = self.control(note, "Amount", "text box")
+        self.call("use", window=self.named(note), control=amount, text="42.50")
+        seen.did("noted")
+
+        seen.turn("cover")
+        # A picture of Files without the keyboard and with nothing over it, to compare with.
+        self.call("move", window=self.named(note), x=20, y=500)
+        self.call("focus", window=self.named(note))
+        self.settled(note)
+        seen.did("uncovered")
+        seen.turn("covering")
+        self.call("arrange", window=self.named("foot"), how="maximize")
+        self.call("focus", window=self.named("foot"))
+        time.sleep(0.5)
+        seen.picture("covered", self.call("capture", window=self.named(files)))
+        seen.did("covered")
+        seen.turn("restore")
+        self.call("arrange", window=self.named("foot"), how="restore")
+        self.settled("foot")
+        seen.did("restored")
+
+        # The person takes over in the middle.
+        seen.turn("remark")
+        remark = self.control(note, "Remark", "text box")
+        self.call("focus", window=self.named(note))
+        self.call("use", window=self.named(note), control=remark, text="x")
+        target = "foot" if seen.fault == "wrong-window" else note
+        self.click(note, *seen.places["remark"])
+        seen.did("writes")
+        if target != note:
+            self.call("focus", window=self.named(target))
+        seen.answers["person"] = self.once("type", window=self.window(target)["window"], text="c" * LETTERS).text
+        seen.did("stopped")
+
+        # It looks again and writes it anew. Then the person locks.
+        seen.turn("again")
+        self.call("use", window=self.named(note), control=remark, text="y")
+        self.click(note, *seen.places["remark"])
+        seen.did("writes-again")
+        seen.answers["lock"] = self.once("type", window=self.window(note)["window"], text="d" * LETTERS).text
+        seen.did("locked-out")
+        told = {}
+        for tool, arguments in (("look", {}), ("capture", {"monitor": "DP-1"}), ("read_clipboard", {}), ("type", {"text": "platelet\n"}),
+                                ("press", {"keys": "Return"}), ("open", {"app": "Files"})):
+            told[tool] = self.once(tool, **arguments)
+        seen.locked = {k: (a.text, len(a.pictures)) for k, a in told.items()}
+        seen.did("tried")
+
+        seen.turn("unlocked")
+        self.back()
+        self.call("use", window=self.named(note), control=self.control(note, "Remark", "text box"), text="paid")
+        seen.did("written")
+
+        # The shell is gone for a moment.
+        seen.turn("no-shell")
+        seen.answers["no-shell"] = self.once("look").text
+        seen.did("no-shell")
+        self.back()
+        self.call("use", window=self.named(note), control=self.control(note, "OK", "button"))
+        seen.until_file("/tmp/run/noted")
+        self.call("focus", window=self.named(files))
+        seen.did("ended")
+        self.model.say("Invoice.pdf is in Documents/Taxes now, and the note says 42.50, paid.")
+        raise Lost("the person never wrote here again")
+
+    def back(self):
+        """Until it may see the desktop again, for as long as a person needs."""
+        end = time.monotonic() + 60
+        while '"windows"' not in (a := self.once("look")).text:
+            if time.monotonic() > end:
+                raise Lost(f"access never came back: {a.text}")
+            time.sleep(0.3)
+
+    # ---- the same harness, started again later
+
+    def later(self):
+        seen = self.desk
+        first = self.once("look")
+        if '"windows"' not in first.text:
+            raise Lost(f"the first look: {first.text}")
+        seen.did("returned")
+        for moment in ("disconnected", "resumed", "revoked"):
+            seen.turn(moment)
+            if moment == "resumed":
+                self.back()
+            else:
+                time.sleep(1.2)
+                seen.answers[moment] = self.once("look").text
+                seen.did(moment + "-look")
+                seen.answers[moment + " act"] = self.once("open", app="Files").text
+            seen.did(moment)
+        self.model.say("I have no access any more.")
+        raise Lost("the person never wrote here again")
