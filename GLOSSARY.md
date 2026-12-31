@@ -184,6 +184,14 @@ _Avoid_: Badge, counter
 An app that a person keeps on the first page of the **launcher**, in an order of their own. While the app isn't installed, its favorite keeps its place and starts nothing.
 _Avoid_: Pinned app, bookmark
 
+**Selection**:
+The files that a window or a chooser acts on, each known by its name and by what its disk calls it. Another file that takes the name is not selected. The place of the keyboard can be beside it.
+_Avoid_: Highlight, picked rows
+
+**Handoff**:
+Files that go to one installed app because a person asked for it. The desktop looks up the app and starts it. Each file ends as handed over, not sent, or uncertain, and nobody sends an uncertain one again without a person.
+_Avoid_: Launch request, open command
+
 **Default app**:
 The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
 _Avoid_: Handler, preferred application
