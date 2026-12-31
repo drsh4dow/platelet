@@ -1,0 +1,119 @@
+namespace platelet
+
+/// The service that keeps the switch, on a session bus of its own.
+priv struct FakeSwitch { listener: i32, peer: i32 = -1, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), greeted: bool = false, began: bool = false, on: bool = false, sets: Vec<bool> = [], refuses: bool = false, silent: bool = false }
+
+priv fn fake_switch(path: str, on: bool) -> FakeSwitch needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_listen_with_mode(path, 8, 0o600)?
+    errdefer std.os.close_quiet(move fd)
+    std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+    FakeSwitch { listener: std.os.into_raw(move fd), on }
+}
+
+priv fn FakeSwitch.drop_peer(mut f: FakeSwitch) needs { std.os.Libc } {
+    if f.peer >= 0 { std.os.close_quiet(std.os.from_raw(f.peer)) }
+    f.peer = -1
+    f.bytes.clear()
+    f.greeted = false
+    f.began = false
+}
+
+priv fn FakeSwitch.work(mut f: FakeSwitch) needs { std.os.Libc } fails { std.os.Errno, wire.dbus.Fault } {
+    let listener = std.os.from_raw(f.listener)
+    if (try std.os.accept_nonblocking(listener)) is .Ok(peer) { f.drop_peer(); f.peer = std.os.into_raw(move peer) }
+    let _ = std.os.into_raw(move listener)
+    if f.peer < 0 { return }
+    let part: [u8; 4096] = [0; 4096]
+    while (try std.os.Libc.read(f.peer, mut part)) is .Ok(n) { if n <= 0 { break }; f.bytes.push_bytes(part[..n.to_u64()]) }
+    if !f.greeted && !f.bytes.is_empty() { f.greeted = true; let _ = std.os.Libc.write(f.peer, b"DATA\r\nOK 0123\r\nAGREE_UNIX_FD\r\n")? }
+    if !f.began {
+        let text = std.text.from_utf8_lossy(f.bytes.view_of())
+        let at = text.find("BEGIN\r\n") ?? return
+        f.began = true
+        f.bytes.consume(at + 7)
+    }
+    while f.bytes.len() >= wire.dbus.PREFIX {
+        let size = wire.dbus.Message.size(f.bytes.view_of()[..wire.dbus.PREFIX])?
+        if f.bytes.len() < size { return }
+        let q = wire.dbus.Message.decode(f.bytes.view_of()[..size], 0)?
+        f.bytes.consume(size)
+        if q.member == "Hello" || f.silent { continue }
+        assert_switch(q.path, q.destination)
+        let r = wire.dbus.Message { kind: .Reply, reply_to: q.serial, serial: 1 }
+        if f.refuses { r.kind = .Error; r.error = "org.freedesktop.DBus.Error.UnknownObject" }
+        else if q.member == "Get" { r.push_any_bool(f.on) }
+        else {
+            let c = q.arguments("ssv")?
+            let _ = (c.text()?, c.text()?, c.signature()?)
+            f.on = c.boolean()?
+            f.sets.push(f.on)
+        }
+        let _ = std.os.Libc.write(f.peer, r.encode().view_of())?
+    }
+}
+
+priv fn assert_switch(path: str, name: str) requires path == "/org/a11y/bus" && name == "org.a11y.Bus" {}
+
+/// One login's switch: whether integrations want controls, step by step, and whether apps could be asked by then.
+/// It ends without a word, as in a crash.
+priv fn lives(mut f: FakeSwitch, folder: str, note: str, allowed: bool, steps: [(bool, u64)]) -> Vec<bool> needs { bus.Host, std.sys.Fs, std.test.Asserts } fails { std.os.Errno, wire.dbus.Fault } {
+    let s = ControlsSwitch { session_bus: "$folder/bus", note: note.clone(), allowed }
+    defer s.close()
+    let ready: Vec<bool> = []
+    for (wanted, now) in steps {
+        for _ in 0..12 { s.turn(wanted, now); f.work()? }
+        ready.push(s.is_ready(now))
+        assert s.is_at_rest()
+    }
+    ready
+}
+
+test "the accessibility switch is on while integrations want controls, and then as the person had it, also after a crash" {
+    provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory } {
+        let quiet = std.sys.ignore_sigpipe_scoped()?
+        defer quiet.restore()
+        for on in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("pa")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move root)
+            let folder = "/proc/self/fd/${root.borrow().raw_fd()}"
+            let note = "$folder/note"
+            let f = fake_switch("$folder/bus", on)?
+            defer { f.drop_peer(); std.os.close_quiet(std.os.from_raw(f.listener)) }
+            let _ = lives(mut f, folder, note, true, [(false, 1)])?
+            assert f.peer < 0 && f.sets.is_empty()
+            // Apps get a moment to hear of it.
+            let ready = lives(mut f, folder, note, true, [(true, 2), (true, 2 + NOTICE_NS)])?
+            assert ready == [on, true] && f.on && (std.sys.Fs.exists(note)?) == !on
+            assert f.sets.len() == (if on { 0u64 } else { 1 })
+            // The next login finds the note.
+            let _ = lives(mut f, folder, note, true, [(false, 1)])?
+            assert f.on == on && !(std.sys.Fs.exists(note)?) && f.sets.len() == (if on { 0u64 } else { 2 })
+            // And in the usual way.
+            let _ = lives(mut f, folder, note, true, [(true, 1), (true, 1 + NOTICE_NS), (false, 2 + NOTICE_NS)])?
+            assert f.on == on && !(std.sys.Fs.exists(note)?) && f.sets.len() == (if on { 0u64 } else { 4 })
+        }
+    }
+}
+
+test "the switch stays untouched if the change can't be remembered, is refused or is not allowed" {
+    provide { std.sys.Host, std.os.Libc, os.SocketSys, os.Memory } {
+        for reason in 0..4 {
+            let dir = std.r#test.TempDir.with_prefix("pa")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.os.open(dir.path(), std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move root)
+            let folder = "/proc/self/fd/${root.borrow().raw_fd()}"
+            let f = fake_switch("$folder/bus", false)?
+            defer { f.drop_peer(); std.os.close_quiet(std.os.from_raw(f.listener)) }
+            f.refuses = reason == 2
+            let note = if reason == 0 { "" } else if reason == 1 { "$folder/missing/note" } else { "$folder/note" }
+            // The controls that are there without it can be read.
+            assert lives(mut f, folder, note, reason != 3, [(true, 1)])? == [true]
+            assert f.sets.is_empty() && !f.on && !(std.sys.Fs.exists("$folder/note")?) && (reason != 3 || f.peer < 0)
+        }
+    }
+}
+
+test "the owner has not allowed the switch yet" { assert !may_switch_controls() }

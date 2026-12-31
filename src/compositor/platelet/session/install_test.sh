@@ -3,6 +3,8 @@
 # The parts share nothing but the stand-ins, so they run at the same time. With arguments only the parts they name.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+# The installer waits for the disk after each folder. In memory that takes no time.
+if [ -w /dev/shm ]; then export TMPDIR=/dev/shm; fi
 sh "$repo/src/compositor/platelet/session/cleanup_test.sh" || exit 1
 base=$(mktemp -d) || exit 1
 trap 'chmod -R u+w "$base"; rm -rf "$base"' EXIT
@@ -16,9 +18,7 @@ echo "program $VERSION" > "$4"
 chmod 755 "$4"
 STANDIN
 printf '#!/bin/sh\necho "sudo was asked"\nexit 1\n' > "$work/bin/sudo"
-# No test can see whether a file has reached the disk, and waiting for that took most of the time.
-printf '#!/bin/sh\n' > "$work/bin/sync"
-chmod +x "$work/bin/blood" "$work/bin/sudo" "$work/bin/sync"
+chmod +x "$work/bin/blood" "$work/bin/sudo"
 PATH=$work/bin:$PATH
 VERSION=1
 export PATH VERSION

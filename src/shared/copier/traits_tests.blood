@@ -1,0 +1,133 @@
+namespace copier
+
+priv const NOTE: str = "user.note"
+
+/// This person once more, by name and with `r--`, beside the owner, the group and everybody else, as the kernel stores it.
+priv fn access_list() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(2)
+    for (tag, rights, who) in [(1u16, 6u16, std.u32.MAX), (2u16, 4u16, std.os.current_euid() ?? 0), (4u16, 4u16, std.u32.MAX), (0x10u16, 4u16, std.u32.MAX), (0x20u16, 0u16, std.u32.MAX)] {
+        out.push_u16_le(tag)
+        out.push_u16_le(rights)
+        out.push_u32_le(who)
+    }
+    out
+}
+
+priv fn give(at: str, name: str, value: [u8]) needs { std.sys.Fs, Attached } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(at, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    Attached.give(fd.borrow().raw_fd(), std.bytes.of_str(name), value)?
+}
+
+priv fn taken(at: str, name: str) -> Vec<u8> needs { std.sys.Fs, Attached } {
+    let .Ok(fd) = move (try std.sys.Fs.open(at, .ReadNonBlock)) else { return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+    let value = Vec.filled<u8>(256, 0)
+    let .Ok(size) = try Attached.value(fd.borrow().raw_fd(), std.bytes.of_str(name), mut value) else { return [] }
+    value[0..size].to_vec()
+}
+
+priv fn allow(at: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(at, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+/// Copies `from/w` and returns what is told of it.
+priv fn copied(root: str) -> transfers.Report needs { std.sys.Fs, Attached, std.os.Libc } {
+    let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/w")], into: path("$root/into") })
+    provide { Exact } { let _ = drive(mut c) }
+    let r = c.report()
+    c.close()
+    r
+}
+
+const DAY: i64 = 86_400_000_000_000
+
+test "a copy keeps rights, times, attributes and access lists, whatever this process would hold back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = std.r#test.TempDir.with_prefix("traits")?
+        let root = dir.path().clone()
+        defer { let _ = try dir.close() }
+        for name in ["from", "into", "from/w", "from/w/shut"] { std.sys.Fs.create_dir("$root/$name")? }
+        // Rights that a mask would cut, a file that can't be written, and one inside a folder that can't either.
+        let rights = [("w/open", 0o666u32), ("w/run", 0o775u32), ("w/read", 0o444u32), ("w/shut/in", 0o640u32)]
+        for (name, mode) in rights {
+            std.sys.write_text("$root/from/$name", name)?
+            give("$root/from/$name", NOTE, std.bytes.of_str(name))?
+            allow("$root/from/$name", mode)?
+        }
+        give("$root/from/w/run", "system.posix_acl_access", access_list())?
+        give("$root/from/w/shut", NOTE, std.bytes.of_str("folder"))?
+        allow("$root/from/w/shut", 0o555)?
+        let long_ago = std.time.Timestamp { ns: 1000 * DAY + 123_456_789 }
+        for name in ["w/open", "w/read", "w/shut", "w"] { std.sys.Fs.set_times("$root/from/$name", .Omit, .At(long_ago))? }
+        let r = copied(root)
+        assert r.failures == [] && r.losses == [] && r.items.done == 6
+        for name in ["w", "w/open", "w/run", "w/read", "w/shut", "w/shut/in"] {
+            let (was, now) = (std.sys.Fs.stat("$root/from/$name")?, std.sys.Fs.stat("$root/into/$name")?)
+            assert now.mode == was.mode && now.modified == was.modified && now.inode != was.inode
+            assert taken("$root/into/$name", NOTE) == taken("$root/from/$name", NOTE)
+        }
+        assert taken("$root/into/w/shut", NOTE) == std.bytes.of_str("folder")
+        assert taken("$root/into/w/run", "system.posix_acl_access") == access_list().view_of().to_vec()
+        // So that the folder can be taken away.
+        for side in ["from", "into"] { allow("$root/$side/w/shut", 0o755)? }
+    }
+}
+
+/// A drive that says what the test wants. It counts what was asked of it that it must never see.
+priv struct Odd { names: Vec<u8>, refuses: bool = false, given: Vec<str> = [] }
+
+priv layer OddDrive(move odd: std.sync.Shared<std.sync.Mutex<Odd>>): Attached {
+    fn names(_fd: i32, mut into: [u8]) -> u64 fails { std.os.Errno } {
+        odd.with_mutex { mut o =>
+            for i in 0..std.num.min(o.names.len(), into.len()) { into[i] = o.names[i] }
+            o.names.len()
+        }
+    }
+    fn value(_fd: i32, _name: [u8], mut into: [u8]) -> u64 fails { std.os.Errno } { into[0] = 'v'; 1 }
+    fn give(_fd: i32, name: [u8], _value: [u8]) fails { std.os.Errno } {
+        let refuses = odd.with_mutex { mut o => { o.given.push(std.path.OsPath.from_bytes(name).to_str_lossy()); o.refuses } }
+        if refuses { fail std.os.Errno { code: EOPNOTSUPP } }
+    }
+}
+
+/// What gets lost of one file whose drive lists `names`, and what was passed on.
+priv fn lost_of(root: str, names: [u8], refuses: bool = false) -> (Vec<transfers.Lost>, Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    let _ = try std.sys.Fs.remove("$root/into/w")
+    let odd = std.sync.Shared.new_mutex(Odd { names: names.to_vec(), refuses })
+    let r = provide { OddDrive(odd.share()) } { copied(root) }
+    let given = odd.with_mutex { mut o => o.given.clone() }
+    std.sync.Shared.release_mutex(move odd)
+    assert r.items.done == 1 && r.lossy == if r.losses.is_empty() { 0 } else { 1 }
+    ([l.what.clone() for l in r.losses], given)
+}
+
+test "what can't be kept is named, and only the system's own attributes are never passed on" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("odd")?
+        let root = dir.path().clone()
+        defer { let _ = try dir.close() }
+        for name in ["from", "into"] { std.sys.Fs.create_dir("$root/$name")? }
+        std.sys.write_text("$root/from/w", "w")?
+        assert lost_of(root, std.bytes.of_str("user.a\0user.b\0")) == ([], ["user.a", "user.b"])
+        assert lost_of(root, std.bytes.of_str("user.a\0"), true) == ([.Attribute("user.a")], ["user.a"])
+        assert lost_of(root, std.bytes.of_str("security.capability\0trusted.x\0user.a\0")) == ([.Attribute("security.capability"), .Attribute("trusted.x")], ["user.a"])
+        // A list without an end, with nothing in it, with a name that is too long, and with bytes that are no text.
+        assert lost_of(root, std.bytes.of_str("user.a\0user.cut")).1 == ["user.a"]
+        assert lost_of(root, std.bytes.of_str("\0\0\0")) == ([], [])
+        let long = Vec.filled<u8>(300, 'x')
+        long.push(0)
+        assert lost_of(root, long).1.is_empty()
+        let (lost, _) = lost_of(root, [0xFF, 0xC3, 0], true)
+        assert lost.len() == 1
+        // A copy belongs to whoever made it, so it doesn't run as somebody else.
+        let fd = std.sys.Fs.open("$root/from/w", .ReadNonBlock)?
+        let set = try std.os.fchmod(fd.borrow().raw_fd(), 0o4755)
+        std.sys.Fs.close_quiet(move fd)
+        assert set.is_ok() && lost_of(root, []).0 == [.Rights]
+        assert std.sys.Fs.stat("$root/into/w")?.mode & 0o7777 == 0o755
+    }
+}

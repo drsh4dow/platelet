@@ -2,8 +2,9 @@ namespace core.portal
 
 pub fn offers_platelet_portal_v1(link: core.Link) -> bool { link == .Shell }
 
-pub fn on_platelet_portal_v1(mut c: core.Core, client: core.ClientId, request: wire.platelet_portal_v1.Request) needs { core.Clients } fails { core.Fault } {
+pub fn on_platelet_portal_v1(mut c: core.Core, client: core.ClientId, request: wire.platelet_portal_v1.Request, mut descriptors: core.Descriptors) needs { core.Clients } fails { core.Fault } {
     match request {
+        .Host { id, connection, parent, nonmodal } => host(mut c, client, id.id(), descriptors.keep(connection)?, parent.bytes(), nonmodal == 0)?
         .Attach { id, child, parent, nonmodal } => attach(mut c, client, id, child, parent.bytes(), nonmodal)?
         .Watch { id, parent } => watch(mut c, client, id, parent.bytes())?
         .Destroy => {}
@@ -17,9 +18,8 @@ priv fn attach(mut c: core.Core, client: core.ClientId, id: wire.platelet_attach
     }
     if c.toplevels.parents.tickets.all().len() >= LIMIT { fail full() }
     let target = resolve(c, parent)
-    let busy = target is .Some(p) && c.toplevels.parents.tickets.all().any({ t => !t.ended && t.parent is .Some(q) && p.window == q.window })
-    let ticket = Ticket { client, id: id.id(), child: key, parent: target, ended: busy || c.lock.locked || c.monitors.are_paused() }
-    let ended = ticket.ended
+    let ended = is_busy(c, target) || c.lock.locked || c.monitors.are_paused()
+    let ticket = Ticket { client, id: id.id(), child: key, parent: target, ended }
     let slot = c.toplevels.parents.tickets.add(move ticket)
     c.apps.stand(client, id.id().object(), slot)
     let owner = if target is .Some(p) { p.key } else { core.Key.NONE }
@@ -32,10 +32,34 @@ priv fn attach(mut c: core.Core, client: core.ClientId, id: wire.platelet_attach
     c.apps.send(client, id.id().event(.Resolved { window: if target is .Some(p) { p.window.raw } else { 0 } }), [])
 }
 
+/// One chooser at a time for each window.
+priv fn is_busy(c: core.Core, target: Option<Parent>) -> bool {
+    target is .Some(p) && c.toplevels.parents.tickets.all().any({ t => !t.ended && t.parent is .Some(q) && p.window == q.window })
+}
+
+/// Nobody but the shell can pass a connection, and which windows come over it is settled by who has the other end.
+priv fn host(mut c: core.Core, client: core.ClientId, id: wire.platelet_attachment_v1.Id, move connection: events.Owned, parent: [u8], modal: bool) needs { core.Clients } fails { core.Fault } {
+    let target = resolve(c, parent)
+    let refused = c.toplevels.parents.tickets.all().len() >= LIMIT || !may_choose(c, client) || is_busy(c, target)
+    let guest: Option<core.ClientId> = if refused { core.Clients.close(move connection); .None } else { core.Clients.admit(move connection) }
+    if c.toplevels.parents.tickets.all().len() >= LIMIT { fail full() }
+    let ended = guest.is_none()
+    c.apps.stand(client, id.object(), c.toplevels.parents.tickets.add(Ticket { client, id, parent: target, guest, modal, ended }))
+    if ended { c.apps.send(client, id.event(.Ended { code: 2 }), []) }
+}
+
 pub fn on_platelet_attachment_v1(request: wire.platelet_attachment_v1.Request) { let _ = request }
 
-pub fn gone_platelet_attachment_v1(mut c: core.Core, key: core.Key) {
-    if c.toplevels.parents.tickets.remove(key) is .Some(t) { c.toplevels.dismiss(t.child, key) }
+pub fn gone_platelet_attachment_v1(mut c: core.Core, key: core.Key) needs { core.Clients } {
+    let .Some(t) = c.toplevels.parents.tickets.remove(key) else { return }
+    dismiss(mut c, key, t.child, t.guest)
+    if t.guest is .Some(guest) { c.apps.disconnect(guest) }
+}
+
+priv fn dismiss(mut c: core.Core, slot: core.Key, child: core.Key, guest: Option<core.ClientId>) {
+    if guest.is_none() { c.toplevels.dismiss(child, slot); return }
+    let i: u64 = 0
+    while c.toplevels.at(i) is .Some(key) { c.toplevels.dismiss(key, slot); i += 1 }
 }
 
 /// Choosers belong to the one shell of an unlocked desktop that is on the screen.
@@ -52,6 +76,7 @@ fn stands(c: core.Core, p: Parent) -> bool {
 
 priv fn alive(c: core.Core, slot: core.Key, t: Ticket) -> bool {
     if !may_choose(c, t.client) { return false }
+    if t.guest.is_some() { return t.parent is .None || t.parent is .Some(p) && stands(c, p) }
     let .Some(child) = c.toplevels.get(t.child) else { return false }
     if child.ticket != slot { return false }
     let .Some(p) = t.parent else { return child.parent == core.Key.NONE }
@@ -65,10 +90,28 @@ pub fn settle(mut c: core.Core) needs { core.Clients } {
     for i in 0..c.toplevels.parents.tickets.all().len() {
         let .Some(slot) = c.toplevels.parents.tickets.key(i) else { continue }
         let t = c.toplevels.parents.tickets.all()[i]
-        if t.ended || alive(c, slot, t) { continue }
-        let (child, client, id) = (t.child, t.client, t.id)
-        c.toplevels.dismiss(child, slot)
+        if t.ended { if t.guest is .Some(guest) { take_in(mut c, i, slot, guest); dismiss(mut c, slot, core.Key.NONE, .Some(guest)) }; continue }
+        if alive(c, slot, t) { if t.guest is .Some(guest) { take_in(mut c, i, slot, guest) }; continue }
+        let (child, client, id, guest) = (t.child, t.client, t.id, t.guest)
+        dismiss(mut c, slot, child, guest)
         c.apps.send(client, id.event(.Ended { code: 2 }), [])
         let _ = c.toplevels.parents.tickets.change(slot) { mut ticket => ticket.ended = true }
     }
+}
+
+/// Every new window of the guest belongs to the request before it can be admitted.
+priv fn take_in(mut c: core.Core, at: u64, slot: core.Key, guest: core.ClientId) needs { core.Clients } {
+    let (parent, modal, client, id, told, ended) = { let t = c.toplevels.parents.tickets.all()[at]; (t.parent, t.modal, t.client, t.id, t.told, t.ended) }
+    let owner = if parent is .Some(p) { p.key } else { core.Key.NONE }
+    let i: u64 = 0
+    let found = false
+    while c.toplevels.at(i) is .Some(key) {
+        i += 1
+        if !(c.toplevels.get(key) is .Some(w) && w.client == guest && w.ticket != slot) { continue }
+        c.toplevels.attach(key, owner, slot, modal)
+        found = true
+    }
+    if !found || told || ended { return }
+    let _ = c.toplevels.parents.tickets.change(slot) { mut ticket => ticket.told = true }
+    c.apps.send(client, id.event(.Resolved { window: if parent is .Some(p) { p.window.raw } else { 0 } }), [])
 }
