@@ -90,6 +90,10 @@ _Avoid_: Window ID, icon
 The desktop-wide collection of **minimized windows**. They belong to no **workspace** until restored.
 _Avoid_: Hidden workspace
 
+**Inventory strip**:
+The icons of all **minimized windows** on every bar, the one that left first in front. Three dots at its end stand for those without room and open a menu.
+_Avoid_: Taskbar, dock
+
 **Shared window**:
 The one window a person agreed to show in another app. The app gets that window alone, without what covers it, until the person stops, the window closes or the session locks.
 _Avoid_: Screencast, capture
@@ -191,6 +195,10 @@ _Avoid_: Highlight, picked rows
 **Handoff**:
 Files that go to one installed app because a person asked for it. The desktop looks up the app and starts it. Each file ends as handed over, not sent, or uncertain, and nobody sends an uncertain one again without a person.
 _Avoid_: Launch request, open command
+
+**App entry**:
+What an installed app says of itself in its desktop file: its name, its icon, how it starts and how it takes files. The launcher, the shell and the desktop read it by the same rules.
+_Avoid_: Launcher item, desktop entry parser
 
 **Default app**:
 The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
@@ -413,8 +421,12 @@ A button, field, list or text inside a window, as its app describes it on the ac
 _Avoid_: Widget, element, node
 
 **File chooser**:
-The window in which a person picks files for an app that asked through the desktop portal. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
+
+**Batch save**:
+Several files that an app writes into one folder under names of its own. A person chooses the folder in a **file chooser**, and says for each name that is taken whether the file there may be replaced. Otherwise that file gets the next free name. The app hears one address for each name, in its own order, or none at all.
+_Avoid_: Multi-save, bulk save
 
 **Chooser request**:
 One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
@@ -444,6 +456,10 @@ _Avoid_: Display name, title
 One request for what is in a folder, from its start to its single end. What it tells is a hint about that moment and never a permission to change a file. After a person goes elsewhere, nothing of an older reading shows.
 _Avoid_: Scan, listing, snapshot
 
+**Followed folder**:
+A folder whose **reading** goes on after everything in it was told, with what changes there. The system can lose changes, and then all of it is told again while the old rows stay usable. If it can't be followed, Files says that it is not updating.
+_Avoid_: Watched folder, live folder, subscription
+
 **Look-up**:
 The question where a typed or pasted path leads, asked before a window goes there. A mistake is told in the field and changes nothing else.
 _Avoid_: Validation, resolution
@@ -453,8 +469,16 @@ To let go of a mounted drive so that it can be pulled out: everything is written
 _Avoid_: Unmount, safely remove, detach
 
 **Transfer**:
-One order to copy files into a folder, from the moment it is given until a person takes it off the list. A single process per login makes them one after the other. It goes on without the window that ordered it.
+One order to copy or **move** files into a folder, from the moment it is given until a person takes it off the list. A single process per login makes them one after the other. It goes on without the window that ordered it.
 _Avoid_: Operation, job, task
+
+**Move**:
+A **transfer** whose originals go. Each goes only after its copy is whole, flushed and confirmed by the drive. If that can't be shown, both stay. On one drive nothing is copied: the file only gets another place.
+_Avoid_: Cut and paste, relocate
+
+**Cut**:
+To mark files for a **move**. They stay where they are, and look pale, until a person pastes them somewhere or copies something else.
+_Avoid_: Remove, clip
 
 **Item**:
 A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
