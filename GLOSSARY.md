@@ -146,7 +146,7 @@ What the desktop tells Settings about its choice at one moment: the **tested ter
 _Avoid_: Terminal status, detection result
 
 **Shell**:
-The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays, lock screen and settings. It can restart without closing any window.
+The part of Platelet that people see around their windows: bar, launcher, notifications, on-screen displays and lock screen. Settings and Files are apps of their own. It can restart without closing any window.
 _Avoid_: Panel, desktop environment
 
 **Quick controls**:
@@ -368,7 +368,7 @@ A touch that does nothing until it is lifted, such as the side of a hand or a th
 _Avoid_: Accidental touch
 
 **Display layout**:
-The turn and scale of every monitor. Its modes and their order are not part of it.
+The turn, scale, resolution and refresh rate of every monitor, and their order from left to right.
 _Avoid_: Layout, display configuration
 
 **Display trial**:
