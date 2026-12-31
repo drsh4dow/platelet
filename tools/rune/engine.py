@@ -29,8 +29,9 @@ Layout=
 [GroupOrder]
 0=Default
 """
+# What probe.py makes Settings return: 40 for an empty field, 41 for one with the composed text, set once.
 # Without an engine the letters themselves are in the field: 52.
-RECEIPTS = {"refocus": 41, "killed": 41, "absent": 52, "own": 52, "later": 41, "cancel": 40, "commit": 41, "hold": 41, "fresh": 42, "duplicate": 55}
+RECEIPTS = {"refocus": 41, "killed": 41, "absent": 52, "own": 52, "later": 41, "cancel": 40, "commit": 41, "hold": 41, "fresh": 41, "duplicate": 41}
 # No engine composes here: none is installed, or the person had started one before Platelet.
 PLAIN = ("absent", "own")
 FRESH = {"fresh": 1, "duplicate": 2}
@@ -45,12 +46,12 @@ def script(case, scale):
     size = {"100": "900x640", "150": "1350x960", "200": "1800x1280"}[scale]
     if case == "refocus":
         return "\n".join([f"monitor DP-1 {size}@60 scale={scale}", "limit 45s", "start /fixture/settings.sh",
-                          "until DP-1.windows = 1", "wait 1s", "key Tab", "wait 300ms",
-                          "start env VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json /fixture-bin/settings || true",
+                          "until DP-1.windows = 1", "wait 1s", "key Ctrl+F", "wait 300ms",
+                          "start env VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json LD_LIBRARY_PATH=/fixture-bin /fixture-bin/settings || true",
                           "until DP-1.windows = 2", "wait 1s", "key Super+Shift+Q", "until DP-1.windows = 1",
                           "wait 500ms", *press("G", "K", "S", "F9", "Down", "Return"),
                           "key Super+Shift+Q", "until programs.running = 0", ""])
-    keys = ["Tab", "G", "K", "S"]
+    keys = ["Ctrl+F", "G", "K", "S"]
     keys += ["BackSpace"] * 3 if case == "cancel" else ["F9", "Down"]
     lines = [f"monitor DP-1 {size}@60 scale={scale}", "limit 45s", "wait 2s", "start /fixture/settings.sh",
              "until DP-1.windows = 1", "wait 1s"]
@@ -58,7 +59,7 @@ def script(case, scale):
         lines += ["wait 2s"]
     if case == "killed":
         # kill_while_composing answers the first letters. The second ones are for the next engine.
-        lines += press("Tab", "G", "K", "S") + ["wait 3s"]
+        lines += press("Ctrl+F", "G", "K", "S") + ["wait 3s"]
         keys = keys[1:]
     lines += press(*keys)
     if case == "hold":
