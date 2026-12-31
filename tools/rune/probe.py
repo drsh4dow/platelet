@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 source = Path("src/apps/preferences/window.blood").read_text()
-end = """        for wish in frame.wishes() { scene.input_with(mut state, wish, draw, on); sleep = 0 }
+end = """
     }
     0
 }
