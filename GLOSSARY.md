@@ -432,6 +432,10 @@ _Avoid_: Multi-save, bulk save
 One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
 _Avoid_: Portal session, job
 
+**Document record**:
+What the desktop's document service remembers about one file or folder that a sandboxed app may use: its place on the disk, the app and its rights. The app reaches the file only by an address made from that record. It outlives the app and a login, until somebody takes it back.
+_Avoid_: Grant, export, permission entry
+
 **Engine**:
 The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.
 _Avoid_: IME, input method, IM
