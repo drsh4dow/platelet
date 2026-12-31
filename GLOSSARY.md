@@ -424,6 +424,10 @@ _Avoid_: Widget, element, node
 The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
+**Batch save**:
+Several files that an app writes into one folder under names of its own. A person chooses the folder in a **file chooser**, and says for each name that is taken whether the file there may be replaced. Otherwise that file gets the next free name. The app hears one address for each name, in its own order, or none at all.
+_Avoid_: Multi-save, bulk save
+
 **Chooser request**:
 One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
 _Avoid_: Portal session, job
