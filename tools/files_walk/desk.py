@@ -95,6 +95,13 @@ class Desk:
 
     # ---- the user's systemd
 
+    def surroundings(self, asked):
+        """The environment of the next program."""
+        env = {"PATH": "/usr/bin", "HOME": "/home/walk", "XDG_RUNTIME_DIR": str(self.folder()), "XDG_DATA_DIRS": os.environ["XDG_DATA_DIRS"],
+               "XDG_CACHE_HOME": "/tmp/cache", "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1", "LD_LIBRARY_PATH": "/tmp/apps",
+               "PLATELET_FONTS": "/tmp/fonts", "VK_DRIVER_FILES": os.environ["VK_DRIVER_FILES"]}
+        return {**env, **asked, "SHELL": "/tmp/source/terminal", "WAYLAND_DEBUG": "client", "TYPED": f"/tmp/run/typed.{len(self.apps)}"}
+
     def call(self, conn, sender, path, interface, method, params, ask):
         if method == "Subscribe":
             ask.return_value(None)
@@ -104,11 +111,7 @@ class Desk:
         properties = dict(properties)
         assert properties["Type"] == "exec", properties["Type"]
         [(_, words, _)] = properties["ExecStartEx"]
-        env = {"PATH": "/usr/bin", "HOME": "/home/walk", "XDG_RUNTIME_DIR": str(self.folder()), "XDG_DATA_DIRS": os.environ["XDG_DATA_DIRS"],
-               "XDG_CACHE_HOME": "/tmp/cache", "LANG": "C.UTF-8", "LIBGL_ALWAYS_SOFTWARE": "1", "LD_LIBRARY_PATH": "/tmp/apps",
-               "PLATELET_FONTS": "/tmp/fonts", "VK_DRIVER_FILES": os.environ["VK_DRIVER_FILES"]}
-        env.update(v.split("=", 1) for v in properties.get("Environment", []))
-        env.update(SHELL="/tmp/source/terminal", WAYLAND_DEBUG="client", TYPED=f"/tmp/run/typed.{len(self.apps)}")
+        env = self.surroundings(dict(v.split("=", 1) for v in properties.get("Environment", [])))
         folder = properties.get("WorkingDirectory") or env["HOME"]
         checks = [check for _, check, _ in properties.get("ExecStartPreEx", [])]
         well = all(subprocess.run(check, env=env, cwd=folder, capture_output=True).returncode == 0 for check in checks)
@@ -360,7 +363,8 @@ class Desk:
         found = set()
         for p in Path("/proc").glob("[0-9]*/exe"):
             try:
-                if os.readlink(p) == "/tmp/shell":
+                # An integration's bridge is the same program, and lives as long as its harness.
+                if os.readlink(p) == "/tmp/shell" and b"--mcp" not in (p.parent / "cmdline").read_bytes():
                     found.add(int(p.parent.name))
             except OSError:
                 pass
@@ -433,10 +437,14 @@ class Desk:
                 f.write(said.replace("\n", " ") + "\n")
 
 
-check_memory(out)
-desk = Desk()
-desk.serve()
-for name in ("ask", "answer"):
-    os.mkfifo(home / name)
-threading.Thread(target=desk.answer, daemon=True).start()
-GLib.MainLoop().run()
+def main(desk):
+    check_memory(out)
+    desk.serve()
+    for name in ("ask", "answer"):
+        os.mkfifo(home / name)
+    threading.Thread(target=desk.answer, daemon=True).start()
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main(Desk())
