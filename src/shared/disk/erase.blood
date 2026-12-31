@@ -1,0 +1,157 @@
+namespace disk
+
+/// Why a walk ended early.
+@derive(Copy) priv enum Halt {
+    Because(folders.Why)
+    /// People stopped the job.
+    Stopped
+}
+
+/// More folders in each other than this, and nothing is deleted. Each one is held open.
+priv const DEPTH: u64 = 400
+
+/// Where a walk may go: one drive and one mount of it. A folder of somebody else can be mounted inside of the chosen one,
+/// and the kernel shows that only in its number for the mount.
+@derive(Copy, Eq) priv struct Fence { device: u64, mount: u64 }
+
+priv fn mount_of(fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/fdinfo/${fd.borrow().raw_fd()}") catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    for line in text.split("\n") { if line.starts_with("mnt_id:") { return .Some(std.num.parse_u64(line[7..].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }) } }
+    .None
+}
+
+/// Opens the folder `name` itself, and nothing that is a link or that took its place.
+priv fn enter(here: std.path.OsPath, name: folders.Name, st: std.sys.Stat, fence: Fence) -> std.os.Fd needs { std.sys.Fs } fails { folders.Why } {
+    let fd = std.sys.Fs.open_os(name.path_in(here), .ReadNonBlockNoFollow) catch { e => fail why(e.kind) }
+    let now = try std.sys.Fs.stat_fd(fd)
+    let trouble: Option<folders.Why> = match now {
+        .Err(e) => .Some(why(e.kind))
+        .Ok(now) => if now.kind != .Dir || id(now) != id(st) { .Some(.Changed) } else if mount_of(fd) != .Some(fence.mount) { .Some(.OtherDrive) } else { .None }
+    }
+    if trouble is .Some(why) { std.sys.Fs.close_quiet(move fd); fail why }
+    move fd
+}
+
+/// All names in an open folder, as bytes.
+fn names_in(fd: std.os.Fd) -> Vec<folders.Name> needs { std.sys.Fs } fails { folders.Why } {
+    let all = std.sys.Fs.list_lossless("/proc/self/fd/${fd.borrow().raw_fd()}") catch { e => fail why(e.kind) }
+    let names: Vec<folders.Name> = []
+    for e in all.entries { if folders.Name.from_bytes(std.bytes.of_str(e.name)) is .Some(name) { names.push(name) } }
+    for bytes in all.invalid { if folders.Name.from_bytes(bytes) is .Some(name) { names.push(name) } }
+    names
+}
+
+/// Adds up what is in `name` without changing anything. It fails for whatever would stop a deletion halfway.
+priv fn count(work: Work, here: std.path.OsPath, name: folders.Name, fence: Fence, depth: u64, mut t: folders.Tally) needs { std.sys.Fs } fails { Halt } {
+    if work.is_stopping() { fail .Stopped }
+    let st = std.sys.Fs.stat_os(name.path_in(here)) catch { e => fail .Because(why(e.kind)) }
+    if st.dev != fence.device { fail .Because(.OtherDrive) }
+    t.entries += 1
+    t.newest = std.num.max(t.newest, st.changed.ns)
+    if st.kind != .Dir { if st.kind == .File { t.bytes = t.bytes.saturating_add(st.len) }; return }
+    if depth >= DEPTH { fail .Because(.Unfit) }
+    let fd = enter(here, name, st, fence) catch { e => fail .Because(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let names = (names_in(fd) catch { e => fail .Because(e) })
+    // Nobody can take anything out of such a folder.
+    if !names.is_empty() && st.mode & 0o222 == 0 { fail .Because(.Denied) }
+    for inner in names { count(work, held(fd), inner, fence, depth + 1, mut t)? }
+}
+
+/// What goes on while one item is deleted.
+priv struct Erasing {
+    /// Nothing that changed after this is deleted.
+    newest: i64
+    /// Files with more than one name, whose time of change moved because one of the names went.
+    twins: Set<folders.FileId> = Set.new()
+    is_begun: bool = false
+    bytes: u64
+}
+
+/// Deletes `name` and all that is in it. Each thing is looked at right before it goes, and the first one that isn't as it was
+/// counted ends this.
+priv fn erase(work: Work, here: std.path.OsPath, name: folders.Name, fence: Fence, mut x: Erasing) needs { std.sys.Fs } fails { Halt } {
+    if work.is_stopping() { fail .Stopped }
+    let at = name.path_in(here)
+    let st = std.sys.Fs.stat_os(at) catch { e => fail .Because(why(e.kind)) }
+    if st.dev != fence.device { fail .Because(.OtherDrive) }
+    if st.changed.ns > x.newest && !x.twins.contains(id(st)) { fail .Because(.Changed) }
+    if st.kind == .Dir {
+        let fd = enter(here, name, st, fence) catch { e => fail .Because(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        for inner in (names_in(fd) catch { e => fail .Because(e) }) { erase(work, held(fd), inner, fence, mut x)? }
+        let now = std.sys.Fs.stat_os(at) catch { e => fail .Because(why(e.kind)) }
+        if id(now) != id(st) { fail .Because(.Changed) }
+        // The kernel takes away a folder only, and it refuses one that isn't empty.
+        std.sys.Fs.remove_os(folder_only(at)) catch { e => fail .Because(if e.kind is .NotEmpty | .NotDir { folders.Why.Changed } else { why(e.kind) }) }
+    } else {
+        if st.nlink > 1 { let _ = x.twins.insert(id(st)) }
+        std.sys.Fs.remove_os(at) catch { e => fail .Because(why(e.kind)) }
+        if st.kind == .File { x.bytes = x.bytes.saturating_add(st.len) }
+    }
+    x.is_begun = true
+    work.at(x.bytes)
+}
+
+/// Looks at the item itself, which has to be the one that people saw, and says where a walk through it may go.
+priv fn fence_for(fd: std.os.Fd, what: folders.Thing, is_counted: bool) -> Fence needs { std.sys.Fs } fails { folders.Why } {
+    let e = what.entry()
+    let around = std.sys.Fs.stat_fd(fd) catch { e => fail why(e.kind) }
+    if id(around) != what.spot().id { fail .NoFolder }
+    let now = seen_at(held(fd), e.name)?
+    if now.id != e.id || !is_counted && now != e.stamp() { fail .Changed }
+    let .Some(mount) = mount_of(fd) else { fail .Unfit }
+    Fence { device: around.dev, mount }
+}
+
+fn count_all(work: Work, items: [folders.Doomed]) needs { std.sys.Fs } {
+    let bytes: u64 = 0
+    for i in 0..items.len() {
+        if work.is_stopping() { work.became(i, .Left); continue }
+        match try count_one(work, items[i].what) {
+            .Ok(t) => { bytes = bytes.saturating_add(t.bytes); work.became(i, .Counted(t)); work.at(bytes) }
+            .Err(.Because(e)) => work.became(i, .Kept(e))
+            .Err(.Stopped) => work.became(i, .Left)
+        }
+    }
+}
+
+priv fn count_one(work: Work, what: folders.Thing) -> folders.Tally needs { std.sys.Fs } fails { Halt } {
+    let fd = open_spot(what.spot()) catch { e => fail .Because(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fence = fence_for(fd, what, false) catch { e => fail .Because(e) }
+    let t = folders.Tally {}
+    count(work, held(fd), what.entry().name, fence, 0, mut t)?
+    t
+}
+
+fn erase_all(work: Work, items: [folders.Doomed]) needs { std.sys.Fs } {
+    let bytes: u64 = 0
+    for i in 0..items.len() {
+        if work.is_stopping() { work.became(i, .Left); continue }
+        let x = Erasing { newest: 0, bytes }
+        let result = try erase_one(work, items[i], mut x)
+        bytes = x.bytes
+        work.became(i, match result {
+            .Ok(_) => .Erased
+            .Err(.Because(e)) => if x.is_begun { .Part(e) } else { .Kept(e) }
+            .Err(.Stopped) => if x.is_begun { .Part(.Changed) } else { .Left }
+        })
+    }
+}
+
+priv fn erase_one(work: Work, d: folders.Doomed, mut x: Erasing) needs { std.sys.Fs } fails { Halt } {
+    let name = d.what.entry().name
+    let fd = open_spot(d.what.spot()) catch { e => fail .Because(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fence = fence_for(fd, d.what, d.tally.is_some()) catch { e => fail .Because(e) }
+    // Once more before the first thing goes, so that a change since the question, or something that can't be deleted, leaves
+    // all of it there.
+    let now = folders.Tally {}
+    count(work, held(fd), name, fence, 0, mut now)?
+    if d.tally is .Some(before) && before != now { fail .Because(.Changed) }
+    x.newest = now.newest
+    erase(work, held(fd), name, fence, mut x)?
+    let .Thrown(t) = d.what else { return }
+    if (try open_notes(held(fd))) is .Ok(notes) { drop_note(held(notes), name, t.note); std.sys.Fs.close_quiet(move notes) }
+}

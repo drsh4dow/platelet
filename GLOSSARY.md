@@ -424,6 +424,10 @@ _Avoid_: Widget, element, node
 The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
+**Batch save**:
+Several files that an app writes into one folder under names of its own. A person chooses the folder in a **file chooser**, and says for each name that is taken whether the file there may be replaced. Otherwise that file gets the next free name. The app hears one address for each name, in its own order, or none at all.
+_Avoid_: Multi-save, bulk save
+
 **Chooser request**:
 One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
 _Avoid_: Portal session, job
@@ -443,6 +447,14 @@ _Avoid_: Suggestions, completions, input popup
 **Place**:
 A folder that people start from in Files: their home folder and the folders in it that have a fixed purpose, a mounted drive, or the Trash. A folder counts as in the nearest place above it.
 _Avoid_: Bookmark, shortcut, volume
+
+**Trash**:
+Where things wait that a person threw away in Files. The home folder has one and each other drive can have its own, in the layout that all Linux desktops share. Files shows them as one place. A thing goes back with **Restore**.
+_Avoid_: Bin, recycle bin, wastebasket
+
+**Delete for good**:
+Takes something away so that nothing can bring it back. Files does it only after a question that has Cancel chosen.
+_Avoid_: Erase, purge, permanently delete
 
 **File label**:
 The readable form of a file's name. The name itself is bytes that need not be text, so two files can have the same label. Platelet shows labels and finds files only by name.
