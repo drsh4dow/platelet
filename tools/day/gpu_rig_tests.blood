@@ -1,0 +1,231 @@
+namespace day
+
+const CARD: core.GpuId = core.GpuId { raw: 0 }
+
+/// One GPU that does one thing after the other. Of each texture it keeps the middle of 16 parts.
+struct Gpu {
+    tasks: std.VecDeque<Task> = std.VecDeque.new<Task>()
+    done_ns: u64 = 0
+    task_ns: u64 = QUICK_NS
+    /// Nothing is done until then, however much is asked.
+    held_until: u64 = 0
+    textures: Vec<Texture> = []
+}
+
+const QUICK_NS: u64 = 200_000
+
+/// `w` and `h` are those of the last picture.
+struct Texture { id: core.TextureId, w: u32 = 0, h: u32 = 0, parts: [u32; 16] = [0; 16] }
+
+enum Task {
+    Image { output: u32, slot: u32 }
+    Copy { texture: core.TextureId, from: core.Pixels, areas: core.Region, load: core.LoadId }
+    Paint { output: u32, slot: u32, image: u32, scene: core.Scene, areas: core.Region }
+    Forget(core.TextureId)
+    Finish { texture: core.TextureId, batch: core.FinishId }
+}
+
+fn Gpu.next_ns(g: Gpu) -> Option<u64> { if g.tasks.is_empty() { .None } else { .Some(std.num.max(g.done_ns, g.held_until)) } }
+
+priv fn World.gpu_asked(mut w: World, move t: Task) {
+    if w.gpu.tasks.is_empty() { w.gpu.done_ns = w.now + w.gpu.task_ns }
+    w.gpu.tasks.push_back(move t)
+}
+
+fn World.gpu_works(mut w: World) needs { std.os.Libc } {
+    while w.gpu.next_ns() is .Some(at) && at <= w.now {
+        let .Some(t) = w.gpu.tasks.pop_front() else { return }
+        w.gpu.done_ns = at + w.gpu.task_ns
+        w.gpu_does(move t)
+    }
+}
+
+priv fn World.gpu_does(mut w: World, move t: Task) needs { std.os.Libc } {
+    match move t {
+        .Image { output, slot } => {
+            let .Some(m) = w.monitor(output) else { return }
+            w.last_image += 1
+            w.monitors[m].images.push(Image { number: w.last_image, slot })
+            w.answers.push_back(.Made { output: core.OutputId { raw: output }, slot, buffer: core.DmaBuf { fd: events.Lent.made_up(1), format: 0, modifier: 0, w: w.last_image, h: 0, stride: 0, offset: 0 } })
+        }
+        .Copy { texture, from, areas, load } => { w.copies(texture, from, areas); if !w.loses() { w.answers.push_back(.Taken { gpu: CARD, texture, load }) } }
+        .Paint { output, slot, image, scene, areas } => {
+            w.draws(output, image, scene, areas)
+            w.answers.push_back(.Drawn { output: core.OutputId { raw: output }, slot, ready: .None })
+        }
+        .Forget(texture) => {
+            if !w.leaks() { w.gpu.textures.retain { x => x.id != texture } }
+            w.bars.retain { b => b.0 != texture }
+            w.answers.push_back(.Freed { gpu: CARD, texture })
+        }
+        .Finish { texture, batch } => w.answers.push_back(.Unused { gpu: CARD, texture, batch })
+    }
+}
+
+/// The middle of part `c` of 16.
+fn middle(c: u64, w: u32, h: u32) -> (u32, u32) { ((2 * (c % 4) + 1).to_u32() * w / 8, (2 * (c / 4) + 1).to_u32() * h / 8) }
+
+/// Whether all of part `c` was drawn again. One place stands for the whole part here, so a small change in it, such as a
+/// sign on the bar, can't be seen. Windows are always drawn whole.
+priv fn covers(areas: core.Region, c: u64, of: core.Pixels) -> bool {
+    let (i, j) = ((c % 4).to_i32(), (c / 4).to_i32())
+    let (w, h) = (of.w.to_i32(), of.h.to_i32())
+    let (left, top, right, bottom) = (i * w / 4, j * h / 4, (i + 1) * w / 4, (j + 1) * h / 4)
+    areas.rects().any({ r => r.x <= left && r.y <= top && r.x + r.w >= right && r.y + r.h >= bottom })
+}
+
+/// Reads the app's own memory when the copy ends. Whoever let the app have it back before that is found by the picture.
+priv fn World.copies(mut w: World, texture: core.TextureId, from: core.Pixels, areas: core.Region) needs { std.os.Libc } {
+    let i = w.gpu.textures.find_index { x => x.id == texture } ?? w.gpu.textures.len()
+    let is_new = i == w.gpu.textures.len()
+    if is_new { w.gpu.textures.push(Texture { id: texture }) }
+    w.reads_bar(texture, from)
+    w.gpu.textures[i].w = from.w
+    w.gpu.textures[i].h = from.h
+    let row = std.bytes.Bytes.zeroed(from.w.to_u64() * 4)
+    for j in 0..4u64 {
+        let line = middle(4 * j, from.w, from.h).1
+        let at = from.offset.to_i64() + line.to_i64() * from.stride.to_i64()
+        let got = std.os.Libc.pread(from.fd.raw(), mut row.slice_mut(0, row.len()), at) ?? 0
+        w.must(got == row.len().to_i64(), { => "a GPU has to copy memory that isn't there" })
+        for c in 4 * j..4 * j + 4 {
+            if is_new || covers(areas, c, from) { w.gpu.textures[i].parts[c] = row.view_of().load_u32_le(middle(c, from.w, from.h).0.to_u64() * 4) }
+        }
+    }
+}
+
+/// The bar is as wide as its monitor and not much higher than a line of text.
+priv const BAR_HIGH: u32 = 48
+
+/// Reads the middle row of a bar, because a person who looks for a small picture on it needs more than 16 places.
+priv fn World.reads_bar(mut w: World, texture: core.TextureId, from: core.Pixels) needs { std.os.Libc } {
+    if from.h > BAR_HIGH || !w.monitors.any({ m => m.port.w.to_u32() == from.w }) { return }
+    let bytes = std.bytes.Bytes.zeroed(from.w.to_u64() * 4)
+    let _ = std.os.Libc.pread(from.fd.raw(), mut bytes.slice_mut(0, bytes.len()), from.offset.to_i64() + (from.h / 2).to_i64() * from.stride.to_i64()) ?? 0
+    let row = [bytes.view_of().load_u32_le(x * 4) for x in 0..from.w.to_u64()]
+    w.bars.retain { b => b.0 != texture }
+    w.bars.push((texture, row))
+}
+
+/// Draws what is in `areas`. Everywhere else the image has to be right already.
+priv fn World.draws(mut w: World, output: u32, image: u32, scene: core.Scene, areas: core.Region) {
+    let .Some(m) = w.monitor(output) else { return }
+    let .Some(i) = w.monitors[m].images.find_index({ x => x.number == image }) else { return }
+    let places = Places.of(w.monitors[m].port)
+    let all = w.gpu.looks(scene, places)
+    let is_new = Vec.filled<bool>(ACROSS * DOWN, false)
+    for r in areas.rects() { places.each_in(r) { p => { is_new[p] = true } } }
+    let (wrong, first): (u64, str) = (0, "")
+    for p in 0..ACROSS * DOWN {
+        if !is_new[p] && w.monitors[m].images[i].points[p] != all[p] {
+            if wrong == 0 { first = "at ${places.x[p % ACROSS]},${places.y[p / ACROSS]} it has ${w.name_of(w.monitors[m].images[i].points[p])} and should have ${w.name_of(all[p])}" }
+            wrong += 1
+        }
+    }
+    w.must(wrong == 0, { => "$wrong places of image $image on monitor $output should have been drawn again: $first" })
+    w.monitors[m].images[i].points = all
+    w.monitors[m].images[i].is_drawn = true
+}
+
+/// Where the places of a monitor are, by their columns and rows.
+struct Places { x: Vec<i32>, y: Vec<i32> }
+
+fn Places.of(p: Port) -> Places { Places { x: [p.place(i).0 for i in 0..ACROSS], y: [p.place(j * ACROSS).1 for j in 0..DOWN] } }
+
+/// The columns, or the rows, that lie in a part of a monitor.
+priv fn between(all: [i32], from: i32, length: i32) -> (u64, u64) {
+    let first: u64 = 0
+    while first < all.len() && all[first] < from { first += 1 }
+    let end = first
+    while end < all.len() && all[end] < from + length { end += 1 }
+    (first, end)
+}
+
+priv fn Places.each_in(p: Places, r: core.Rect, does: (u64) -> ()) {
+    let (left, right) = between(p.x, r.x, r.w)
+    let (top, bottom) = between(p.y, r.y, r.h)
+    for j in top..bottom { for i in left..right { does(j * ACROSS + i) } }
+}
+
+/// What a color stands for, for people who look for a fault.
+priv fn World.name_of(w: World, color: u32) -> str {
+    let number = window_of(color)
+    if w.apps.find_index({ a => a.window.number == number }) is .Some(a) { return "picture ${color >> 4 & 0x3_FFFF} of ${w.apps[a].name}" }
+    "color $color"
+}
+
+/// What a scene shows at each place. Something mixed is a number that stands for all that is in it.
+priv fn Gpu.looks(g: Gpu, scene: core.Scene, places: Places) -> Vec<u32> {
+    let all = blank()
+    for item in scene.items {
+        if item.opacity == 0 { continue }
+        let parts: [u32; 16] = if item.fill is .Texture { texture, .. } { g.parts_of(texture) } else { [0; 16] }
+        let is_simple = item.opacity == 255 && item.clip == core.Clip.NONE
+        places.each_in(item.seen) { p =>
+            let (x, y) = (places.x[p % ACROSS], places.y[p / ACROSS])
+            if item.color_at(parts, x, y) is .Some((its, is_clear)) {
+                let is_whole = is_clear && (is_simple || item.opacity == 255 && item.clip.spares(core.Rect { x, y, w: 1, h: 1 }))
+                all[p] = if is_whole { its } else { (std.hash.wymix(all[p].to_u64() ^ 11, its.to_u64() ^ item.opacity.to_u64() << 32) & 0x3F_FFFF).to_u32() }
+            }
+        }
+    }
+    all
+}
+
+/// A texture that isn't there has a color of its own.
+priv fn Gpu.parts_of(g: Gpu, texture: core.TextureId) -> [u32; 16] { if g.textures.find_index({ t => t.id == texture }) is .Some(i) { g.textures[i].parts } else { [2; 16] } }
+
+/// The color of an item at one place, and whether nothing shows through. Nothing where it has a hole.
+priv fn core.Item.color_at(item: core.Item, parts: [u32; 16], x: i32, y: i32) -> Option<(u32, bool)> {
+    match item.fill {
+        .Pattern { .. } => .Some((1, true))
+        .Color(c) => .Some((c.argb, true))
+        .Texture { from, .. } => {
+            let sample = item.sample(from, x - item.to.x, y - item.to.y)
+            let grid = item.grid(from)
+            .Some((parts[cell(sample.x, grid.w) + 4 * cell(sample.y, grid.h)], true))
+        }
+        .Border { width, color } => {
+            let b = width.to_i32()
+            let is_inside = x >= item.to.x + b && y >= item.to.y + b && x < item.to.x + item.to.w - b && y < item.to.y + item.to.h - b
+            if is_inside { .None } else { .Some((color.argb, true)) }
+        }
+        .Edge(edge) => if edge.is_empty_at(item.to, x - item.to.x, y - item.to.y) { .None } else { .Some((edge.line.argb, false)) }
+        .Rounded { color, .. } => .Some((color.argb, false))
+        .Backdrop { step } => .Some((step, false))
+    }
+}
+
+priv fn cell(at: i32, length: i32) -> u64 { std.num.clamp(at.to_i64() * 4 / std.num.max(length.to_i64(), 1), 0i64, 3i64).to_u64() }
+
+layer Painter(world: view std.sync.Mutex<World>): core.Painter {
+    fn withdrawals(mut out: core.Withdrawals) { world.with { mut w => for i in 0..w.answers.len() { if w.answers.get(i) is .Some(e) { out.see(e) } } } }
+    fn next() -> Option<core.PaintEvent> { world.with { mut w => { let e = w.answers.pop_front()?; w.events += 1; .Some(e) } } }
+    fn connect(output: core.OutputId, _connector: str, _gpu: core.GpuId, _w: u32, _h: u32, _layouts: [u64]) { world.with { mut w => w.asks(10, output.raw.to_u64()) } }
+    fn route(output: core.OutputId, _route: core.Route) { world.with { mut w => w.asks(11, output.raw.to_u64()) } }
+    fn disconnect(output: core.OutputId) { world.with { mut w => w.asks(12, output.raw.to_u64()) } }
+    fn image(output: core.OutputId, slot: u32) { world.with { mut w => { w.asks(13, output.raw.to_u64(), slot.to_u64()); w.gpu_asked(.Image { output: output.raw, slot }) } } }
+    fn upload(_gpu: core.GpuId, texture: core.TextureId, from: core.Pixels, areas: core.Region, load: core.LoadId) {
+        world.with { mut w =>
+            w.asks(14, texture.raw, load.raw)
+            w.gpu_asked(.Copy { texture, from, areas: areas.clone(), load })
+        }
+    }
+    fn import(gpu: core.GpuId, texture: core.TextureId, _buffer: core.DmaBuf, load: core.LoadId) { world.with { mut w => w.answers.push_back(.Refused { gpu, texture, load, error: .Unsupported }) } }
+    fn carry(gpu: core.GpuId, texture: core.TextureId, _buffer: core.DmaBuf, rows: core.RowCopy) { world.with { mut w => w.answers.push_back(.NotCarried { gpu, texture, error: .Unsupported, request: rows.request, end: .NeverSubmitted }) } }
+    fn finish(_gpu: core.GpuId, texture: core.TextureId, batch: core.FinishId) { world.with { mut w => { w.asks(15, texture.raw, batch.raw); w.gpu_asked(.Finish { texture, batch }) } } }
+    fn forget(_gpu: core.GpuId, texture: core.TextureId) { world.with { mut w => { w.asks(16, texture.raw); w.gpu_asked(.Forget(texture)) } } }
+    fn paint(output: core.OutputId, slot: u32, scene: core.Scene, areas: core.Region) {
+        world.with { mut w =>
+            w.asks(17, output.raw.to_u64() << 32 | slot.to_u64(), scene.items.len())
+            let .Some(m) = w.monitor(output.raw) else { return }
+            let newest = w.monitors[m].images.len()
+            while newest > 0 && w.monitors[m].images[newest - 1].slot != slot { newest -= 1 }
+            if newest == 0 { w.answers.push_back(.Failed { output, error: .Unsupported }); return }
+            let image = w.monitors[m].images[newest - 1].number
+            let flies = w.monitors[m].flying is .Some((number, _, _)) && number == image
+            w.must(w.monitors[m].lit != .Some(image) && !flies, { => "the GPU draws into image $image while people see it" })
+            w.gpu_asked(.Paint { output: output.raw, slot, image, scene: scene.clone(), areas: areas.clone() })
+        }
+    }
+}

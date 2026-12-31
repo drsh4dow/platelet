@@ -18,6 +18,14 @@ class Wrong(Exception):
     pass
 
 
+def check_memory(folder):
+    """An app stops inside every line of its Wayland log that the disk is too busy to take, and then looks as if it hung."""
+    mounts = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    kind = {m[4]: m[m.index("-") + 1] for m in mounts}[str(folder)]
+    if kind != "tmpfs":
+        raise Wrong(f"the apps' logs have to be in memory, and {folder} is on {kind}")
+
+
 class App:
     """One program that the launcher started, and everything that its log says."""
 
@@ -348,24 +356,29 @@ class Desk:
     def do_signal(self, name, what):
         os.killpg(self.names[name].child.pid, getattr(signal, "SIG" + what))
 
+    def shells(self):
+        found = set()
+        for p in Path("/proc").glob("[0-9]*/exe"):
+            try:
+                if os.readlink(p) == "/tmp/shell":
+                    found.add(int(p.parent.name))
+            except OSError:
+                pass
+        return found
+
+    def do_signal_shell(self, what):
+        for pid in self.shells():
+            os.kill(pid, getattr(signal, "SIG" + what))
+
     def do_restart_shell(self):
         """Kills the shell, and waits until another one shows itself."""
-        def shells():
-            found = set()
-            for p in Path("/proc").glob("[0-9]*/exe"):
-                try:
-                    if os.readlink(p) == "/tmp/shell":
-                        found.add(int(p.parent.name))
-                except OSError:
-                    pass
-            return found
-        old = shells()
+        old = self.shells()
         if not old:
             raise Wrong("there is no shell")
         for pid in old:
             os.kill(pid, signal.SIGKILL)
         def ready():
-            now = shells()
+            now = self.shells()
             if not now or now & old or not self.look().get("shell_ready"):
                 raise Wrong(f"no other shell is ready: {now}, was {old}")
         self.until(ready, 15)
@@ -385,6 +398,21 @@ class Desk:
             for row in look[kind]:
                 print(self.step, kind, json.dumps(row), file=sys.stderr, flush=True)
 
+    def doing(self):
+        """What each app was doing when an answer was wrong: one that hangs can't hear that it lost the keyboard."""
+        for name, app in self.names.items():
+            print(f"{name}: ended with {app.child.poll()}, last heard {time.time() - os.stat(app.log).st_mtime:.1f} s ago", file=sys.stderr)
+            for task in sorted(Path(f"/proc/{app.child.pid}/task").glob("*")):
+                try:
+                    stat = (task / "stat").read_text().rsplit(")", 1)[1].split()
+                    waits = (task / "wchan").read_text()
+                    call = (task / "syscall").read_text().split()[0]
+                    if stat[0] != "S" or task.name == str(app.child.pid) or int(stat[11]) > 50:
+                        print(f"  {task.name} {(task / 'comm').read_text().strip()} {stat[0]} in {waits}, call {call}, cpu {int(stat[11]) + int(stat[12])}", file=sys.stderr)
+                except OSError:
+                    pass
+        print("load", open("/proc/loadavg").read().strip(), file=sys.stderr, flush=True)
+
     # ---- the line to the script
 
     def answer(self):
@@ -396,6 +424,7 @@ class Desk:
                 said = "ok"
             except Exception as e:
                 said = f"{self.step}: {' '.join(words)}: {e if isinstance(e, Wrong) else repr(e)}"
+                self.doing()
             if said != "ok" and os.environ.get("WALK_SURVEY"):
                 print("wrong:", said, file=sys.stderr, flush=True)
                 said = "ok"
@@ -404,6 +433,7 @@ class Desk:
                 f.write(said.replace("\n", " ") + "\n")
 
 
+check_memory(out)
 desk = Desk()
 desk.serve()
 for name in ("ask", "answer"):
