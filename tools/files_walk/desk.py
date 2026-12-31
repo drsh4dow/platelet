@@ -348,24 +348,29 @@ class Desk:
     def do_signal(self, name, what):
         os.killpg(self.names[name].child.pid, getattr(signal, "SIG" + what))
 
+    def shells(self):
+        found = set()
+        for p in Path("/proc").glob("[0-9]*/exe"):
+            try:
+                if os.readlink(p) == "/tmp/shell":
+                    found.add(int(p.parent.name))
+            except OSError:
+                pass
+        return found
+
+    def do_signal_shell(self, what):
+        for pid in self.shells():
+            os.kill(pid, getattr(signal, "SIG" + what))
+
     def do_restart_shell(self):
         """Kills the shell, and waits until another one shows itself."""
-        def shells():
-            found = set()
-            for p in Path("/proc").glob("[0-9]*/exe"):
-                try:
-                    if os.readlink(p) == "/tmp/shell":
-                        found.add(int(p.parent.name))
-                except OSError:
-                    pass
-            return found
-        old = shells()
+        old = self.shells()
         if not old:
             raise Wrong("there is no shell")
         for pid in old:
             os.kill(pid, signal.SIGKILL)
         def ready():
-            now = shells()
+            now = self.shells()
             if not now or now & old or not self.look().get("shell_ready"):
                 raise Wrong(f"no other shell is ready: {now}, was {old}")
         self.until(ready, 15)
