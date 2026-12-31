@@ -76,6 +76,7 @@ def main():
         pump(0.7)
         note(f"Settings, {name}", "Settings")
         check("selected" in entry.states, f"{name} doesn't say that it is open")
+        check(program("Settings").children[0].name == f"Settings, {name}", f"the window doesn't say that {name} is open")
     check(seen >= 8, f"only {seen} pages were found")
     entry = next((c for _, c in program("Settings").walk() if c.name == "Appearance" and "Action" in c.offers), None)
     if entry:
