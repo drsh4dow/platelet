@@ -448,6 +448,14 @@ _Avoid_: Suggestions, completions, input popup
 A folder that people start from in Files: their home folder and the folders in it that have a fixed purpose, a mounted drive, or the Trash. A folder counts as in the nearest place above it.
 _Avoid_: Bookmark, shortcut, volume
 
+**Trash**:
+Where things wait that a person threw away in Files. The home folder has one and each other drive can have its own, in the layout that all Linux desktops share. Files shows them as one place. A thing goes back with **Restore**.
+_Avoid_: Bin, recycle bin, wastebasket
+
+**Delete for good**:
+Takes something away so that nothing can bring it back. Files does it only after a question that has Cancel chosen.
+_Avoid_: Erase, purge, permanently delete
+
 **File label**:
 The readable form of a file's name. The name itself is bytes that need not be text, so two files can have the same label. Platelet shows labels and finds files only by name.
 _Avoid_: Display name, title
