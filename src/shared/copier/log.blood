@@ -2,7 +2,7 @@ namespace copier
 
 /// The journal of one transfer. Who holds it open is the only one who may go on with the transfer, in every login. If it
 /// can't be written, because the drive with the home folder is full, the transfer goes on without.
-pub linear struct Log { id: transfers.Id, fd: Option<std.os.Fd>, path: str, at: u64 = 0 }
+pub linear struct Log { id: transfers.Id, fd: Option<std.os.Fd>, path: str, at: u64 = 0, is_whole: bool = true }
 
 fn Log.none(id: transfers.Id) -> Log { Log { id, fd: .None, path: "" } }
 
@@ -10,37 +10,63 @@ fn Log.is_open(l: Log) -> bool { l.fd.is_some() }
 
 fn is_log(name: str) -> bool { name.ends_with(transfer_link.JOURNALS) }
 
-/// Writes down what is to be done, on the drive when it returns.
-fn Log.create(folder: str, id: transfers.Id, order: transfers.Order) -> Log needs { std.sys.Fs, Volumes } {
-    let path = "$folder/${id.maker}-${id.number}${transfer_link.JOURNALS}"
+/// Writes down what is to be done, on the drive when it returns. `login` is the folder of the login that wants it. Whoever
+/// ordered it can have written that down already.
+fn Log.create(folder: str, id: transfers.Id, order: transfers.Order, login: str = "") -> Log needs { std.sys.Fs, Volumes } {
+    let path = transfer_link.journal_path(folder, id)
+    match move Log.take(path) {
+        .Taken(found, past) => {
+            if past.is_fresh && past.id == id && past.order == order { return found.begin(folder, order) }
+            found.close()
+            return Log.none(id)
+        }
+        .Held => return Log.none(id)
+        .Nothing => {}
+    }
     let .Ok(fd) = move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, OWN)) else { return Log.none(id) }
     // Whoever only looks holds it for a moment.
     let is_ours = for _ in 0..20u64 { if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { break true }; transfer_link.rest(1_000_000) } else { false }
     let head = transfers.journal_head()
     head.push_bytes(transfers.Entry.Ordered { id, order: order.clone() }.write().view_of())
+    head.push_bytes(transfers.Entry.For { login: login.clone() }.write().view_of())
+    let is_written = is_ours && (try std.sys.Fs.write_at(fd, 0, head.view_of())).is_ok()
+    let l = Log { id, fd: .Some(move fd), path, at: head.len() }
+    if !is_written { l.drop(); return Log.none(id) }
+    l.begin(folder, order)
+}
+
+/// Where everything of the order is, before anything is done.
+fn Log.begin(move l: Log, folder: str, order: transfers.Order) -> Log needs { std.sys.Fs, Volumes } {
+    let (id, out) = (l.id, std.bytes.Bytes.new())
     let (mounts, boot) = (Volumes.mounts(), Volumes.boot())
     let all = [order.into.clone()].to_vec()
     for g in order.groups() { all.push(g.folder.clone()) }
-    for i in 0..all.len() { head.push_bytes(transfers.Entry.Placed { folder: i.to_u32(), path: all[i].clone(), volume: transfers.Volume.of(mounts, boot, all[i]) }.write().view_of()) }
-    let is_safe = is_ours && head.len() <= transfers.JOURNAL && (try std.sys.Fs.write_at(fd, 0, head.view_of())).is_ok() && (try std.sys.Fs.sync(fd, .Stable)).is_ok()
-    let l = Log { id, fd: .Some(move fd), path, at: head.len() }
+    for i in 0..all.len() { out.push_bytes(transfers.Entry.Placed { folder: i.to_u32(), path: all[i].clone(), volume: transfers.Volume.of(mounts, boot, all[i]) }.write().view_of()) }
+    let end = l.at + out.len()
+    let is_safe = end <= transfers.JOURNAL && l.fd is .Some(fd) && (try std.sys.Fs.write_at(fd, l.at, out.view_of())).is_ok() && (try std.sys.Fs.sync(fd, .Stable)).is_ok()
     if !is_safe { l.drop(); return Log.none(id) }
+    l.at = end
     let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))
     l
 }
 
-/// One that another process left. `.None` if somebody else has it, or if nothing can be read of it.
-fn Log.open(path: str) -> Option<(Log, transfers.Past)> needs { std.sys.Fs } {
-    let fd = move (try std.sys.Fs.open(path, .ReadWriteNoFollow)).ok()?
-    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() { std.sys.Fs.close_quiet(move fd); return .None }
+/// What `Log.take` finds. `Held` if somebody works on it, or looks at it right now.
+linear enum Opened { Taken(Log, transfers.Past), Held, Nothing }
+
+/// One that another process left. Nothing if nothing can be read of it.
+fn Log.take(path: str) -> Opened needs { std.sys.Fs } {
+    let .Ok(fd) = move (try std.sys.Fs.open(path, .ReadWriteNoFollow)) else { return .Nothing }
+    // The shell looks at all of them when a login begins, and holds each for that long.
+    let is_ours = for _ in 0..20u64 { if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { break true }; transfer_link.rest(1_000_000) } else { false }
+    if !is_ours { std.sys.Fs.close_quiet(move fd); return .Held }
     let l = Log { id: transfers.Id {}, fd: .Some(move fd), path: path.clone() }
     let .Some(past) = l.read() else {
         // Its process ended before anything was begun, and the one who ordered it was never told that it was taken.
         if l.is_empty() { l.drop() } else { l.close() }
-        return .None
+        return .Nothing
     }
     l.id = past.id
-    .Some((move l, past))
+    .Taken(move l, past)
 }
 
 priv fn Log.is_empty(l: Log) -> bool needs { std.sys.Fs } { l.fd is .Some(fd) && (try std.sys.Fs.size(fd)) == .Ok(0) }
@@ -66,7 +92,8 @@ fn Log.read(mut l: Log) -> Option<transfers.Past> needs { std.sys.Fs } {
 fn Log.add(mut l: Log, e: transfers.Entry, is_firm: bool = false) -> bool needs { std.sys.Fs } {
     let .Some(fd) = l.fd else { return false }
     let out = e.write()
-    if l.at + out.len() > transfers.JOURNAL || (try std.sys.Fs.write_at(fd, l.at, out.view_of())).is_err() { return false }
+    // What isn't written down can't be undone, and the person would never hear which items those are.
+    if l.at + out.len() > transfers.JOURNAL || (try std.sys.Fs.write_at(fd, l.at, out.view_of())).is_err() { l.is_whole = false; return false }
     l.at += out.len()
     if is_firm { let _ = try std.sys.Fs.sync(fd, .Stable) }
     true
@@ -79,7 +106,7 @@ fn Log.note(mut l: Log, e: transfers.Entry, is_firm: bool = false) needs { std.s
 fn Log.note_end(mut l: Log, folder: u32, name: folders.Name, item: transfers.PastItem, now: Option<transfers.What>) needs { std.sys.Fs } {
     match now {
         .Some(.Copied) => l.note(.Copied { folder, name: name.clone(), called: name.clone(), copy: item.copy, of: item.of }, true)
-        .Some(.Shifted) => l.note(.Shifted { folder, name: name.clone() }, true)
+        .Some(.Shifted) => l.note(.Shifted { folder, name: name.clone(), called: name.clone(), now: item.copy, is_over: true }, true)
         .None => l.note(.Undone { folder, name: name.clone() }, true)
         .Some(_) => {}
     }
