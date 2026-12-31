@@ -432,6 +432,10 @@ _Avoid_: Multi-save, bulk save
 One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
 _Avoid_: Portal session, job
 
+**Document record**:
+What the desktop's document service remembers about one file or folder that a sandboxed app may use: its place on the disk, the app and its rights. The app reaches the file only by an address made from that record. It outlives the app and a login, until somebody takes it back.
+_Avoid_: Grant, export, permission entry
+
 **Engine**:
 The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.
 _Avoid_: IME, input method, IM
@@ -491,6 +495,14 @@ _Avoid_: Remove, clip
 **Item**:
 A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
 _Avoid_: Entry, object
+
+**Taken name**:
+An **item** whose name something in the folder has already. It waits, while the others go on, until a person says what becomes of it: **Keep both**, **Merge** for two folders, **Replace** for two files, or **Skip**.
+_Avoid_: Conflict, collision, duplicate
+
+**Replace**:
+To put a new version in the place of an old one. The old one goes to the **Trash** once the new one is whole. Where there is none, it goes only after a second question that has Cancel chosen.
+_Avoid_: Overwrite
 
 **Part**:
 A copy that isn't whole yet. It has a name that no person gives, or the final one on a drive that has no second names for files.

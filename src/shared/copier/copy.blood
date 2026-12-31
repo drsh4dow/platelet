@@ -38,6 +38,7 @@ pub linear struct Copy {
     /// Files in a row that the drive couldn't read.
     broken: u64 = 0
     moving: Moving = Moving {}
+    taken: Taken
     buffer: std.bytes.Bytes
 }
 
@@ -52,6 +53,7 @@ struct Frame {
     next: u64 = 0
     /// For a folder that was made here.
     made: Option<Made> = .None
+    how: How = .Ask
 }
 
 /// What the original of a folder was like, and the name that the copy got.
@@ -59,8 +61,8 @@ struct Made { of: std.sys.Stat, called: folders.Name }
 
 linear struct Pair { from: std.os.Fd, into: std.os.Fd }
 
-/// A file that is half copied.
-linear struct Open { from: std.os.Fd, to: std.os.Fd, before: std.sys.Stat, name: folders.Name, part: Vec<u8> }
+/// A file that is half copied. `is_own` if it has a name that nobody else would give.
+linear struct Open { from: std.os.Fd, to: std.os.Fd, before: std.sys.Stat, name: folders.Name, part: Vec<u8>, is_own: bool }
 
 @derive(Copy) pub enum Step {
     More
@@ -75,6 +77,8 @@ linear struct Open { from: std.os.Fd, to: std.os.Fd, before: std.sys.Stat, name:
     All(transfers.Block)
     /// Moving it would lose this.
     Ask(transfers.Details)
+    /// Something has its name. `is_final` if that can't go to the Trash, and a person asked for it.
+    Taken { is_final: bool }
 }
 
 /// Bytes between two looks at whether it is still wanted.
@@ -89,7 +93,7 @@ const BROKEN: u64 = 3
 const AGAIN: u64 = 50_000
 
 pub fn Copy.new(id: transfers.Id, order: transfers.Order) -> Copy {
-    Copy { id, sources: order.sources.clone(), into: order.into.clone(), moving: Moving { is_on: order.kind is .Move }, buffer: std.bytes.Bytes.new() }
+    Copy { id, sources: order.sources.clone(), into: order.into.clone(), moving: Moving { is_on: order.kind is .Move }, taken: Taken { out: std.Set.new<(u64, u64)>() }, buffer: std.bytes.Bytes.new() }
 }
 
 pub fn Copy.report(c: Copy) -> transfers.Report { c.report.clone() }
@@ -133,7 +137,7 @@ pub fn Copy.again(mut c: Copy, answer: Option<transfers.Act> = .None) {
     c.ahead = std.mem.replace(mut c.failed, [])
 }
 
-pub fn Copy.step(mut c: Copy) -> Step needs { std.sys.Fs, Traits, Marks, Shifts } {
+pub fn Copy.step(mut c: Copy) -> Step needs { std.sys.Fs, Traits, Marks, Shifts, Bins } {
     let went = try {
         match c.stage {
             .Begin => c.begin()?
@@ -143,7 +147,7 @@ pub fn Copy.step(mut c: Copy) -> Step needs { std.sys.Fs, Traits, Marks, Shifts 
         }
     }
     match went {
-        .Ok(()) => if !(c.stage is .Over) { .More } else if c.report.waiting > 0 { .Blocked(.Losses) } else { .Over }
+        .Ok(()) => if !(c.stage is .Over) { .More } else if !c.taken.list.is_empty() { .Blocked(.Taken) } else if c.report.waiting > 0 { .Blocked(.Losses) } else { .Over }
         .Err(.All(why)) => {
             c.end_check(false)
             c.drop_open()
@@ -155,6 +159,7 @@ pub fn Copy.step(mut c: Copy) -> Step needs { std.sys.Fs, Traits, Marks, Shifts 
         }
         .Err(.Item(why)) => { c.fail_item(why); .More }
         .Err(.Ask(without)) => { c.ask_first(without); .More }
+        .Err(.Taken { is_final }) => { c.ask_name(is_final); .More }
     }
 }
 
@@ -198,7 +203,7 @@ fn Copy.sweep_here(mut c: Copy) needs { std.sys.Fs } {
     if c.spent.is_empty() || c.frames.is_empty() { return }
     let all = std.mem.replace(mut c.spent, [])
     // The one that is still being written stays, for when it goes on.
-    if c.can_link && c.open.is_some() { let _ = try all.pop(); c.spent.push(c.parts) }
+    if c.open is .Some(o) && o.is_own && c.can_link { let _ = try all.pop(); c.spent.push(c.parts) }
     let left = if c.pair is .Some(p) { swept(p.into, c.id, all) } else { all }
     if !left.is_empty() { c.unswept.push((c.frames[c.frames.len() - 1].into.clone(), left)) }
 }
@@ -225,13 +230,16 @@ fn Copy.drop_open(mut c: Copy) needs { std.sys.Fs } {
     let .Some(o) = std.mem.replace(mut c.open, .None) else { return }
     c.report.bytes.done -= c.copied
     let is_gone = false
+    let own: Option<folders.FileId> = .None
     if c.pair is .Some(p) && (try std.sys.Fs.stat_fd(o.to)) is .Ok(ours) {
         let path = below(p.into, o.part)
+        own = .Some(id(ours))
         if (try std.sys.Fs.stat_os(path)) is .Ok(there) && id(there) == id(ours) { is_gone = (try std.sys.Fs.remove_os(path)).is_ok() }
     }
-    if !is_gone && !c.can_link && !c.frames.is_empty() {
+    if !is_gone && !o.is_own && !c.frames.is_empty() {
+        if own is .Some(ours) { c.taken.own.push(ours) }
         let f = c.frames[c.frames.len() - 1]
-        c.left.push(Left { from: f.from.clone(), into: f.into.clone(), original: o.name.clone(), name: o.part.clone() })
+        c.left.push(Left { from: f.from.clone(), into: f.into.clone(), original: o.name.clone(), name: o.part.clone(), how: f.how.clone() })
     }
     o.close()
 }
@@ -244,7 +252,7 @@ fn Copy.fail_item(mut c: Copy, why: transfers.Why) needs { std.sys.Fs } {
     let name = f.names[f.next].clone()
     c.report.failed += 1
     c.name_failure(name, why)
-    if c.failed.len() < AGAIN { c.failed.push(Frame { from: f.from.clone(), into: f.into.clone(), names: [name] }) }
+    if c.failed.len() < AGAIN { c.failed.push(Frame { from: f.from.clone(), into: f.into.clone(), names: [name], how: f.how.clone() }) }
     c.frames[c.frames.len() - 1].next += 1
 }
 
