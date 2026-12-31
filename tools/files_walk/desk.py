@@ -25,7 +25,6 @@ class App:
         self.words, self.child, self.log = words, child, log
         self.at, self.rest = 0, ""
         self.keys, self.commits, self.shown, self.entered, self.pointed = [], [], [], False, False
-        self.spot = (-1, -1)
         self.asked, self.acked, self.root, self.pending = None, None, None, {}
         self.buffers, self.buffer = {}, None
 
@@ -58,10 +57,6 @@ class App:
             self.entered = what == "enter"
         elif kind == "wl_pointer" and what in ("enter", "leave"):
             self.pointed = what == "enter"
-            if self.pointed:
-                self.spot = tuple(float(v) for v in args.split(",")[2:4])
-        elif kind == "wl_pointer" and what == "motion":
-            self.spot = tuple(float(v) for v in args.split(",")[1:3])
         elif kind == "xdg_wm_base" and what == "get_xdg_surface" and self.root is None:
             self.root = re.search(r"wl_surface[@#](\d+)", args)[1]
         elif kind == "xdg_toplevel" and what == "configure":
@@ -174,8 +169,15 @@ class Desk:
     # ---- the questions of the script
 
     def do_step(self, *words):
+        """All times are in milliseconds. `lasted` has the waiting and the pictures of the script in it."""
+        self.do_end()
         self.step, self.mark = " ".join(words), time.time()
-        self.steps.append({"step": self.step, "began": self.mark})
+        self.began = self.mark
+        self.steps.append({"step": self.step})
+
+    def do_end(self):
+        if self.steps:
+            self.steps[-1]["lasted"] = round((time.time() - self.began) * 1000)
 
     def do_now(self):
         """Right before an input: what comes after this moment comes from it."""
@@ -334,14 +336,13 @@ class Desk:
                 raise Wrong(f"{name} still has the pointer")
         self.until(holds)
 
-    def do_corner(self, name, across, down):
-        """The pointer is over this app, within 12 units of that corner: left or right, top or bottom."""
+    def do_over(self, name):
+        """The pointer is over this app and over no other, so a click would reach it there."""
         def holds():
-            w, app = self.window(name, self.look()), self.names[name]
-            x, y = app.spot
-            near = (x if across == "left" else w["w"] - x) <= 12 and (y if down == "top" else w["h"] - y) <= 12
-            if not app.pointed or not near:
-                raise Wrong(f"the pointer is {'at ' + str(app.spot) if app.pointed else 'not'} in {name}, which is {w['w']}x{w['h']} at {w['x']},{w['y']}")
+            self.look()
+            over = [n for n, a in self.names.items() if a.pointed and a.child.poll() is None]
+            if over != [name]:
+                raise Wrong(f"the pointer is over {over}, wanted {name}")
         self.until(holds)
 
     def do_signal(self, name, what):
