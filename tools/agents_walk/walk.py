@@ -42,7 +42,7 @@ def far(a, b):
 
 
 class Agents(Desk):
-    places = {"documents": (289, 110), "remark": (190, 177)}
+    places = {"documents": (289, 110), "remark": (190, 177), "power": (1363, 14)}
 
     def __init__(self, program, fault):
         super().__init__()

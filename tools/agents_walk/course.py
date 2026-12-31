@@ -204,10 +204,14 @@ class Course:
         if '"windows"' not in first.text:
             raise Lost(f"the first look: {first.text}")
         seen.did("returned")
-        for moment in ("disconnected", "resumed", "revoked"):
+        for moment in ("disconnected", "resumed", "sign", "revoked"):
             seen.turn(moment)
             if moment == "resumed":
                 self.back()
+            elif moment == "sign":
+                # The menu for the end of the session, and away again. The terminal it runs in had the keyboard.
+                self.call("click", x=seen.places["power"][0], y=seen.places["power"][1])
+                self.call("press", keys="Escape")
             else:
                 time.sleep(1.2)
                 seen.answers[moment] = self.once("look").text
