@@ -62,6 +62,10 @@ def main():
     bar = next(c for c in program().children if c.name == "Bar")
     hit = bar.call("Component", "GetAccessibleAtPoint", dbus.Int32(x + w // 2), dbus.Int32(y + h // 2), dbus.UInt32(1), signature="iiu")
     check(str(hit[1]) == power.path, "another control is where Power says it is")
+    heard.append("-- the reader opened the menu of Power, and the person presses Down")
+    step("menu")
+    f = focused()
+    check(f is not None and (f.role, f.name) == ("menu item", "Lock"), f"Down in a menu that the reader opened goes to {f and f.name}")
     power.press()
     check(until(lambda: find("menu item", "Lock") is None), "a second press didn't close the menu")
 

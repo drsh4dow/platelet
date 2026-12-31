@@ -11,6 +11,7 @@ A = "org.a11y.atspi."
 ROOT = "/org/a11y/atspi/accessible/root"
 STATES = {1: "active", 4: "checked", 8: "enabled", 10: "expanded", 11: "focusable", 12: "focused", 16: "modal", 23: "selected", 25: "showing", 41: "checkable"}
 heard, problems, walk = [], [], []
+dead = set()
 bus = None
 
 
@@ -80,6 +81,13 @@ class Control:
     def press(self):
         return bool(self.call("Action", "DoAction", dbus.Int32(0), signature="i"))
 
+    def act(self, name):
+        """The action called so, or False."""
+        names = [str(a[0]) for a in self.call("Action", "GetActions")] if "Action" in self.offers else []
+        return name in names and bool(self.call("Action", "DoAction", dbus.Int32(names.index(name)), signature="i"))
+
+    value = property(lambda c: float(c.get("Value", "CurrentValue")), lambda c, to: c.thing.Set(A + "Value", "CurrentValue", dbus.Double(to, variant_level=1), dbus_interface="org.freedesktop.DBus.Properties", timeout=3))
+
     def walk(self, depth=0):
         yield depth, self
         for c in self.children:
@@ -107,6 +115,10 @@ def on_event(*args, member=None, path=None, interface=None, sender=None):
     if not (interface or "").startswith(A + "Event.") or len(args) < 4:
         return
     detail, first, value = str(args[0]), int(args[1]), args[3]
+    # Readers such as Orca go on thinking that a dead one is dead.
+    check((sender, path) not in dead, f"{path} is dead and says {member} {detail}")
+    if member == "StateChanged" and detail == "defunct" and first:
+        dead.add((sender, path))
     line = f"{member} {detail} {first} {value if isinstance(value, str) else ''}".strip()
     if member == "StateChanged" and detail == "focused" and first:
         try:
