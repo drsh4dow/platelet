@@ -421,7 +421,7 @@ A button, field, list or text inside a window, as its app describes it on the ac
 _Avoid_: Widget, element, node
 
 **File chooser**:
-The window in which a person picks files for an app that asked through the desktop portal. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
 **Chooser request**:
@@ -465,8 +465,16 @@ To let go of a mounted drive so that it can be pulled out: everything is written
 _Avoid_: Unmount, safely remove, detach
 
 **Transfer**:
-One order to copy files into a folder, from the moment it is given until a person takes it off the list. A single process per login makes them one after the other. It goes on without the window that ordered it.
+One order to copy or **move** files into a folder, from the moment it is given until a person takes it off the list. A single process per login makes them one after the other. It goes on without the window that ordered it.
 _Avoid_: Operation, job, task
+
+**Move**:
+A **transfer** whose originals go. Each goes only after its copy is whole, flushed and confirmed by the drive. If that can't be shown, both stay. On one drive nothing is copied: the file only gets another place.
+_Avoid_: Cut and paste, relocate
+
+**Cut**:
+To mark files for a **move**. They stay where they are, and look pale, until a person pastes them somewhere or copies something else.
+_Avoid_: Remove, clip
 
 **Item**:
 A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
