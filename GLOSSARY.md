@@ -16,6 +16,14 @@ _Avoid_: Normal window, always-on-top window
 A **floating window** that a person dragged to an edge or corner of a monitor, so that it fills that half or quarter. It has no neighbours to resize and keeps its earlier size for when it is pulled away.
 _Avoid_: Tiled window, docked window
 
+**Window trim**:
+What Platelet draws around the picture of a **floating window**: round corners, a thin line and two soft shadows, or only the shadows if the app rounds its own corners. It belongs to the desktop, never to the window's own picture, and nobody can click it.
+_Avoid_: Decoration, border, frame
+
+**Tile line**:
+The one thin line where two **tiled windows** meet. It lies inside the left or upper one, and there is none at the edge of the monitor or beside the bar.
+_Avoid_: Gap, gutter
+
 **Snap area**:
 The half or quarter of a monitor, or at the top edge all of it, clear of panels, that a window would fill if the person let go of it now. It is marked under that window and over all others for as long as that is so.
 _Avoid_: Drop zone, preview window
@@ -362,6 +370,10 @@ _Avoid_: Agent screenshot, inspection, recording
 **Pairing**:
 A named link between a local integration and one account. Platelet checks the integration’s credential on each connection and remembers the person’s approval across logins until they revoke it.
 
+**Harness**:
+A program that runs AI agents, such as OpenCode. Settings adds one entry to its own settings, so that it starts Platelet’s bridge. A **pairing** then stands for all its agents, projects and plugins.
+_Avoid_: Client, provider, agent app
+
 **Interruption**:
 Anything that stops every integration at once: a lock, a pause, no monitor, a new or lost shell, or logout. The **compositor** numbers them. Connections and approvals outlive one, but work that began before it never resumes. Integrations may act again once it is over and the shell’s disconnect control works, even while a fullscreen window hides the bar.
 _Avoid_: Suspension, pause
@@ -382,8 +394,12 @@ _Avoid_: Working, busy, active
 One window as an integration last saw it: its identity, workspace, place and state. An action on a window that has changed since is refused, and the integration has to look again.
 _Avoid_: Handle, snapshot, window ID
 
+**App control**:
+A button, field, list or text inside a window, as its app describes it on the accessibility bus. An integration names one by its place there and a mark of its role and name. Once either changed, or it is in another window, the name is stale.
+_Avoid_: Widget, element, node
+
 **File chooser**:
-The window of the **shell** in which a person picks files for an app that asked through the desktop portal. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
 **Chooser request**:

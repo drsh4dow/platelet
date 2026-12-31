@@ -1,0 +1,137 @@
+namespace disk
+
+/// Gives a file or folder another name on its drive, and never writes over what has that name already. A drive that
+/// can't promise this refuses, and nothing takes the place of it.
+pub service Renames { fn rename(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } }
+
+/// Renames nothing. It stands here until the one for the kernel's call may.
+pub layer NoRenames: Renames { fn rename(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: "" } } }
+
+/// Makes the changes that are ordered, on a thread of its own. Close the orders to end it. A change that a disk holds
+/// can't be ended, as with `work`.
+pub fn change(slot: std.sync.Mutex<folders.Slot>, orders: std.sync.Channel<()>) needs { std.sys.Fs, Renames } {
+    while (try std.sync.Channel.recv(orders)) is .Ok(_) {
+        while slot.with({ mut s => s.take() }) is .Some(edit) {
+            let result = try make(edit)
+            slot.with { mut s => s.end(result) }
+        }
+    }
+}
+
+/// `folders.Edits` on the disks of this computer.
+pub layer LiveEdits(slot: view std.sync.Mutex<folders.Slot>, orders: view std.sync.Channel<()>): folders.Edits {
+    fn start(edit: folders.Edit) fails { folders.Refusal } {
+        slot.with { mut s => s.start(edit)? }
+        let _ = orders.try_send(())
+    }
+    fn ended() -> Option<Result<folders.Done, folders.Why>> { slot.with { mut s => s.ended() } }
+}
+
+priv fn make(edit: folders.Edit) -> folders.Done needs { std.sys.Fs, Renames } fails { folders.Why } {
+    let spot = edit.folder()
+    let fd = open_spot(spot)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let around = stamp(std.sys.Fs.stat_fd(fd) catch { e => fail why(e.kind) })
+    if around.id != spot.id { fail .NoFolder }
+    // The kernel's own name for the open folder, which stays right when the path leads elsewhere.
+    let here = std.path.OsPath.from_str("/proc/self/fd/${fd.borrow().raw_fd()}")
+    let done = match edit {
+        .Create { name, .. } => create(here, spot, name)?
+        .Rename { name, id: seen, to, .. } => {
+            let was = seen_at(here, name)?
+            if was.id != seen { fail .Changed }
+            rename(here, name, to, was, { now => .Some(.Renamed { folder: spot.clone(), name: to.clone(), before: name.clone(), stamp: now }) })?
+        }
+        .Undo(.Renamed { name, before, stamp: left, .. }) => {
+            let was = seen_at(here, name)?
+            if was != left { fail .Changed }
+            rename(here, name, before, was, { _now => .None })?
+        }
+        .Undo(.Created { name, stamp: left, .. }) => remove(here, name, left)?
+    }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) { done.touched.push((around, stamp(st))) }
+    done
+}
+
+priv fn open_spot(spot: folders.Spot) -> std.os.Fd needs { std.sys.Fs } fails { folders.Why } {
+    // Opening a device can do something, so nothing but a folder is opened.
+    let st = std.sys.Fs.stat_follow_os(spot.path) catch { e => fail no_folder(e.kind) }
+    if st.kind != .Dir || id(st) != spot.id { fail .NoFolder }
+    std.sys.Fs.open_os(spot.path, .ReadNonBlock) catch { e => fail no_folder(e.kind) }
+}
+
+priv fn no_folder(kind: std.sys.IoKind) -> folders.Why { match kind { .NotFound | .NotDir => .NoFolder, _ => why(kind) } }
+
+priv fn stamp(st: std.sys.Stat) -> folders.Stamp { folders.Stamp { id: id(st), size: st.len, modified: st.modified.ns, changed: st.changed.ns } }
+
+/// Of what has this name now, also for a link.
+priv fn seen_at(here: std.path.OsPath, name: folders.Name) -> folders.Stamp needs { std.sys.Fs } fails { folders.Why } {
+    stamp(std.sys.Fs.stat_os(name.path_in(here)) catch { e => fail why(e.kind) })
+}
+
+/// What a change left. `.None` if nobody can say, and then nobody can undo it.
+priv fn left(here: std.path.OsPath, name: folders.Name) -> Option<folders.Entry> needs { std.sys.Fs } {
+    match try known(folders.Entry { name: name.clone(), kind: .Special }, here) {
+        .Ok(.Some(e)) => if e.id == (folders.FileId {}) { .None } else { .Some(e) }
+        _ => .None
+    }
+}
+
+priv fn create(here: std.path.OsPath, spot: folders.Spot, name: folders.Name) -> folders.Done needs { std.sys.Fs } fails { folders.Why } {
+    // The kernel refuses a name that is taken. The settings of the login take away rights, as for every program.
+    std.sys.Fs.create_dir_mode_os(name.path_in(here), 0o777) catch { e => fail no_folder(e.kind) }
+    let .Some(e) = left(here, name) else { return folders.Done {} }
+    folders.Done { deed: .Some(.Created { folder: spot.clone(), name: name.clone(), stamp: e.stamp() }), entry: .Some(e) }
+}
+
+priv fn rename(here: std.path.OsPath, name: folders.Name, to: folders.Name, was: folders.Stamp, deed: (folders.Stamp) -> Option<folders.Deed>) -> folders.Done needs { std.sys.Fs, Renames } fails { folders.Why } {
+    Renames.rename(name.path_in(here), to.path_in(here)) catch { e => fail why(e.kind) }
+    let gone: Option<folders.Name> = .Some(name.clone())
+    let .Some(e) = left(here, to) else { return folders.Done { gone } }
+    let now = e.stamp()
+    folders.Done { deed: deed(now), gone, entry: .Some(e), touched: [(was, now)] }
+}
+
+/// Takes away a folder that nobody has used since.
+priv fn remove(here: std.path.OsPath, name: folders.Name, left: folders.Stamp) -> folders.Done needs { std.sys.Fs } fails { folders.Why } {
+    let now = seen_at(here, name)?
+    if now.id != left.id { fail .Changed }
+    if now != left { fail if is_empty(name.path_in(here)) { folders.Why.Changed } else { folders.Why.NotEmpty } }
+    // With `/` at its end the kernel takes away a folder only, and it refuses one that isn't empty. So nothing is lost
+    // if something else came here a moment ago.
+    std.sys.Fs.remove_os(folder_only(name.path_in(here))) catch { e => fail if e.kind is .NotDir { folders.Why.Changed } else { why(e.kind) } }
+    folders.Done { gone: .Some(name.clone()) }
+}
+
+fn folder_only(path: std.path.OsPath) -> std.path.OsPath {
+    let all = path.view_of().to_vec()
+    all.push('/')
+    std.path.OsPath.from_bytes(all)
+}
+
+/// What can't be read counts as empty.
+priv fn is_empty(folder: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = move (try std.sys.Fs.open_os(folder, .ReadNonBlockNoFollow)) else { return true }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(all) = try std.sys.Fs.list_lossless("/proc/self/fd/${fd.borrow().raw_fd()}") else { return true }
+    all.entries.is_empty() && all.invalid.is_empty()
+}
+
+fn why(kind: std.sys.IoKind) -> folders.Why {
+    match kind {
+        .NotFound => .Missing
+        .Exists => .Taken
+        .NotEmpty => .NotEmpty
+        .Denied | .NotPermitted => .Denied
+        .Invalid => .Unfit
+        .TimedOut | .BrokenPipe => .Disconnected
+        .Other { code } => {
+            for (number, reason) in REASONS { if number == code { return reason } }
+            if problem(kind) == .Disconnected { .Disconnected } else { .Other(code) }
+        }
+        _ => .Other(0)
+    }
+}
+
+/// ENOSPC, EDQUOT, EROFS, ENAMETOOLONG, ENOSYS, EILSEQ and EOPNOTSUPP. `std` has no names for these.
+priv const REASONS: [(i32, folders.Why); 7] = [(28, .Full), (122, .Full), (30, .ReadOnly), (36, .TooLong), (38, .Unfit), (84, .Unfit), (95, .Unfit)]
