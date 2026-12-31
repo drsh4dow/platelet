@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
-# The parts share nothing but the stand-ins, so they run at the same time.
+# The parts share nothing but the stand-ins, so they run at the same time. With arguments only the parts they name.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 sh "$repo/src/compositor/platelet/session/cleanup_test.sh" || exit 1
@@ -307,13 +307,14 @@ DESTDIR= FAIL=1 "$repo/install.sh" > "$work/said" 2>&1
 check "nobody is asked for a password before the build is done" no says "sudo was asked"
 }
 
-parts='plain rollback changed neighbours foreign broken words'
+parts=${*:-plain rollback changed neighbours foreign broken words}
 for part in $parts; do
     (
         trap - EXIT
         work=$base/$part
-        mkdir "$work"
+        mkdir "$work" || exit 1
         "part_$part" > "$base/$part.said" 2>&1
+        [ "$?" != 127 ] || exit 1
         exit $failed
     ) &
     eval "pid_$part=$!"
