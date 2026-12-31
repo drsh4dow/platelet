@@ -11,6 +11,7 @@ A = "org.a11y.atspi."
 ROOT = "/org/a11y/atspi/accessible/root"
 STATES = {1: "active", 4: "checked", 8: "enabled", 10: "expanded", 11: "focusable", 12: "focused", 16: "modal", 23: "selected", 25: "showing", 41: "checkable"}
 heard, problems, walk = [], [], []
+dead = set()
 bus = None
 
 
@@ -114,6 +115,10 @@ def on_event(*args, member=None, path=None, interface=None, sender=None):
     if not (interface or "").startswith(A + "Event.") or len(args) < 4:
         return
     detail, first, value = str(args[0]), int(args[1]), args[3]
+    # Readers such as Orca go on thinking that a dead one is dead.
+    check((sender, path) not in dead, f"{path} is dead and says {member} {detail}")
+    if member == "StateChanged" and detail == "defunct" and first:
+        dead.add((sender, path))
     line = f"{member} {detail} {first} {value if isinstance(value, str) else ''}".strip()
     if member == "StateChanged" and detail == "focused" and first:
         try:
