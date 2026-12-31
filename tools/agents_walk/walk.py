@@ -42,7 +42,7 @@ def far(a, b):
 
 
 class Agents(Desk):
-    places = {"documents": (289, 110), "remark": (190, 177)}
+    places = {"documents": (289, 110), "remark": (190, 177), "power": (1363, 14)}
 
     def __init__(self, program, fault):
         super().__init__()
@@ -191,6 +191,20 @@ class Agents(Desk):
         words = sum(sum(p.at(px, py)) > 420 for py in range(y - 40, y + 45) for px in range(x - 190, x + 190))
         if missing or words < 1000:
             raise Wrong(f"no question can be seen: {', '.join(missing) or 'every part'} missing or empty, {words} light places")
+
+    def do_menu(self, state, path):
+        """The bar's menu for integrations is a card at the right edge, where only the wallpaper is behind it."""
+        p = Picture(path)
+        there = [far(p.at(p.w - 12, y), (30, 30, 46)) <= 2 for y in (60, 80, 110)]
+        if there != [state == "open"] * 3:
+            raise Wrong(f"the menu isn't {state} in {path}: {there}")
+
+    def do_sign(self, path):
+        """The bar shows its sign for integrations as long as one is connected, also without a window of the harness."""
+        p = Picture(path)
+        light = sum(sum(p.at(x, y)) > 420 for y in range(4, 25) for x in range(p.w - 160, p.w - 136))
+        if (light > 20) != (self.client.leaves > 0):
+            raise Wrong(f"{light} light places where the sign is, and {self.client.leaves} bridges are left")
 
     def do_there(self, path, *absent):
         self.until_file(HOME / path)

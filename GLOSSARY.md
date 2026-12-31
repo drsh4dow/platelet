@@ -432,6 +432,10 @@ _Avoid_: Handle, snapshot, window ID
 A button, field, list or text inside a window, as its app describes it on the accessibility bus. An integration names one by its place there and a mark of its role and name. Once either changed, or it is in another window, the name is stale.
 _Avoid_: Widget, element, node
 
+**Screen reader**:
+A program that says aloud what is on the screen and what changes there. The **shell** and our apps tell it about their controls while one is on, and only the lock while the session is locked. A remark is news that it reads out although the keyboard is elsewhere.
+_Avoid_: Assistive technology, accessibility client
+
 **File chooser**:
 The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
