@@ -290,6 +290,18 @@ _Avoid_: Screen recording, video
 Running the desktop decisions again from the observations in a **session trace** and comparing the results with the original decisions.
 _Avoid_: Video playback
 
+**Simulated day**:
+Eight awake hours of one session on a clock that exists only in memory, made from a seed. The compositor, the shell and Files are the real ones, and everything around them is simulated. Suspension is not part of the eight hours.
+_Avoid_: Soak test, stress test
+
+**Chapter**:
+One piece of work in a **simulated day**, such as putting a window away and bringing it back. It ends when its result can be seen, and leaves the desk as it found it.
+_Avoid_: Step, scenario
+
+**Checkpoint**:
+A moment of a **simulated day** when nothing is under way, at which everything that the desktop holds is counted. With the same windows open, every checkpoint has the same counts.
+_Avoid_: Snapshot
+
 **Hardware layer**:
 An image that the display hardware places on a monitor by itself. **Direct display** puts a window's own image in one. It has nothing to do with a **layer**.
 _Avoid_: Layer, plane, overlay
@@ -424,9 +436,17 @@ _Avoid_: Widget, element, node
 The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
+**Batch save**:
+Several files that an app writes into one folder under names of its own. A person chooses the folder in a **file chooser**, and says for each name that is taken whether the file there may be replaced. Otherwise that file gets the next free name. The app hears one address for each name, in its own order, or none at all.
+_Avoid_: Multi-save, bulk save
+
 **Chooser request**:
 One app's wish for a **file chooser**, from its arrival to its single answer. Requests for the same window wait in one line, and the rest don't wait for each other. None outlives a lock, a suspend, the shell or the bus.
 _Avoid_: Portal session, job
+
+**Document record**:
+What the desktop's document service remembers about one file or folder that a sandboxed app may use: its place on the disk, the app and its rights. The app reaches the file only by an address made from that record. It outlives the app and a login, until somebody takes it back.
+_Avoid_: Grant, export, permission entry
 
 **Engine**:
 The program that turns keys into text for languages that need more than one key per character. It reaches Platelet over a private connection that no app can open.
@@ -443,6 +463,14 @@ _Avoid_: Suggestions, completions, input popup
 **Place**:
 A folder that people start from in Files: their home folder and the folders in it that have a fixed purpose, a mounted drive, or the Trash. A folder counts as in the nearest place above it.
 _Avoid_: Bookmark, shortcut, volume
+
+**Trash**:
+Where things wait that a person threw away in Files. The home folder has one and each other drive can have its own, in the layout that all Linux desktops share. Files shows them as one place. A thing goes back with **Restore**.
+_Avoid_: Bin, recycle bin, wastebasket
+
+**Delete for good**:
+Takes something away so that nothing can bring it back. Files does it only after a question that has Cancel chosen.
+_Avoid_: Erase, purge, permanently delete
 
 **File label**:
 The readable form of a file's name. The name itself is bytes that need not be text, so two files can have the same label. Platelet shows labels and finds files only by name.
@@ -476,9 +504,21 @@ _Avoid_: Cut and paste, relocate
 To mark files for a **move**. They stay where they are, and look pale, until a person pastes them somewhere or copies something else.
 _Avoid_: Remove, clip
 
+**Journal**:
+What is written down of one **transfer** while it runs: the order, which drives it was for, and what is done. It is still there after a crash or the next login, so the transfer can go on when a person says so.
+_Avoid_: Log, checkpoint, mark
+
 **Item**:
 A file, folder or link that a transfer handles. A folder counts as one, and everything in it counts too.
 _Avoid_: Entry, object
+
+**Taken name**:
+An **item** whose name something in the folder has already. It waits, while the others go on, until a person says what becomes of it: **Keep both**, **Merge** for two folders, **Replace** for two files, or **Skip**.
+_Avoid_: Conflict, collision, duplicate
+
+**Replace**:
+To put a new version in the place of an old one. The old one goes to the **Trash** once the new one is whole. Where there is none, it goes only after a second question that has Cancel chosen.
+_Avoid_: Overwrite
 
 **Part**:
 A copy that isn't whole yet. It has a name that no person gives, or the final one on a drive that has no second names for files.

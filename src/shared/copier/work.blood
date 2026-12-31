@@ -4,28 +4,30 @@ namespace copier
 /// a thread.
 pub const WORKERS: u64 = 4
 
-/// Where something half copied is right now, for whoever clears up if this process ends without a word.
-pub service Marks {
-    /// `name` is about to be written in `folder`. `is_ours` is true for a name that nobody else would give.
-    fn mark(id: transfers.Id, folder: std.path.OsPath, name: [u8], is_ours: bool)
-    fn unmark(id: transfers.Id)
-}
+/// What the threads share: which transfer may run, those that rest half done, and the journals of those that nobody
+/// worked for yet. `is_old` tells which of them another process wrote.
+pub linear struct Bench { ledger: transfers.Ledger, resting: Vec<Copy>, waiting: Vec<Kept> }
 
-/// What the threads share: which transfer may run, and those that rest half done.
-pub linear struct Bench { ledger: transfers.Ledger, resting: Vec<Copy> }
+linear struct Kept { log: Log, is_old: bool }
 
-pub fn Bench.new(move ledger: transfers.Ledger) -> Bench { Bench { ledger, resting: Vec.new_linear<Copy>() } }
+pub fn Bench.new(move ledger: transfers.Ledger) -> Bench { Bench { ledger, resting: Vec.new_linear<Copy>(), waiting: Vec.new_linear<Kept>() } }
 
 pub fn Bench.close(move b: Bench) needs { std.sys.Fs } {
-    let Bench { resting, .. } = move b
+    let Bench { resting, waiting, .. } = move b
     resting.drain_with { move c => c.close() }
+    waiting.drain_with { move k => k.close(false) }
+}
+
+fn Kept.close(move k: Kept, is_over: bool) needs { std.sys.Fs } {
+    let Kept { log, .. } = move k
+    if is_over { log.drop() } else { log.close() }
 }
 
 /// Orders for the threads. Close it to end them. One that a drive holds goes on until the drive answers.
 pub fn orders() -> std.sync.Channel<()> { std.sync.Channel.new<()>(WORKERS) }
 
 /// Copies on a thread of its own. There have to be `WORKERS` of them.
-pub fn work(bench: std.sync.Mutex<Bench>, orders: std.sync.Channel<()>) needs { std.sys.Fs, Traits, Marks, Shifts } {
+pub fn work(bench: std.sync.Mutex<Bench>, orders: std.sync.Channel<()>) needs { std.sys.Fs, Traits, Volumes, Shifts, Bins } {
     while (try std.sync.Channel.recv(orders)) is .Ok(_) {
         while bench.with({ mut b => b.ledger.take() }) is .Some(job) { run(bench, job) }
     }
@@ -36,20 +38,48 @@ fn Bench.rested(mut b: Bench, id: transfers.Id) -> Option<Copy> {
     .None
 }
 
+priv fn Bench.journal(mut b: Bench, id: transfers.Id) -> Option<Kept> {
+    for i in 0..b.waiting.len_linear() { if b.waiting.view_linear()[i].log.id == id { return b.waiting.try_remove(i) } }
+    .None
+}
+
 /// Drops what is kept for a transfer that nobody can ask for any more.
 fn Bench.tidy(mut b: Bench) needs { std.sys.Fs } {
     for _ in 0..b.resting.len_linear() {
         let .Some(c) = move b.resting.try_remove(0) else { return }
-        if b.ledger.knows(c.id) { b.resting.push_linear(move c) } else { c.close() }
+        if b.ledger.knows(c.id) { b.resting.push_linear(move c) } else { c.close(true) }
+    }
+    for _ in 0..b.waiting.len_linear() {
+        let .Some(k) = move b.waiting.try_remove(0) else { return }
+        if b.ledger.knows(k.log.id) { b.waiting.push_linear(move k) } else { k.close(true) }
     }
 }
 
-fn run(bench: std.sync.Mutex<Bench>, job: transfers.Work) needs { std.sys.Fs, Traits, Marks, Shifts } {
-    let rested = bench.with { mut b => b.rested(job.id) }
-    let c = match move rested { .Some(c) => move c, .None => Copy.new(job.id, job.order) }
-    if job.is_wanted { c.again(job.answer) }
+/// What a person decided about names that are taken, also while something else is copied.
+priv fn Copy.take_up(mut c: Copy, bench: std.sync.Mutex<Bench>) needs { std.sys.Fs, Bins } { for a in bench.with({ mut b => b.ledger.settled(c.id) }) { c.settle_names(a) } }
+
+/// The transfer as somebody left it, or a new one.
+priv fn taken_up(bench: std.sync.Mutex<Bench>, job: transfers.Work) -> Copy needs { std.sys.Fs, Bins } {
+    if move bench.with({ mut b => b.rested(job.id) }) is .Some(c) {
+        c.chosen = job.folder.clone()
+        if !job.is_wanted { return c }
+        // First, because an answer about a name is no wish to try again what failed.
+        c.take_up(bench)
+        c.again(job.answer)
+        // Whatever stands there now isn't what it had open.
+        return if c.is_cut_off && c.log.is_open() && !c.stands() { c.renewed() } else { c }
+    }
+    let .Some(kept) = move bench.with({ mut b => b.journal(job.id) }) else { return Copy.new(job.id, job.order) }
+    let Kept { log, is_old } = move kept
+    if is_old && log.read() is .Some(past) { return Copy.resumed(move log, past) }
+    Copy.logged(move log, transfers.Past.of(job.id, job.order))
+}
+
+fn run(bench: std.sync.Mutex<Bench>, job: transfers.Work) needs { std.sys.Fs, Traits, Volumes, Shifts, Bins } {
+    let c = taken_up(bench, job)
     while true {
-        let wish = if job.is_wanted { bench.with { mut b => b.ledger.tell(job.id, c.report, std.perf.now_ns()) } } else { transfers.Wish.Quit }
+        c.take_up(bench)
+        let wish = if job.is_wanted { bench.with { mut b => b.ledger.tell(job.id, c.report(), std.perf.now_ns()) } } else { transfers.Wish.Quit }
         let end: transfers.End = match wish {
             .Quit => { c.quit(); .Cleared }
             .Rest => { c.rest(); .Rested }
@@ -59,15 +89,14 @@ fn run(bench: std.sync.Mutex<Bench>, job: transfers.Work) needs { std.sys.Fs, Tr
                 .Over => .Done
             }
         }
-        // One that rests in the middle of a file keeps its mark.
-        if c.open.is_none() { Marks.unmark(job.id); c.marked = std.path.OsPath.new() }
         let report = c.report()
-        let is_kept = !(end is .Cleared) && !(end is .Done && report.failed == 0)
-        if !is_kept {
-            c.close()
+        let is_over = end is .Cleared || end is .Done && report.failed == 0
+        if is_over {
+            c.close(true)
             bench.with { mut b => b.ledger.leave(job.id, end, report) }
             return
         }
+        if end is .Done { c.note_end(job.order.kind) }
         bench.with { mut b =>
             b.resting.push_linear(move c)
             b.ledger.leave(job.id, end, report)
@@ -75,4 +104,15 @@ fn run(bench: std.sync.Mutex<Bench>, job: transfers.Work) needs { std.sys.Fs, Tr
         return
     }
     c.close()
+}
+
+/// Everything was tried, and what failed can be tried again, also after the next login.
+priv fn Copy.note_end(mut c: Copy, kind: transfers.Kind) needs { std.sys.Fs } {
+    let r = c.report()
+    let from = if c.places.len() > 1 { c.places[1].path.clone() } else { std.path.OsPath.new() }
+    let told = transfers.Transfer {
+        id: c.id, kind, from, into: c.places[0].path.clone(), phase: .Done, items: r.items, bytes: r.bytes, is_counted: r.is_counted
+        failed: r.failed, failures: r.failures.clone(), lossy: r.lossy, losses: r.losses.clone(), is_kept: true
+    }
+    c.log.note(.Ended { told }, true)
 }
