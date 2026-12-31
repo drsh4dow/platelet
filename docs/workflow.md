@@ -21,10 +21,10 @@ One [command](../tools/verdict) runs every mandatory offline check. Keep its fol
 tools/verdict /dev/shm/platelet-check --base "$(git merge-base main HEAD)"
 ```
 
-- **A new folder: from nothing**, about 8 minutes. Everything runs. Do this once per checkout, before you finish and after changes to manifests, assets, locks or scripts.
-- **The same folder again: your edit**, about 1 minute, 1.5 for Core. It compares with the last run that passed there, runs every test that the changed sources can reach, and builds and inspects what they can change. The other tests keep their result. The report names each.
+- **A new folder: from nothing**, about 7.5 minutes on a quiet machine and 12 beside two other builds. Everything runs. Do this once per checkout, before you finish and after changes to manifests, assets, locks or scripts.
+- **The same folder again: your edit**, under a minute for an app or the bar and 1.5 for Core, or up to twice that beside other builds. It compares with the last run that passed there, runs every test that the changed sources can reach, and builds and inspects what they can change. The other tests keep their result. The report names each.
 - An edit never runs 33 long Core walks. It says how many are waiting. Before a merge they need a pass from nothing: use a new folder.
-- A failed run changes nothing: fix it and run again. `verdict.json` in the folder has the reasons. The logs are beside it.
+- A failed run changes nothing: fix it and run again. `verdict.json` in the folder has the reasons. The logs are beside it. On a crowded machine add `--limit 1800`: after 900 s a run stops and fails.
 - Two of the simulated days are chosen by the source, so a new edit can meet an old fault. The log gives the seed to repeat it.
 - After changing the command itself, run `tools/test-verdict`. A test that reads sources as text belongs in `READERS`.
 
