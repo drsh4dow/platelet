@@ -1,0 +1,383 @@
+namespace copier
+
+/// Writes other bytes into the same file, as many as before, and gives it its time again. Programs for locked containers do
+/// that, so that nobody sees when one was used.
+priv fn write_unseen(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(file)?
+    let fd = std.sys.Fs.open(file, .ReadWriteNoFollow)?
+    let went = try std.sys.Fs.write_at(fd, 0, std.bytes.of_str(text))
+    std.sys.Fs.close_quiet(move fd)
+    assert went == .Ok(st.len)
+    std.sys.Fs.set_times(file, .Omit, .At(st.modified))?
+}
+
+test "an undo leaves a copy that was written to since, also if its size and time say nothing of it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("unseen")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        for n in ["a", "b", "c"] { std.sys.write_text("$root/from/$n", "text $n")? }
+        let before = seen("$root/from")?
+        let left = provide { TwoVolumes(root.clone()), TwoDrives } { there_and_back(root, .Copy, ["a", "b", "c"]) { => assert (try write_unseen("$root/into/b", "TEXT b")).is_ok() } }
+        assert left == [("b", .Original)] && seen("$root/from")? == before
+        assert [e.name.clone() for e in std.sys.Fs.list("$root/into")?] == ["b"] && std.sys.Fs.read_text("$root/into/b")? == "TEXT b"
+    }
+}
+
+/// There is no Trash, and somebody saves the old file once more before that is known.
+priv layer SavedLate(root: str): Bins needs { std.sys.Fs } {
+    fn check(_folder: folders.Spot) fails { folders.Why } { fail .NoTrash }
+    fn throw(_folder: folders.Spot, _name: folders.Name, _of: folders.FileId) -> folders.Thrown fails { folders.Why } {
+        assert (try write_unseen("$root/into/a", "saved")).is_ok()
+        fail .NoTrash
+    }
+    fn put_back(_thrown: folders.Thrown) fails { folders.Why } {}
+}
+
+test "a file that is saved in the last moment isn't replaced for good, and is asked about again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        for (kind, is_near) in [(transfers.Kind.Copy, false), (.Move, false), (.Move, true)] {
+            let dir = scratch("late")?
+            defer { let _ = try dir.close() }
+            let root = dir.path().clone()
+            folders_in(root)?
+            std.sys.write_text("$root/from/a", "the new one")?
+            std.sys.write_text("$root/into/a", "older")?
+            let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/a")], into: path("$root/into"), kind })
+            provide { NoVolumes, SavedLate(root.clone()), LooksFirst } {
+                if is_near { provide { Exact } { ask_and_replace(mut c) } } else { provide { NoRenames, Exact } { ask_and_replace(mut c) } }
+            }
+            let asked = c.report().clash
+            provide { NoVolumes, NoRenames, Exact, PlainBins(root.clone()) } { c.quit() }
+            c.close()
+            assert std.sys.Fs.read_text("$root/into/a")? == "saved" && std.sys.Fs.read_text("$root/from/a")? == "the new one"
+            assert asked is .Some(_) && seen("$root/into")?.len() == 1
+        }
+    }
+}
+
+priv fn ask_and_replace(mut c: Copy) needs { std.sys.Fs, Traits, Volumes, Shifts, Bins, Writers } {
+    while c.step() is .More {}
+    // First to the Trash, and there is none.
+    c.say(.Replace)
+    c.say(.ReplaceForGood)
+    while c.step() is .More {}
+}
+
+test "a move that goes on doesn't take away the only copy when another file has the name of its original" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("other")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        std.sys.write_text("$root/from/a", "what was to move")?
+        let order = transfers.Order { sources: [path("$root/from/a")], into: path("$root/into"), kind: .Move }
+        provide { TwoVolumes(root.clone()), NoRenames, TwoDrives, PlainBins(root.clone()) } {
+            let faults = std.sync.Shared.new_mutex(Faults { only: "remove" })
+            provide { Faulty(faults.share()) } { provide { Exact } {
+                let c = Copy.logged(Log.create("$root/state", ID, order), transfers.Past.of(ID, order))
+                let _ = go_until(mut c)
+                c.close()
+            } }
+            std.sync.Shared.release_mutex(move faults)
+            assert std.sys.Fs.read_text("$root/into/a")? == "what was to move" && std.sys.Fs.exists("$root/from/a")?
+            // The person saw that it is in both places, cleared one, and has another file of that name later.
+            std.sys.Fs.remove("$root/from/a")?
+            std.sys.write_text("$root/from/other", "something else")?
+            std.sys.Fs.rename("$root/from/other", "$root/from/a")?
+            provide { Exact } {
+                let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+                let c = Copy.resumed(move log, move past)
+                for _ in 0..3u64 { let _ = go_until(mut c); c.again() }
+                c.close()
+            }
+        }
+        let all = seen(root)?.filter({ l => l.contains("=") && !l.starts_with("state/") })
+        let texts = [std.sys.Fs.read_text("$root/${l.split("=")[0]}")? for l in all]
+        assert texts.contains("what was to move") && texts.contains("something else")
+    }
+}
+
+/// A drive that gives all files one number, as some do that a server or another computer shares.
+priv layer OneNumber: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { one_number(std.sys.Fs.stat_os(path)?) }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { one_number(std.sys.Fs.stat_fd(fd)?) }
+    ..
+}
+
+priv fn one_number(st: std.sys.Stat) -> std.sys.Stat { if st.kind == .File { std.sys.Stat { inode: 7, ..st } } else { st } }
+
+test "a file isn't taken for the one in its way because both have the same number" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("number")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        std.sys.write_text("$root/from/a", "the new one")?
+        std.sys.write_text("$root/into/a", "the old one")?
+        let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/a")], into: path("$root/into"), kind: .Move })
+        let end = provide { OneNumber } { provide { Exact, LooksFirst } { drive(mut c, root, .Replace) } }
+        c.close()
+        assert end is .Over && std.sys.Fs.read_text("$root/into/a")? == "the new one" && std.sys.Fs.read_text("$root/bin/into/a")? == "the old one"
+    }
+}
+
+test "two names of one file both move to another drive" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("twins")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        std.sys.write_text("$root/from/a", "text")?
+        for n in ["b", "c"] { std.sys.Fs.link_os(path("$root/from/a"), path("$root/from/$n"))? }
+        let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/$n") for n in ["a", "b", "c"]], into: path("$root/into"), kind: .Move })
+        let end = provide { TwoDrives, NoRenames } { provide { Exact } { drive(mut c, root) } }
+        let r = c.report()
+        c.close()
+        assert end is .Over && r.failed == 0 && seen("$root/from")?.is_empty() && seen("$root/into")?.len() == 3
+    }
+}
+
+/// Moves `a`, but its drive goes away before the original could go. Then another file has its name, and a person tries again.
+priv fn moved_late(root: str, only: str) -> bool needs { std.sys.Fs, Attached, std.os.Libc } {
+    let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/a")], into: path("$root/into"), kind: .Move })
+    let faults = std.sync.Shared.new_mutex(Faults { only: only.clone(), code: 107 })
+    let end = provide { TwoDrives, NoRenames } { provide { Faulty(faults.share()) } { provide { Exact } { drive(mut c, root) } } }
+    std.sync.Shared.release_mutex(move faults)
+    let is_swapped = (try std.sys.Fs.rename("$root/from/other", "$root/from/a")).is_ok()
+    provide { TwoDrives, NoRenames, Exact } { for _ in 0..3u64 { c.again(); let _ = drive(mut c, root) } }
+    c.close()
+    is_swapped && end is .Blocked(_)
+}
+
+test "a copy that a drive didn't confirm stays when another file has the name of its original by then" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        for only in ["sync_dir", "remove"] {
+            let dir = scratch("doubtful")?
+            defer { let _ = try dir.close() }
+            let root = dir.path().clone()
+            folders_in(root)?
+            std.sys.write_text("$root/from/a", "what was to move")?
+            std.sys.write_text("$root/from/other", "something else")?
+            assert moved_late(root, only)
+            let texts = [std.sys.Fs.read_text("$root/into/${e.name}")? for e in std.sys.Fs.list("$root/into")?]
+            assert texts.contains("what was to move") && (texts.contains("something else") || std.sys.Fs.exists("$root/from/a")?)
+        }
+    }
+}
+
+/// Replaces `a` by one of the same size and time until the call `at` ends it, and then goes on. True if it says that all is done
+/// and the old one is still there. Also says how many calls there were.
+priv fn replaced_in_two(root: str, kind: transfers.Kind, at: u64) -> (bool, u64) needs { std.sys.Fs, Attached, std.os.Libc } fails { std.sys.IoError } {
+    for name in ["from", "into", "bin", "state"] { let _ = try std.sys.Fs.remove_tree("$root/$name") }
+    folders_in(root)?
+    for (name, text) in [("from", "the new one"), ("into", "the old one")] { std.sys.Fs.write_atomic("$root/$name/a", std.bytes.of_str(text))? }
+    let order = transfers.Order { sources: [path("$root/from/a")], into: path("$root/into"), kind }
+    let faults = std.sync.Shared.new_mutex(Faults { can_link: false, at, is_lasting: true })
+    provide { TwoSticks(root.clone()), TwoDrives, NoRenames, PlainBins(root.clone()) } {
+        let log = Log.create("$root/state", ID, order)
+        provide { Faulty(faults.share()) } { provide { LooksFirst, Exact } { let c = Copy.logged(move log, transfers.Past.of(ID, order)); let _ = go_over(mut c); c.close() } }
+    }
+    let calls = faults.with_mutex { mut f => f.calls }
+    std.sync.Shared.release_mutex(move faults)
+    let is_done = provide { TwoSticks(root.clone()), TwoDrives, LooksFirst, Exact, PlainBins(root.clone()) } {
+        let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { return (false, calls) }
+        let _ = look_over(mut past, mut log, Volumes.mounts(), Volumes.boot())
+        let fresh = log.read()
+        let c = Copy.resumed(move log, fresh ?? past)
+        let is_done = go_over(mut c) is .Over && c.report().failed == 0
+        c.close()
+        is_done
+    }
+    (is_done && std.sys.Fs.read("$root/into/a")? != std.bytes.of_str("the new one"), calls)
+}
+
+test "a file of the same size and time isn't taken for the one that was to replace it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("alike")?
+        defer { let _ = try dir.close() }
+        for kind in [transfers.Kind.Copy, .Move] {
+            let (_, calls) = replaced_in_two(dir.path(), kind, std.u64.MAX)?
+            assert calls > 20
+            assert [at for at in 1..=calls if replaced_in_two(dir.path(), kind, at)?.0] == []
+        }
+    }
+}
+
+/// Notes which things are stored, and with a `-` which ones are taken away.
+priv layer Noted(move all: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { let path = std.sys.Fs.read_link(held(fd))?; all.with_mutex { mut a => a.push(path.clone()) }; std.sys.Fs.sync(fd, how)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { let path = std.sys.Fs.resolve(text_of(dir)) ?? text_of(dir); all.with_mutex { mut a => a.push("$path/") }; std.sys.Fs.sync_dir_os(dir)? }
+    fn remove_os(at: std.path.OsPath) fails { std.sys.IoError } { let path = std.sys.Fs.resolve(text_of(at)) ?? text_of(at); std.sys.Fs.remove_os(at)?; all.with_mutex { mut a => a.push("-$path") } }
+    ..
+}
+
+/// Copies or moves what is in `from` on a FAT drive, merging folders. Returns what was stored and taken away, in its order.
+priv fn stored_for(root: str, kind: transfers.Kind) -> Vec<str> needs { std.sys.Fs, Attached, std.os.Libc } {
+    let sources = [path("$root/from/${e.name}") for e in std.sys.Fs.list("$root/from") ?? []]
+    let order = transfers.Order { sources, into: path("$root/into"), kind }
+    let all = std.sync.Shared.new_mutex(Vec<str>.new())
+    provide { TwoSticks(root.clone()), Noted(all.share()) } { provide { LooksFirst, Exact, PlainBins(root.clone()) } {
+        let c = Copy.logged(Log.create("$root/state", ID, order), transfers.Past.of(ID, order))
+        let _ = go_over(mut c)
+        c.close(true)
+    } }
+    let stored = all.with_mutex { mut a => [s.replace(root, "") for s in a if !s.contains("/state")] }
+    std.sync.Shared.release_mutex(move all)
+    stored
+}
+
+/// Whether these come right after each other.
+priv fn has_run(all: [str], run: [str]) -> bool { " ${std.text.join(all.to_vec(), " ")} ".contains(" ${std.text.join(run.to_vec(), " ")} ") }
+
+test "a folder that moves on a FAT drive is stored under its new name before the folders around it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("stick")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        for name in ["Box", "Cup"] { std.sys.Fs.create_dir("$root/from/$name")? }
+        let all = stored_for(root, .Move)
+        // Each of them before the next one goes. The kernel can keep the names of a folder with the one around it.
+        for name in ["Box", "Cup"] { assert has_run(all, ["/into/$name", "/into/", "/from/", "/"]) && std.sys.Fs.exists("$root/into/$name")? }
+    }
+}
+
+/// The kernel writes the name of a folder with the folder itself, and what is in it with the folder around it.
+test "a folder that is copied to a FAT drive is empty there before it has a name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("stick")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        std.sys.Fs.create_dir("$root/from/Box")?
+        let all = stored_for(root, .Copy)
+        let (.Some(around), .Some(thing)) = (all.find_index({ s => s == "/into/" }), all.find_index({ s => s == "/into/Box/" })) else { assert false; return }
+        assert around < thing && std.sys.Fs.exists("$root/into/Box")?
+    }
+}
+
+/// Else a name that is left leads to space that is free, and whatever comes there next goes with it one day.
+test "a folder on a FAT drive that was emptied into another one is stored empty, and then that it is gone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("stick")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        for side in ["from", "into"] { std.sys.Fs.create_dir("$root/$side/Box")?; std.sys.write_text("$root/$side/Box/$side", side)? }
+        let all = stored_for(root, .Move)
+        assert std.sys.Fs.read_text("$root/into/Box/from")? == "from" && !std.sys.Fs.exists("$root/from/Box")?
+        assert has_run(all, ["/into/Box/", "/from/Box/", "/from/"]) && has_run(all, ["-/from/Box", "/from/", "/"])
+    }
+}
+
+test "what a power cut left under both names on a FAT drive stays under both, and is told" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("both")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        std.sys.write_text("$root/from/a", "text")?
+        std.sys.Fs.create_dir("$root/from/Box")?
+        std.sys.write_text("$root/from/Box/in", "in it")?
+        std.sys.write_text("$root/from/c", "ours")?
+        std.sys.Fs.create_dir("$root/from/Bag")?
+        std.sys.write_text("$root/from/Bag/ours", "our thing")?
+        let order = transfers.Order { sources: [path("$root/from/a"), path("$root/from/Box"), path("$root/from/c"), path("$root/from/Bag")], into: path("$root/into"), kind: .Move }
+        let faults = std.sync.Shared.new_mutex(Faults { only: "rename" })
+        provide { TwoSticks(root.clone()), PlainBins(root.clone()) } {
+            let log = Log.create("$root/state", ID, order)
+            provide { Faulty(faults.share()) } { provide { LooksFirst, Exact } { let c = Copy.logged(move log, transfers.Past.of(ID, order)); let _ = go_until(mut c); c.close() } }
+        }
+        std.sync.Shared.release_mutex(move faults)
+        // Both names lead to the same there, so nothing tells them apart. Mounted again, everything has another number.
+        for name in ["a", "Box"] {
+            let time = std.sys.Fs.stat("$root/from/$name")?.modified
+            std.sys.Fs.rename("$root/from/$name", "$root/state/$name")?
+            for side in ["from", "into"] {
+                if name == "a" { std.sys.write_text("$root/$side/a", "text")? } else { std.sys.Fs.create_dir("$root/$side/Box")?; std.sys.write_text("$root/$side/Box/in", "in it")? }
+                std.sys.Fs.set_times("$root/$side/$name", .Omit, .At(time))?
+            }
+        }
+        let before = seen(root)?.filter({ l => !l.starts_with("state/") && !l.contains("/c=") && !l.contains("Bag") })
+        // This one only looks the same by size and time, so the person is asked as for any other name.
+        std.sys.write_text("$root/into/c", "ther")?
+        std.sys.Fs.set_times("$root/into/c", .Omit, .At(std.sys.Fs.stat("$root/from/c")?.modified))?
+        std.sys.Fs.create_dir("$root/into/Bag")?
+        std.sys.write_text("$root/into/Bag/theirs", "their thing")?
+        std.sys.Fs.set_times("$root/into/Bag", .Omit, .At(std.sys.Fs.stat("$root/from/Bag")?.modified))?
+        let failures = provide { TwoSticks(root.clone()), LooksFirst, Exact, PlainBins(root.clone()) } {
+            let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+            let c = Copy.resumed(move log, move past)
+            let _ = go_over(mut c)
+            c.again()
+            let _ = go_over(mut c)
+            let failures = [(f.name.label(), f.why) for f in c.report().failures]
+            c.close()
+            failures
+        }
+        assert failures.len() == 2 && failures.contains(("a", .Both)) && failures.contains(("Box", .Both)) && seen(root)?.filter({ l => !l.starts_with("state/") && !l.starts_with("bin") && !l.contains("/c=") && !l.contains("Bag") }) == before
+        assert std.sys.Fs.read_text("$root/into/c")? == "ours" && std.sys.Fs.read_text("$root/bin/into/c")? == "ther"
+        assert std.sys.Fs.read_text("$root/into/Bag/ours")? == "our thing" && std.sys.Fs.read_text("$root/into/Bag/theirs")? == "their thing" && !std.sys.Fs.exists("$root/from/Bag")?
+    }
+}
+
+test "Continue finds what had moved on a FAT drive that was mounted again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("again")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        std.sys.write_text("$root/from/a", "text")?
+        std.sys.write_text("$root/from/b", "not yet")?
+        let order = transfers.Order { sources: [path("$root/from/a"), path("$root/from/b")], into: path("$root/into"), kind: .Move }
+        let faults = std.sync.Shared.new_mutex(Faults { only: "rename" })
+        provide { TwoSticks(root.clone()), PlainBins(root.clone()) } {
+            let log = Log.create("$root/state", ID, order)
+            provide { Faulty(faults.share()) } { provide { LooksFirst, Exact } { let c = Copy.logged(move log, transfers.Past.of(ID, order)); let _ = go_until(mut c); c.close() } }
+        }
+        std.sync.Shared.release_mutex(move faults)
+        // The first one had just moved, and has another number by now.
+        let time = std.sys.Fs.stat("$root/from/a")?.modified
+        std.sys.write_text("$root/into/a", "text")?
+        std.sys.Fs.set_times("$root/into/a", .Omit, .At(time))?
+        std.sys.Fs.remove("$root/from/a")?
+        let r = provide { TwoSticks(root.clone()), LooksFirst, Exact, PlainBins(root.clone()) } {
+            let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+            let c = Copy.resumed(move log, move past)
+            let _ = go_over(mut c)
+            let r = c.report()
+            c.close()
+            r
+        }
+        assert r.failed == 0 && r.items == transfers.Count { done: 2, total: 2 } && seen("$root/into")?.len() == 2 && seen("$root/from")?.is_empty()
+    }
+}
+
+test "an undo finds what is back already on a FAT drive that was mounted again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("back")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        std.sys.write_text("$root/from/a", "text")?
+        let order = transfers.Order { sources: [path("$root/from/a")], into: path("$root/into"), kind: .Move }
+        let r = provide { TwoSticks(root.clone()), LooksFirst, Exact, PlainBins(root.clone()) } {
+            let first = Copy.logged(Log.create("$root/state", ID, order), transfers.Past.of(ID, order))
+            let _ = go_until(mut first)
+            first.close()
+            let time = std.sys.Fs.stat("$root/into/a")?.modified
+            std.sys.write_text("$root/from/a", "text")?
+            std.sys.Fs.set_times("$root/from/a", .Omit, .At(time))?
+            std.sys.Fs.remove("$root/into/a")?
+            let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+            let c = Copy.undoing(move log, move past)
+            let _ = go_until(mut c)
+            let r = c.report()
+            c.close(true)
+            r
+        }
+        assert r.failed == 0 && r.items == transfers.Count { done: 1, total: 1 } && std.sys.Fs.read_text("$root/from/a")? == "text"
+    }
+}
