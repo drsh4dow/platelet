@@ -56,7 +56,7 @@ class Claude(Client):
         put(self.file, json.dumps({"numStartups": 3, "hasCompletedOnboarding": True, "theme": "dark", "mcpServers": {"docs": {"command": "false"}},
                                    "customApiKeyResponses": {"approved": ["none"], "rejected": []},
                                    "projects": {str(self.work): {"hasTrustDialogAccepted": True, "disabledMcpServers": ["docs"]}}}, indent=2) + "\n")
-        put(self.rules, '{\n  "permissions": {\n    "allow": ["Bash(ls)"]\n  }\n}\n')
+        put(self.rules, '{\n  "permissions": {\n    "allow": ["Bash(ls)"],\n    "defaultMode": "default"\n  }\n}\n')
 
 
 class Codex(Client):

@@ -211,6 +211,7 @@ class Course:
             else:
                 time.sleep(1.2)
                 seen.answers[moment] = self.once("look").text
+                seen.did(moment + "-look")
                 seen.answers[moment + " act"] = self.once("open", app="Files").text
             seen.did(moment)
         self.model.say("I have no access any more.")
