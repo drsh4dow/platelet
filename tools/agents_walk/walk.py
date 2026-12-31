@@ -175,19 +175,22 @@ class Agents(Desk):
             if not self.model.pending or self.model.pending[0] != "call":
                 raise Wrong(f"no call came yet: {self.model.pending}, {self.trouble}")
         self.until(called, 40)
-        time.sleep(1.5)
+        # A harness needs a moment for its bridge, and then the question for its veil.
+        time.sleep(3)
         if "access" in self.reached:
             raise Wrong("it got an answer that nobody allowed")
 
     def do_question(self, path):
-        """A person sees the question: a card in the middle, with letters on it and light buttons, and the rest is veiled."""
+        """A person sees the question: its card in the middle of the monitor, with words on it and both buttons."""
         p = Picture(path)
-        middle = p.at(p.w // 2 - 190, p.h // 2)
-        card = [(x, y) for y in range(p.h // 2 - 130, p.h // 2 + 130, 2) for x in range(p.w // 2 - 190, p.w // 2 + 190, 2)]
-        ground = sum(far(p.at(x, y), middle) < 6 for x, y in card)
-        ink = sum(sum(p.at(x, y)) > 420 for x, y in card)
-        if ground < len(card) * 0.5 or ink < 250:
-            raise Wrong(f"no question can be seen: {ground} of {len(card)} are its ground, {ink} are light")
+        x, y = p.w // 2, p.h // 2
+        edge, ground, deny, allow = (69, 71, 90), (30, 30, 46), (77, 79, 102), (42, 43, 60)
+        parts = {"left edge": (x - 210, y, edge), "left": (x - 206, y, ground), "right": (x + 204, y, ground), "above": (x, y - 118, ground), "below": (x, y + 116, ground),
+                 "Deny": (x - 175, y + 68, deny), "between": (x, y + 80, ground), "Allow": (x + 15, y + 68, allow)}
+        missing = [name for name, (px, py, color) in parts.items() if far(p.at(px, py), color) > 2]
+        words = sum(sum(p.at(px, py)) > 420 for py in range(y - 40, y + 45) for px in range(x - 190, x + 190))
+        if missing or words < 1000:
+            raise Wrong(f"no question can be seen: {', '.join(missing) or 'every part'} missing or empty, {words} light places")
 
     def do_there(self, path, *absent):
         self.until_file(HOME / path)
