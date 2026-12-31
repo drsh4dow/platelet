@@ -90,6 +90,10 @@ _Avoid_: Window ID, icon
 The desktop-wide collection of **minimized windows**. They belong to no **workspace** until restored.
 _Avoid_: Hidden workspace
 
+**Inventory strip**:
+The icons of all **minimized windows** on every bar, the one that left first in front. Three dots at its end stand for those without room and open a menu.
+_Avoid_: Taskbar, dock
+
 **Shared window**:
 The one window a person agreed to show in another app. The app gets that window alone, without what covers it, until the person stops, the window closes or the session locks.
 _Avoid_: Screencast, capture
@@ -191,6 +195,10 @@ _Avoid_: Highlight, picked rows
 **Handoff**:
 Files that go to one installed app because a person asked for it. The desktop looks up the app and starts it. Each file ends as handed over, not sent, or uncertain, and nobody sends an uncertain one again without a person.
 _Avoid_: Launch request, open command
+
+**App entry**:
+What an installed app says of itself in its desktop file: its name, its icon, how it starts and how it takes files. The launcher, the shell and the desktop read it by the same rules.
+_Avoid_: Launcher item, desktop entry parser
 
 **Default app**:
 The app that opens a type of file when a person doesn't pick one. The lists of the person and the system name it, and an installed app stands in when they don't.
@@ -413,7 +421,7 @@ A button, field, list or text inside a window, as its app describes it on the ac
 _Avoid_: Widget, element, node
 
 **File chooser**:
-The window in which a person picks files for an app that asked through the desktop portal. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
 _Avoid_: File picker, file dialog
 
 **Chooser request**:
@@ -443,6 +451,10 @@ _Avoid_: Display name, title
 **Reading**:
 One request for what is in a folder, from its start to its single end. What it tells is a hint about that moment and never a permission to change a file. After a person goes elsewhere, nothing of an older reading shows.
 _Avoid_: Scan, listing, snapshot
+
+**Followed folder**:
+A folder whose **reading** goes on after everything in it was told, with what changes there. The system can lose changes, and then all of it is told again while the old rows stay usable. If it can't be followed, Files says that it is not updating.
+_Avoid_: Watched folder, live folder, subscription
 
 **Look-up**:
 The question where a typed or pasted path leads, asked before a window goes there. A mistake is told in the field and changes nothing else.
