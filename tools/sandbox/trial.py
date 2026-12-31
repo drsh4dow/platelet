@@ -522,8 +522,8 @@ def answer(paths, **more):
     (person.home / 'backend.json').write_text(json.dumps({'uris': [uri(p) for p in paths]} | more))
 
 
-def closed_to_the_person(keys):
-    """Files that the person may only read, or not even that. Rights of the disk stay as they are, whatever a record says."""
+def may_only_be_read(keys):
+    """Files that the person cannot write. Rights of the disk stay as they are, whatever a record says."""
     for k in range(3):
         place = folder_of_files()
         (place / NAMES[k]).chmod(0o444)
@@ -534,17 +534,39 @@ def closed_to_the_person(keys):
         judge(words, got, [place / n for n in NAMES])
         said = [(a['read'][:5], a['in place']) for a in got['answers']]
         check(said == [('read ', 'EACCES' if i == k else 'done') for i in range(3)], f'{words}: it can be read, and only the others written', said)
+
+
+def handed_over():
+    """Files that the person cannot read, from a backend that doesn't look."""
+    for names, k in ((NAMES, 0), (NAMES, 1), (NAMES, 2), (['only.txt'], 0)):
+        place = folder_of_files(names=names)
+        (place / names[k]).chmod(0)
+        answer([place / n for n in names], writable=True)
+        words = f'Flatpak, three files, {PLACES[k]} cannot be read' if len(names) > 1 else 'Flatpak, one file that cannot be read'
+        judge(words, ask(True, 'OpenFile', {'multiple': True}, {}), [place / n for n in names], spoiled=True)
+
+
+def held_back():
+    """The same files in our chooser: it says which one, gives nothing, and keeps the choice for when the file opens."""
+    room = person.home / 'desktop'
+    room.mkdir(exist_ok=True)
     for k in range(3):
         place = folder_of_files()
         (place / NAMES[k]).chmod(0)
-        if keys is None:
-            answer([place / n for n in NAMES], writable=True)
-        judge(f'Flatpak, three files, {PLACES[k]} cannot be read', ask(True, 'OpenFile', {'multiple': True, 'current_folder': str(place)}, {}, keys), [place / n for n in NAMES], spoiled=True)
+        _, out = command(True, 'ask', f'answer-{count}', {})
+        steps = {'silent': f'export XDG_RUNTIME_DIR={person.run_dir} DBUS_SESSION_BUS_ADDRESS=unix:path={person.run_dir}/bus\n[ ! -e "{out}" ] && records=$(flatpak documents --columns=origin) || exit 1\n'
+                           f'case $records in *"{place.name}/"*) exit 1 ;; esac\n', 'give': 'chmod 644 "$(cat "$0.path")"\n'}
+        for name, lines in steps.items():
+            (room / name).write_text('#!/bin/sh\n' + lines)
+            (room / name).chmod(0o755)
+        (room / 'give.path').write_bytes(os.fsencode(place / NAMES[k]))
+        keys = [*KEYS['open'], 'wait 2500ms', 'expect DP-1.windows = 4', f'run {room}/silent', f'picture DP-1 {room}/refused-{k}.png', f'run {room}/give', 'key Return']
+        words = f'our chooser, three files, {PLACES[k]} cannot be read: it waits, and gives all once that one opens'
+        judge(words, ask(True, 'OpenFile', {'multiple': True, 'current_folder': str(place)}, {}, keys), [place / n for n in NAMES])
     place = folder_of_files(names=['only.txt'])
     (place / 'only.txt').chmod(0)
-    if keys is None:
-        answer([place / 'only.txt'], writable=True)
-    judge('Flatpak, one file that cannot be read', ask(True, 'OpenFile', {'multiple': True, 'current_folder': str(place)}, {}, keys), [place / 'only.txt'], spoiled=True)
+    got = ask(True, 'OpenFile', {'multiple': True, 'current_folder': str(place)}, {}, [*KEYS['open'], 'wait 2500ms', 'expect DP-1.windows = 4', 'key Escape'])
+    check(got['code'] == 1 and not got['uris'] and not any(p.startswith(os.fsencode(place)) for p, _ in records().values()), 'our chooser, one file that cannot be read: nothing goes out, and the person can cancel', got)
 
 
 def frontend():
@@ -563,7 +585,8 @@ def frontend():
         got = ask(sandboxed, 'OpenFile', {'multiple': True}, {'in place': True})
         judge(f'{who}, three files, the backend says writable false', got, [place / n for n in order], sandboxed)
         check([a['in place'] for a in got['answers']] == (['EACCES'] * 3 if sandboxed else ['done'] * 3), f'{who}: writable false closes writing in a sandbox only', got['answers'])
-    closed_to_the_person(None)
+    may_only_be_read(None)
+    handed_over()
     for k in range(3):
         place = folder_of_files()
         (place / NAMES[k]).unlink()
@@ -592,7 +615,8 @@ def positions(method):
 
 def refusals():
     use('platelet')
-    closed_to_the_person(KEYS['open'])
+    may_only_be_read(KEYS['open'])
+    held_back()
 
 
 if __name__ == '__main__':
