@@ -26,7 +26,17 @@ blood --version && blood pkg fetch && (
 
 In the upgrade PR explain each migration, the alternatives in upstream Blood and the observed results, including a failing control. Link [native allowance evidence](../CODING_STANDARDS.md#dependencies). Have affected owners review their changes and a maintainer accept the upgrade. Recheck the latest stable tag at handoff. If an upstream regression blocks migration, report the smallest reproducer with the exact pin, command and expected and observed results. Keep main on its working pin and hold release until current stable passes.
 
-[tools/toolkit](../tools/toolkit/prepare) holds the patches to Blood’s `ui` for Files and Settings and the pinned wgpu-native. The installer builds both from its copy; everything else, purity included, sees the unpatched `ui`. Track each temporary app library patch with a reproducible diff against the pin, owner, upstream link, regression test and cleanup reminder. [tools/rune/engine](../tools/rune/engine) is the test for `text_input_state.patch`, with a real input method. [tools/rune/letters](../tools/rune/letters) is the test for `fallback_fonts.patch`, without which names in Chinese, Arabic, Hindi and most other scripts are rows of boxes. Justify each retained patch at every upgrade. Remove it at the first release containing the fix and rerun the test against unmodified upstream.
+[tools/toolkit](../tools/toolkit/prepare) holds the patches to Blood’s `ui` for Files and Settings and the pinned wgpu-native. The installer builds both from its copy; everything else, purity included, sees the unpatched `ui`. Justify each retained patch at every upgrade. Try each without it first. Remove it at the first release that has the fix, and run its test against the unmodified `ui`. Their owner is whoever maintains [the frame of both apps](../src/apps/frame).
+
+| Patch | Upstream | Test that fails without it |
+| --- | --- | --- |
+| `package` | Not reported: names our manifest and wgpu-native | `tools/toolkit/prepare`, then a build of both apps |
+| `window` | Not reported | [tools/rune/presses](../tools/rune/presses), with a real window |
+| `text_input_state` | [blood#174](https://github.com/anomalyco/blood/issues/174) | [tools/rune/engine](../tools/rune/engine), with a real input method |
+| `private_field` | Not reported | None yet. Look for `set_content_type(192, 8)` in `WAYLAND_DEBUG=client` at a password field |
+| `shortcut_keys` | Not reported | None yet. Record a shortcut in Settings that the desktop has already |
+| `screens_driver` | Not reported: starts only the driver of the screen's card | None yet. Compare cold starts on a computer with two cards |
+| `fallback_fonts` | Not reported | [tools/rune/letters](../tools/rune/letters), or names in most scripts are rows of boxes |
 
 ## Blood skill
 
