@@ -196,6 +196,10 @@ _Avoid_: Highlight, picked rows
 Files that go to one installed app because a person asked for it. The desktop looks up the app and starts it. Each file ends as handed over, not sent, or uncertain, and nobody sends an uncertain one again without a person.
 _Avoid_: Launch request, open command
 
+**Activation token**:
+A word that the desktop gives a program for what a person just did. Whoever brings it back first may bring one window forward. It ends with the next press or after a few seconds.
+_Avoid_: Startup ID, focus permission
+
 **App entry**:
 What an installed app says of itself in its desktop file: its name, its icon, how it starts and how it takes files. The launcher, the shell and the desktop read it by the same rules.
 _Avoid_: Launcher item, desktop entry parser
