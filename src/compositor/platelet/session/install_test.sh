@@ -74,9 +74,12 @@ for app in files:Files preferences:Settings; do
         check "installs $file" cmp -s "$repo/src/apps/${app%:*}/${file##*/}" "$root/usr/share/$file"
         check "$file is not a program" [ "$(stat -c %a "$root/usr/share/$file")" = 644 ]
     done
-    program=$(sed -n 's/^Exec=//p' "$root/usr/share/applications/$id.desktop")
-    check "${app#*:} starts a program that is there" [ -n "$program" -a -x "$root$program" ]
-    check "${app#*:} is looked for where it is" grep -qx "TryExec=$program" "$root/usr/share/applications/$id.desktop"
+    entry=$root/usr/share/applications/$id.desktop
+    word=$(printf %s "${app#*:}" | tr A-Z a-z)
+    program=/usr/lib/platelet/$word
+    check "${app#*:} starts from what the login keeps" grep -qx "Exec=/usr/bin/platelet $word" "$entry"
+    check "${app#*:} starts a program that is there" [ -x "$root$program" -a -x "$root/usr/bin/platelet" ]
+    check "${app#*:} is looked for where it is" grep -qx "TryExec=$program" "$entry"
     check "$id.svg is the picture of ${app#*:}" grep -qx "Icon=$id" "$root/usr/share/applications/$id.desktop"
 done
 (cd "$repo" && find LICENSE licenses -type f) > "$work/licenses"
