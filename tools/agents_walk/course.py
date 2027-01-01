@@ -31,7 +31,8 @@ class Course:
         return a
 
     def windows(self):
-        return self.call("look").data()["windows"]
+        self.desk.looked = self.call("look").data()
+        return self.desk.looked["windows"]
 
     def window(self, title, limit=20):
         """The window as it is now. A name of a window is good only for that moment."""
@@ -73,6 +74,29 @@ class Course:
                 return
         raise Lost(f"{folder} never opened")
 
+    def drags(self, title, x, y, goes):
+        """Takes the window by its header and lets go at a place of the desktop. An app that is slow to ask for the move misses it."""
+        for tries in range(1, 6):
+            before = self.window(title)
+            header = self.desk.places["header"]
+            told = self.call("drag", window=before["window"], x=before["x"] + header[0], y=before["y"] + header[1], to_x=x, to_y=y)
+            if goes(now := self.settled(title)):
+                self.desk.note("drags", tries)
+                return now
+        raise Lost(f"{title} never went to {x} {y}: {told.text}, {now}")
+
+    def carries(self, title):
+        """Towards a monitor that goes away meanwhile. That interrupts it, and nothing is repeated then."""
+        header, beyond = self.desk.places["header"], self.desk.places["beyond"]
+        for _ in range(5):
+            before = self.window(title)
+            told = self.once("drag", window=before["window"], x=before["x"] + header[0], y=before["y"] + header[1], to_x=beyond[0], to_y=beyond[1])
+            if "Done" not in told.text or self.settled(title)["x"] != before["x"]:
+                break
+        self.desk.answers["carry"] = told.text
+        self.settled(title)
+        self.desk.did("carried")
+
     def closes(self, **window):
         """Escape, and what it is for goes as soon as the key is down. That is no interruption."""
         end = time.monotonic() + 20
@@ -98,8 +122,24 @@ class Course:
         seen.did("access")
 
         seen.turn("open")
-        self.call("open", app="Files")
+        # As with a mouse: the logo, a look at what came, and the favorite in it.
+        self.call("click", x=seen.places["logo"][0], y=seen.places["logo"][1])
+        time.sleep(0.5)
+        seen.picture("launcher", self.call("capture", monitor="DP-1"))
+        self.call("click", x=seen.places["favorite"][0], y=seen.places["favorite"][1])
         self.settled(files)
+        seen.did("favorite")
+        seen.turn("snap")
+        self.drags(files, 4, 400, lambda w: w["x"] == 0)
+        seen.did("snapped")
+        seen.turn("tile")
+        self.call("arrange", window=self.named("foot"), how="tile")
+        self.call("arrange", window=self.named(files), how="tile")
+        self.settled(files)
+        seen.did("tiled")
+        seen.turn("float")
+        self.call("arrange", window=self.named(files), how="float")
+        self.call("arrange", window=self.named("foot"), how="float")
         self.call("move", window=self.named(files), x=470, y=60)
         self.call("resize", window=self.named(files), w=940, h=640)
         self.settled(files)
@@ -117,6 +157,8 @@ class Course:
         self.window("Downloads")
         time.sleep(0.7)
         seen.did("chosen")
+        seen.turn("carry")
+        self.carries(files)
         seen.turn("move")
         self.call("press", window=self.named(files), keys="Ctrl+X")
         self.call("press", window=self.named(files), keys="Ctrl+L")
@@ -125,6 +167,15 @@ class Course:
         self.call("press", window=self.named(files), keys="Ctrl+V")
         seen.until_there("Documents/Taxes/Invoice.pdf")
         seen.did("moved")
+        seen.turn("carry-again")
+        self.drags(files, *seen.places["beyond"], lambda w: w["x"] >= 1440)
+        seen.did("carried-again")
+        seen.turn("home")
+        home = next(s["workspace"] for s in seen.looked["workspaces"] if s["monitor"] == "DP-1" and s["shown"])
+        self.call("move", window=self.named(files), workspace=home)
+        self.call("move", window=self.named(files), x=470, y=60)
+        self.settled(files)
+        seen.did("home")
 
         seen.turn("note")
         self.call("open", app="Tax note")
