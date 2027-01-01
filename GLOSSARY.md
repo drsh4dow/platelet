@@ -133,6 +133,10 @@ _Avoid_: Changed pixels, window size
 The refresh of a particular monitor at which a new picture is intended to appear.
 _Avoid_: Refresh rate, frame rate
 
+**Panel sleep**:
+What a laptop's own screen does when nothing on it changes for a moment: it shows a copy that it keeps, and its graphics card rests. People see no difference, but the next picture comes later, so Platelet wakes the panel when they press something.
+_Avoid_: Screen off, standby
+
 **Latest safe start**:
 The latest time the **compositor** estimates it can begin the remaining work and still meet the **target refresh**, allowing for uncertainty.
 _Avoid_: Presentation time
