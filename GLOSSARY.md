@@ -64,7 +64,7 @@ A **workspace** temporarily hosted by another monitor while its home monitor is 
 _Avoid_: Orphan, moved workspace
 
 **Paused typing**:
-What a person types when the window they typed in left the screen with its monitor. No app hears it until they choose a window or start a program, or until the monitor returns.
+What a person types when the window they typed in left the screen with its monitor. No app hears it until they choose a window or start a program, also once the monitor is back.
 _Avoid_: Lost focus, orphaned input
 
 **Workspace overflow**:
