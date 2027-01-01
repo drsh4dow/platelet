@@ -22,6 +22,8 @@ pub service CardDriver {
     fn import(card: Card, buffer: core.DmaBuf, layouts: [u64]) -> u32 fails { Refusal }
     /// Tells the card that the image on screen may have changed, which wakes a panel that shows its own copy.
     fn rouse(card: Card, id: u32) fails { Refusal }
+    /// The same for an app's buffer, which the app may be drawing into.
+    fn adopt(card: Card, buffer: core.DmaBuf, with_layout: bool) -> u32 fails { Unfit }
     /// Gives up our reference. The card keeps its own until its last read.
     fn close_image(card: Card, id: u32) fails { Refusal }
     /// Destroys a timing or removes an idle image. Removal can turn off a plane.
@@ -30,6 +32,8 @@ pub service CardDriver {
     /// for it. With a `cookie` this returns at once, and the card reports for it when that is done.
     /// Without one it waits.
     fn commit(card: Card, mut batch: Batch, lighting: bool, cookie: Option<Cookie>) fails { Refusal }
+    /// Whether the card could do that at the next refresh, without lighting anything. It changes nothing.
+    fn rehearse(card: Card, mut batch: Batch) fails { Refusal }
     /// Reads reports into `into` and returns how many bytes there were, 0 when none is waiting.
     fn reports(card: Card, mut into: [u8]) -> u64 fails { Refusal }
 }
@@ -50,6 +54,8 @@ pub struct Refusal {
     reason: str
     /// Only the change carrying the picture can leave that picture in doubt.
     uncertain: bool = false
+    /// The kernel's own number for it, or 0.
+    code: i32 = 0
 }
 
 /// What we have a card make.
@@ -58,6 +64,7 @@ pub struct Refusal {
 priv const ATOMIC_CAP: u64 = 3
 priv const EVENT: u32 = 0x1
 priv const NONBLOCK: u32 = 0x200
+priv const TEST_ONLY: u32 = 0x100
 priv const ALLOW_MODESET: u32 = 0x400
 priv const PAGE: u64 = 4096
 
@@ -100,6 +107,7 @@ pub layer CardDriver.Live: CardDriver needs { Drm, os.Memory, os.Pixels, std.os.
         let whole = FbDirty { fb_id: id }
         let _ = (try Drm.dirty(card.raw(), DIRTY_FB, mut whole)).map_err({ move e => refusal(e) })?
     }
+    fn adopt(card: Card, buffer: core.DmaBuf, with_layout: bool) -> u32 fails { Unfit } { card.adopt(buffer, with_layout)? }
     fn close_image(card: Card, id: u32) fails { Refusal } {
         let object = CloseFb { fb_id: id }
         // Never fall back to RMFB: it can disable a plane still using this image.
@@ -111,22 +119,33 @@ pub layer CardDriver.Live: CardDriver needs { Drm, os.Memory, os.Pixels, std.os.
         if dropped is .Err(e) { fail refusal(e) }
     }
     fn commit(card: Card, mut batch: Batch, lighting: bool, cookie: Option<Cookie>) fails { Refusal } {
-        batch.request.clear()
-        let request = Atomic {
-            flags: (if cookie.is_some() { EVENT | NONBLOCK } else { 0 }) | (if lighting { ALLOW_MODESET } else { 0 })
-            count_objs: batch.objects.len().to_u32()
-            objs_ptr: batch.request.put_all(batch.objects), count_props_ptr: batch.request.put_all(batch.counts)
-            props_ptr: batch.request.put_all(batch.properties), prop_values_ptr: batch.request.put_all(batch.values)
-            user_data: if cookie is .Some(o) { o.raw } else { 0 }
-        }
+        let flags = (if cookie.is_some() { EVENT | NONBLOCK } else { 0 }) | (if lighting { ALLOW_MODESET } else { 0 })
+        let request = batch.atomic(flags, if cookie is .Some(o) { o.raw } else { 0 })
         let sent = try Drm.atomic(card.raw(), ATOMIC, mut request)
         if sent is .Err(e) { fail atomic_error(e, cookie.is_some()) }
+    }
+    fn rehearse(card: Card, mut batch: Batch) fails { Refusal } {
+        let request = batch.atomic(TEST_ONLY, 0)
+        let sent = try Drm.atomic(card.raw(), ATOMIC, mut request)
+        if sent is .Err(e) { fail atomic_error(e, false) }
     }
     fn reports(card: Card, mut into: [u8]) -> u64 fails { Refusal } {
         match try std.os.Libc.read(card.raw(), mut into) {
             .Ok(count) => count.to_u64()
             .Err(e) => { if e.code != std.os.EAGAIN { fail refusal(e) }; 0 }
         }
+    }
+}
+
+/// The change in `batch`, as the kernel reads it.
+priv fn Batch.atomic(mut batch: Batch, flags: u32, user_data: u64) -> Atomic needs { os.Memory, std.Unsafe } {
+    batch.request.clear()
+    Atomic {
+        flags
+        count_objs: batch.objects.len().to_u32()
+        objs_ptr: batch.request.put_all(batch.objects), count_props_ptr: batch.request.put_all(batch.counts)
+        props_ptr: batch.request.put_all(batch.properties), prop_values_ptr: batch.request.put_all(batch.values)
+        user_data
     }
 }
 
@@ -139,10 +158,10 @@ priv const ENOSPC: i32 = 28
 /// A blocking disable never proposes a picture and proves no displacement.
 fn atomic_error(e: std.os.Errno, picture: bool) -> Refusal {
     if !picture { return refusal(e) }
-    if e.code == ENOMEM { return Refusal { kind: .NoMemory, reason: "out of memory" } }
-    if e.code == ENOSPC { return Refusal { kind: .NoSpace, reason: "no display space left" } }
+    if e.code == ENOMEM { return Refusal { kind: .NoMemory, reason: "out of memory", code: e.code } }
+    if e.code == ENOSPC { return Refusal { kind: .NoSpace, reason: "no display space left", code: e.code } }
     if e.code == std.os.EINTR || e.code == std.os.EAGAIN {
-        return Refusal { kind: .Busy, reason: e.message() }
+        return Refusal { kind: .Busy, reason: e.message(), code: e.code }
     }
     let refused = refusal(e)
     let validation = e.code == std.os.EINVAL || e.code == std.os.ENOENT || e.code == std.os.ENOTSUP
@@ -153,7 +172,7 @@ fn atomic_error(e: std.os.Errno, picture: bool) -> Refusal {
 /// logind takes the display away before it says so, and the kernel then answers `EACCES`.
 fn refusal(e: std.os.Errno) -> Refusal {
     let kind: core.ScreenError = if e.code == std.os.EACCES { .Paused } else if e.code == std.os.EBUSY { .Busy } else if e.code == UNPLUGGED { .Gone } else { .Refused }
-    Refusal { kind, reason: e.message() }
+    Refusal { kind, reason: e.message(), code: e.code }
 }
 
 priv fn timings(fd: i32, r: Route) -> u32 needs { Drm, os.Memory, std.Unsafe } fails { std.os.Errno } {
