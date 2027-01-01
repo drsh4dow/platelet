@@ -449,7 +449,7 @@ A program that says aloud what is on the screen and what changes there. The **sh
 _Avoid_: Assistive technology, accessibility client
 
 **File chooser**:
-The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one.
+The window in which a person picks files for an app that asked through the desktop portal, or a folder and a name for a file that the app will write. The chooser itself never writes that file. The **shell** starts it for one **chooser request** and passes on the answer. It belongs to the app's window if the request named one. Otherwise it comes as any other new window does.
 _Avoid_: File picker, file dialog
 
 **Batch save**:
