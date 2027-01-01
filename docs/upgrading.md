@@ -38,6 +38,7 @@ In the upgrade PR explain each migration, the alternatives in upstream Blood and
 | `screens_driver` | Not reported: starts only the driver of the screen's card | None yet. Compare cold starts on a computer with two cards |
 | `fallback_fonts` | Not reported | [tools/rune/letters](../tools/rune/letters), or names in most scripts are rows of boxes |
 | `early_fonts` | Not reported: finds the fonts while the graphics card starts | None yet. Compare warm starts |
+| `unchanged_picture` | Not reported | [tools/rune/still](../tools/rune/still), with a real window |
 
 ## Blood skill
 
