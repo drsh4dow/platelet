@@ -164,7 +164,7 @@ while IFS= read -r file; do
 done < "$work/names"
 wait
 [ -z "$(find "$work" -maxdepth 1 -name 'wrong-*')" ] || failed=1
-check "tries every place where an update can stop" [ "$count" = 21 ]
+check "tries every place where an update can stop" [ "$count" = 22 ]
 # Even a matching digest in the union receipt cannot authorize a mode change.
 root=$work/interrupted
 chmod 700 "$root/usr/bin/platelet" || exit 1
@@ -235,7 +235,7 @@ for file in $(cd "$root" && find usr/lib/platelet/files usr/lib/platelet/setting
     grep -v "  $file$" "$root/usr/lib/platelet/sums" > "$work/older"
     cat "$work/older" > "$root/usr/lib/platelet/sums"
 done
-check "the older set has no app" [ "$(wc -l < "$root/usr/lib/platelet/sums")" = 13 ]
+check "the older set has no app" [ "$(wc -l < "$root/usr/lib/platelet/sums")" = 14 ]
 run
 check "an older installation gets the apps" [ "$was" = "$(sums)" ]
 
