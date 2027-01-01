@@ -74,10 +74,14 @@ class Codex(Client):
 
 
 class OpenCode(Client):
-    title, program, more = "OpenCode", "opencode", ["--prompt"]
+    title, program = "OpenCode", "opencode"
     # Its background service goes on without a window, and its connection with it.
     leaves = 1
     env = {"OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1"}
+
+    def words(self, task):
+        """Its service runs already and knows the models. On a slow start it takes a prompt before that, for a model of its own that isn't there."""
+        return ["sh", "-c", 'opencode models > /dev/null; exec opencode --prompt "$0"', task]
 
     def prepare(self):
         self.file = self.home / ".config/opencode/opencode.jsonc"
