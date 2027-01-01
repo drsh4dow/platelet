@@ -264,9 +264,21 @@ def number_of(address_of_app):
     return rest.split('/')[0] if inside else None
 
 
+def useless(answer, k, name):
+    """Why the k-th address is not worth the file NAME that it stands for: what the app itself got there, or nothing if all is well."""
+    if os.fsencode(answer['name']) != os.fsencode(name):
+        return f'an address of {show(answer["name"])} for {show(name)}'
+    if 'names' in answer:
+        return None if isinstance(answer['names'], list) else f'a folder that gives {answer["names"]}'
+    if 'save' in answer:
+        # It may be new or not, and then it has what the app wrote.
+        return None if answer['save'] == 'done' and answer['read back'] == f'read app {k}' else f'{show(name)} can\'t be saved: {answer["save"]}, {answer["read back"]}'
+    return None if answer['read'] == f'read person {show(name)}' else f'{show(name)} reads {answer["read"]}'
+
+
 def judge(words, got, targets, sandboxed=True, spoiled=False):
-    """Compares the answer with the selection, one by one, and with the records, which are asked of Documents and not of the answer.
-    Only a request that was SPOILED on purpose may end without files."""
+    """Compares the answer with the selection, one by one, with the records, which are asked of Documents and not of the answer, and
+    with what the app got at each address. Only a request that was SPOILED on purpose may end without files."""
     known = records()
     uris, code = got.get('uris', []), got['code']
     wanted = [os.fsencode(t) for t in targets]
@@ -276,7 +288,10 @@ def judge(words, got, targets, sandboxed=True, spoiled=False):
     missing = [t for t in wanted if os.path.basename(t) not in said]
     in_order = said == [os.path.basename(t) for t in wanted if t not in missing] and all(p is None or p in wanted and os.path.basename(p) == n for p, n in zip(recorded, said))
     line = f'{words}: answer {code}, {len(uris)} of {len(targets)}, records for {len(kept)}'
-    if code == 0 and recorded == wanted:
+    bad = [why for k, (a, t) in enumerate(zip(got.get('answers', []), wanted)) if (why := useless(a, k, os.path.basename(t)))]
+    if code == 0 and recorded == wanted and (bad or len(got.get('answers', [])) != len(wanted)):
+        fail(f'{line}, in order, and no use to the app: {bad}')
+    elif code == 0 and recorded == wanted:
         print(f'ok     {line}, in order', flush=True)
     elif spoiled and code != 0 and not uris:
         print(f'ok     {line}: nothing given, and the app knows it ({got.get("ended", code)})', flush=True)
@@ -606,6 +621,14 @@ def services(sandboxed, method):
     backend.kill()
 
 
+def forgotten():
+    """Each group begins without records, so that none counts those of the one before."""
+    wake()
+    for number in records():
+        call('Delete', 's', number)
+    until('no records', lambda: not records())
+
+
 def positions(method):
     use('platelet')
     for unit in (DOCUMENTS, FRONTEND):
@@ -646,6 +669,7 @@ if __name__ == '__main__':
     person.login()
     for group in groups:
         began = time.monotonic()
+        forgotten()
         known_groups[group]()
         print(f'{group}: {time.monotonic() - began:.0f} s', flush=True)
     print(f'trial: {len(faults)} failed, {len(lost)} selections shortened by the frontend')
