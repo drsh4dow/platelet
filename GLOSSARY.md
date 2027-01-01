@@ -266,6 +266,10 @@ _Avoid_: Draft edit, patch
 One person's stay at one screen and keyboard, from logging in to logging out, as systemd-logind records it. The **compositor** takes over the display on its behalf.
 _Avoid_: Seat, user session
 
+**Kept programs**:
+The version of the desktop, its helpers, Files and Settings that a login began with. It runs them until it ends, also after an update. The next login takes the new ones.
+_Avoid_: Retained set, snapshot, cache
+
 **Login screen**:
 What people see before a session starts. It exits once the session is running. The **shell**'s lock screen is something else: it guards a session that is already running.
 _Avoid_: Greeter, display manager
