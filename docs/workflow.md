@@ -1,6 +1,6 @@
 # Working on Platelet
 
-From the root on Linux with Git, Clang and [pinned Blood](upgrading.md#two-workspaces), run `blood pkg fetch`. Use one writer per store. Set `out` to a private directory outside the checkout for binaries and logs.
+From the root on Linux with Git, Clang and [pinned Blood](upgrading.md#two-workspaces), run `blood pkg fetch`. Then run `tools/toolkit/prepare NEW_FOLDER` once: it also fetches wgpu-native, which the check below builds with and has no network to get. Remove that folder again. Use one writer per store. Set `out` to a private directory outside the checkout for binaries and logs.
 
 For custom caches or [tools/terminal](../tools/terminal), set `BLOOD_PKG_CACHE` to an absolute external directory. Purity ignores `BLOOD_CACHE_DIR` and `XDG_CACHE_HOME`; the terminal script can default to a rejected in-tree path.
 
@@ -24,7 +24,7 @@ tools/verdict /dev/shm/platelet-check --base "$(git merge-base main HEAD)"
 - **A new folder: from nothing**, at most about 7.5 minutes on a quiet machine, and 12 beside two other builds. Everything runs. Do this once per checkout, before you finish and after changes to manifests, assets, locks or scripts.
 - **The same folder again: your edit**, under a minute for an app or the bar and at most about 85 seconds for Core, or up to twice that beside other builds. It compares with the last run that passed there, runs every test that the changed sources can reach, and builds and inspects what they can change. The other tests keep their result. The report names each.
 - An edit never runs 33 long Core walks. It says how many are waiting. Before a merge they need a pass from nothing: use a new folder.
-- A failed run changes nothing: fix it and run again. `verdict.json` in the folder has the reasons. The logs are beside it. On a crowded machine add `--limit 1800`: after 900 s a run stops and fails.
+- A failed run changes nothing: fix it and run again. `verdict.json` in the folder has the reasons. The logs are beside it. The next run moves them to `failed` there, with the sources and the records of the days, and keeps the last three. On a crowded machine add `--limit 1800`: after 900 s a run stops and fails.
 - Two of the simulated days are chosen by the source, so a new edit can meet an old fault. The log gives the seed to repeat it.
 - After changing the command itself, run `tools/test-verdict`. A test that reads sources as text belongs in `READERS`.
 
@@ -89,5 +89,5 @@ Justify optimizations with comparable before/after runs (`blood guide perf`). Ho
 - For each [hot path](invariants.md#hot-paths), warm up, then wrap the operation in a private test function with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`. Assert [completed work](../src/compositor/core/sim/steady_tests.blood) on each thread. Plant an allocation or copy to check the counter. Measure arenas, native allocations and GPU transfers separately.
 - Stall a live peer or fill its queue. Show the critical thread returns and serves other work before the peer resumes.
 - On a shipping build, `platelet probe --json` checks routes off screen. **Only with explicit permission:** `platelet probe --seconds N --json` takes over the display. Inspect [refresh and driver evidence](../src/compositor/platelet/findings.blood).
-- On real screens, compare with Hyprland and Quickshell in alternating pairs. Keep each run as `docked/NAME/run.json` or `undocked/NAME/run.json`, in the [form](../tools/bench/physical.blood) that `"$out/bench" physical FOLDER` judges. It applies the gaming margins with 99% intervals after 8, 16 and 24 pairs and the limits for answers at p95. Each requirement stands alone. Missing, noisy, mismatched or cut-short evidence is `UNVERIFIED`, and a desktop that ended by itself is `FAIL`.
+- On real screens, compare with Hyprland and Quickshell in alternating pairs. Keep each run as `docked/NAME/run.json` or `undocked/NAME/run.json`, in the [form](../tools/bench/physical.blood) that `"$out/bench" physical FOLDER` judges. It compares finished pairs of the same work, in which each desktop goes first about as often, and applies the gaming margins with 99% intervals after 8, 16 and 24 pairs and the limits for answers at p95. Each requirement stands alone. Missing, noisy, mismatched or cut-short evidence is `UNVERIFIED`, and a desktop that ended by itself is `FAIL`.
 - Take its times from the kernel's input event to the kernel's page flip (`wp_presentation`), never from a socket. They leave out what the monitor needs. Docked, the charger hides idle power, and the NVIDIA card never sleeps because it drives two monitors.
