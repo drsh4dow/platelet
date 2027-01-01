@@ -1,7 +1,7 @@
 """A keyboard and a mouse as the kernel shows them. Lines on standard input: `keys PAUSE_MS a b ctrl+c`, `move RIGHT DOWN`, `click`."""
 import fcntl, os, struct, sys, time
 
-KEYS = {"esc": 1, "enter": 28, "ctrl": 29, "alt": 56, "space": 57, "up": 103, "down": 108, "super": 125}
+KEYS = {"esc": 1, "enter": 28, "ctrl": 29, "alt": 56, "space": 57, "up": 103, "left": 105, "right": 106, "down": 108, "super": 125}
 for first, letters in ((16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm")):
     KEYS.update({letter: first + i for i, letter in enumerate(letters)})
 EVENTS, KEY_BIT, AXIS_BIT, SETUP, CREATE = 0x40045564, 0x40045565, 0x40045566, 0x405C5503, 0x5501
