@@ -1,0 +1,215 @@
+namespace screens
+
+/// The buffers of apps that a card was asked to take as they are, on the main thread. Each has a framebuffer of its
+/// own for one monitor, made once and kept until the buffer is gone.
+///
+///     unknown --offer--> Asked --Taken--> Ready <--cleared or refused-- held by its Presentation
+///                          |                 `--------commit----------------^
+///                          +--Unfit--> Refused          (also by the flip)
+///                          `--Later--> Later --offer--> Asked
+///
+/// Everything but Asked and held can be given up: when the buffer is gone, for another buffer, or with its monitor.
+/// A held one stays until `Presentation` has heard the flip that replaced it and the clear after that.
+struct AppPictures {
+    all: Vec<AppPicture> = Vec.with_capacity<AppPicture>(MOST_APP_PICTURES)
+    screens: Vec<AppScreen> = Vec.with_capacity<AppScreen>(core.MONITOR_ROOM)
+    priv turns: u64 = 0
+}
+
+@derive(Copy, Eq, Show) struct AppPicture { output: core.OutputId, texture: core.TextureId, fb: core.FbId, shape: Shape, state: AppState = .Asked, used: u64 = 0, tries: u8 = 0 }
+@derive(Copy, Eq, Show) enum AppState { Asked, Ready, Refused, Later }
+
+/// A monitor that showed a picture since its card was last lent, paused or turned it off. Only then a flip needs no
+/// light, and that may refuse an app's buffer without any harm.
+@derive(Eq, Show) struct AppScreen {
+    output: core.OutputId
+    /// What was refused at a flip, or again and again before one, the last in place `next - 1`.
+    refused: [Option<Shape>; 4] = [.None; 4]
+    next: u8 = 0
+    /// The shape that the card last found unfit, and how many buffers of it in a row.
+    unfit: Option<(Shape, u8)> = .None
+}
+
+/// What a card looks at besides the memory itself.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Shape { pub format: u32, pub modifier: u64, pub w: u32, pub h: u32, pub stride: u32, pub offset: u32 }
+
+/// What a card's thread did with an app's buffer. `code` is the kernel's error, or 0.
+@derive(Copy, Eq, Show, bind.Pack) pub struct AppAnswer { pub check: AppCheck = .Taken, pub code: i32 = 0 }
+
+/// The first check that failed.
+@derive(Copy, Eq, Show, bind.Pack) pub enum AppCheck {
+    Taken
+    /// The card was not ready for the question.
+    Later
+    Layout
+    Rows
+    Foreign
+    Memory
+    Framebuffer
+    Trial
+    Flip
+}
+
+pub fn AppCheck.text(c: AppCheck) -> str {
+    match c {
+        .Taken => "taken"
+        .Later => "asked too early"
+        .Layout => "the plane lists no such layout"
+        .Rows => "its rows do not fit the card"
+        .Foreign => "it is in another card's memory"
+        .Memory => "the card cannot take the memory"
+        .Framebuffer => "no framebuffer from it"
+        .Trial => "refused in the trial"
+        .Flip => "refused at the flip"
+    }
+}
+
+/// A game has three or four. The rest is for other monitors and for apps that make a new one each time.
+const MOST_APP_PICTURES: u64 = 32
+/// For one card at a time, so that a busy one is not flooded.
+priv const MOST_ASKED: u64 = 4
+/// How often a card may say that it is not ready for a buffer before we stop asking.
+priv const MOST_OFFERS: u8 = 8
+/// So many unfit buffers of one shape are more than an app has at a time. It makes new ones, and each would cost the
+/// card's thread a trial. Fewer say nothing of the shape: memory of another GPU can look the same.
+priv const MOST_UNFIT: u8 = 8
+
+fn Shape.of(b: core.DmaBuf) -> Shape { Shape { format: b.format, modifier: b.modifier, w: b.w, h: b.h, stride: b.stride, offset: b.offset } }
+
+fn AppPictures.find(a: AppPictures, output: core.OutputId, texture: core.TextureId) -> Option<u64> { a.all.find_index({ p => p.output == output && p.texture == texture }) }
+
+fn AppPictures.flipped(mut a: AppPictures, output: core.OutputId) {
+    if !a.screens.any({ s => s.output == output }) { a.screens.push(AppScreen { output }) }
+}
+
+priv fn AppScreen.refuses(s: AppScreen, shape: Shape) -> bool { s.refused.find_index({ known => known == .Some(shape) }).is_some() }
+
+/// Buffers like this are only drawn until the monitor goes dark or its card was away.
+priv fn AppScreen.refuse(mut s: AppScreen, shape: Shape) {
+    if s.refuses(shape) { return }
+    s.refused[s.next.to_u64()] = .Some(shape)
+    s.next = (s.next + 1) % 4
+}
+
+priv fn AppScreen.judge(mut s: AppScreen, shape: Shape, fits: bool) {
+    let before: u8 = if s.unfit is .Some((known, count)) && known == shape { count } else { 0 }
+    s.unfit = if fits { .None } else { .Some((shape, before + 1)) }
+    if !fits && before + 1 >= MOST_UNFIT { s.refuse(shape); s.unfit = .None }
+}
+
+fn AppPictures.went_dark(mut a: AppPictures, output: core.OutputId) { a.screens.retain { s => s.output != output } }
+
+fn AppPictures.leave(mut a: AppPictures, output: core.OutputId) {
+    a.went_dark(output)
+    a.all.retain { p => p.output != output }
+}
+
+/// A picture was not shown. If the card refused it although the trial went well, others like it would cost a refresh
+/// each. After anything else the monitor may need light, which only our own picture gives it.
+fn AppPictures.failed(mut a: AppPictures, output: core.OutputId, fb: core.FbId, error: core.ScreenError) {
+    let .Some(i) = a.all.find_index({ p => p.output == output && p.fb == fb }) else { return }
+    if error != .Refused {
+        a.went_dark(output)
+        a.all[i].tries += 1
+        if a.all[i].tries >= MOST_OFFERS { a.all[i].state = .Refused }
+        return
+    }
+    let shape = a.all[i].shape
+    for s in mut a.screens { if s.output == output { s.refuse(shape) } }
+    for p in mut a.all { if p.output == output && p.shape == shape { p.state = .Refused } }
+}
+
+fn AppPictures.hear(mut a: AppPictures, output: core.OutputId, fb: core.FbId, answer: AppAnswer) {
+    let .Some(i) = a.all.find_index({ p => p.output == output && p.fb == fb && p.state == .Asked }) else { return }
+    if answer.check == .Later {
+        a.all[i].tries += 1
+        a.all[i].state = if a.all[i].tries < MOST_OFFERS { .Later } else { .Refused }
+        return
+    }
+    let fits = answer.check == .Taken
+    a.all[i].state = if fits { .Ready } else { .Refused }
+    for s in mut a.screens { if s.output == output { s.judge(a.all[i].shape, fits) } }
+}
+
+/// Whether the card can show this app's buffer now. A buffer that it does not know yet is offered to it, and drawn until
+/// it answers.
+fn Displays.accepts(mut d: Displays, output: core.OutputId, plan: core.Plan) -> bool needs { std.os.Libc } {
+    let .Some(app) = plan.app else { return false }
+    let .Some(i) = d.app_side(output, plan, app) else { return false }
+    d.sides[i].apps.turns += 1
+    let turns = d.sides[i].apps.turns
+    if d.sides[i].apps.find(output, app.texture) is .Some(at) {
+        d.sides[i].apps.all[at].used = turns
+        match d.sides[i].apps.all[at].state { .Ready => return true, .Asked | .Refused => return false, .Later => {} }
+    }
+    d.offer(i, output, app)
+    false
+}
+
+/// The card of a monitor that an app's buffer would fill by itself, without lighting it or taking part in a trial.
+priv fn Displays.app_side(d: Displays, output: core.OutputId, plan: core.Plan, app: core.AppImage) -> Option<u64> {
+    if plan.cursor.is_some() || !plan.hardware_layers.is_empty() || plan.vrr || plan.tearing || plan.submission.raw == 0 { return .None }
+    let i = d.with(output)?
+    let side = d.sides[i]
+    if side.life != .Serving || side.briefing.grant.loan != .Held || side.briefing.grant.access != .Ours { return .None }
+    if d.panel_hold is .Some(h) && h.trial.panel.output == output { return .None }
+    let at = side.pictures.find_index({ p => p.output == output })?
+    let (w, h) = (side.pictures[at].w, side.pictures[at].h)
+    if app.to != (core.Rect { x: 0, y: 0, w, h }) || app.source.w != w.to_u32() || app.source.h != h.to_u32() { return .None }
+    let screen = side.apps.screens.find_index({ s => s.output == output })?
+    if side.apps.screens[screen].refuses(Shape.of(app.source)) { return .None }
+    .Some(i)
+}
+
+priv fn Displays.offer(mut d: Displays, i: u64, output: core.OutputId, app: core.AppImage) needs { std.os.Libc } {
+    if d.fbs == std.u32.MAX || d.sides[i].apps.all.count({ p => p.state == .Asked }) >= MOST_ASKED { return }
+    let known = d.sides[i].apps.find(output, app.texture)
+    if known.is_none() && d.sides[i].apps.all.len() == MOST_APP_PICTURES && !d.give_up_oldest(i) { return }
+    let .Ok(fd) = try keep(app.source.fd) else { return }
+    let fb = core.FbId { raw: d.fbs + 1 }
+    if !d.order(i, .Offer { output, fb, buffer: SentBuffer.with_copy(app.source, fd) }) { shut(.Some(fd)); return }
+    d.fbs += 1
+    let tries = if known is .Some(at) { d.sides[i].apps.all[at].tries } else { 0 }
+    let next = AppPicture { output, texture: app.texture, fb, shape: Shape.of(app.source), used: d.sides[i].apps.turns, tries }
+    if known is .Some(at) { d.sides[i].apps.all[at] = next } else { d.sides[i].apps.all.push(next) }
+}
+
+/// Makes room. Nothing that the card was asked about or may still read is given up.
+priv fn Displays.give_up_oldest(mut d: Displays, i: u64) -> bool needs { std.os.Libc } {
+    let oldest: Option<u64> = .None
+    for at in 0..d.sides[i].apps.all.len() {
+        let p = d.sides[i].apps.all[at]
+        if p.state == .Asked || d.sides[i].pictures.any({ s => s.output == p.output && s.holds(p.fb) }) { continue }
+        if oldest is .Some(best) && d.sides[i].apps.all[best].used <= p.used { continue }
+        oldest = .Some(at)
+    }
+    let .Some(at) = oldest else { return false }
+    d.give_up(i, at)
+    true
+}
+
+/// The release waits while the card may read the picture, as for one of ours.
+priv fn Displays.give_up(mut d: Displays, i: u64, at: u64) needs { std.os.Libc } {
+    let .Some(p) = d.sides[i].apps.all.try_remove(at) else { return }
+    d.release(p.output, p.fb)
+}
+
+/// The app's buffer is gone for good.
+fn Displays.forget(mut d: Displays, texture: core.TextureId) needs { std.os.Libc } {
+    for i in 0..d.sides.len() {
+        while d.sides[i].apps.all.find_index({ p => p.texture == texture }) is .Some(at) { d.give_up(i, at) }
+    }
+}
+
+/// Shows an app's buffer by itself. It is finished, so no fence comes with it.
+fn Displays.commit_app(mut d: Displays, output: core.OutputId, plan: core.Plan, app: core.AppImage) needs { std.os.Libc } fails { core.ScreenError } {
+    let .Some(i) = d.app_side(output, plan, app) else { fail .Refused }
+    let .Some(known) = d.sides[i].apps.find(output, app.texture) else { fail .Refused }
+    let picture = d.sides[i].apps.all[known]
+    if picture.state != .Ready || picture.shape != Shape.of(app.source) { fail .Refused }
+    let .Some(at) = d.sides[i].pictures.find_index({ p => p.output == output }) else { fail .Gone }
+    let reserved = d.sides[i].pictures[at]
+    reserved.reserve(plan.submission, picture.fb)?
+    d.ask(i, output, .Show { output, submission: plan.submission, fb: picture.fb, fence: .None, witness: d.witness == .Some(output) }, .None)?
+    d.sides[i].pictures[at] = reserved
+}
