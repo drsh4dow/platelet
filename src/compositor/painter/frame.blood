@@ -16,6 +16,11 @@ pub linear struct Frame {
     priv commands: u64
     priv after: u64 = 0
     priv filled: bool = false
+    /// Whether an app's buffer can be copied into it without the shader, and whether the last picture was.
+    priv plain: bool = false
+    priv copied: bool = false
+    priv copies: [PlainCopy; 8] = [PlainCopy {}; 8]
+    priv next_copy: u64 = 0
     priv queue: u64
     priv input: Input
     /// Copies the image to where another card can read it, if the monitor shows that copy.
@@ -64,7 +69,7 @@ const DEVICE_LOCAL: u32 = 1
 const FOREIGN: u32 = 0xffff_fffd
 const COPY_QUEUE_NAME: str = "a queue that only copies"
 /// For an image that several families share.
-priv const ANY: u32 = 0xffff_ffff
+const ANY: u32 = 0xffff_ffff
 priv const COMPUTE: u32 = 1
 const GENERAL: u32 = 1
 const RGBA: u32 = 37
@@ -79,7 +84,7 @@ const EVERYTHING: u32 = 65536
 /// The layouts this GPU can draw a frame of this size into, for the caller to narrow down to what
 /// a monitor accepts. Only single-plane ones, because `core.DmaBuf` describes one plane.
 pub fn Gpu.modifiers(mut gpu: Gpu, w: u32, h: u32) -> Vec<u64> needs { Driver, std.Unsafe } {
-    gpu.layouts(w, h, STORAGE_AND_COPY)
+    gpu.layouts(w, h, if gpu.copies_plainly() { STORAGE_AND_COPY | COPY_TARGET } else { STORAGE_AND_COPY })
 }
 
 /// The same for any `usage` of the image.
@@ -99,11 +104,12 @@ fn Gpu.offered(mut gpu: Gpu, format: u32) -> Vec<Modifier> needs { Vk, std.Unsaf
     [std.ffi.Ptr.from_raw<Modifier>(items).read_at(i) for i in 0..count]
 }
 
-/// Whether the driver can use images like this, and share their memory the way that `shares` says.
-fn Gpu.can(mut gpu: Gpu, format: u32, modifier: u64, w: u32, h: u32, usage: u32, shares: u32) -> bool needs { Vk, std.Unsafe } {
+/// Whether the driver can use images like this, and share their memory the way that `shares` says. `both` if the
+/// shader reads them and the copier too.
+fn Gpu.can(mut gpu: Gpu, format: u32, modifier: u64, w: u32, h: u32, usage: u32, shares: u32, both: bool = false) -> bool needs { Vk, std.Unsafe } {
     gpu.scratch.clear()
     let external = gpu.scratch.put(Tail { kind: EXTERNAL_IMAGE_QUERY, value: DMA_BUF.to_u64() })
-    let query = gpu.scratch.put(ModifierQuery { next: external, modifier })
+    let query = gpu.scratch.put(if both { ModifierQuery { next: external, modifier, sharing: 1, families: 2, family: gpu.both_families() } } else { ModifierQuery { next: external, modifier } })
     let result = gpu.scratch.put(ExternalProperties {})
     let limits = ImageFormatProperties { next: result }
     let info = ImageFormatInfo { next: query, format, tiling: BY_MODIFIER, usage }
@@ -120,8 +126,9 @@ pub fn Gpu.frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, modifiers: [u64], time
     let usable = if copied { modifiers.find_index({ m => m == LINEAR }).is_some() } else { modifiers.len() > 0 }
     if !usable { fail .NoUsableLayout }
     let device = gpu.device
+    let plain = gpu.copies_plainly() && route == .Own && times == 1
     gpu.scratch.clear()
-    let canvas = if copied { gpu.private_canvas(w, h)? } else { gpu.shown_canvas(w, h, modifiers, route is .Straight(_), STORAGE_AND_COPY)? }
+    let canvas = if copied { gpu.private_canvas(w, h)? } else { gpu.shown_canvas(w, h, modifiers, route is .Straight(_), if plain { STORAGE_AND_COPY | COPY_TARGET } else { STORAGE_AND_COPY })? }
     errdefer gpu.scrap(canvas)
     let family = if copied { ANY } else { gpu.family }
     let outside = if copied { ANY } else { FOREIGN }
@@ -151,7 +158,7 @@ pub fn Gpu.frame(mut gpu: Gpu, lane: u32, w: u32, h: u32, modifiers: [u64], time
         return Frame { canvas, stopwatch, commands: first, after, descriptors, set, queue, input: .Pattern(move picture), courier: .Some(courier), fenced, done, drawn, fence: .None, fd, buffer }
     }
     let (fd, buffer) = gpu.export_canvas(canvas, w, h)?
-    Frame { canvas, stopwatch, commands: first, after, descriptors, set, queue, input: .Pattern(move picture), fenced, done, drawn, fence: .None, fd, buffer }
+    Frame { canvas, stopwatch, commands: first, after, plain, descriptors, set, queue, input: .Pattern(move picture), fenced, done, drawn, fence: .None, fd, buffer }
 }
 
 /// Hands an image out, with how its pixels lie in memory.
@@ -269,7 +276,9 @@ pub fn Gpu.draw(mut gpu: Gpu, mut frame: Frame, scene: core.Scene, areas: core.R
     if frame.delivery.pending() || frame.submitted || frame.unreadable { fail .InUse }
     let .Pattern(shared) = frame.input else { fail .WrongFrame }
     let at = shared.at
-    if frame.filled { frame.spent_ns = gpu.measured(frame.stopwatch) }
+    if frame.filled && !frame.copied { frame.spent_ns = gpu.measured(frame.stopwatch) }
+    frame.copied = gpu.copy_plain(mut frame, scene, areas, textures)?
+    if frame.copied { return }
     // Vulkan resets a fence only once the GPU is done with it, but gives it out at any time.
     if frame.owes { gpu.export_frame(mut frame)? }
     if frame.fence.take() is .Some(old) { std.sys.Fs.close_quiet(move old) }
@@ -361,7 +370,7 @@ fn Gpu.export_frame(gpu: Gpu, mut frame: Frame) needs { Vk, std.sys.Fs } fails {
 pub fn Gpu.finished(gpu: Gpu, mut frame: Frame) -> bool needs { Vk, std.os.Libc } fails { DriverError } {
     if frame.unreadable { fail .Unwatched }
     if gpu.bell.any({ b => b.tells_loss() }) { fail .Refused { call: "vkWaitSemaphores", code: DEVICE_LOST } }
-    if frame.courier.is_some() { return gpu.delivered(frame.drawn, mut frame.delivery)? }
+    if frame.courier.is_some() || frame.delivery.pending() { return gpu.delivered(frame.drawn, mut frame.delivery)? }
     if frame.submitted {
         if !gpu.reached(frame.drawn)? { return false }
         // A fence is signaled *after* the timeline. If export failed, the driver can still own it.
@@ -419,6 +428,7 @@ pub fn Gpu.free(gpu: Gpu, move frame: Frame) needs { Driver, std.sys.Fs } {
     }
     if frame.fenced { Vk.destroy_child(gpu.calls.destroy_fence, device, frame.done, 0) }
     gpu.drop_stopwatch(frame.stopwatch)
+    gpu.drop_copies(frame)
     gpu.scrap(frame.canvas)
     if frame.courier is .Some(courier) { gpu.retire(courier) }
     let Frame { fence, fd, input, .. } = move frame
