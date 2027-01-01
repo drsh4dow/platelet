@@ -7,10 +7,22 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/usr/bin" "$root/usr/lib/platelet" "$root/runtime/platelet"
 program=$root/usr/bin/platelet
 release() {
-    printf '#!/bin/sh\n[ "$*" = "login --verify-installed" ] && exit 0\necho "%s $*"\n' "$1" > "$program.new"
+    # As `login --keep` in installation.blood: the first programs or nothing, and the apps if they can come along.
+    # tools/test-login-update runs the same lines with the real one.
+    cat > "$program.new" <<STANDIN
+#!/bin/sh
+if [ "\$*" = "login --keep" ]; then
+    set -- "$root/runtime/platelet/programs"
+    cd "$root/usr" && rm -rf "\$1" && mkdir "\$1.new" || exit 1
+    install -m 700 -t "\$1.new" bin/platelet lib/platelet/shell lib/platelet/auth lib/platelet/portal || { rm -r "\$1.new"; exit 1; }
+    for app in files settings libwgpu_native.so; do install -m 700 -t "\$1.new" lib/platelet/\$app || true; done
+    exec mv -T "\$1.new" "\$1"
+fi
+echo "$1 \$*"
+STANDIN
     chmod 755 "$program.new"
     mv -fT "$program.new" "$program"
-    for helper in shell auth portal; do
+    for helper in shell auth portal files settings libwgpu_native.so; do
         path=$root/usr/lib/platelet/$helper
         printf '#!/bin/sh\necho "%s %s $*"\n' "$1" "$helper" > "$path.new"
         chmod 755 "$path.new"
@@ -22,7 +34,7 @@ hook() {
     sh -e "$root/hook"
 }
 check_helpers() {
-    for helper in shell auth portal shell; do
+    for helper in shell auth portal files settings libwgpu_native.so shell; do
         retained=$root/runtime/platelet/programs/$helper
         [ "$(stat -c %a "$retained")" = 700 ]
         [ "$("$retained" retry)" = "$1 $helper retry" ]
@@ -58,6 +70,14 @@ for result in success exit-code signal; do
     [ "$(hook ExecStopPost)" = 'v2 login --cleanup' ]
 done
 
+# A login begins without an app that isn't there, and nobody's newer one takes its place.
+release v2
+mv "$root/usr/lib/platelet/files" "$root/files"
+hook ExecStartPre 2>/dev/null
+mv "$root/files" "$root/usr/lib/platelet/files"
+[ "$(XDG_SESSION_ID=45 hook ExecStart)" = 'v2 --session 45' ]
+[ ! -e "$root/runtime/platelet/programs/files" ] && [ -x "$root/runtime/platelet/programs/settings" ] || exit 1
+
 # Failure at the last copy cannot publish the earlier copies or run stale cleanup.
 rm "$root/usr/lib/platelet/portal"
 if hook ExecStartPre 2>/dev/null; then exit 1; fi
@@ -68,7 +88,8 @@ hook ExecStartPre
 [ "$(XDG_SESSION_ID=44 hook ExecStart)" = 'v3 --session 44' ]
 [ "$(SERVICE_RESULT=exit-code hook ExecStopPost)" = 'v3 login --cleanup' ]
 
-# A verifier failure must stop before any new executable can be published.
+# A verifier failure must stop before any new executable can be published. systemd has removed the last login's folder.
+rm -r "$root/runtime/platelet/programs"
 printf '#!/bin/sh\nexit 1\n' > "$program"
 if hook ExecStartPre 2>/dev/null; then exit 1; fi
 [ ! -e "$root/runtime/platelet/programs" ] && [ ! -e "$root/runtime/platelet/programs.new" ] || exit 1
