@@ -1,0 +1,181 @@
+diff --git a/ui/linux/shell_linux.c b/ui/linux/shell_linux.c
+--- a/ui/linux/shell_linux.c
++++ b/ui/linux/shell_linux.c
+@@ -1981,6 +1981,14 @@ static uint64_t present_scene(
+         s->animating = active;
+     }
+     if (s->kind == UI_SURFACE_WAYLAND) {
++        // The focus and the pointer that a new window gets change nothing in most scenes. To send one again costs a frame.
++        const UiScenePart parts[] = {
++            { quads, quad_count * sizeof(*quads) }, { tris, tri_count * sizeof(*tris) }, { icons, icon_count * sizeof(*icons) },
++            { runs, run_count * sizeof(*runs) }, { text_bytes, text_len }, { strokes, stroke_count * sizeof(*strokes) },
++            { images, image_count * sizeof(*images) }, { clips, clip_count * sizeof(*clips) }, { &sidebar_w_milli, sizeof(sidebar_w_milli) },
++        };
++        bool same = ui_gpu_shows(s->gpu, parts, sizeof(parts) / sizeof(parts[0]));
++        if (same && !s->wl_scale_pending && !s->wl_acked && !limited_live) return 0;
+         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
+         uint32_t w = s->w_pt, h = s->h_pt;
+         if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core) || s->w_pt != w || s->h_pt != h) return 0;
+@@ -2020,7 +2028,10 @@ static uint64_t present_scene(
+     linux_oob_filter_free(&oob_owned);
+     // No frame, no commit: the compositor will never answer this request.
+     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+-    if (us > 0) s->wl_scale_pending = false;
++    if (us > 0) {
++        s->wl_scale_pending = s->wl_acked = false;
++        ui_gpu_note_shown(s->gpu);
++    }
+     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
+         shell_die(s);
+     }
+diff --git a/ui/linux/shell_linux.h b/ui/linux/shell_linux.h
+--- a/ui/linux/shell_linux.h
++++ b/ui/linux/shell_linux.h
+@@ -165,6 +165,7 @@ typedef struct LinuxShell {
+     uint32_t              wl_comp_ver;
+     int32_t               wl_buffer_scale;
+     bool                  wl_scale_pending; // a new buffer scale waits for a buffer that fits it
++    bool                  wl_acked;         // the compositor waits for the commit after an acknowledged configure
+     struct xdg_wm_base   *xdg_base;
+     struct zxdg_decoration_manager_v1 *deco_mgr;
+     struct zxdg_toplevel_decoration_v1 *deco;
+diff --git a/ui/linux/ui_linux.h b/ui/linux/ui_linux.h
+--- a/ui/linux/ui_linux.h
++++ b/ui/linux/ui_linux.h
+@@ -236,6 +236,11 @@ void     ui_gpu_set_theme(UiGpu *g, bool light);
+ void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+ // The next frame builds a new swapchain, even at the same size.
+ void     ui_gpu_retire_swapchain(UiGpu *g);
++// True if the window shows exactly this scene already. If not, remembers it as the next one, and `ui_gpu_note_shown` says
++// that it was presented.
++typedef struct { const void *at; uint64_t size; } UiScenePart;
++bool     ui_gpu_shows(UiGpu *g, const UiScenePart *parts, uint32_t count);
++void     ui_gpu_note_shown(UiGpu *g);
+ // Every slice is copied inside the call; answers the encode and submit time in microseconds.
+ uint64_t ui_gpu_render(
+     UiGpu *g,
+diff --git a/ui/linux/wayland_linux.c b/ui/linux/wayland_linux.c
+--- a/ui/linux/wayland_linux.c
++++ b/ui/linux/wayland_linux.c
+@@ -1136,6 +1136,7 @@ static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
+ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
+     LinuxShell *s = d;
+     xdg_surface_ack_configure(xs, ser);
++    s->wl_acked = true;
+     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
+     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
+     pthread_mutex_lock(&s->mu);
+@@ -1291,6 +1292,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+                             uint32_t serial, uint32_t width, uint32_t height) {
+     LinuxShell *s = data;
+     zwlr_layer_surface_v1_ack_configure(surface, serial);
++    s->wl_acked = true;
+     s->configured = true;
+     // Each zero dimension independently leaves the size up to the client.
+     set_size(s, width ? wayland_points(s, width) : s->w_pt,
+diff --git a/ui/linux/wgpu_linux.c b/ui/linux/wgpu_linux.c
+--- a/ui/linux/wgpu_linux.c
++++ b/ui/linux/wgpu_linux.c
+@@ -165,6 +165,11 @@ struct UiGpu {
+     StrokeInst         *strokes;
+     ImageInst          *imgs;
+     uint32_t            icon_run_prefix;
++    // The parts of the last scene, each after its size. Fonts, images and colors that it was drawn with are not in there, so
++    // a change of them ends `is_shown`.
++    uint8_t            *scene;
++    uint64_t            scene_len, scene_cap;
++    bool                is_shown;
+ };
+
+ static WGPUStringView sv(const char *s) {
+@@ -979,6 +984,7 @@ void ui_gpu_enable_transparency(UiGpu *g) {
+ void ui_gpu_set_theme(UiGpu *g, bool light) {
+     if (!g) return;
+     g->theme_light = light;
++    g->is_shown = false;
+ }
+
+ uint32_t ui_gpu_max_dim(const UiGpu *g) {
+@@ -1008,8 +1014,41 @@ void ui_gpu_retire_swapchain(UiGpu *g) {
+     if (g) g->surface_ok = false;
+ }
+
++bool ui_gpu_shows(UiGpu *g, const UiScenePart *parts, uint32_t count) {
++    if (!g) return false;
++    uint64_t total = 0, at = 0;
++    for (uint32_t i = 0; i < count; i++) total += sizeof(uint64_t) + parts[i].size;
++    bool same = g->is_shown && g->surface_ok && total == g->scene_len;
++    for (uint32_t i = 0; same && i < count; i++) {
++        uint64_t size = parts[i].size;
++        same = memcmp(g->scene + at, &size, sizeof(size)) == 0 && (size == 0 || memcmp(g->scene + at + sizeof(size), parts[i].at, size) == 0);
++        at += sizeof(size) + size;
++    }
++    if (same) return true;
++    g->is_shown = false;
++    g->scene_len = 0;
++    if (total > g->scene_cap) {
++        uint8_t *more = realloc(g->scene, total);
++        if (!more) return false;
++        g->scene = more;
++        g->scene_cap = total;
++    }
++    for (uint32_t i = 0; i < count; i++) {
++        uint64_t size = parts[i].size;
++        memcpy(g->scene + g->scene_len, &size, sizeof(size));
++        if (size > 0) memcpy(g->scene + g->scene_len + sizeof(size), parts[i].at, size);
++        g->scene_len += sizeof(size) + size;
++    }
++    return false;
++}
++
++void ui_gpu_note_shown(UiGpu *g) {
++    if (g) g->is_shown = g->scene_len > 0;
++}
++
+ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
+     if (!g) return false;
++    g->is_shown = false;
+     bool ok = ui_text_register_face(g->text, face, spec, spec_len, weight);
+ #if UI_LINUX_MEASURE_DIRECT_HB
+     ui_measure_note_face(g->text, face, spec, spec_len, weight, ok);
+@@ -1104,12 +1143,15 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
+     if (failed || !im.group || !fill_texture(g, im.tex, rgba, w, h)) { drop_image(&im); return 0; }
+     drop_image(&g->images[slot]);
+     g->images[slot] = im;
++    g->is_shown = false;
+     return image ? image : slot + 1;
+ }
+
+ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
+     uint32_t slot = image_index(image);
+-    if (g && slot != UINT32_MAX) drop_image(&g->images[slot]);
++    if (!g || slot == UINT32_MAX) return;
++    drop_image(&g->images[slot]);
++    g->is_shown = false;
+ }
+
+ // Draws 'count' image instances from 'first', one draw per run of instances naming the same image;
+@@ -2104,6 +2146,7 @@ void ui_gpu_destroy(UiGpu *g) {
+     device_lost_release(g->device_lost);
+     g->device_lost = NULL;
+     if (g->instance) release_instance();
++    free(g->scene);
+     free(g);
+ }
+
+@@ -2116,6 +2159,15 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+     return NULL;
+ }
+
++bool ui_gpu_shows(UiGpu *g, const UiScenePart *parts, uint32_t count) {
++    (void)g; (void)parts; (void)count;
++    return false;
++}
++
++void ui_gpu_note_shown(UiGpu *g) {
++    (void)g;
++}
++
+ uint32_t ui_gpu_max_dim(const UiGpu *g) {
+     (void)g;
+     return UI_MAX_IMAGE_DIM;
