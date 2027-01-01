@@ -42,7 +42,7 @@ def far(a, b):
 
 
 class Agents(Desk):
-    places = {"documents": (289, 110), "remark": (190, 177), "power": (1363, 14)}
+    places = {"documents": (289, 110), "remark": (190, 177), "power": (1363, 14), "logo": (24, 14), "favorite": (720, 390), "header": (420, 30), "beyond": (2700, 300)}
 
     def __init__(self, program, fault):
         super().__init__()
@@ -50,7 +50,7 @@ class Agents(Desk):
         work.mkdir()
         self.client, self.fault = CLIENTS[program](HOME, work), fault
         self.reached, self.gates, self.trouble = set(), set(), None
-        self.answers, self.locked, self.pictures, self.other = {}, {}, {}, None
+        self.answers, self.locked, self.pictures, self.looked, self.other = {}, {}, {}, None, None
         self.moved = threading.Condition()
         serve(self, "/tmp/out/requests.log")
         self.begin(Course.live)
@@ -256,6 +256,26 @@ class Agents(Desk):
         """What the harness handed to its model."""
         if " ".join(words) not in self.answers[moment]:
             raise Wrong(f"{moment}: it was told {self.answers[moment]!r}")
+
+    def do_sees(self, name):
+        """The harness' own last look has this window where the desktop has it."""
+        def holds():
+            look = self.look()
+            w = self.window(name, look)
+            shown = next((m for m in look["monitors"] if m["output"] == w["output"]), None)
+            if not shown:
+                raise Wrong(f"{name} is on no monitor")
+            mine = next((v for v in self.looked["windows"] if v["window"].startswith("{}.{}.".format(*self.ids[name]))), None)
+            if not mine:
+                raise Wrong(f"{name} is not in {self.looked}")
+            monitor = next(s["monitor"] for s in self.looked["workspaces"] if s["workspace"] == mine["workspace"])
+            facts = ("w", "h", "floating", "focused")
+            told = [monitor, mine["x"], mine["y"], *(mine[k] for k in facts)]
+            # It is told the places of the whole desktop.
+            now = [shown["connector"], shown["x"] + w["x"], shown["y"] + w["y"], *(w[k] for k in facts)]
+            if told != now:
+                raise Wrong(f"{name} is {now}, and it was told {told}")
+        self.until(holds)
 
     def do_shut_out(self):
         """While it was locked, every call was refused, and no picture and no text came."""
