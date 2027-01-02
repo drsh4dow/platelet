@@ -132,10 +132,14 @@ def main():
     find("button", "Touchpad", app="Settings").press()
     slider = lambda: next((c for _, c in program("Settings").walk() if c.role == "slider" and "enabled" in c.states), None)
     check(until(slider, 4) is not None, "Touchpad has no slider")
+    at = len(heard)
     for to in (57, 3, 99):
         heard.append(f"-- the reader sets the scroll speed to {to}")
         slider().value = to
-        check(until(lambda: slider() and slider().value == to, 4), f"the scroll speed is {slider() and slider().value} and not {to}")
+        check(until(lambda: (now := slider()) and now.value == to, 4), f"the scroll speed isn't {to}")
+    pump(1)
+    check((now := slider()) and now.value == 99, "the last scroll speed didn't stay")
+    check(not any("Not saved" in line for line in heard[at:]), "Settings took its own change of the scroll speed for somebody else's")
     try:
         slider().value = 250
         check(False, "a slider took 250 of 100")
