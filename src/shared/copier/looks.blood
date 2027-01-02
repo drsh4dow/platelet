@@ -1,0 +1,194 @@
+namespace copier
+
+/// Two files that have to be the same before one of them goes. The size and the time of a file prove nothing: whoever writes as
+/// much as before can put its time back. So the kernel promises from before the first byte is read until the file is gone that
+/// nobody writes to it (`Writers`), and is asked once more right before it goes. Whoever wants to write meanwhile waits, gets in when
+/// this is over, and then the file stays. A drive that promises nothing still tells when a file was changed last (`tells`).
+linear struct Check {
+    stays: std.os.Fd
+    goes: std.os.Fd
+    size: u64
+    at: u64 = 0
+    /// What both were like before the look.
+    seen: (std.sys.Stat, std.sys.Stat)
+    writing: Writing
+    has_owners: bool
+    what: Aim
+}
+
+/// What a look is for.
+enum Aim {
+    /// Half a copy that the drive kept, `Copy.checked`.
+    Left
+    /// A copy with this name that may be whole. Nothing goes with it yet.
+    Whole(folders.Name)
+    /// The copy of `Undo.now`.
+    Undo
+    /// A copy that is to be made once more.
+    Again(folders.Name, transfers.PastItem)
+    /// The original of a move, or its copy if that is doubtful.
+    Owed(Owed)
+}
+
+/// Opens both. Nothing if one of them can't be looked at.
+fn Check.at(stays: std.path.OsPath, goes: std.path.OsPath, has_owners: bool, move what: Aim) -> Option<Check> needs { std.sys.Fs, Writers } {
+    let .Ok(one) = move (try open_quiet(stays)) else { return .None }
+    let .Ok(other) = move (try open_quiet(goes)) else { std.sys.Fs.close_quiet(move one); return .None }
+    // First of all, because whoever writes before this is in what is read.
+    let writing: Writing = if what is .Whole(_) { .Unknown } else { Writers.watch(other).on_drive(has_owners) }
+    if (try std.sys.Fs.stat_fd(one)) is .Ok(a) && (try std.sys.Fs.stat_fd(other)) is .Ok(b) && a.kind == .File && b.kind == .File {
+        return .Some(Check { stays: move one, goes: move other, size: b.len, seen: (a, b), writing, has_owners, what })
+    }
+    std.sys.Fs.close_quiet(move one)
+    std.sys.Fs.close_quiet(move other)
+    .None
+}
+
+/// This also takes the kernel's promise back.
+fn Check.close(move k: Check) needs { std.sys.Fs } {
+    let Check { stays, goes, .. } = move k
+    std.sys.Fs.close_quiet(move stays)
+    std.sys.Fs.close_quiet(move goes)
+}
+
+/// Whether somebody writes, or waits for that since the promise.
+fn Check.is_busy(k: Check) -> bool needs { Writers } { !(k.what is .Whole(_)) && is_busy(k.goes, k.has_owners) }
+
+fn is_busy(file: std.os.Fd, has_owners: bool) -> bool needs { Writers } { Writers.watch(file).on_drive(has_owners) is .Somebody | .Refused }
+
+/// Whether nothing was written to either of them since the look began. `now` is what the one that goes has to be like.
+fn Check.is_still(k: Check, now: std.sys.Stat) -> bool needs { std.sys.Fs, Writers } {
+    !k.is_busy() && is_like_then(k.stays, k.seen.0) && is_like_then(k.goes, now)
+}
+
+/// A server can fail to answer once, and that is no change.
+priv fn is_like_then(file: std.os.Fd, then: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let now = try std.sys.Fs.stat_fd(file)
+    (if now is .Err(_) { try std.sys.Fs.stat_fd(file) } else { now }) == .Ok(then)
+}
+
+/// The same after it got another name, which changes it too and so hides what was written right before that. Without the
+/// kernel's promise both are read once more, as far as that takes no time.
+fn Check.is_same_as(k: Check, now: std.sys.Stat) -> bool needs { std.sys.Fs, Writers } {
+    now == (std.sys.Stat { changed: now.changed, ..k.seen.1 }) && k.is_still(now) && (k.writing == .Nobody || k.size > PIECE || same_bytes(k.stays, k.goes, k.size))
+}
+
+/// Whether the kernel's own time of the last change says something. Nobody can set it, but FAT and some servers only show the other
+/// time once more, which everybody can set.
+fn tells(st: std.sys.Stat, is_steady: bool) -> bool { is_steady || st.changed != st.modified }
+
+/// Whether everything that is done after `now` changes what `then` says. Its clock goes in steps, and within one of them a
+/// second change doesn't show. Old file systems only count seconds.
+fn is_later(now: std.sys.Stat, then: std.sys.Stat) -> bool {
+    let step: i64 = if then.changed.ns % 1_000_000_000 == 0 { 2_000_000_000 } else { 0 }
+    now.changed.ns > then.changed.ns.saturating_add(step)
+}
+
+/// Whether both have the same `size` bytes and no more. For files that take no time.
+fn same_bytes(one: std.os.Fd, other: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    while true {
+        a.clear()
+        b.clear()
+        let got = std.sys.Fs.read_at(one, at, PIECE, mut a) ?? return false
+        while b.len() < got { if (std.sys.Fs.read_at(other, at + b.len(), got - b.len(), mut b) ?? return false) == 0 { return false } }
+        if !std.bytes.eq(a.view_of(), b.view_of()) { return false }
+        at += got
+        if got == 0 { return at == size && (std.sys.Fs.read_at(other, at, 1, mut b) ?? 1) == 0 }
+    }
+    false
+}
+
+/// Takes something away that was made here, if it is still like `was` and nobody writes to it. False if it stays.
+fn take_ours(path: std.path.OsPath, was: std.sys.Stat, is_steady: bool) -> bool needs { std.sys.Fs, Writers } {
+    if was.kind != .File { return (try std.sys.Fs.stat_os(path)) == .Ok(was) && (try std.sys.Fs.remove_os(path)).is_ok() }
+    let .Ok(file) = move (try open_quiet(path)) else { return false }
+    let is_gone = tells(was, is_steady) && (try std.sys.Fs.stat_os(path)) == .Ok(was) && !is_busy(file, is_steady) && (try std.sys.Fs.remove_os(path)).is_ok()
+    std.sys.Fs.close_quiet(move file)
+    is_gone
+}
+
+/// Whoever stops a transfer doesn't wait any longer for a look at half a copy. Most of it is still in memory.
+priv const HALF_NS: u64 = 2_000_000_000
+
+/// Takes half a copy away that has a name of its own already, if it is the beginning of `original` and nobody writes to it. False if it
+/// stays, as it does where that takes long.
+fn take_half(path: std.path.OsPath, original: std.os.Fd, ours: std.sys.Stat, has_owners: bool) -> bool needs { std.sys.Fs, Writers } {
+    let .Ok(half) = move (try open_quiet(path)) else { return false }
+    let is_gone = !is_busy(half, has_owners) && (try std.sys.Fs.stat_fd(half)) is .Ok(before) && id(before) == id(ours) && begins_with(original, half, before.len) && (try std.sys.Fs.stat_os(path)) == .Ok(before) && !is_busy(half, has_owners) && (try std.sys.Fs.remove_os(path)).is_ok()
+    std.sys.Fs.close_quiet(move half)
+    is_gone
+}
+
+/// Whether `whole` begins with the `size` bytes of `half`.
+priv fn begins_with(whole: std.os.Fd, half: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } {
+    let (at, began): (u64, u64) = (0, std.perf.now_ns())
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    while at < size {
+        if std.perf.now_ns().saturating_sub(began) > HALF_NS { return false }
+        a.clear()
+        b.clear()
+        let got = std.sys.Fs.read_at(half, at, std.num.min(PIECE, size - at), mut a) ?? 0
+        let _ = std.sys.Fs.read_at(whole, at, got, mut b) ?? 0
+        let same = std.num.min(a.len(), b.len())
+        if same == 0 || !std.bytes.eq(a.view_of()[0..same], b.view_of()[0..same]) { return false }
+        at += same
+    }
+    true
+}
+
+fn Copy.look(mut c: Copy, move k: Check) needs { std.sys.Fs } {
+    c.drop_look()
+    if std.mem.replace(mut c.check, .Some(move k)) is .Some(old) { old.close() }
+}
+
+/// Ends a look that isn't over. What it was for is looked at from the start when this goes on.
+fn Copy.drop_look(mut c: Copy) needs { std.sys.Fs } {
+    let .Some(k) = std.mem.replace(mut c.check, .None) else { return }
+    let what = k.what.clone()
+    k.close()
+    match what {
+        .Left => { c.checked = .None }
+        .Whole(_) => {}
+        .Undo => if c.undo.now.clone() is .Some(task) { c.undo.tasks.push(task) }
+        .Again(name, was) => if !c.frames.is_empty() { c.past.keep(c.number(), name, was) }
+        .Owed(o) => c.moving.recheck.push(o)
+    }
+}
+
+fn Copy.check_piece(mut c: Copy) needs { std.sys.Fs, Shifts, Bins, Writers } fails { Trouble } {
+    let .Some(k) = c.check else { return }
+    let (at, size) = (k.at, k.size)
+    if at == size { c.end_look(k.is_still(k.seen.1))?; return }
+    // Whoever waits doesn't wait for the rest of it.
+    if k.is_busy() { c.end_look(false)?; return }
+    let (one, other) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let got = std.sys.Fs.read_at(k.goes, at, std.num.min(PIECE, size - at), mut one) ?? 0
+    let _ = std.sys.Fs.read_at(k.stays, at, got, mut other) ?? 0
+    // A short read of the one that stays is compared as far as it goes.
+    let same = std.num.min(one.len(), other.len())
+    if same == 0 || !std.bytes.eq(one.view_of()[0..same], other.view_of()[0..same]) { c.end_look(false)?; return }
+    if move std.mem.replace(mut c.check, .None) is .Some(old) {
+        let Check { stays, goes, size, seen, writing, has_owners, what, .. } = move old
+        if std.mem.replace(mut c.check, .Some(Check { stays: move stays, goes: move goes, size, at: at + same, seen, writing, has_owners, what })) is .Some(none) { none.close() }
+    }
+}
+
+/// Both are read to the end, or differ. Nobody can write to the one that goes before this returns.
+priv fn Copy.end_look(mut c: Copy, move is_same: bool) needs { std.sys.Fs, Shifts, Bins, Writers } fails { Trouble } {
+    let .Some(k) = std.mem.replace(mut c.check, .None) else { return }
+    // Half a copy is only the beginning of its original.
+    if !(k.what is .Left) && k.seen.0.len != k.seen.1.len { is_same = false }
+    let went = try {
+        match k.what.clone() {
+            .Left => c.end_left(k, is_same)
+            .Whole(called) => c.end_compare(k, called, is_same)?
+            .Undo => c.end_undo_look(k, is_same)?
+            .Again(name, was) => c.end_again(k, name, was, is_same)?
+            .Owed(o) => c.end_owed(k, o, is_same)?
+        }
+    }
+    k.close()
+    went?
+}
