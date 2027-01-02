@@ -19,6 +19,7 @@ usr/lib/platelet/auth
 usr/lib/platelet/portal
 usr/lib/systemd/user/platelet.service
 usr/lib/systemd/user/platelet-session.target
+usr/lib/systemd/user/platelet-password-agent.service
 usr/share/licenses/platelet/LICENSES
 usr/share/platelet/fonts/Geist-Regular.ttf
 usr/share/platelet/fonts/Geist-Medium.ttf
@@ -219,7 +220,7 @@ build() {
     done
     cp "$work/apps/libwgpu_native.so" "$tree/usr/lib/platelet/" || stop "the graphics library is missing, so nothing was installed."
     ours=src/compositor/platelet/session
-    cp "$ours/platelet.service" "$ours/platelet-session.target" "$tree/usr/lib/systemd/user/"
+    cp "$ours/platelet.service" "$ours/platelet-session.target" "$ours/platelet-password-agent.service" "$tree/usr/lib/systemd/user/"
     cp "$ours/platelet.desktop" "$tree/usr/share/wayland-sessions/"
     cp "$ours/platelet-portals.conf" "$tree/usr/share/xdg-desktop-portal/"
     cp "$ours/platelet-sharing.portal" "$ours/platelet.portal" "$tree/usr/share/xdg-desktop-portal/portals/"
