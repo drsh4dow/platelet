@@ -359,6 +359,14 @@ _Avoid_: Frame, render list, scene graph
 An app's picture that a graphics card can draw. It is a copy of the app's memory, or the app's own image.
 _Avoid_: Surface, buffer
 
+**Second card**:
+The graphics card that doesn't draw the desktop, in a computer with two. People see its maker, as in "Apps on NVIDIA".
+_Avoid_: Discrete GPU, dGPU, offload
+
+**X server for games**:
+A second Xwayland beside the usual one, for the X11 apps that run on the **second card**. It starts with the first of them and ends shortly after the last. A computer with one graphics card never has it.
+_Avoid_: Game server, second Xwayland
+
 **Speaker**:
 Anything that plays the computer's sound, such as built-in speakers, headphones or a monitor.
 _Avoid_: Output, sink
