@@ -1,0 +1,153 @@
+namespace copier
+
+/// One that is about to go to the Trash. `name` is that of its original.
+struct Out { name: folders.Name, entry: folders.Entry }
+
+/// One that can't go to the Trash. `tally` is what a question about it is for.
+struct Unbinned { folder: u32, name: folders.Name, tally: folders.Tally }
+
+/// What goes, the next one last. A folder that was there before the copy stays, and only what was copied into it goes.
+fn copies_in(p: transfers.Past, folder: u32, mut all: Vec<Task>) {
+    let names = p.names_in(folder)
+    names.sort_by { a, b => b.view_of().cmp(a.view_of()) }
+    for name in names {
+        let .Some(i) = p.item(folder, name) else { continue }
+        if i.what is .Folder(k) && p.folders[k.to_u64()].is_merged { if k > folder { copies_in(p, k, mut all) }; continue }
+        if !(i.what is .Skipped | .Making) { all.push(.Item(folder, name.clone())) }
+    }
+}
+
+/// Undo of a copy: what it made goes to the Trash as it is by now, folders with whatever came into them since. Nothing is lost
+/// that way, so nobody looks at the originals, or asks who changed a copy or has it open. The next ones of one folder go together,
+/// because each flush takes as long as many of them.
+fn Copy.trash_step(mut c: Copy) needs { std.sys.Fs, Bins } fails { Trouble } {
+    let count = c.undo.tasks.len()
+    if count == 0 { c.end_trash(); return }
+    let .Item(folder, _) = c.undo.tasks[count - 1] else { c.end_trash(); return }
+    if !c.stands() { fail .All(.NoTarget) }
+    let (_, path) = c.past.paths_of(folder)
+    let spot = folders.Spot { path, id: if (try std.sys.Fs.stat_follow_os(path)) is .Ok(st) { id(st) } else { folders.FileId {} } }
+    let all: Vec<Out> = []
+    for i in 1..=std.num.min(AHEAD, count) {
+        let .Item(k, name) = c.undo.tasks[count - i].clone() else { break }
+        if k != folder { break }
+        let _ = try c.undo.tasks.pop()
+        let .Some(was) = c.past.item(folder, name) else { continue }
+        match try c.copy_at(spot, name, folder, was) {
+            .Ok(.Some(entry)) => all.push(Out { name, entry })
+            .Ok(.None) => {}
+            .Err(why) => c.is_kept(folder, name, why)?
+        }
+    }
+    if all.is_empty() { return }
+    if (try Bins.check(spot)) is .Err(.NoTrash | .Full) { c.without_trash(folder, spot, all)?; return }
+    for o in all { c.log.note(.Leaving { folder, name: o.name.clone() }) }
+    let _ = c.log.flush()
+    let fates = Bins.run(.Throw { folder: spot.clone(), items: [o.entry.clone() for o in all] }) catch { _ => fail .All(.NoTarget) }
+    let rest: Vec<Out> = []
+    for i in 0..all.len() {
+        match fates[i] {
+            .Thrown(_) => c.is_out(folder, all[i].name, true)
+            .Kept(.NoTrash | .Full) => rest.push(all[i].clone())
+            .Kept(why) => c.is_kept(folder, all[i].name, of_fate(why))?
+            _ => c.is_kept(folder, all[i].name, .Item(.Other(0)))?
+        }
+    }
+    c.without_trash(folder, spot, rest)?
+}
+
+/// What the copy put there, if it is still at its place. Most programs save a file by putting a new one in its place, so a file is
+/// known by its name. A folder is never saved like that, so another one stays. Nothing if it is out of there already.
+priv fn Copy.copy_at(mut c: Copy, spot: folders.Spot, name: folders.Name, folder: u32, was: transfers.PastItem) -> Option<folders.Entry> needs { std.sys.Fs, Bins } fails { Trouble } {
+    let (path, is_steady) = (was.called.path_in(spot.path), c.is_steady(0, true))
+    if was.is_over && is_returned(was, path, is_steady) { c.is_out(folder, name, was.is_leaving); return .None }
+    let st = match try std.sys.Fs.stat_os(path) {
+        .Ok(st) => st
+        .Err(e) => {
+            if !(e.kind is .NotFound | .NotDir) { fail of_target(e) }
+            if was.is_over { fail .Item(.Final) }
+            c.is_out(folder, name, was.is_leaving)
+            return .None
+        }
+    }
+    let is_ours = match was.what {
+        .Folder(k) => st.kind == .Dir && (!is_steady || st.inode == c.past.folders[k.to_u64()].copy.number)
+        _ => st.kind == if was.copy.is_link { .Symlink } else { .File }
+    }
+    if !is_ours { fail .Item(.Changed) }
+    let entry = folders.Entry { name: was.called.clone(), kind: if st.kind == .Dir { .Folder } else { .File }, is_link: st.kind == .Symlink, id: id(st), size: st.len, modified: st.modified.ns, changed: st.changed.ns }
+    if !was.is_over { return .Some(entry) }
+    c.trash_new(spot, name, folder, was, entry)?
+    .None
+}
+
+/// The copy took the place of an old version, which comes back from the Trash right after the copy went there.
+priv fn Copy.trash_new(mut c: Copy, spot: folders.Spot, name: folders.Name, folder: u32, was: transfers.PastItem, entry: folders.Entry) needs { std.sys.Fs, Bins } fails { Trouble } {
+    let (path, is_steady) = (was.called.path_in(spot.path), c.is_steady(0, true))
+    if !(was.binned is .Some(b) && binned(b, path, is_steady).is_some()) { fail .Item(.Final) }
+    c.log.note(.Leaving { folder, name: name.clone() }, true)
+    let thrown = Bins.throw(spot, was.called, entry.id) catch { why => fail of_fate(why) }
+    // The new version is better than none.
+    if !is_returned(was, path, is_steady) { let _ = try Bins.put_back(thrown); fail .Item(.Final) }
+    let _ = try std.sys.Fs.sync_dir_os(spot.path)
+    c.is_out(folder, name, true)
+}
+
+/// Nothing is deleted that a person didn't agree to lose as it is. All others wait for that.
+priv fn Copy.without_trash(mut c: Copy, folder: u32, spot: folders.Spot, all: Vec<Out>) needs { std.sys.Fs, Bins } fails { Trouble } {
+    let agreed = [c.agreed_to(folder, o.name) for o in all]
+    for erases in [true, false] {
+        let some = [i for i in 0..all.len() if agreed[i].is_some() == erases]
+        if some.is_empty() { continue }
+        let doomed = [folders.Doomed { what: .Here { folder: spot.clone(), entry: all[i].entry.clone() }, tally: agreed[i] } for i in some]
+        let fates = Bins.run(if erases { .Erase(doomed) } else { .Count(doomed) }) catch { _ => fail .All(.NoTarget) }
+        for k in 0..some.len() {
+            let name = all[some[k]].name.clone()
+            match fates[k] {
+                .Counted(tally) => {
+                    if c.past.item(folder, name) is .Some(i) { c.report.waiting += c.past.weight(i) }
+                    c.undo.unbinned.push(Unbinned { folder, name, tally })
+                }
+                .Erased => c.is_out(folder, name, false)
+                .Kept(why) | .Part(why) => c.is_kept(folder, name, of_fate(why))?
+                _ => c.is_kept(folder, name, .Item(.Other(0)))?
+            }
+        }
+    }
+}
+
+/// A yes counts once. Both lists are in the order of the tasks, so the next one is right behind the last.
+priv fn Copy.agreed_to(mut c: Copy, folder: u32, name: folders.Name) -> Option<folders.Tally> {
+    let count = c.undo.agreed.len()
+    for i in 0..count {
+        let at = (c.undo.agreed_at + i) % count
+        if c.undo.agreed[at].folder == folder && c.undo.agreed[at].name == name { c.undo.agreed_at = at + 1; c.undo.agreed[at].folder = std.u32.MAX; return .Some(c.undo.agreed[at].tally) }
+    }
+    .None
+}
+
+/// It isn't at its place any more, with everything in it. If it isn't in the Trash, a person had it deleted or took it away.
+priv fn Copy.is_out(mut c: Copy, folder: u32, name: folders.Name, is_binned: bool) needs { std.sys.Fs } {
+    let .Some(was) = c.past.take(folder, name) else { return }
+    c.log.note(if is_binned { .Trashed { folder, name: name.clone() } } else { .Undone { folder, name: name.clone() } })
+    let items = c.past.weight(was)
+    c.past.undone += items
+    c.report.items.done += items
+    if is_binned { c.past.trashed += items; c.report.trashed += items }
+}
+
+/// It stays as it is, and is left for another try. Fails if all others would.
+priv fn Copy.is_kept(mut c: Copy, folder: u32, name: folders.Name, why: Trouble) fails { Trouble } {
+    let .Item(reason) = why else { fail why }
+    let .Some(was) = c.past.item(folder, name) else { return }
+    c.report.failed += c.past.weight(was)
+    c.name_failure(was.called, reason)
+}
+
+priv fn of_fate(why: folders.Why) -> Trouble { match why { .Changed | .Missing => .Item(.Changed), .NoTrash => .Item(.Final), _ => of_bin(why) } }
+
+priv fn Copy.end_trash(mut c: Copy) {
+    c.report.items.total = c.report.items.done + c.report.failed + c.report.waiting
+    c.tell_left()
+    c.stage = .Over
+}

@@ -537,7 +537,7 @@ What is written down of one **transfer** while it runs: the order, which drives 
 _Avoid_: Log, checkpoint, mark
 
 **Undo of a transfer**:
-Takes back what one **transfer** did in this login. Originals come back before copies go, old versions come back out of the Trash, and whatever somebody changed since stays and is named.
+Takes back what one **transfer** did in this login. After a copy, the copies go to the Trash as they are by then, and nothing touches the originals. After a move, originals come back before copies go, and whatever somebody changed since stays and is named. Old versions come back out of the Trash.
 _Avoid_: Revert, roll back
 
 **Item**:
