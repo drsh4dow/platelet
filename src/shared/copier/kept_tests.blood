@@ -1,0 +1,387 @@
+namespace copier
+
+// What readers of this code found that could go too early, one test for each. `taking_tests` comes before every call.
+
+/// The path as a person would write it.
+priv fn plain(at: std.path.OsPath) -> str needs { std.sys.Fs } {
+    let text = at.to_str() ?? ""
+    let folder = std.path.parent(text) ?? ""
+    if text.starts_with("/proc/self/fd/") && folder == "/proc/self/fd" { std.sys.Fs.read_link(text) ?? text } else { "${std.sys.Fs.read_link(folder) ?? folder}/${text[folder.len() + 1..]}" }
+}
+
+/// A drive that only knows plain renames, where somebody writes `late` to the copy `into/a` right before it is out of its name. It doesn't store
+/// the second name that this gets, and after an error the kernel says yes to the next sync although it stored nothing.
+priv struct Sly { root: str, fails: str, has_failed: bool = false, is_lost: bool = false, has_file: bool = false, has_name: bool = false }
+
+priv layer Slyly(move s: std.sync.Shared<std.sync.Mutex<Sly>>): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "").ends_with(".old") { let _ = try std.sys.Fs.write(plain(from), std.bytes.of_str("late")) }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if (std.sys.Fs.read_link(held(fd)) ?? "").ends_with("a (2)") { s.with_mutex { mut s => { s.is_lost = false; s.has_file = false } } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if (std.sys.Fs.read_link(held(fd)) ?? "").ends_with("a (2)") {
+            s.with_mutex { mut s =>
+                if s.fails == "file" && !s.has_failed { s.has_failed = true; s.is_lost = true; fail std.sys.io_of(5, "") }
+                s.has_file = !s.is_lost
+            }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let at = plain(dir)
+        s.with_mutex { mut s =>
+            if at == "${s.root}/into" && (std.sys.Fs.exists("$at/a (2)") ?? false) {
+                if s.fails == "folder" { fail std.sys.io_of(5, "") }
+                // Somebody saves their own under that name.
+                if s.fails == "name" && !s.has_failed { s.has_failed = true; let _ = try std.sys.write_text("${s.root}/draft", "theirs"); let _ = try std.sys.Fs.rename("${s.root}/draft", "$at/a (2)") }
+                s.has_name = true
+            }
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "a file goes for its copy only once the drive stored both the copy and its name, and if the name still is that one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } { provide { TwoDrives, NoRenames } {
+        for fails in ["", "file", "folder", "name"] {
+            let dir = scratch("sly")?
+            defer { let _ = try dir.close() }
+            let root = dir.path().clone()
+            folders_in(root)?
+            std.sys.write_text("$root/from/a", "same")?
+            let sly = std.sync.Shared.new_mutex(Sly { root: root.clone(), fails: fails.clone() })
+            defer std.sync.Shared.release_mutex(move sly)
+            let r = provide { TwoVolumes(root.clone()) } { provide { Slyly(sly.share()) } {
+                assert goes_on(root, transfers.Order { sources: [path("$root/from/a")], into: path("$root/into") }).failed == 0
+                taken_back(root)
+            } }
+            // The power goes.
+            if !sly.with_mutex({ mut s => s.has_file && s.has_name }) { std.sys.Fs.remove("$root/into/a (2)")? }
+            let hidden = [e.name.clone() for e in std.sys.Fs.list("$root/into")? if has_part(e.name)]
+            let late = [e.name.clone() for e in std.sys.Fs.list("$root/into")? if (std.sys.Fs.read_text("$root/into/${e.name}") ?? "") == "late"]
+            if fails.is_empty() { assert hidden.is_empty() && late == ["a (2)"] } else {
+                assert late.len() == 1 && hidden == late
+                assert [f.name.label() for f in r.failures].contains(hidden[0])
+            }
+        }
+    } }
+}
+
+/// Somebody who opens `file` for writing right before that gets another name. The kernel lets them in once nobody holds the file, and then
+/// they write.
+priv struct Patient { file: str, is_off: bool = true, fd: Option<i32> = .None }
+
+priv fn Patient.write(mut p: Patient) needs { std.sys.Fs } {
+    let .Some(raw) = std.mem.replace(mut p.fd, .None) else { return }
+    let file = std.os.from_raw(raw)
+    let _ = try std.sys.Fs.write_at(file, 0, std.bytes.of_str("late"))
+    std.sys.Fs.close_quiet(move file)
+}
+
+priv fn open_early(file: str) -> Option<i32> needs { std.sys.Fs } { if move (try std.sys.Fs.open(file, .ReadWriteNoFollow)) is .Ok(fd) { .Some(std.os.into_raw(move fd)) } else { .None } }
+
+priv layer Opening(move p: std.sync.Shared<std.sync.Mutex<Patient>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let at = plain(from)
+        p.with_mutex { mut p => if !p.is_off && p.fd.is_none() && at == p.file { p.fd = open_early(at) } }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+priv layer Lent(move p: std.sync.Shared<std.sync.Mutex<Patient>>): Writers {
+    fn watch(_file: std.os.Fd) -> Writing { if p.with_mutex({ mut p => p.fd.is_some() }) { .Somebody } else { .Nobody } }
+    fn holds(_file: std.os.Fd) -> bool { p.with_mutex { mut p => p.fd.is_none() } }
+    fn let_go(_file: std.os.Fd) {}
+}
+
+/// `a` over another one that goes for good, up to the end or to where the process ends. They come after a person agreed.
+priv fn replaced_for_good(root: str, p: view std.sync.Shared<std.sync.Mutex<Patient>>, end: view std.sync.Shared<std.sync.Mutex<Cut>>) -> transfers.Report needs { std.sys.Fs, Attached, std.os.Libc } fails { std.sys.IoError } {
+    folders_in(root)?
+    for (name, text) in [("from/a", "same"), ("into/a", "old!"), ("no-bins", "")] { std.sys.write_text("$root/$name", text)? }
+    dated(root)
+    let order = transfers.Order { sources: [path("$root/from/a")], into: path("$root/into") }
+    provide { TwoVolumes(root.clone()), TwoDrives } { provide { Opening(p.share()) } { provide { Cutting(end.share()) } { provide { LooksFirst, NotedBins(root.clone()), Exact } { provide { Lent(p.share()) } {
+        let c = Copy.logged(Log.create("$root/state", ID, order), transfers.Past.of(ID, order))
+        for _ in 0..200u64 {
+            match c.step() {
+                .More => continue
+                .Blocked(.Taken) => { if c.report().clash is .Some(k) && k.is_final { p.with_mutex { mut p => { p.is_off = false } } }; c.say(.Replace) }
+                _ => break
+            }
+        }
+        let r = c.report()
+        c.close()
+        r
+    } } } } }
+}
+
+/// The process ends when it has taken away so many files with private names and is at the next one.
+priv struct Cut { left: u64 = std.u64.MAX, is_over: bool = false }
+
+priv fn Cut.pass(c: Cut) fails { std.sys.IoError } { if c.is_over { fail std.sys.io_of(5, "") } }
+
+priv layer Cutting(move c: std.sync.Shared<std.sync.Mutex<Cut>>): std.sys.Fs needs { std.sys.Fs } {
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let is_old = (path.to_str() ?? "").ends_with(".old")
+        c.with_mutex({ mut c => { if is_old { if c.left == 0 { c.is_over = true } else { c.left -= 1 } }; c.pass()? } })
+        std.sys.Fs.remove_os(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { c.with_mutex({ mut c => c.pass()? }); std.sys.Fs.open(path, how)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { c.with_mutex({ mut c => c.pass()? }); std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { c.with_mutex({ mut c => c.pass()? }); std.sys.Fs.stat_os(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { c.with_mutex({ mut c => c.pass()? }); std.sys.Fs.stat_fd(fd)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { c.with_mutex({ mut c => c.pass()? }); std.sys.Fs.write_at(fd, at, bytes)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { c.with_mutex({ mut c => c.pass()? }); std.sys.Fs.rename_os(from, to)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { c.with_mutex({ mut c => c.pass()? }); std.sys.Fs.link_os(from, to)? }
+    ..
+}
+
+/// The names in `into` that only this program gives.
+priv fn hidden_in(root: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in std.sys.Fs.list("$root/into") ?? [] if has_part(e.name)] }
+
+test "whoever opened an old version before it was out of its name, and writes once they are let in, finds it again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } {
+        let dir = scratch("patient")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let p = std.sync.Shared.new_mutex(Patient { file: "$root/into/a" })
+        defer std.sync.Shared.release_mutex(move p)
+        let cut = std.sync.Shared.new_mutex(Cut {})
+        defer std.sync.Shared.release_mutex(move cut)
+        let r = replaced_for_good(root, p, cut)?
+        assert p.with_mutex { mut p => p.fd.is_some() }
+        p.with_mutex { mut p => p.write() }
+        // Once by the one second name, or as a question about the name that is taken again.
+        let all = shown(root)
+        assert all.any({ f => f.1 == "late" }) && all.any({ f => f.1 == "same" }) && hidden_in(root).is_empty()
+        if all.any({ f => f.0 == "into/a (2)" }) { assert r.failures.any({ f => f.name == name_of("a (2)") }) }
+    }
+}
+
+test "after a crash, whoever has an old version open finds it again with what they write then" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } {
+        let dir = scratch("crash")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let p = std.sync.Shared.new_mutex(Patient { file: "" })
+        defer std.sync.Shared.release_mutex(move p)
+        let cut = std.sync.Shared.new_mutex(Cut { left: 0 })
+        defer std.sync.Shared.release_mutex(move cut)
+        let _ = replaced_for_good(root, p, cut)?
+        let hidden = hidden_in(root).filter({ n => n.ends_with(".old") })
+        assert hidden.len() == 1 && std.sys.Fs.read_text("$root/into/${hidden[0]}")? == "old!"
+        p.with_mutex { mut p => { p.fd = open_early("$root/into/${hidden[0]}") } }
+        provide { TwoDrives, TwoVolumes(root.clone()) } { provide { LooksFirst, NotedBins(root.clone()), Exact } {
+            let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+            let _ = look_over(mut past, mut log, Volumes.mounts(), Volumes.boot())
+            log.close()
+        } }
+        p.with_mutex { mut p => p.write() }
+        assert shown(root).any({ f => f.1 == "late" }) && shown(root).any({ f => f.0 == "into/a" && f.1 == "same" }) && hidden_in(root).is_empty()
+    }
+}
+
+/// The drive doesn't say so many times what is in `into`.
+priv layer Unlisted(root: str, move left: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if plain(path(dir)) == "$root/into" && left.with_mutex({ mut n => if n == 0 { false } else { n -= 1; true } }) { fail std.sys.io_of(5, "") }
+        std.sys.Fs.list_lossless(dir)?
+    }
+    ..
+}
+
+/// Who looks after the crash: the next login, after a person stopped it, or the one who goes on with it or takes it back. They try that again, or stop it.
+@derive(Copy, Eq, Show) priv enum Next { Login, Resume, ResumeAndStop, Undo, UndoAndStop }
+
+priv fn look_after(root: str, next: Next) -> Vec<str> needs { std.sys.Fs, Traits, Volumes, Shifts, Bins, Writers } {
+    if next == .Login {
+        let bench = Bench.new(transfers.Ledger.after(1, transfers.Listing { run: 0, revision: 0, transfers: [] }))
+        bench.look_at(["5-1.log"], "$root/state")
+        let told: Vec<str> = []
+        for t in bench.ledger.list().transfers { for f in t.failures { told.push(f.name.label()) } }
+        bench.close()
+        return told
+    }
+    let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { return ["no journal"] }
+    let c = if next is .Undo | .UndoAndStop { Copy.undoing(move log, move past) } else { Copy.resumed(move log, move past) }
+    let end = go_until(mut c)
+    let said = [if end is .Blocked(.NoTarget) { "blocked" } else { "went on" }].to_vec()
+    if next is .ResumeAndStop | .UndoAndStop { c.quit(); c.close(true); return said }
+    // Nothing went meanwhile.
+    said.push("${hidden_in(root).len()} hidden")
+    c = c.taken_again(.None)
+    let _ = go_until(mut c)
+    for f in c.report().failures { said.push(f.name.label()) }
+    c.close()
+    said
+}
+
+test "a folder that can't be read after a crash isn't an empty one: the journal stays, a person hears of it, and the next look ends it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } {
+        for (next, times) in [(Next.Login, 1u64), (.Resume, 1), (.ResumeAndStop, 1), (.Undo, 1), (.UndoAndStop, 1)] {
+            let dir = scratch("unread")?
+            defer { let _ = try dir.close() }
+            let root = dir.path().clone()
+            let p = std.sync.Shared.new_mutex(Patient { file: "" })
+            defer std.sync.Shared.release_mutex(move p)
+            let cut = std.sync.Shared.new_mutex(Cut { left: 0 })
+            defer std.sync.Shared.release_mutex(move cut)
+            let _ = replaced_for_good(root, p, cut)?
+            let hidden = hidden_in(root)
+            let old = hidden.filter({ n => n.ends_with(".old") })
+            assert old.len() == 1
+            // They saved something there.
+            std.sys.write_text("$root/into/${old[0]}", "late")?
+            if next == .Login {
+                let .Some((log, _)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+                log.note(.Stopped, true)
+                log.close()
+            }
+            let left = std.sync.Shared.new_mutex(times)
+            defer std.sync.Shared.release_mutex(move left)
+            provide { TwoDrives, TwoVolumes(root.clone()) } { provide { Unlisted(root.clone(), left.share()) } { provide { LooksFirst, NotedBins(root.clone()), Exact } {
+                let told = look_after(root, next)
+                assert left.with_mutex({ mut n => n }) == 0
+                if next is .Resume | .Undo { assert told[0..2] == ["blocked", "${hidden.len()} hidden"] && told.contains("a (2)") } else {
+                    assert told == [if next == .Login { "into" } else { "blocked" }] && std.sys.Fs.exists("$root/state/5-1.log")? && hidden_in(root) == hidden
+                    let _ = look_after(root, .Login)
+                }
+                assert !hidden_in(root).any({ n => n.ends_with(".old") }) && shown(root).any({ f => f.1 == "late" })
+            } } }
+        }
+    }
+}
+
+test "an undo with a full journal never uses a number that was written over" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } {
+        let dir = scratch("numbers")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        // The originals of the first and the last are still there. Between them come more than go in one group.
+        let names = ["b${10 + n}" for n in 0..OWED + 1]
+        for n in ["a", "c"] { names.push(n.clone()) }
+        for n in names { std.sys.write_text("$root/into/$n", "text $n")? }
+        for n in ["a", "c"] { std.sys.write_text("$root/from/$n", "text $n")? }
+        let order = transfers.Order { sources: [path("$root/from/$n") for n in names], into: path("$root/into"), kind: .Move }
+        provide { TwoDrives, TwoVolumes(root.clone()) } {
+            let log = Log.create("$root/state", ID, order)
+            for n in names {
+                let .Ok(copy) = try std.sys.Fs.stat_os(path("$root/into/$n")) else { assert false; log.close(); return }
+                let of = (try std.sys.Fs.stat_os(path("$root/from/$n"))).ok() ?? copy
+                log.note(.Copied { folder: 1, name: name_of(n), called: name_of(n), copy: print_of(copy), of: print_of(of) })
+                if !(n == "a" || n == "c") { log.note(.Gone { folder: 1, name: name_of(n) }) }
+            }
+            // All but the words that it is an undo.
+            let long = std.text.join(["x" for _ in 0..60_000u64], "")
+            while transfers.JOURNAL - log.at > 60_100 { log.note(.Lossy { name: name_of("a"), lost: [.Attribute(long.clone())] }) }
+            log.note(.Lossy { name: name_of("a"), lost: [.Attribute(long[0..transfers.JOURNAL - log.at - 48].clone())] })
+            log.close()
+            // The process ends when the copy of the last one is about to go.
+            let cut = std.sync.Shared.new_mutex(Cut { left: 1 + OWED })
+            defer std.sync.Shared.release_mutex(move cut)
+            provide { Cutting(cut.share()) } { provide { LooksFirst, NotedBins(root.clone()), Exact } {
+                let .Some((old, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+                let c = Copy.undoing(move old, move past)
+                let _ = go_until(mut c)
+                c.close()
+            } }
+            let hidden = hidden_in(root).filter({ n => n.ends_with(".old") })
+            assert hidden.len() == 1 && std.sys.Fs.read_text("$root/into/${hidden[0]}")? == "text c"
+            provide { LooksFirst, NotedBins(root.clone()), Exact } {
+                let .Some((old, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+                let _ = look_over(mut past, mut old, Volumes.mounts(), Volumes.boot())
+                old.close()
+            }
+            assert hidden_in(root).is_empty() && std.sys.Fs.read_text("$root/into/c")? == "text c"
+        }
+    }
+}
+
+/// A drive that takes 30 ms for each read, so that little is read in a moment.
+priv layer Slow: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { transfer_link.rest(30_000_000); std.sys.Fs.read_at(fd, at, std.num.min(len, SHORT), mut into)? }
+    ..
+}
+
+test "a file that takes too long to read isn't read twice, and one error while it is read says nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } { provide { Exact } {
+        let dir = scratch("slow")?
+        defer { let _ = try dir.close() }
+        let file = "${dir.path()}/a"
+        std.sys.Fs.write(file, filled("text", 400 * SHORT))?
+        let t = Ticket { side: Side { path: path(dir.path()), id: folders.FileId {} }, folder: 1, is_copy: true, is_target: true, name: name_of("a"), n: 3 }
+        let .Ok(g) = move (try Going.at(path(file), Drive { is_steady: true }, t)) else { assert false; return }
+        let began = std.perf.now_ns()
+        let slow = provide { Slow } { g.sum() }
+        let took = std.perf.now_ns() - began
+        let faults = std.sync.Shared.new_mutex(Faults { at: 3 })
+        let once = provide { Faulty(faults.share()) } { g.sum() }
+        std.sync.Shared.release_mutex(move faults)
+        let sum = g.sum()
+        g.close()
+        assert slow.is_none() && took < MOMENT_NS * 3 / 2
+        assert once.is_some() && once == sum
+    } }
+}
+
+/// As version 6 wrote it, when a copy that was to go got the name of a part.
+priv fn leaving_of_old(name: str, part: u64) -> std.bytes.Bytes {
+    let (body, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    body.push_byte(24)
+    body.push_u32_le(1)
+    body.push_u16_le(name.len().to_u16())
+    body.push_str(name)
+    body.push_u64_le(part)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(body.view_of()))
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "a journal of the version before is read to its end, and what its process had put out of the way is found again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } {
+        let dir = scratch("older")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        folders_in(root)?
+        for n in ["from/a", "from/b", "into/a", "into/b"] { std.sys.write_text("$root/$n", "same")? }
+        let order = transfers.Order { sources: [path("$root/from/a"), path("$root/from/b")], into: path("$root/into") }
+        provide { TwoDrives, TwoVolumes(root.clone()) } { provide { LooksFirst, NotedBins(root.clone()), Exact } {
+            let log = Log.create("$root/state", ID, order)
+            for n in ["a", "b"] {
+                let .Ok(st) = try std.sys.Fs.stat_os(path("$root/into/$n")) else { assert false; log.close(); return }
+                log.note(.Copied { folder: 1, name: name_of(n), called: name_of(n), copy: print_of(st), of: print_of(st) })
+            }
+            log.note(.Undoing { items: 2 }, true)
+            let (at, entry) = (log.at, leaving_of_old("a", 9))
+            log.close()
+            let all = std.bytes.Bytes.new()
+            all.push_bytes(std.sys.Fs.read("$root/state/5-1.log")?[0..at])
+            all.push_bytes(entry.view_of())
+            all.push_bytes(transfers.Entry.Undone { folder: 1, name: name_of("b") }.write().view_of())
+            let bytes = std.bytes.Bytes.into_vec(move all)
+            bytes[4] = 6
+            std.sys.Fs.write("$root/state/5-1.log", bytes)?
+            // Somebody wrote to it there.
+            std.sys.Fs.remove("$root/into/a")?
+            std.sys.write_text("$root/into/.platelet-5-1-9.part", "late")?
+            let .Some((old, past)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+            assert past.undone == 1
+            assert look_over(mut past, mut old, Volumes.mounts(), Volumes.boot())
+            old.close()
+            assert hidden_in(root).is_empty() && shown(root).any({ f => f.1 == "late" })
+            // What comes next is read along with it.
+            let .Some((log, known)) = move Log.open("$root/state/5-1.log") else { assert false; return }
+            assert known.undone == 1
+            log.close()
+        } }
+    }
+}
