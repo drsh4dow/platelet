@@ -47,8 +47,9 @@ layout(set = 0, binding = 2) uniform texture2D textures[256];
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// A tile has 12 bits for its row and for its column. So many groups lie side by side, because a card takes no more than 65535 in one direction.
-const uint ACROSS = 64u;
+// A tile has 12 bits for its row and for its column. So many groups lie side by side, because a card takes no more than 65535 in one
+// direction. An image of 16384 by 16384 has 64 times as many tiles.
+const uint ACROSS = 128u;
 
 ivec2 in_area_of(uint tile) { return ivec2(tile & 4095u, tile >> 12 & 4095u) * 8 + ivec2(gl_LocalInvocationID.xy); }
 
