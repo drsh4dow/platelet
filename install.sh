@@ -5,7 +5,7 @@ umask 022
 usage='usage: ./install.sh [restore DIR | remove]
 
 Builds an optional Platelet entry for login managers that list Wayland sessions.
-Leaves the previous desktop and login defaults alone. Log out of Platelet first.
+Leaves the previous desktop and login defaults alone. Updates take effect at next login. Log out before removal.
   DESTDIR=DIR ./install.sh   build a complete set in a private folder
   ./install.sh restore DIR   install or roll back from a trusted saved set, without rebuilding
   ./install.sh remove        remove unchanged Platelet files
@@ -20,7 +20,19 @@ usr/lib/platelet/portal
 usr/lib/systemd/user/platelet.service
 usr/lib/systemd/user/platelet-session.target
 usr/share/licenses/platelet/LICENSES
+usr/share/platelet/fonts/Geist-Regular.ttf
+usr/share/platelet/fonts/Geist-Medium.ttf
+usr/share/platelet/fonts/Geist-SemiBold.ttf
 usr/share/xdg-desktop-portal/platelet-portals.conf
+usr/share/xdg-desktop-portal/portals/platelet-sharing.portal
+usr/share/xdg-desktop-portal/portals/platelet.portal
+usr/lib/platelet/libwgpu_native.so
+usr/lib/platelet/files
+usr/lib/platelet/settings
+usr/share/icons/hicolor/scalable/apps/io.github.drsh4dow.platelet.Files.svg
+usr/share/icons/hicolor/scalable/apps/io.github.drsh4dow.platelet.Settings.svg
+usr/share/applications/io.github.drsh4dow.platelet.Files.desktop
+usr/share/applications/io.github.drsh4dow.platelet.Settings.desktop
 usr/share/wayland-sessions/platelet.desktop'
 sums=usr/lib/platelet/sums
 
@@ -103,7 +115,19 @@ ensure_folder() {
     done
 }
 
-# The login and compositor hold shared locks. Also guard upgrades from versions before the lock.
+# Only the compositor launched from the private set can finish an upgrade
+# without resolving another installed program at restart or logout.
+retained() (
+    while read -r pid; do
+        case $pid in ''|*[!0-9]*) return 1 ;; esac
+        case $(readlink "/proc/$pid/exe") in
+            /run/user/*/platelet/programs/platelet) return 0 ;;
+        esac
+    done < "$1/cgroup.procs"
+    return 1
+)
+
+# Login and compositor startup hold shared locks until verification completes.
 exclusive() {
     straight "$sums" || stop "Refusing a link in the installation path."
     ensure_folder usr/lib/platelet
@@ -111,7 +135,10 @@ exclusive() {
     flock -xn 9 || stop "Platelet is running or being updated. Log out and retry."
     if [ -z "$root" ]; then
         for running in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/session.slice/platelet.service; do
-            if [ -e "$running" ]; then stop "Platelet is running. Log out before changing the installation."; fi
+            [ -e "$running" ] || continue
+            if [ "$1" != put ] || ! retained "$running"; then
+                stop "Platelet is running. Log out before changing the installation."
+            fi
         done
     fi
 }
@@ -129,7 +156,7 @@ place() {
 
 put() {
     stage=$1
-    exclusive
+    exclusive put
     free
     part=
     scratch=$(mktemp -d)
@@ -154,7 +181,7 @@ put() {
 }
 
 delete() {
-    exclusive
+    exclusive delete
     listed || stop "The installed file list changed. Retry."
     kept=
     for name in $names; do
@@ -168,7 +195,7 @@ delete() {
     done
     rm -f "$root/$sums"
     sync "$root/usr/lib/platelet"
-    for name in "$sums" usr/share/licenses/platelet/LICENSES; do
+    for name in "$sums" usr/share/licenses/platelet/LICENSES usr/share/platelet/fonts/Geist-Regular.ttf usr/share/platelet/fonts; do
         if straight "$name"; then rmdir "$root/${name%/*}" 2> /dev/null || true; fi
     done
     if [ -n "$kept" ]; then say "These stay, because they are not what was installed:$kept"; fi
@@ -176,14 +203,27 @@ delete() {
 
 build() {
     say "Building Platelet. This can take a few minutes."
-    blood build platelet.main -o "$tree/usr/bin/platelet" || stop "the build failed, so nothing was installed."
+    blood build desktop.main -o "$tree/usr/bin/platelet" || stop "the build failed, so nothing was installed."
     for helper in shell auth portal; do
         blood build "$helper.main" -o "$tree/usr/lib/platelet/$helper" || stop "the $helper build failed, so nothing was installed."
     done
+    # Both are built in a copy of the workspace, because their toolkit needs our patches.
+    # The packages are the ones that tools/toolkit/prepare fetched and patched.
+    packages=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}
+    tools/toolkit/prepare "$work/apps" || stop "the toolkit of Files and Settings cannot be prepared, so nothing was installed."
+    for app in files:files preferences:settings; do
+        (cd "$work/apps" && BLOOD_CACHE_DIR=$work/apps-store BLOOD_PKG_CACHE=$packages blood build "${app%:*}.main" -o "$tree/usr/lib/platelet/${app#*:}") ||
+            stop "the ${app#*:} build failed, so nothing was installed."
+        cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.svg "$tree/usr/share/icons/hicolor/scalable/apps/"
+        cp src/apps/"${app%:*}"/io.github.drsh4dow.platelet.*.desktop "$tree/usr/share/applications/"
+    done
+    cp "$work/apps/libwgpu_native.so" "$tree/usr/lib/platelet/" || stop "the graphics library is missing, so nothing was installed."
     ours=src/compositor/platelet/session
     cp "$ours/platelet.service" "$ours/platelet-session.target" "$tree/usr/lib/systemd/user/"
     cp "$ours/platelet.desktop" "$tree/usr/share/wayland-sessions/"
     cp "$ours/platelet-portals.conf" "$tree/usr/share/xdg-desktop-portal/"
+    cp "$ours/platelet-sharing.portal" "$ours/platelet.portal" "$tree/usr/share/xdg-desktop-portal/portals/"
+    cp src/shell/shell/fonts/Geist-Regular.ttf src/shell/shell/fonts/Geist-Medium.ttf src/shell/shell/fonts/Geist-SemiBold.ttf "$tree/usr/share/platelet/fonts/" || stop "the fonts are missing, so nothing was installed."
     find LICENSE licenses -type f > "$work/licenses"
     LC_ALL=C sort "$work/licenses" > "$work/sorted"
     while IFS= read -r file; do

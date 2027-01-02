@@ -1,0 +1,293 @@
+namespace platelet
+
+/// `root` is the account's state directory, chosen by the session and never by
+/// a request. Only Settings reads the separate management capability.
+fn account_dir(root: str) -> str needs { std.sys.Fs } {
+    if !root.starts_with("/") { return "" }
+    std.sys.Fs.make_dir_all(root) ?? return ""
+    let dir = "$root/platelet-pairings"
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && e.kind != .Exists { return "" }
+    if pairing.private_directory(dir) { dir } else { "" }
+}
+
+priv fn secret_file(path: str, value: str) -> bool needs { std.sys.Fs } {
+    let .Ok(f) = try std.sys.AtomicFile.create(path, 0o600) else { return false }
+    if (try f.write_all(value)).is_err() { std.sys.AtomicFile.abort(move f); return false }
+    (try std.sys.AtomicFile.commit_durable(move f, .Stable)).is_ok()
+}
+
+priv struct AccessPeer {
+    fd: i32
+    until: u64
+    frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    id: Option<pairing.Connection> = .None
+    reply: bool = false
+    // Keep refusing a frame that straddles an interruption, including its final byte.
+    draining: bool = false
+    read_again: bool = false
+    /// A tool call that was just read, and the number of the one that has no answer yet.
+    asked: Option<wire.agent.Ask> = .None
+    call: Option<u64> = .None
+    /// It asked for the controls of an app that the compositor let it have.
+    controls: bool = false
+}
+
+struct AccessHub {
+    listener: i32 = -1
+    lock: i32 = -1
+    path: str = ""
+    admin: str = ""
+    folder: str = ""
+    peers: Vec<AccessPeer> = []
+    calls: Vec<AccessCall> = []
+    /// The calls that the worker does itself.
+    jobs: Vec<ControlJob> = []
+    last_call: u64 = 0
+    /// For the compositor, in this order.
+    words: Vec<AccessWord> = []
+    moved: u64 = 0
+}
+
+fn AccessHub.open(runtime: str, folder: str) -> AccessHub needs { std.sys.Fs, std.sys.Random, std.os.Libc } {
+    if !pairing.private_directory(runtime) || !pairing.private_directory(folder) { return AccessHub {} }
+    let path = "$runtime/platelet-mcp"
+    if path.len() >= 108 { return AccessHub {} }
+    let .Ok(random) = try std.sys.Random.bytes(32) else { return AccessHub {} }
+    let admin = std.text.to_hex(random)
+    let .Ok(lock) = try std.os.open("$path.lock", std.os.O_CREAT | std.os.O_RDWR, 0o600) else { return AccessHub {} }
+    if (try std.os.flock(lock, .ExclusiveNonBlocking)).is_err() {
+        std.os.close_quiet(move lock)
+        return AccessHub {}
+    }
+    std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+    let .Ok(listener) = try std.os.unix_listen_with_mode(path, 64, 0o600) else {
+        std.os.close_quiet(move lock)
+        return AccessHub {}
+    }
+    if (try std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)).is_err() || !secret_file("$path.settings", admin) {
+        std.os.close_quiet(move listener)
+        std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+        std.os.close_quiet(move lock)
+        return AccessHub {}
+    }
+    AccessHub { path, admin, folder: folder.clone(), listener: std.os.into_raw(move listener), lock: std.os.into_raw(move lock) }
+}
+
+priv fn AccessPeer.end(p: AccessPeer) needs { pairing.Desktop, std.os.Libc } {
+    if p.id is .Some(id) { pairing.Desktop.close(id) }
+    std.os.close_quiet(std.os.from_raw(p.fd))
+}
+
+fn AccessHub.close(move h: AccessHub) needs { pairing.Desktop, std.os.Libc } {
+    if h.listener < 0 { return }
+    for p in h.peers { p.end() }
+    std.os.close_quiet(std.os.from_raw(h.listener))
+    std.os.unlink_bytes_quiet(std.bytes.of_str(h.path))
+    std.os.unlink_bytes_quiet(std.bytes.of_str("${h.path}.settings"))
+    std.os.close_quiet(std.os.from_raw(h.lock))
+}
+
+fn AccessHub.list(h: AccessHub, mut watch: os.Listing) {
+    if h.listener < 0 { return }
+    watch.add("desktop access", h.listener, h.moved)
+    let next = std.u64.MAX
+    for p in h.peers {
+        watch.add("desktop access", p.fd, h.moved)
+        if p.read_again { watch.run_now() }
+        next = std.num.min(next, p.until)
+    }
+    if next != std.u64.MAX { watch.wake_at("desktop access", next, h.moved) }
+}
+
+/// Answer each waiting question before the interruption forgets it. A revoked
+/// or disconnected stream still gets only its end.
+fn AccessHub.refuse_waiting(h: AccessHub) needs { pairing.Desktop, os.SocketSys } {
+    for p in h.peers {
+        if p.reply && p.id is .Some(id) && pairing.Desktop.status(id) == .Waiting {
+            let _ = os.send_directly(p.fd, "N") ?? 0
+        }
+    }
+}
+
+fn AccessHub.turn(mut h: AccessHub, now: u64) needs { pairing.Desktop, pairing.Setup, pairing.Interruption, pairing.Work, std.sys.Fs, std.os.Libc, os.SocketSys } {
+    if h.listener < 0 { return }
+    let open = pairing.Interruption.open()
+    let listener = std.os.from_raw(h.listener)
+    defer { let _ = std.os.into_raw(move listener) }
+    for _ in 0..8 {
+        let .Ok(fd) = try std.os.accept_nonblocking(listener) else { break }
+        h.moved += 1
+        if h.peers.len() >= 64 { std.os.close_quiet(move fd); continue }
+        h.peers.push(AccessPeer { fd: std.os.into_raw(move fd), until: now.saturating_add(5_000_000_000) })
+    }
+    let i = 0u64
+    while i < h.peers.len() {
+        if h.peers[i].step(now, h.admin, h.folder, open) && h.begin_call(i, now) { i += 1; continue }
+        h.peers[i].end()
+        let _ = h.peers.remove(i) ?? return
+        h.moved += 1
+    }
+    h.withdraw()
+}
+
+/// A person can take access away at any time. Setup waits for the desktop.
+priv fn manage(frame: str, admin: str, folder: str, open: bool) -> bool needs { pairing.Setup, std.sys.Fs } {
+    if frame.len() < 66 || !frame.is_char_boundary(65) || !std.crypto.ct_eq(frame[1..65], admin) { return false }
+    let name = frame[65..].clone()
+    if frame.starts_with("R") { remove_integration(name, folder) } else { open && add_integration(name, folder) }
+}
+
+/// A client reads its credential from the file, so nobody ever passes it on.
+fn add_integration(name: str, folder: str) -> bool needs { pairing.Setup, std.sys.Fs } {
+    let .Some(key) = pairing.Setup.issue(name) else { return false }
+    if secret_file(settings.key_file(folder, name), key) { return true }
+    let _ = pairing.Setup.revoke(name)
+    false
+}
+
+fn remove_integration(name: str, folder: str) -> bool needs { pairing.Setup, std.sys.Fs } {
+    if !pairing.Setup.revoke(name) { return false }
+    !((try std.sys.Fs.remove(settings.key_file(folder, name))) is .Err(e) && e.kind != .NotFound)
+}
+
+priv fn AccessPeer.message(mut p: AccessPeer, frame: str, admin: str, folder: str, now: u64, open: bool) -> bool needs { pairing.Desktop, pairing.Setup, std.sys.Fs, os.SocketSys } {
+    if p.id.is_some() {
+        if p.reply || p.call.is_some() { return false }
+        if frame.starts_with("T") {
+            p.asked = (try std.json.decode<wire.agent.Ask>(frame[1..])).ok()
+            let refusal: wire.agent.Refusal = if !open || p.draining { .Paused } else { .Invalid }
+            if refusal != .Paused && p.asked is .Some(ask) && ask.valid() { return true }
+            p.asked = .None
+            return p.tell(.Refused(refusal))
+        }
+        if frame != "?" { return false }
+    } else {
+        if frame.starts_with("P") || frame.starts_with("R") {
+            if manage(frame, admin, folder, open) { let _ = os.send_directly(p.fd, "Y") ?? 0 }
+            return false
+        }
+        if !frame.starts_with("U") || frame.len() != 65 { return false }
+        match pairing.Desktop.request(.Use, frame[1..].clone()) {
+            .Waiting(id) | .Connected(id) => p.id = .Some(id)
+            // The integration may try again on another stream.
+            .Suspended => { let _ = os.send_directly(p.fd, "N") ?? 0; return false }
+            _ => return false
+        }
+    }
+    p.reply = true
+    p.until = now.saturating_add(120_000_000_000)
+    true
+}
+
+priv fn AccessPeer.step(mut p: AccessPeer, now: u64, admin: str, folder: str, open: bool) -> bool needs { pairing.Desktop, pairing.Setup, pairing.Work, std.sys.Fs, std.os.Libc, os.SocketSys } {
+    if now >= p.until { return false }
+    let suspended = p.id is .Some(id) && pairing.Desktop.status(id) == .Suspended
+    if suspended || p.id.is_some() && !open { p.draining = true }
+    // A stranger may send only a credential.
+    let most: u64 = if p.id.is_some() { wire.agent.ASK_BYTES } else { 128 }
+    let bytes: [u8; 4096] = [0; 4096]
+    match try std.os.Libc.read(p.fd, mut bytes) {
+        .Err(e) if e.code == std.os.EAGAIN => {
+            // Only a post-recovery empty read at a frame boundary allows
+            // the next invocation through. EINTR proves nothing.
+            if open && !suspended && p.frame.is_empty() { p.draining = false }
+        }
+        .Err(e) if e.code == std.os.EINTR => {}
+        .Ok(n) if n > 0 => {
+            if p.frame.len() + n.to_u64() > most { return false }
+            p.frame.push_bytes(bytes[..n.to_u64()])
+            let data = p.frame.view_of()
+            if data[data.len() - 1] == '\n' {
+                let .Ok(line) = try std.text.from_utf8_slice(data[..data.len() - 1]) else { return false }
+                p.frame.clear()
+                if !p.message(line, admin, folder, now, open) { return false }
+            }
+        }
+        _ => return false
+    }
+    let .Some(id) = p.id else { return true }
+    match pairing.Desktop.status(id) {
+        .Connected | .Suspended => {
+            if p.reply {
+                let reply = if open && !p.draining && pairing.Work.allows(id) { "Y" } else { "N" }
+                if (os.send_directly(p.fd, reply) ?? 0) != 1 { return false }
+                p.reply = false
+            }
+            if p.call.is_none() { p.until = std.u64.MAX }
+            p.read_again = p.draining && open && p.frame.is_empty() && pairing.Desktop.allowed(id)
+            true
+        }
+        .Waiting => true
+        _ => false
+    }
+}
+
+/// One call that has no answer yet. The compositor owes one for `asked`, or none if that is 0.
+priv struct AccessCall { number: u64, asked: u64, operation: pairing.Operation, ask: wire.agent.Ask }
+
+/// If the compositor is stuck. It answers or refuses long before.
+priv const LOST_NS: u64 = 2 * wire.agent.TIME_NS
+
+/// The connection has to be allowed right now, after everything that was read this turn.
+priv fn AccessHub.begin_call(mut h: AccessHub, i: u64, now: u64) -> bool needs { pairing.Desktop, pairing.Work, os.SocketSys } {
+    let .Some(ask) = std.mem.replace(mut h.peers[i].asked, .None) else { return true }
+    let .Some(id) = h.peers[i].id else { return false }
+    let .Some(operation) = pairing.Work.begin(id) else {
+        return h.peers[i].tell(.Refused(if pairing.Desktop.allowed(id) { .Busy } else { .Paused }))
+    }
+    h.last_call += 1
+    h.calls.push(AccessCall { number: h.last_call, asked: h.last_call, operation, ask: ask.clone() })
+    h.peers[i].call = .Some(h.last_call)
+    h.peers[i].until = now.saturating_add(LOST_NS)
+    h.words.push(.Call { number: h.last_call, epoch: operation.epoch, ask })
+    true
+}
+
+/// Two bytes on an empty stream always fit. If not, nobody reads them any more.
+priv fn AccessPeer.tell(p: AccessPeer, outcome: wire.agent.Outcome) -> bool needs { os.SocketSys } {
+    (os.send_directly(p.fd, outcome.bytes()) ?? 0) == 2
+}
+
+/// The integration hears at once that a call lost its authority. The call keeps
+/// its place until the compositor let go of it.
+priv fn AccessHub.withdraw(mut h: AccessHub) needs { pairing.Work, os.SocketSys } {
+    while pairing.Work.cancelled() is .Some(o) {
+        let .Some(c) = h.calls.find_index({ c => c.operation == o }) else { continue }
+        let number = h.calls[c].number
+        if h.drop_controls(c) {
+            let _ = h.calls.try_remove(c)
+            let _ = pairing.Work.finish(o)
+        } else { h.words.push(.Withdrawn(h.calls[c].asked)) }
+        if h.peers.find_index({ p => p.call == .Some(number) }) is .Some(i) {
+            h.peers[i].call = .None
+            // A failed send shows in the next read.
+            let _ = h.peers[i].tell(.Refused(.Interrupted))
+        }
+    }
+}
+
+/// The last check before anything leaves the desktop.
+fn AccessHub.deliver(mut h: AccessHub, number: u64, outcome: wire.agent.Outcome, file: i32) needs { pairing.Work, os.Memory, std.os.Libc, os.SocketSys } {
+    let .Some(c) = h.calls.find_index({ c => c.asked == number }) else { if file >= 0 { std.os.close_quiet(std.os.from_raw(file)) }; return }
+    let first = h.calls[c].number
+    h.jobs.retain { j => j.number != first }
+    h.hand_out(c, outcome, file)
+}
+
+/// Ends the call at `c`. The file is ours to close.
+fn AccessHub.hand_out(mut h: AccessHub, c: u64, outcome: wire.agent.Outcome, file: i32) needs { pairing.Work, os.Memory, std.os.Libc, os.SocketSys } {
+    defer { if file >= 0 { std.os.close_quiet(std.os.from_raw(file)) } }
+    let (number, operation) = (h.calls[c].number, h.calls[c].operation)
+    let _ = h.calls.try_remove(c)
+    let current = pairing.Work.finish(operation)
+    let .Some(i) = h.peers.find_index({ p => p.call == .Some(number) }) else { return }
+    h.peers[i].call = .None
+    if !current { let _ = h.peers[i].tell(.Refused(.Interrupted)); return }
+    if outcome is .Refused(_) { let _ = h.peers[i].tell(outcome); return }
+    // Without a courier the integration would wait for nothing.
+    let .Ok(courier) = move (try os.Courier.open()) else { let _ = h.peers[i].tell(.Refused(.Interrupted)); return }
+    defer courier.close()
+    let stream = std.os.from_raw(h.peers[i].fd)
+    let _ = courier.send(stream.borrow(), outcome.bytes(), [file]) ?? 0
+    let _ = std.os.into_raw(move stream)
+}

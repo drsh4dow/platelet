@@ -1,10 +1,11 @@
 namespace core.xdg_activation
 
-/// One seat, one outstanding transfer. Nothing in a Wayland message can select a recipient.
-/// Only offer the protocol in sessions with a trusted delivery service and fresh session entropy.
+/// At most one token is worth anything: the one for what the person did last. Whoever brings it first may come forward
+/// with one window, as xdg-activation-v1 says. Apps hand it on over their own connections, so nobody can tell who was
+/// meant to have it. That is why it ends so soon.
 @derive(Eq) pub struct Activation {
     priv requests: core.Pool<Request>
-    priv secret: Option<[u8; 32]> = .None
+    secret: Option<[u8; 32]> = .None
     priv serial: u64 = 0
     priv grant: Option<Grant> = .None
     priv now: u64 = 0
@@ -18,62 +19,35 @@ namespace core.xdg_activation
     used: bool = false
 }
 
-@derive(Eq) struct Grant {
+@derive(Copy, Eq) struct Grant {
     token: [u8; 32]
-    source: Target
-    issued: u64
+    source: Source
     until: u64
-    last_window: u32
-    route: Route = .Unassigned
+    /// The `xdg_toplevel` that came with the token, which is spent then. It comes forward once it is on the desktop and
+    /// the person lets go of what they pressed.
+    guest: core.Key = core.Key.NONE
 }
 
-@derive(Copy, Eq) enum Route { Unassigned, Starting(Launch), Connected(Launch, core.ClientId), Bound(Target) }
+/// What the person did.
+@derive(Copy, Eq, Show) enum Source {
+    /// They pressed something in this window, and its app asked for a token.
+    Window(Target)
+    /// They pressed something that the shell heard, or called it.
+    Shell
+    Launch { request: u32, by_agent: bool }
+}
 
-/// Identities from the trusted delivery path. A new systemd unit is identified by the same
-/// start stamp and sequence number throughout its lookup, including the final peer check.
-@derive(Copy, Eq, Show) pub struct Launch { pub stamp: u64, pub number: u64 }
 @derive(Copy, Eq, Show) pub struct Target { pub client: core.ClientId, pub surface: core.surfaces.SurfaceId, pub window: core.desk.WindowId }
-@derive(Copy, Eq, Show) pub enum Destination { Existing(Target), Launching(Launch) }
-
-/// The authenticated launch or existing-instance broker supplies these separately from the
-/// Wayland stream. A receipt for an old token cannot be applied to a new request.
-@derive(Eq) pub struct Delivery { pub token: [u8; 32], pub decision: Decision }
-
-@derive(Copy, Eq) pub enum Decision {
-    Direct { source: Target, destination: Destination, until_ns: u64 }
-    /// Only on Joined for the specific connection the broker authenticated for this launch.
-    Joining(Launch)
-    Confirm { launch: Launch, target: Target }
-    Revoke
-}
-
-pub fn deliver(mut c: core.Core, event: Option<core.ClientEvent>, delivery: Delivery) {
-    match delivery.decision {
-        .Direct { source: from, destination, until_ns } => {
-            if source(c) != .Some(from) { return }
-            if destination is .Existing(to) && target(c, to.window) != .Some(to) { return }
-            c.activation.direct(delivery.token, from, destination, until_ns)
-        }
-        .Joining(launch) => {
-            let .Some(.Joined { client, link: .App }) = event else { return }
-            if c.apps.object(client, 1).is_some() { return }
-            c.activation.joining(delivery.token, launch, client)
-        }
-        .Confirm { launch, target: to } => {
-            let .Some(g) = c.activation.grant else { return }
-            if source(c) == .Some(g.source) && target(c, to.window) == .Some(to) { c.activation.confirm(delivery.token, launch, to) }
-        }
-        .Revoke => c.activation.revoke(delivery.token)
-    }
-}
 
 priv const GRANT_NS: u64 = 5_000_000_000
+/// An app may have to start before it finds that it runs already.
+priv const LAUNCH_NS: u64 = 15_000_000_000
 const PER_APP: u64 = 8
 const CAPACITY: u64 = 256
 
 pub fn Activation.unavailable() -> Activation { Activation { requests: core.Pool.new<Request>() } }
 
-/// Install once at session creation, only with a broker that authenticates both ends of delivery.
+/// Install once at session creation, with fresh session entropy.
 pub fn Activation.served(secret: [u8; 32]) -> Activation {
     Activation { requests: core.Pool.with_capacity<Request>(CAPACITY), secret: .Some(secret) }
 }
@@ -92,16 +66,38 @@ pub fn Activation.advance(mut a: Activation, now: u64) -> bool {
 pub fn Activation.cancel(mut a: Activation) { a.grant = .None }
 
 pub fn Activation.focus(mut a: Activation, to: core.surfaces.SurfaceId) {
-    if a.grant is .Some(g) && g.source.surface != to { a.cancel() }
+    if a.grant is .Some(g) && g.source is .Window(from) && from.surface != to { a.cancel() }
 }
 
-/// Preserve the person's choice while a trusted transfer is in progress. A competing launch
-/// may open, but mapping it cannot complete the transfer. A same-app focus change still revokes it.
-pub fn Activation.keep_focus(a: Activation, desk: core.desk.Desk) -> Option<Target> {
-    let g = a.grant?
-    if g.route == .Unassigned { return .None }
-    let w = desk.focus()?
-    if w.id == g.source.window { .Some(g.source) } else { .None }
+fn Activation.now(a: Activation) -> u64 { a.now }
+
+/// A token for a program that is about to start. Nothing if an agent's would end that of the person.
+fn Activation.vouch(mut a: Activation, request: u32, by_agent: bool) -> Option<[u8; 32]> {
+    if by_agent && a.grant is .Some(g) && !(g.source is .Launch { by_agent: true, .. }) { return .None }
+    a.allow(.Launch { request, by_agent }, LAUNCH_NS)
+}
+
+/// A token for what the person is about to do in the shell.
+fn Activation.permit(mut a: Activation) -> Option<[u8; 32]> { a.allow(.Shell, GRANT_NS) }
+
+/// Whether nothing was pressed since the shell heard of the last press.
+fn Activation.is_permitted(a: Activation) -> bool { a.grant is .Some(g) && g.source == .Shell }
+
+fn Activation.allow(mut a: Activation, source: Source, lasts: u64) -> Option<[u8; 32]> {
+    let token = a.name()?
+    a.grant = .Some(Grant { token, source, until: a.now.saturating_add(lasts) })
+    .Some(token)
+}
+
+/// Whether a window is about to come forward.
+pub fn Activation.brings(a: Activation) -> bool { a.grant is .Some(g) && g.guest != core.Key.NONE }
+
+/// Spends the token for that window. Nothing else can come with it any more.
+fn Activation.redeem(mut a: Activation, token: [u8], guest: core.Key) -> bool {
+    let .Some(g) = a.grant else { return false }
+    if g.guest != core.Key.NONE || g.token[..] != token || a.now >= g.until { return false }
+    a.grant = .Some(Grant { guest, ..g })
+    true
 }
 
 /// Resolve all three lifetimes. A remap on the same wl_surface is a different window.
@@ -127,56 +123,30 @@ pub fn settle(mut c: core.Core) {
     if c.input.press_source() is .Some(id) && !(c.desk.focus() is .Some(w) && c.pictures.root(w.picture) == id) {
         c.input.forget_press()
     }
-    let .Some(g) = c.activation.grant else { return }
-    if source(c) != .Some(g.source) { c.activation.cancel(); return }
-    if g.route is .Bound(to) && target(c, to.window) != .Some(to) { c.activation.cancel() }
-    if g.route is .Connected(_, client) && !c.apps.participates(client) { c.activation.cancel() }
+    if c.activation.grant is .Some(g) && !stands(c, g) { c.activation.cancel() }
 }
 
-/// Called only for the authenticated handoff of this token from this source. An existing instance
-/// must already have had the chosen window at issuance. A start has no target until confirmation.
-fn Activation.direct(mut a: Activation, token: [u8; 32], from: Target, destination: Destination, until_ns: u64) {
-    let .Some(g) = a.grant else { return }
-    if g.route != .Unassigned || g.token != token || from != g.source { return }
-    if until_ns <= a.now { a.cancel(); return }
-    let route: Route = match destination {
-        .Existing(to) => {
-            if to.client == from.client || to.window.raw > g.last_window { return }
-            .Bound(to)
-        }
-        .Launching(id) => {
-            if id.number == 0 || id.stamp < g.issued || id.stamp > a.now { return }
-            .Starting(id)
-        }
+priv fn stands(c: core.Core, g: Grant) -> bool {
+    if c.lock.locked || c.monitors.are_paused() { return false }
+    if g.guest != core.Key.NONE && c.toplevels.get(g.guest).is_none() { return false }
+    match g.source {
+        .Window(from) => source(c) == .Some(from)
+        .Shell => true
+        .Launch { request, .. } => c.launches.fate(request) != .Failed
     }
-    a.grant = .Some(Grant { route, until: std.num.min(g.until, until_ns), ..g })
 }
 
-fn Activation.joining(mut a: Activation, token: [u8; 32], launch: Launch, client: core.ClientId) {
-    let .Some(g) = a.grant else { return }
-    if g.token != token || g.route != .Starting(launch) || client == g.source.client { return }
-    a.grant = .Some(Grant { route: .Connected(launch, client), ..g })
-}
-
-/// A successful launch alone gives no authority. The broker must independently match the live
-/// connection to that unit and name its exact window. Neither a PID nor an app ID is sufficient.
-fn Activation.confirm(mut a: Activation, token: [u8; 32], launch: Launch, to: Target) {
-    let .Some(g) = a.grant else { return }
-    if g.route != .Connected(launch, to.client) || g.token != token { return }
-    if to.client == g.source.client || to.window.raw <= g.last_window { return }
-    a.grant = .Some(Grant { route: .Bound(to), ..g })
-}
-
-/// A delayed cancellation for an old delivery cannot cancel its successor.
-fn Activation.revoke(mut a: Activation, token: [u8]) {
-    if a.grant is .Some(g) && g.token[..] == token { a.cancel() }
-}
-
-fn Activation.redeem(mut a: Activation, token: [u8], from: Target, to: Target) -> bool {
-    let .Some(g) = a.grant else { return false }
-    if g.token[..] != token || g.source != from || g.route != .Bound(to) || a.now >= g.until { return false }
-    a.cancel()
-    true
+/// Takes the person to the window that came with the token: to its workspace, or to them if it is minimized. Nothing says
+/// yet who gets the next keys while they hold some, and a window that isn't on the desktop can still come.
+pub fn arrive(mut c: core.Core) {
+    let .Some(g) = c.activation.grant else { return }
+    if g.guest == core.Key.NONE || !stands(c, g) || !c.input.at_rest() { return }
+    let .Some(w) = c.desk.by_toplevel(g.guest) else { return }
+    c.activation.cancel()
+    let by_agent = g.source is .Launch { by_agent: true, .. }
+    // Only a person takes it out of the inventory, and nobody else moves the keyboard while they type.
+    if by_agent && (w.is_minimized() || c.is_used(c.activation.now)) { return }
+    if c.desk.focus_on(w.id) || c.desk.restore_here(w.id) { c.desk.reveal_focus() }
 }
 
 /// The token is opaque even to apps that know the serials. Use one fixed-length input per
@@ -185,17 +155,7 @@ fn Activation.name(mut a: Activation) -> Option<[u8; 32]> {
     let secret = a.secret?
     if a.serial == std.u64.MAX { return .None }
     a.serial += 1
-    let bytes: [u8; 40] = [0; 40]
-    for i in 0..32u64 { bytes[i] = secret[i] }
-    std.bytes.store_u64_le_slice(mut bytes, 32, a.serial)
-    let digest = std.hash.blake3(bytes)
-    let hex = b"0123456789abcdef"
-    let name: [u8; 32] = [0; 32]
-    for i in 0..16u64 {
-        name[i * 2] = hex[digest[i].to_u64() / 16]
-        name[i * 2 + 1] = hex[digest[i].to_u64() % 16]
-    }
-    .Some(name)
+    .Some(core.opaque_name(secret, a.serial))
 }
 
 fn Activation.reserve(mut a: Activation, client: core.ClientId) -> Option<core.Key> {
@@ -216,14 +176,11 @@ pub fn on_xdg_activation_v1(mut c: core.Core, client: core.ClientId, request: wi
             c.apps.stand(client, id.id().object(), key)
         }
         .Activate { token, surface } => {
-            let .Some(from) = source(c) else { return }
+            if c.activation.grant is .Some(g) && !stands(c, g) { c.activation.cancel(); return }
             let id = core.surfaces.SurfaceId { key: c.apps.key(client, surface.object()) }
             let .Some(s) = c.surfaces.get(id) else { return }
-            let role = s.role_key(c.apps, .XdgToplevel)
-            let .Some(i) = c.desk.windows().find_index({ w => w.toplevel == role }) else { return }
-            let .Some(to) = target(c, c.desk.windows()[i].id) else { return }
-            if to.client != client || to.surface != id || !c.input.at_rest() || core.input.recipient(c, to.window) != id { return }
-            if c.activation.redeem(token.bytes(), from, to) { let _ = c.desk.focus_on(to.window) }
+            let guest = s.role_key(c.apps, .XdgToplevel)
+            if guest != core.Key.NONE && c.activation.redeem(token.bytes(), guest) { c.desk.expect_no_more() }
         }
     }
 }
@@ -262,10 +219,7 @@ priv fn issue(mut c: core.Core, r: Request, name: [u8; 32]) {
     if !c.apps.is(life, seat.object()) { return }
     let now = c.activation.now
     if !(r.serial is .Some(serial) && c.input.claim_activation(r.client, serial, now)) { return }
-    c.activation.grant = .Some(Grant {
-        token: name, source: from, issued: now, until: now.saturating_add(GRANT_NS)
-        last_window: c.desk.last_admitted()
-    })
+    c.activation.grant = .Some(Grant { token: name, source: .Window(from), until: now.saturating_add(GRANT_NS) })
 }
 
 pub fn gone_xdg_activation_token_v1(mut activation: Activation, key: core.Key) { let _ = activation.requests.remove(key) }

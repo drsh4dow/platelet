@@ -1,0 +1,347 @@
+namespace copier
+
+/// Goes on with a transfer that was interrupted: once more over everything the order names, with the journal for a memory.
+/// The journal only says where to look. What counts as done is what stands on both drives now.
+fn Copy.resumed(move log: Log, move past: transfers.Past) -> Copy {
+    let c = Copy.logged(move log, move past)
+    c.is_resumed = true
+    c.moving.allowed = c.past.allowed
+    // A press that was meant for a question from before can't answer another one now.
+    c.taken.number = std.perf.now_ns()
+    c.report.lossy = c.past.lossy
+    c.report.losses = c.past.losses.clone()
+    if c.past.counted is .Some((items, bytes)) {
+        // `finish` counts what came or went meanwhile.
+        c.report.items.total = items
+        c.report.bytes.total = bytes
+        c.report.is_counted = true
+    }
+    c
+}
+
+/// A drive that comes back can have another number and another path. Then it starts over from what is written down.
+fn Copy.renewed(move c: Copy) -> Copy needs { std.sys.Fs } {
+    let (id, chosen) = (c.id, c.chosen.clone())
+    let log = std.mem.replace(mut c.log, Log.none(id))
+    let is_undo = c.undo.is_on
+    c.close()
+    // It was written by this very process, so it can be read as long as its own drive answers.
+    let past = log.read() ?? transfers.Past.of(id, transfers.Order { sources: [], into: std.path.OsPath.new() })
+    let next = if is_undo { Copy.undoing(move log, move past) } else { Copy.resumed(move log, move past) }
+    next.chosen = chosen
+    next
+}
+
+/// After a person's try again or go on.
+fn Copy.taken_again(move c: Copy, answer: Option<transfers.Act>) -> Copy needs { std.sys.Fs } {
+    c.again(answer)
+    // A drive that was away can have forgotten what it had said yes to, also if it comes back under the same number.
+    if (c.is_cut_off || c.unkept > 0) && c.log.is_open() { c.renewed() } else { c }
+}
+
+/// Once both drives are the right ones: clears what was half copied there.
+fn Copy.pick_up(mut c: Copy, goes_on: bool) needs { std.sys.Fs, Shifts, Bins, Writers } fails { Trouble } {
+    // First, because the new version can still be one of the parts.
+    let _ = end_replacements(mut c.past, mut c.log, goes_on)
+    if c.past.hidden is .Some(why) { fail .All(why) }
+    if c.past.counted.is_some() { c.stage = .Copying }
+    let _ = claim_all(mut c.past, mut c.log)
+    for path in unfinished(c.past) { c.clear_old(path) }
+    for h in std.mem.replace(mut c.past.halves, []) {
+        let (.Some(from), .Some(into)) = (c.side_of(h.folder, false), c.side_of(h.folder, true)) else { continue }
+        // The process can have ended right before it was there.
+        if !((try std.sys.Fs.stat_os(h.called.path_in(into.path))) is .Ok(st) && st.kind == .File) { continue }
+        c.left.push(Left { from, into, original: h.name.clone(), name: h.called.view_of().to_vec(), how: .Ask, is_ours: h.is_there })
+    }
+}
+
+/// The folders where something half copied can be, or an empty file that was only to try something.
+fn unfinished(p: transfers.Past) -> Vec<std.path.OsPath> {
+    let all: Vec<std.path.OsPath> = [p.places[0].path.clone()]
+    for i in 1..p.folders.len() {
+        if p.is_closed(i) { continue }
+        let (from, into) = p.paths_of(i.to_u32())
+        if p.order.kind is .Move { all.push(from) }
+        if p.folders[i].name.is_some() { all.push(into) }
+    }
+    all
+}
+
+/// The folder with this number as it is now, on one of the two sides.
+priv fn Copy.side_of(c: Copy, folder: u32, is_into: bool) -> Option<Side> needs { std.sys.Fs } {
+    let (from, into) = c.past.paths_of(folder)
+    let path = if is_into { into } else { from }
+    let st = (try std.sys.Fs.stat_follow_os(path)).ok()?
+    if st.kind == .Dir { .Some(Side { path, id: id(st) }) } else { .None }
+}
+
+fn Copy.number(c: Copy) -> u32 { c.frames[c.frames.len() - 1].number }
+
+/// It was done before, and that is still so.
+priv fn Copy.stays_done(mut c: Copy, size: u64) {
+    c.report.bytes.done = c.report.bytes.done.saturating_add(size)
+    c.done_item()
+}
+
+/// What the journal knows of the next item. True if nothing more is to do for it now. False if it has to be copied.
+fn Copy.recalls(mut c: Copy, name: folders.Name, path: std.path.OsPath) -> bool needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    if std.mem.replace(mut c.is_unknown, false) { return false }
+    let looked = try std.sys.Fs.stat_os(path)
+    // What is known of it stays known, for when it is tried again.
+    if looked is .Err(e) && e.kind != .NotFound { fail c.source_trouble(e) }
+    let folder = c.number()
+    let .Some(was) = c.past.take(folder, name) else { return false }
+    let now = looked.ok()
+    match was.what {
+        .Skipped => { c.moving.skipped += 1; c.frames[c.frames.len() - 1].next += 1; true }
+        // Neither version has the name, so it is copied once more.
+        .Replacing => false
+        .Making => c.was_making(name, path, now, was)?
+        .Folder(k) => c.enter_again(name, path, k, now)?
+        .Shifting | .Shifted => c.was_shifted(name, now, was)?
+        .Copied | .Doubted | .Gone => c.was_copied(name, path, now, was)?
+    }
+}
+
+/// `is_steady` says whether numbers mean anything on that drive.
+fn is_same(was: transfers.Print, now: std.sys.Stat, is_steady: bool) -> bool {
+    // A link has its number only after it was written down. What it says is looked at where that matters.
+    if was.is_link { return now.kind == .Symlink && was.size == now.len }
+    if now.kind != .File || was.size != now.len { return false }
+    if is_steady { was.number == now.inode && was.modified_ns == now.modified.ns } else { is_near(was.modified_ns, now.modified.ns) }
+}
+
+/// An original also mustn't have got other rights or another name meanwhile.
+fn is_untouched(was: transfers.Print, now: std.sys.Stat, is_steady: bool) -> bool { is_same(was, now, is_steady) && (!is_steady || was.number == now.inode && was.changed_ns == now.changed.ns && was.mode == now.mode) }
+
+fn Copy.look_at_copy(c: Copy, called: folders.Name) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Trouble } {
+    let .Some(p) = c.pair else { return .None }
+    match try std.sys.Fs.stat_os(below(p.into, called.view_of())) {
+        .Ok(st) => .Some(st)
+        .Err(e) => if of_target(e) is .All(why) { fail .All(why) } else { .None }
+    }
+}
+
+priv fn Copy.was_copied(mut c: Copy, name: folders.Name, path: std.path.OsPath, now: Option<std.sys.Stat>, was: transfers.PastItem) -> bool needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    let folder = c.number()
+    let (from_steady, into_steady) = (c.is_steady(folder, false), c.is_steady(folder, true))
+    let size = if was.copy.is_link { 0 } else { was.copy.size }
+    // One that was out of its name and is back was changed by that. Before it goes its bytes have to say that nobody else did.
+    let is_same_original = now is .Some(st) && (is_untouched(was.of, st, from_steady) || c.moving.is_on && is_same(was.of, st, from_steady) && c.past.was_taken(folder, name))
+    // After a power cut an original can be back. Anything else under its name came later and isn't part of the order.
+    if was.what is .Gone && !is_same_original { c.stays_done(size); return true }
+    let there = c.look_at_copy(was.called) catch { why => { c.past.keep(folder, name, was); fail why } }
+    let is_ours = there is .Some(st) && is_same(was.copy, st, into_steady) && (now is .None || !was.copy.is_link || (c.says_the_same(path, c.below_into(was.called)) catch { why => { c.past.keep(folder, name, was); fail why } }))
+    let .Some(original) = now else { if is_ours { c.stays_done(size) }; return is_ours }
+    if !is_ours { return false }
+    // Both are compared, and if they differ a person is asked about the name.
+    if was.is_unknown() { return c.compare(path, was.called) }
+    if !is_same_original {
+        // Somebody wrote to it after it was copied, or it is another file by now. Then the copy can be the last one of what was
+        // there, so it stays. If a person wants to try again, they are asked what becomes of its name.
+        if was.what is .Copied { c.past.keep(folder, name, transfers.PastItem { what: .Doubted, ..was.clone() }); fail .Item(.Changed) }
+        c.log.note(.Undone { folder, name: name.clone() })
+        return false
+    }
+    if was.what is .Doubted { return c.make_again(name, was)? }
+    if !c.moving.is_on { c.stays_done(size); return true }
+    if from_steady && into_steady && there is .Some(st) { return c.take_over(name, original, was.called, st)? }
+    // Before an original goes, a drive that can't tell its files apart has to show that the copy is whole.
+    c.compare(path, was.called)
+}
+
+/// Takes the copy away that was made here. Its original is still the same, and is copied once more. It only goes if it is like that,
+/// because somebody can have written to it since.
+priv fn Copy.make_again(mut c: Copy, name: folders.Name, was: transfers.PastItem) -> bool needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    let .Some(p) = c.pair else { return false }
+    let (original, into, side, drive) = (below(p.from, name.view_of()), opened(p.into), c.frames[c.frames.len() - 1].into.clone(), c.drive(0, true))
+    let went = try {
+        let t = c.ticket(c.number(), true, side, was.called)?
+        c.look(into, Check.at(original, was.called.path_in(into), drive, t, .Again(name.clone(), was.clone()))?)?
+    }
+    // Somebody took it away in this moment.
+    if went is .Err(.Item(.Missing)) { c.log.note(.Undone { folder: c.number(), name: name.clone() }); return false }
+    if went is .Err(why) { c.past.keep(c.number(), name, was); fail if why is .All(_) { why } else { Trouble.Item(.Both) } }
+    true
+}
+
+fn Copy.end_again(mut c: Copy, move k: Check, name: folders.Name, was: transfers.PastItem, is_same: bool) needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    let (original, into) = if c.pair is .Some(p) { (below(p.from, name.view_of()), opened(p.into)) } else { c.leave_there(k); return }
+    let went: Result<(), Trouble> = .Err(.Item(.Both))
+    if is_same { went = try c.end_check(into, original, k) } else { c.leave(into, k) }
+    if went is .Err(why) { c.past.keep(c.number(), name, was); fail if why is .All(_) { why } else { Trouble.Item(.Both) } }
+    c.log.note(.Undone { folder: c.number(), name: name.clone() })
+    c.is_unknown = true
+}
+
+/// A copy that is known to be whole, as long as it is like `st`. The original of a move goes with the next group.
+priv fn Copy.take_over(mut c: Copy, name: folders.Name, original: std.sys.Stat, called: folders.Name, st: std.sys.Stat) -> bool needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    let .Some(p) = c.pair else { return false }
+    let copy: Copied = if st.kind == .Symlink {
+        let .Ok(text) = try below(p.into, called.view_of()).to_str() else { return false }
+        let .Ok(to) = try std.sys.Fs.read_link(text) else { return false }
+        .Link { to }
+    } else { .File { id: id(st), size: st.len, modified_ns: st.modified.ns, changed_ns: st.changed.ns } }
+    if copy is .File { size, .. } { c.report.bytes.done = c.report.bytes.done.saturating_add(size) }
+    // It passed for half a copy as long as nobody had looked.
+    let f = c.frames[c.frames.len() - 1]
+    let (from, into) = (f.from.path.clone(), f.into.path.clone())
+    c.left.retain { l => l.original != name || !std.bytes.eq(l.name, called.view_of()) || l.from.path != from || l.into.path != into }
+    c.note_copy(name, original, called, print_of(st))
+    c.arrived(name, original, called, copy)?
+    true
+}
+
+/// Whether what has this name on both sides can be one thing under two names. Then both have the same in them.
+priv fn Copy.can_be_one(c: Copy, name: folders.Name, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Some(p) = c.pair else { return false }
+    let (one, other) = (below(p.from, name.view_of()), below(p.into, name.view_of()))
+    match st.kind {
+        .Dir => (names_in(one) ?? []) == (names_in(other) ?? [])
+        .File => std.bytes.eq(start_of(one).view_of(), start_of(other).view_of())
+        _ => true
+    }
+}
+
+priv fn start_of(path: std.path.OsPath) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let start = std.bytes.Bytes.new()
+    let .Ok(file) = move (try open_quiet(path)) else { return start }
+    let _ = try std.sys.Fs.read_at(file, 0, 65_536, mut start)
+    std.sys.Fs.close_quiet(move file)
+    start
+}
+
+priv fn Copy.was_shifted(mut c: Copy, name: folders.Name, now: Option<std.sys.Stat>, was: transfers.PastItem) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let is_steady = c.is_steady(c.number(), true)
+    // Without power FAT can leave a thing under both names, and whichever goes takes the content of the other along. Nobody here
+    // may touch either of them.
+    if now is .Some(st) && !is_steady && c.look_at_copy(name)? is .Some(there) && there.kind == st.kind && is_left(was.of, st, false) && is_left(was.of, there, false) && c.can_be_one(name, st) {
+        c.past.keep(c.number(), name, was)
+        fail .Item(.Both)
+    }
+    if now is .Some(st) && (!is_steady || st.inode == was.of.number) { return false }
+    let there: Option<(folders.Name, std.sys.Stat)> = .None
+    // A folder and a file have other second names, and nobody can ask which it was.
+    for is_folder in [false, true] {
+        for n in 1..=NAMES {
+            let called = transfers.name_at(name, n, is_folder)
+            let .Some(st) = c.look_at_copy(called)? else { break }
+            // Mounted again, FAT gives everything another number.
+            if if is_steady { st.inode == was.of.number } else { is_left(was.of, st, false) } { there = .Some((called, st)); break }
+        }
+        if there.is_some() { break }
+    }
+    if there.is_none() && !(was.what is .Shifted) { return false }
+    if there is .Some((called, st)) && !(was.what is .Shifted) { c.note_shift(name, called, st, was.is_over) }
+    c.stays_done(if was.of.is_link { 0 } else { was.of.size })
+    true
+}
+
+priv fn Copy.below_into(c: Copy, called: folders.Name) -> std.path.OsPath { if c.pair is .Some(p) { below(p.into, called.view_of()) } else { std.path.OsPath.new() } }
+
+/// Whether both are links to the same. One that can't be read says nothing.
+fn Copy.says_the_same(c: Copy, path: std.path.OsPath, copy: std.path.OsPath) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let (.Ok(one), .Ok(other)) = (try path.to_str(), try copy.to_str()) else { return false }
+    read_at(one)? is .Some(a) && read_at(other)? is .Some(b) && a == b
+}
+
+priv fn read_at(link: str) -> Option<str> needs { std.sys.Fs } fails { Trouble } {
+    match try std.sys.Fs.read_link(link) { .Ok(to) => .Some(to), .Err(e) => if e.kind is .NotFound | .Invalid { .None } else { fail .Item(.Broken) } }
+}
+
+/// Starts to look at both, piece by piece. False if they can't be read.
+priv fn Copy.compare(mut c: Copy, path: std.path.OsPath, called: folders.Name) -> bool needs { std.sys.Fs, Shifts, Writers } {
+    let .Some(p) = c.pair else { return false }
+    let t = c.numbered(c.number(), true, c.frames[c.frames.len() - 1].into, called, 0)
+    let .Ok(k) = move (try Check.at(path, below(p.into, called.view_of()), c.drive(0, true), t, .Whole(called.clone()))) else { return false }
+    (try c.look(std.path.OsPath.new(), move k)).is_ok()
+}
+
+/// `is_same` if all of it was. It is flushed, because nobody knows whether it ever was.
+fn Copy.end_compare(mut c: Copy, move k: Check, called: folders.Name, is_same: bool) needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    let (original, copy) = (k.is, k.goes.seen)
+    let is_safe = is_same && k.goes.file is .Some(f) && (try std.sys.Fs.sync(f, .Stable)).is_ok() && (try c.look_at_copy(called)) is .Ok(.Some(there)) && there == copy
+    k.close()
+    let f = c.frames[c.frames.len() - 1]
+    let name = f.names[f.next].clone()
+    if !is_safe || !c.take_over(name, original, called, copy)? { c.is_unknown = true }
+}
+
+/// The name was free, so a folder that has it is the one that was made, if it has the rights of one that isn't done, or
+/// already those of its original.
+priv fn Copy.was_making(mut c: Copy, name: folders.Name, path: std.path.OsPath, now: Option<std.sys.Stat>, was: transfers.PastItem) -> bool needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    let folder = c.number()
+    let (.Some(st), .Some(original)) = (c.look_at_copy(was.called) catch { why => { c.past.keep(folder, name, was); fail why } }, now) else { return false }
+    if st.kind != .Dir || original.kind != .Dir || c.is_steady(folder, true) && st.mode & 0o777 != 0o700 && st.mode & 0o777 != was.of.mode & 0o777 { return false }
+    // Nothing else came into ours before it was written down that it is there.
+    let inside = names_in(was.called.path_in(c.frames[c.frames.len() - 1].into.path)) ?? return false
+    if !inside.is_empty() && !inside.any({ n => is_part(n.view_of(), c.id) }) { return false }
+    let number = c.note_folder(folder, name, was.called, st, was.of)
+    if number == NO_FOLDER { return false }
+    // The memory gives it the same number, because both count all folders that are written down.
+    c.past.add_folder(folder, name, was.called, print_of(st), was.of)
+    let _ = claim_parts(mut c.past, mut c.log, number)
+    c.clear_old(was.called.path_in(c.frames[c.frames.len() - 1].into.path))
+    c.enter_again(name, path, number, now)?
+}
+
+/// Goes into a folder that was made for the copy before.
+priv fn Copy.enter_again(mut c: Copy, name: folders.Name, path: std.path.OsPath, folder: u32, now: Option<std.sys.Stat>) -> bool needs { std.sys.Fs, Shifts, Writers } fails { Trouble } {
+    let outer = c.number()
+    let was = transfers.PastItem { what: .Folder(folder), called: c.past.folders[folder.to_u64()].called.clone() ?? name.clone() }
+    let there = c.look_at_copy(was.called) catch { why => { c.past.keep(outer, name, was); fail why } }
+    let is_ours = there is .Some(st) && st.kind == .Dir && (!c.is_steady(outer, true) || st.inode == c.past.folders[folder.to_u64()].copy.number)
+    if !(now is .Some(st) && st.kind == .Dir) || !is_ours {
+        let was_finished = c.past.folders[folder.to_u64()].is_finished
+        // What left it before stays moved, wherever its copy went since.
+        let (items, bytes) = c.past.drop_folder(folder)
+        c.report.items.done += items
+        c.report.bytes.done = c.report.bytes.done.saturating_add(bytes)
+        if now is .None && c.moving.is_on && was_finished { c.frames[c.frames.len() - 1].next += 1; return true }
+        return false
+    }
+    let from = open_quiet(path) catch { e => { c.past.keep(outer, name, was); fail c.source_trouble(e) } }
+    errdefer std.sys.Fs.close_quiet(move from)
+    let st = std.sys.Fs.stat_fd(from) catch { e => fail c.source_trouble(e) }
+    let names = [n.clone() for n in names_of(from) catch { e => { c.past.keep(outer, name, was); fail c.source_trouble(e) } } if !is_part(n.view_of(), c.id)]
+    if c.moving.is_on { c.sweep_trial(from, name, id(st)) }
+    // Those that left it, or whose originals went since.
+    let listed = Set.new<folders.Name>()
+    for n in names { let _ = listed.insert(n.clone()) }
+    for n in c.past.names_in(folder) { if !listed.contains(n) { names.push(n.clone()) } }
+    c.settle()?
+    c.sweep_here()
+    let .Some(p) = c.pair else { fail .All(.NoTarget) }
+    let into = open_quiet(below(p.into, was.called.view_of())) catch { e => { c.past.keep(outer, name, was); fail of_target(e) } }
+    let ours = std.sys.Fs.stat_fd(into) catch { e => { std.sys.Fs.close_quiet(move into); fail of_target(e) } }
+    if c.past.folders[folder.to_u64()].is_merged { c.enter_merged(name, folder, move Pair { from: move from, into: move into }, st, ours, names); return true }
+    let known = c.past.folders[folder.to_u64()].of
+    let original = std.sys.Stat { inode: known.number, mode: known.mode, modified: std.time.Timestamp { ns: known.modified_ns }, changed: std.time.Timestamp { ns: known.changed_ns }, len: known.size, ..st }
+    let is_told = c.past.reopen(folder)
+    let last = c.frames[c.frames.len() - 1]
+    let made = Made { of: original, called: was.called.clone(), is_told }
+    c.frames.push(Frame { from: Side { path: name.path_in(last.from.path), id: id(st) }, into: Side { path: was.called.path_in(last.into.path), id: id(ours) }, names, made: .Some(made), number: folder })
+    c.keep(Pair { from: move from, into: move into })
+    true
+}
+
+/// The folder was there before the transfer, and keeps its rights and its time.
+priv fn Copy.enter_merged(mut c: Copy, name: folders.Name, folder: u32, move pair: Pair, st: std.sys.Stat, ours: std.sys.Stat, names: Vec<folders.Name>) needs { std.sys.Fs } {
+    let _ = c.past.reopen(folder)
+    let last = c.frames[c.frames.len() - 1]
+    c.frames.push(Frame { from: Side { path: name.path_in(last.from.path), id: id(st) }, into: Side { path: name.path_in(last.into.path), id: id(ours) }, names: names.clone(), number: folder, how: .Merge })
+    c.keep(move pair)
+}
+
+/// It was stopped before it went on. Nothing more happens to any item, and the person hears which are in both places.
+fn Copy.settle_past(mut c: Copy) needs { std.sys.Fs, Volumes, Shifts, Bins, Writers } {
+    // Only what is half done is cleared.
+    let _ = try c.begin(false)
+    c.stage = .Over
+    for (folder, name, _) in c.past.doubled() {
+        let .Some(was) = c.past.take(folder, name) else { continue }
+        c.report.bytes.done = c.report.bytes.done.saturating_add(if was.copy.is_link { 0 } else { was.copy.size })
+        c.report.failed += 1
+        c.name_failure(name, .Both)
+    }
+}

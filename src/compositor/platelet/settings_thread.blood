@@ -30,9 +30,11 @@ service SavedFile {
     fn change() -> os.Save
     fn rewatch() -> os.Save fails { std.os.Errno }
     fn read(required: bool) -> Option<settings.Reading>
+    /// Puts what was read last aside for a login that finds a mistake in the file.
+    fn remember() {}
 }
 
-linear struct Watching { watch: os.SaveWatch, news: os.Save = .Quiet }
+linear struct Watching { watch: os.SaveWatch, news: os.Save = .Quiet, works: Option<str> = .None }
 
 priv fn watching(file: str) -> std.sync.Mutex<Watching> needs { os.FolderNews, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
     std.sync.Mutex.new(Watching { watch: os.SaveWatch.open(file)? })
@@ -43,7 +45,7 @@ priv fn unwatch(move state: std.sync.Mutex<Watching>) needs { std.os.Libc } {
     watch.close()
 }
 
-layer SavedFile.Live(file: str): SavedFile, os.Sources needs { os.FolderNews, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+layer SavedFile.Live(file: str, snapshot: str): SavedFile, os.Sources needs { os.FolderNews, std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
     let state: std.sync.Mutex<Watching> = watching(file)?
     defer unwatch(move state)
     fn list(mut into: os.Listing) { state.with { mut w => w.watch.list(mut into) } }
@@ -62,24 +64,64 @@ layer SavedFile.Live(file: str): SavedFile, os.Sources needs { os.FolderNews, st
     }
     fn read(required: bool) -> Option<settings.Reading> {
         let checked = read_settings(file, required)
+        if checked.reading.problems.is_empty() { state.with { mut w => w.works = .Some(checked.text.clone()) } }
         if !required && !checked.exists && checked.reading.problems.is_empty() { return .None }
         .Some(checked.reading)
     }
+    fn remember() { state.with { mut w => if w.works.take() is .Some(text) { save_snapshot(snapshot, text) } } }
 }
 
 extern service SettingsThread {
     @c_symbol("platelet_settings_thread") fn body() -> std.ffi.CFn<fn(u64) -> u64>;
 }
 
+/// What this thread does until its line closes. Each job has a thread of its own,
+/// because any of them can wait for a disk.
+@derive(bind.Pack) enum LoginJob {
+    Follow { file: str, snapshot: str }
+    Save(str)
+    /// Remember which display layouts nobody confirmed.
+    Layouts(str)
+    Integrations { runtime: str, root: str, session_bus: str }
+    Terminals
+    TerminalReports
+    Accounts
+    Openings
+    Screenshots
+    /// What X11 and Wayland apps copy and paste.
+    X11Clips
+    Windows
+    Portal(str)
+    /// Have a person pick a picture, on the session bus at this path.
+    Pictures(str)
+}
+
 /// The order is already on the line before the thread starts.
 @c_fn("platelet_settings_thread")
 pub fn settings_thread(given: u64) -> u64 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, os.Slots, std.os.Libc, os.FolderNews, os.Waiting, os.Polling.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.Unsafe, os.Pairs, os.Spawn, os.Slots, os.Threads, os.Memory, os.Shm, os.Pixels, os.SocketSys, std.os.Libc, os.FolderNews, os.Waiting, os.Polling.Live } {
         let helper = os.Helper.received(given)
-        let order: Option<str> = helper.next()
-        let .Some(file) = order else { helper.stop("the settings reader missed its starting order"); return 0 }
+        let order: Option<LoginJob> = helper.next()
+        let .Some(job) = move order else { helper.stop("it missed its starting order"); return 0 }
         try {
-            provide { SavedFile.Live(file) } { follow_saves(mut helper)? }
+            match move job {
+                .Save(file) => provide { Publication.Live } { write_preferences(mut helper, file)? }
+                .Follow { file, snapshot } => provide { SavedFile.Live(file, snapshot) } { follow_saves(mut helper)? }
+                .Layouts(file) => write_layouts(mut helper, file)?
+                .Integrations { runtime, root, session_bus } => {
+                    provide { std.sys.Random.Live, os.Memory, os.SocketSys } { serve_access(mut helper, runtime, root, session_bus)? }
+                    helper.stop(ACCESS_ENDED)
+                }
+                .Terminals => answer_terminals(mut helper)?
+                .TerminalReports => answer_reports(mut helper)?
+                .Accounts => answer_accounts(mut helper)?
+                .Openings => answer_openings(mut helper)?
+                .Screenshots => keep_shots(mut helper)?
+                .X11Clips => carry_x11_clips(mut helper)?
+                .Windows => copy_windows(mut helper)?
+                .Portal(program) => keep_portal(mut helper, program)?
+                .Pictures(path) => serve_pictures(mut helper, path)?
+            }
         } catch {
             std.os.Errno { code } => helper.stop(std.os.Errno { code }.message())
             events.Sleepless { reason } => helper.stop(reason)
@@ -119,7 +161,7 @@ fn follow_saves(mut helper: os.Helper) needs { os.Sources, SavedFile, os.Waiting
 fn read_if_due(mut saves: Saves, mut helper: os.Helper) needs { os.Sources, SavedFile, os.Waiting, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
     if changed(mut saves, mut helper)? { return }
     if !saves.ready(std.sys.Clock.now()) { return }
-    let .Some(reading) = SavedFile.read(saves.revision > 1) else { return }
+    let .Some(reading) = SavedFile.read(saves.revision > 1) else { SavedFile.remember(); return }
     order_settings(mut reading.settings)
     let bytes = packed_edit(move reading)
     if changed(mut saves, mut helper)? { return }
@@ -129,7 +171,9 @@ fn read_if_due(mut saves: Saves, mut helper: os.Helper) needs { os.Sources, Save
         helper.tell(EditWord.Part { revision: saves.revision, offset, bytes: bytes[offset..end].to_vec() })
         offset = end
     }
-    if !changed(mut saves, mut helper)? { helper.tell(EditWord.End { revision: saves.revision, length: offset }) }
+    if changed(mut saves, mut helper)? { return }
+    helper.tell(EditWord.End { revision: saves.revision, length: offset })
+    SavedFile.remember()
 }
 
 /// Declaration order has no meaning after the reader has resolved duplicates.
@@ -140,9 +184,6 @@ fn order_settings(mut s: settings.Settings) {
         if a.0.code == b.0.code { a.0.held.cmp(b.0.held) } else { a.0.code.cmp(b.0.code) }
     }
     s.monitors.entries.sort_by { a, b => by_name(a.0.name, b.0.name) }
-    for entry in mut s.monitors.entries {
-        entry.1.workspaces.entries.sort_by { a, b => a.0.get().cmp(b.0.get()) }
-    }
     s.apps.entries.sort_by { a, b => by_name(a.0, b.0) }
     s.terminals.apps.sort_by { a, b => by_name(a, b) }
 }

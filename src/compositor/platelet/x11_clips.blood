@@ -1,0 +1,196 @@
+namespace platelet
+
+/// The descriptors in an order belong to the thread once it is on the line.
+@derive(bind.Pack) enum X11Order {
+    /// A new Xwayland lets apps in at this path. All that was there before is over.
+    Open(str)
+    /// What X11 apps can paste, in as many `Formats` as it takes. It counts from `Offered` on.
+    Offer { kind: core.data_device.Kind, offer: u64 }
+    Formats { kind: core.data_device.Kind, mimes: Vec<str> }
+    Offered(core.data_device.Kind)
+    /// Whether an app gets what it asked for, and the pipe that it comes out of.
+    Answer { request: u64, yes: bool, pipe: Option<i32> }
+    Paste { claim: u64, mime: str, pipe: i32 }
+}
+
+fn X11Order.drop(o: X11Order) needs { std.os.Libc } {
+    let fd = match o { .Answer { pipe: .Some(fd), .. } => fd, .Paste { pipe, .. } => pipe, _ => return }
+    std.os.close_quiet(std.os.from_raw(fd))
+}
+
+/// The main thread's end of the X11 clipboard. Its owner never waits, and no byte of a copy gets here.
+struct X11Desk {
+    priv caller: Option<os.Caller> = .None
+    priv waiting: std.VecDeque<X11Order> = std.VecDeque.with_capacity<X11Order>(8)
+    priv news: std.VecDeque<core.X11Clip> = std.VecDeque.with_capacity<core.X11Clip>(16)
+    /// Ours until the answer.
+    priv pipes: Vec<X11Pipe> = []
+    priv announced: bool = false
+}
+
+@derive(Copy) priv struct X11Pipe { request: u64, read: i32, write: i32 }
+
+/// Longer names stand for nothing that an app knows.
+const LONGEST_MIME: u64 = 255
+priv const FORMAT_PART: u64 = 3000
+
+/// Without the thread X11 apps have a clipboard of their own, and nothing else is missing.
+fn start_x11_clips() -> std.sync.Mutex<X11Desk> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc, std.sys.Stdio } {
+    match move (try start_settings_worker(.X11Clips)) {
+        .Ok(caller) => std.sync.Mutex.new(X11Desk.over(move caller))
+        .Err(e) => {
+            std.sys.Stdio.eprintln("platelet: X11 apps cannot share the clipboard: ${e.message()}. Sign out and in again to retry.")
+            std.sync.Mutex.new(X11Desk {})
+        }
+    }
+}
+
+fn X11Desk.over(move caller: os.Caller) -> X11Desk { X11Desk { caller: .Some(move caller) } }
+
+/// The line itself stays open for the thread until the process ends.
+fn stop_x11_clips(move desk: std.sync.Mutex<X11Desk>) needs { std.os.Libc } {
+    let d = std.sync.Mutex.into_inner(move desk)
+    d.forget_orders()
+}
+
+priv fn X11Desk.forget_orders(mut d: X11Desk) needs { std.os.Libc } {
+    while d.waiting.pop_front() is .Some(o) { o.drop() }
+    for p in d.pipes { p.close() }
+    d.pipes.clear()
+}
+
+priv fn X11Pipe.close(p: X11Pipe) needs { std.os.Libc } { for fd in [p.read, p.write] { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+/// Everything has to arrive in this order, and what an app can add to it is small.
+priv fn X11Desk.send(mut d: X11Desk, move o: X11Order) needs { std.os.Libc } {
+    if d.caller.is_none() { o.drop(); return }
+    if !d.waiting.is_empty() || !d.hand_over(o) { d.waiting.push_back(move o) }
+}
+
+priv fn X11Desk.hand_over(mut d: X11Desk, o: X11Order) -> bool needs { std.os.Libc } {
+    let .Some(caller) = std.mem.replace(mut d.caller, .None) else { return false }
+    let taken = caller.order(o)
+    d.caller = .Some(move caller)
+    taken
+}
+
+/// `path` is where Xwayland lets apps in from now on.
+fn X11Desk.open(mut d: X11Desk, path: str) needs { std.os.Libc } { d.send(.Open(path.clone())) }
+
+fn X11Desk.offer(mut d: X11Desk, kind: core.data_device.Kind, offer: u64, formats: [str]) needs { std.os.Libc } {
+    d.forget_offers(kind)
+    d.send(.Offer { kind, offer })
+    let part = Vec.new<str>()
+    let size: u64 = 0
+    for f in formats {
+        if f.is_empty() || f.len() > LONGEST_MIME { continue }
+        if size + f.len() > FORMAT_PART { d.send(.Formats { kind, mimes: std.mem.replace(mut part, []) }); size = 0 }
+        size += f.len() + 16
+        part.push(f.clone())
+    }
+    if !part.is_empty() { d.send(.Formats { kind, mimes: move part }) }
+    d.send(.Offered(kind))
+}
+
+/// A thread that is behind never needs an older offer of the same kind, not even the rest of one. All else keeps its order.
+priv fn X11Desk.forget_offers(mut d: X11Desk, kind: core.data_device.Kind) {
+    for _ in 0..d.waiting.len() {
+        let .Some(o) = d.waiting.pop_front() else { return }
+        let old = match o { .Offer { kind: k, .. } | .Formats { kind: k, .. } => k == kind, .Offered(k) => k == kind, _ => false }
+        if !old { d.waiting.push_back(move o) }
+    }
+}
+
+/// Only our end never waits. Many apps can't write to a pipe that refuses them.
+fn X11Desk.pipe(mut d: X11Desk, request: u64) -> Option<events.Lent> needs { std.sys.ProcSys, std.os.Libc } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    if (try std.sys.ProcSys.pipe2(mut p, std.os.O_CLOEXEC)).is_err() { return .None }
+    let made = X11Pipe { request, read: p.read, write: p.write }
+    if (try std.os.fcntl_nonblocking(p.read, true)).is_err() { made.close(); return .None }
+    d.pipes.push(made)
+    .Some(events.Lent.over(p.write))
+}
+
+/// The copy ends when its app closes its end, so ours goes first.
+fn X11Desk.answer(mut d: X11Desk, request: u64, yes: bool) needs { std.os.Libc } {
+    let pipe: Option<i32> = .None
+    if d.pipes.find_index({ p => p.request == request }) is .Some(i) && d.pipes.try_remove(i) is .Some(p) {
+        if yes { std.os.close_quiet(std.os.from_raw(p.write)); pipe = .Some(p.read) } else { p.close() }
+    }
+    d.send(.Answer { request, yes, pipe })
+}
+
+/// Whoever pastes can ask again, so this one never waits here with a pipe of an app.
+fn X11Desk.paste(mut d: X11Desk, claim: u64, mime: str, pipe: events.Lent) needs { std.os.Libc } {
+    if !d.waiting.is_empty() || mime.len() > LONGEST_MIME { return }
+    let .Ok(kept) = try os.keep(pipe) else { return }
+    let order = X11Order.Paste { claim, mime: mime.clone(), pipe: std.os.into_raw(move kept) }
+    if !d.hand_over(order) { order.drop() }
+}
+
+fn X11Desk.list(d: X11Desk, mut into: os.Listing) { if d.caller is .Some(c) { c.list("the X11 clipboard", mut into) } }
+
+priv const X11_WORDS: u64 = 64
+
+fn X11Desk.hear(mut d: X11Desk) needs { os.Waiting, std.os.Libc } {
+    let .Some(caller) = std.mem.replace(mut d.caller, .None) else { return }
+    let _ = caller.caught_up()
+    while d.waiting.get(0) is .Some(o) && caller.order(o) { let _ = d.waiting.pop_front() }
+    for _ in 0..X11_WORDS {
+        let heard: Option<os.Heard<core.X11Clip>> = caller.hear()
+        match move heard {
+            .None => break
+            .Some(.Started { .. }) => {}
+            .Some(.Word(word)) => d.news.push_back(move word)
+            .Some(.Stopped { .. }) => {
+                loop {
+                    let unread: Option<X11Order> = caller.unread()
+                    let .Some(o) = move unread else { break }
+                    o.drop()
+                }
+                d.forget_orders()
+                d.news.push_back(.Ended)
+                return
+            }
+        }
+    }
+    d.caller = .Some(move caller)
+}
+
+/// Says once that there is news, until all of it was taken.
+fn X11Desk.announce(mut d: X11Desk) -> bool {
+    let first = !d.news.is_empty() && !d.announced
+    if first { d.announced = true }
+    first
+}
+
+fn X11Desk.take(mut d: X11Desk) -> Option<core.X11Clip> {
+    let next = d.news.pop_front()
+    if next.is_none() { d.announced = false }
+    next
+}
+
+/// Copies between X11 and Wayland apps, on a thread of their own.
+layer LiveX11Clips(desk: view std.sync.Mutex<X11Desk>): core.Sharing needs { core.Sharing, std.sys.ProcSys, std.os.Libc } {
+    fn next() -> Option<core.SharingEvent> {
+        if desk.with({ mut d => d.announce() }) { return .Some(.X11Clip) }
+        core.Sharing.next()
+    }
+    fn x11_clip() -> Option<core.X11Clip> { desk.with { mut d => d.take() } }
+    fn offer_x11(kind: core.data_device.Kind, offer: u64, formats: [str]) { desk.with { mut d => d.offer(kind, offer, formats) } }
+    fn x11_pipe(request: u64) -> Option<events.Lent> { desk.with { mut d => d.pipe(request) } }
+    fn answer_x11(request: u64, yes: bool) { desk.with { mut d => d.answer(request, yes) } }
+    fn paste_x11(claim: u64, mime: str, pipe: events.Lent) { desk.with { mut d => d.paste(claim, mime, pipe) } }
+    ..
+}
+
+layer X11ClipNews(desk: view std.sync.Mutex<X11Desk>): os.Sources needs { os.Sources, os.Waiting, std.os.Libc } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        desk.with { mut d => d.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        desk.with { mut d => d.hear() }
+    }
+}

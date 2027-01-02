@@ -1,0 +1,286 @@
+namespace platelet
+
+/// A copy of ours on its way to an X11 app: out of a pipe, and into a property of the app's window.
+struct Export {
+    request: u64
+    kind: core.data_device.Kind
+    offer: u64
+    asked: wire.x11.SelectionRequestEvent
+    /// Core decides. The pipe comes with its answer.
+    answer: ExportAnswer = .Awaited
+    pipe: i32 = -1
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The app that copied has written all of it.
+    whole: bool = false
+    /// It goes in parts. The app takes one by deleting the property, and an empty one is the last.
+    parted: bool = false
+    taken: bool = false
+    last: bool = false
+    until: u64
+}
+
+@derive(Copy, Eq) enum ExportAnswer { Awaited, Yes, No }
+
+/// A copy of an X11 app on its way to a Wayland app: out of a property of a window of ours, and into a pipe. Without
+/// a pipe it is the list of what the app has.
+struct Import {
+    id: u64
+    claim: u64
+    window: wire.x11.Window
+    target: u32
+    pipe: i32
+    stage: ImportStage = .Asked
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    written: u64 = 0
+    /// Where the rest of this property starts, in units of four bytes, or 0.
+    offset: u32 = 0
+    parted: bool = false
+    /// The app wrote the next part before we were done with the last one.
+    next_there: bool = false
+    /// That app is gone, so there is nothing after what it wrote already.
+    orphaned: bool = false
+    until: u64
+}
+
+/// `Asked` until the app answered, `Fetching` until the server did, `Writing` while the pipe takes it, and `Waiting`
+/// for the next part.
+@derive(Copy, Eq) enum ImportStage { Asked, Fetching, Writing, Waiting, Over }
+
+fn Export.close(e: Export) needs { std.os.Libc } { if e.pipe >= 0 { std.os.close_quiet(std.os.from_raw(e.pipe)) } }
+fn Import.close(i: Import) needs { std.os.Libc } { if i.pipe >= 0 { std.os.close_quiet(std.os.from_raw(i.pipe)) } }
+
+fn Export.reads(e: Export) -> bool { e.pipe >= 0 && !e.whole && e.data.len() < PART }
+fn Import.writes(i: Import) -> bool { i.pipe >= 0 && i.stage == .Writing }
+
+/// An app wants a copy of ours, or what there is of it.
+fn X11Carrier.requested(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, e: wire.x11.SelectionRequestEvent, now: u64) needs { os.Waiting, std.os.Libc } fails { wire.x11.Refusal } {
+    let asked = e
+    // From before there were names for it.
+    if asked.property.id == 0 { asked.property = asked.target }
+    let i = if e.selection == s.selection(.Primary) { k.side(.Primary) } else { k.side(.Clipboard) }
+    let about = e.target == s.c.names.atom(.Targets) || e.target == s.c.names.atom(.Timestamp)
+    let mime: Option<str> = if about { .None } else { k.sides[i].meant(s, e.target.id) }
+    let busy = k.exports.len() >= MOST_COPIES || k.exports.any({ x => x.asked.requestor == asked.requestor && x.asked.property == asked.property })
+    if e.owner != s.owner || e.selection != s.selection(k.sides[i].kind) || !k.sides[i].complete || k.sides[i].claim != 0 || k.sides[i].formats.is_empty() || busy || !about && mime.is_none() {
+        s.notify(asked, false)?
+        return
+    }
+    k.requests += 1
+    k.exports.push(Export { request: k.requests, kind: k.sides[i].kind, offer: k.sides[i].offer, asked, until: now.saturating_add(IDLE_NS) })
+    h.tell(core.X11Clip.Asked { request: k.requests, kind: k.sides[i].kind, offer: k.sides[i].offer, mime })
+}
+
+priv fn XServer.notify(mut s: XServer, r: wire.x11.SelectionRequestEvent, yes: bool) fails { wire.x11.Refusal } {
+    let property = if yes { r.property } else { wire.x11.Atom { id: 0 } }
+    let _ = s.tell(wire.x11.SendEvent { destination: r.requestor, event: wire.x11.SelectionNotifyEvent { time: r.time, requestor: r.requestor, selection: r.selection, target: r.target, property } })?
+}
+
+priv fn XServer.gives(mut s: XServer, r: wire.x11.SelectionRequestEvent, kind: u32, format: u8, data: [u8]) fails { wire.x11.Refusal } {
+    let _ = s.tell(wire.x11.ChangeProperty { mode: .Replace, window: r.requestor, property: r.property, kind: wire.x11.Atom { id: kind }, format, data })?
+}
+
+/// Goes on with every copy as far as that takes no wait.
+fn X11Carrier.advance(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, now: u64) needs { os.Waiting, std.os.Libc, std.sys.Process } fails { wire.x11.Refusal } {
+    while !k.wanted.is_empty() {
+        // Whatever goes wrong, the others keep their place and end with the connection.
+        let (kind, claim, target, pipe) = k.wanted[0]
+        let _ = k.wanted.try_remove(0)
+        let i = k.side(kind)
+        // Once the app was asked, the pipe belongs to that copy.
+        let taken = false
+        defer { if !taken { std.os.close_quiet(std.os.from_raw(pipe)) } }
+        if k.sides[i].claim == claim { taken = k.asks_app(mut s, i, target, pipe, now)? }
+    }
+    for i in 0..k.sides.len() { if k.sides[i].news { k.offers(mut s, i)? } }
+    let i: u64 = 0
+    while i < k.exports.len() {
+        if k.exports_more(mut s, i, now)? { i += 1; continue }
+        let window = k.exports[i].asked.requestor.id
+        if k.exports.try_remove(i) is .Some(e) { e.close() }
+        if !k.exports.any({ e => e.asked.requestor.id == window }) && !k.sides.any({ x => x.claim != 0 && x.claimant == window }) { s.follows(window, false)? }
+    }
+    if k.imports.is_empty() { return }
+    // A reader that closed its end would end the whole desktop with a signal.
+    let quiet = try std.sys.ignore_sigpipe_scoped()
+    let done = try k.write_imports(mut s, mut h, quiet.is_ok(), now)
+    if move quiet is .Ok(guard) { guard.restore() }
+    done?
+}
+
+priv fn X11Carrier.write_imports(mut k: X11Carrier, mut s: XServer, mut h: os.Helper, may_write: bool, now: u64) needs { os.Waiting, std.os.Libc } fails { wire.x11.Refusal } {
+    let i: u64 = 0
+    while i < k.imports.len() {
+        if may_write && k.imports[i].stage != .Over && k.imports_more(mut s, i, now)? { i += 1; continue }
+        let .Some(done) = k.imports.try_remove(i) else { return }
+        done.close()
+        let _ = s.tell(wire.x11.DestroyWindow { window: done.window })?
+        // Without an answer the app has nothing.
+        if done.stage != .Over { done.data.clear() }
+        if done.pipe < 0 { k.told_targets(mut s, mut h, done.claim, done.data.view_of())? }
+    }
+}
+
+/// False once it is over, for better or worse.
+priv fn X11Carrier.exports_more(mut k: X11Carrier, mut s: XServer, i: u64, now: u64) -> bool needs { std.os.Libc } fails { wire.x11.Refusal } {
+    let (asked, answer) = (k.exports[i].asked, k.exports[i].answer)
+    let late = now >= k.exports[i].until
+    if answer == .Awaited && !late { return true }
+    if answer == .Yes && k.exports[i].pipe < 0 { k.tells_about(mut s, i)?; return false }
+    if answer != .Yes || late {
+        // Once an app takes parts, nothing tells it that the rest won't come.
+        if !k.exports[i].parted { s.notify(asked, false)? }
+        return false
+    }
+    if s.out.len() <= MOST_UNSENT && !k.reads_export(i, now) {
+        if !k.exports[i].parted { s.notify(asked, false)? }
+        return false
+    }
+    let (size, whole) = (k.exports[i].data.len(), k.exports[i].whole)
+    if !k.exports[i].parted {
+        if whole { s.gives(asked, asked.target.id, 8, k.exports[i].data.view_of())?; s.notify(asked, true)?; return false }
+        if size < PART { return true }
+        k.exports[i].parted = true
+        s.follows(asked.requestor.id, true)?
+        s.words.clear()
+        s.words.push_u32_le(size.to_u32())
+        let words = s.words.view_of().to_vec()
+        s.gives(asked, s.atom(.Incr), 32, words)?
+        s.notify(asked, true)?
+        return true
+    }
+    if !k.exports[i].taken || size == 0 && !whole { return true }
+    // An empty part says that there are no more, and once that is taken too the copy is over.
+    if k.exports[i].last { return false }
+    s.gives(asked, asked.target.id, 8, k.exports[i].data.view_of())?
+    k.exports[i].last = size == 0
+    k.exports[i].taken = false
+    k.exports[i].data.clear()
+    true
+}
+
+/// False if the pipe is broken.
+priv fn X11Carrier.reads_export(mut k: X11Carrier, i: u64, now: u64) -> bool needs { std.os.Libc } {
+    while k.exports[i].reads() {
+        let most = PART - k.exports[i].data.len()
+        let read = try std.os.Libc.read(k.exports[i].pipe, mut k.room.items.slice_mut(0, most))
+        match read {
+            .Ok(n) => {
+                k.exports[i].whole = n == 0
+                k.exports[i].data.push_bytes(k.room.view_of()[..n.to_u64()])
+                k.exports[i].until = now.saturating_add(IDLE_NS)
+            }
+            .Err(e) => return e.code == std.os.EAGAIN || e.code == std.os.EINTR
+        }
+    }
+    true
+}
+
+/// `TARGETS` and `TIMESTAMP` are about the copy that Core allowed.
+priv fn X11Carrier.tells_about(mut k: X11Carrier, mut s: XServer, i: u64) fails { wire.x11.Refusal } {
+    let (asked, side) = (k.exports[i].asked, k.side(k.exports[i].kind))
+    if k.sides[side].offer != k.exports[i].offer { s.notify(asked, false)?; return }
+    let all: Vec<u32> = [k.sides[side].since]
+    if asked.target == s.c.names.atom(.Targets) { all = k.sides[side].targets_of(s) }
+    let words = std.bytes.Bytes.new()
+    for n in all { words.push_u32_le(n) }
+    s.gives(asked, if asked.target == s.c.names.atom(.Targets) { s.atom(.Atom) } else { INTEGER }, 32, words.view_of())?
+    s.notify(asked, true)?
+}
+
+/// The same number in every X11 server.
+priv const INTEGER: u32 = 19
+
+/// Something changed a property. Only two cases matter: an app took a part of ours, or wrote the next one of its own.
+fn X11Carrier.moved(mut k: X11Carrier, mut s: XServer, e: wire.x11.PropertyNotifyEvent, now: u64) fails { wire.x11.Refusal } {
+    if e.state == .Delete {
+        for x in mut k.exports { if x.parted && x.asked.requestor == e.window && x.asked.property == e.atom { x.taken = true; x.until = now.saturating_add(IDLE_NS) } }
+        return
+    }
+    let .Some(i) = k.imports.find_index({ x => x.window == e.window && x.parted }) else { return }
+    if e.atom != s.c.names.atom(.PlateletSelection) { return }
+    k.imports[i].next_there = true
+    if k.imports[i].stage == .Waiting { k.fetches(mut s, i, now)? }
+}
+
+/// A window of another app is gone. Copies to it are over, and so are those from it that wait for more.
+fn X11Carrier.lost_window(mut k: X11Carrier, window: u32) {
+    for e in mut k.exports { if e.asked.requestor.id == window { e.until = 0; e.parted = true } }
+    for x in k.sides {
+        if x.claim == 0 || x.claimant != window { continue }
+        for i in mut k.imports { if i.claim == x.claim { i.orphaned = true } }
+    }
+}
+
+/// Has a Wayland app get one format of what an X11 app copied. False if that app has no such copy any more.
+fn X11Carrier.pastes(mut k: X11Carrier, claim: u64, mime: str, pipe: i32) -> bool needs { std.os.Libc } {
+    let .Some(i) = k.sides.find_index({ x => x.claim == claim && claim != 0 }) else { return false }
+    let .Some(j) = k.sides[i].mimes.find_index({ m => m.0 == mime }) else { return false }
+    if k.wanted.len() >= MOST_COPIES || (try std.os.fcntl_nonblocking(pipe, true)).is_err() { return false }
+    k.wanted.push((k.sides[i].kind, claim, k.sides[i].mimes[j].1, pipe))
+    true
+}
+
+/// Asks the app that has a selection for one target of it. Without a pipe that is the list of targets.
+fn X11Carrier.asks_app(mut k: X11Carrier, mut s: XServer, i: u64, target: u32, pipe: i32, now: u64) -> bool fails { wire.x11.Refusal } {
+    if k.imports.len() >= MOST_COPIES + 2 { return false }
+    k.requests += 1
+    let window = wire.x11.Window { id: s.c.new_id()? }
+    s.makes(window, true)?
+    let _ = s.tell(wire.x11.ConvertSelection { requestor: window, selection: s.selection(k.sides[i].kind), target: wire.x11.Atom { id: target }, property: s.c.names.atom(.PlateletSelection), time: k.sides[i].claimed })?
+    k.imports.push(Import { id: k.requests, claim: k.sides[i].claim, window, target, pipe, until: now.saturating_add(IDLE_NS) })
+    true
+}
+
+/// The app says that it wrote what we asked for, or that it has no such thing.
+fn X11Carrier.converted(mut k: X11Carrier, mut s: XServer, e: wire.x11.SelectionNotifyEvent, now: u64) fails { wire.x11.Refusal } {
+    let .Some(i) = k.imports.find_index({ x => x.window == e.requestor && x.stage == .Asked && x.target == e.target.id }) else { return }
+    if e.property != s.c.names.atom(.PlateletSelection) { k.imports[i].until = 0; return }
+    k.fetches(mut s, i, now)?
+}
+
+/// Reading the last of a property deletes it, which is how an app hears that it can write the next part.
+priv fn X11Carrier.fetches(mut k: X11Carrier, mut s: XServer, i: u64, now: u64) fails { wire.x11.Refusal } {
+    if k.imports[i].offset == 0 { k.imports[i].next_there = false }
+    k.imports[i].stage = .Fetching
+    k.imports[i].until = now.saturating_add(IDLE_NS)
+    s.ask(wire.x11.GetProperty { delete: true, window: k.imports[i].window, property: s.c.names.atom(.PlateletSelection), kind: wire.x11.Atom { id: 0 }, long_offset: k.imports[i].offset, long_length: (PART / 4).to_u32() }, .Part(k.imports[i].id))?
+}
+
+/// The server gave a part of a property, or none.
+fn X11Carrier.takes_part(mut k: X11Carrier, mut s: XServer, id: u64, answer: Option<wire.x11.GetPropertyReply>, now: u64) fails { wire.x11.Refusal } {
+    let .Some(i) = k.imports.find_index({ x => x.id == id && x.stage == .Fetching }) else { return }
+    let .Some(p) = answer else { k.imports[i].until = 0; return }
+    let (list, first) = (k.imports[i].pipe < 0, !k.imports[i].parted && k.imports[i].offset == 0)
+    k.imports[i].until = now.saturating_add(IDLE_NS)
+    if first && p.kind == s.c.names.atom(.Incr) {
+        k.imports[i].parted = true
+        k.imports[i].stage = .Waiting
+        if k.imports[i].next_there { k.fetches(mut s, i, now)? }
+        return
+    }
+    if p.value.is_empty() && p.bytes_after == 0 { k.imports[i].stage = .Over; return }
+    // Bytes that are something else than what was asked for are no use to anybody.
+    let right = if list { p.format == 32 && (p.kind == s.c.names.atom(.Atom) || p.kind == s.c.names.atom(.Targets)) } else { p.format == 8 && (p.kind.id == k.imports[i].target || p.kind == s.c.names.atom(.Utf8String)) }
+    if !right || p.value.len() % 4 != 0 && p.bytes_after != 0 || list && k.imports[i].data.len() > PART { k.imports[i].until = 0; return }
+    k.imports[i].data.push_bytes(p.value)
+    k.imports[i].offset = if p.bytes_after == 0 { 0 } else { k.imports[i].offset + (p.value.len() / 4).to_u32() }
+    k.imports[i].stage = .Writing
+}
+
+/// False once it is over.
+priv fn X11Carrier.imports_more(mut k: X11Carrier, mut s: XServer, i: u64, now: u64) -> bool needs { std.os.Libc } fails { wire.x11.Refusal } {
+    if now >= k.imports[i].until { return false }
+    if k.imports[i].stage is .Asked | .Waiting { return !k.imports[i].orphaned }
+    if k.imports[i].stage != .Writing { return true }
+    let list = k.imports[i].pipe < 0
+    while !list && k.imports[i].written < k.imports[i].data.len() {
+        match try std.os.Libc.write(k.imports[i].pipe, k.imports[i].data.view_of()[k.imports[i].written..]) {
+            .Ok(n) => { k.imports[i].written += n.to_u64(); k.imports[i].until = now.saturating_add(IDLE_NS) }
+            .Err(e) => return e.code == std.os.EAGAIN || e.code == std.os.EINTR
+        }
+    }
+    if !list { k.imports[i].data.clear(); k.imports[i].written = 0 }
+    if k.imports[i].offset != 0 || k.imports[i].parted && k.imports[i].next_there { k.fetches(mut s, i, now)?; return true }
+    k.imports[i].stage = if k.imports[i].parted { .Waiting } else { .Over }
+    k.imports[i].parted && !k.imports[i].orphaned
+}

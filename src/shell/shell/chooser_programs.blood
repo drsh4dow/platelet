@@ -1,0 +1,190 @@
+namespace shell
+
+/// The one program that shows file choosers, and all it is ever told on its command line.
+priv const CHOOSER: str = "/usr/lib/platelet/files"
+priv const CHOOSER_MODE: str = "--chooser"
+/// The path of a shell that a login keeps ends with this.
+priv const KEPT_SHELL: str = "/platelet/programs/shell"
+
+/// The choosers that run. Each has the compositor at 3, what is asked at 4, and room for its answer at 5. It ends with
+/// the shell, because the compositor closes its connection then.
+linear struct ChooserPrograms { running: Vec<ChooserProgram>, environment: Vec<str>, news: std.VecDeque<requests.ProgramNews>, heard: u64 = 0
+    file: str
+    /// When to look after one that the kernel gave no watch for.
+    look_at: Option<u64> = .None
+}
+
+priv const CHOOSER_LOOK_NS: u64 = 1_000_000_000
+
+/// `stopped` when nobody wants its answer any more. The process keeps its place until the kernel has collected it.
+@derive(Copy) struct ChooserProgram { id: chooser.Id, pid: i32, watch: i32, room: i32, stopped: bool = false }
+
+/// At once. Those that were stopped count until they are gone, so that programs which don't end can't pile up.
+priv const MOST_CHOOSERS: u64 = 8
+
+/// The one beside a shell that a login keeps, even if it is missing there: the installed one can be newer than this shell.
+priv fn chooser_file(own: str) -> str {
+    if own.ends_with(KEPT_SHELL) { std.path.join(std.path.parent(own) ?? "", "files") } else { CHOOSER.clone() }
+}
+
+/// `own` is the path of this program.
+fn ChooserPrograms.open(own: str) -> ChooserPrograms needs { std.sys.Env } {
+    let environment: Vec<str> = []
+    let file = chooser_file(own)
+    // Its library is beside it too, and comes before the installed one, which the program knows by itself.
+    let libraries = if file == CHOOSER { "" } else { std.path.parent(file) ?? "" }
+    for (name, value) in std.sys.Env.vars() {
+        if name == "LD_LIBRARY_PATH" && !libraries.is_empty() { if !value.is_empty() { libraries.push(":$value") }; continue }
+        if name != "WAYLAND_SOCKET" && name != "PLATELET_NOTICES" && name != pairing.LINK_ENV { environment.push("$name=$value") }
+    }
+    if !libraries.is_empty() { environment.push("LD_LIBRARY_PATH=$libraries") }
+    environment.push("WAYLAND_SOCKET=3")
+    ChooserPrograms { running: [], environment, news: std.VecDeque.new<requests.ProgramNews>(), file }
+}
+
+fn ChooserPrograms.close(move p: ChooserPrograms) needs { FeedProcess, std.os.Libc } {
+    let ChooserPrograms { running, .. } = move p
+    for c in running { c.stop(); c.release() }
+}
+
+/// Starts one with `far` as its connection to the compositor. False if nobody could see how it ends.
+fn ChooserPrograms.start(mut p: ChooserPrograms, id: chooser.Id, brief: [u8], far: std.os.Fd) -> bool needs { FeedProcess, os.Spawn, os.Memory, os.Shm, std.Unsafe, std.os.Libc } fails { std.os.Errno } {
+    if p.running.len() >= MOST_CHOOSERS { fail std.os.Errno { code: std.os.EAGAIN } }
+    let asked = high(os.published(brief)?)?
+    defer std.os.close_quiet(move asked)
+    let room = high(os.writable_room(chooser.ANSWER_BYTES)?)?
+    let started = try os.with_socket(p.file, far.borrow().raw_fd(), p.environment, asked.borrow().raw_fd(), room.borrow().raw_fd(), [CHOOSER_MODE])
+    let .Ok(pid) = started else { std.os.close_quiet(move room); return false }
+    let watch = os.Spawn.watch(pid, 0) ?? -1
+    p.running.push(ChooserProgram { id, pid, watch, room: std.os.into_raw(move room), stopped: watch < 0 })
+    // Without its connection it ends by itself, and nothing else would tell.
+    if watch < 0 { p.look_at = .Some(0) }
+    watch >= 0
+}
+
+/// The same file above the numbers that the program gets, so that none is overwritten on the way.
+priv fn high(move fd: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    defer std.os.close_quiet(move fd)
+    std.os.from_raw(std.os.Libc.fcntl(fd.borrow().raw_fd(), 1030, 10)?)
+}
+
+/// One that ended by itself just now can't be ended again.
+priv fn ChooserProgram.stop(c: ChooserProgram) needs { FeedProcess } { if c.watch >= 0 { let _ = FeedProcess.stop(c.watch, 9, 0, 0) ?? 0 } }
+
+priv fn ChooserProgram.release(c: ChooserProgram) needs { std.os.Libc } {
+    std.os.close_quiet(std.os.from_raw(c.room))
+    if c.watch >= 0 { std.os.close_quiet(std.os.from_raw(c.watch)) }
+}
+
+fn ChooserPrograms.stop(mut p: ChooserPrograms, id: chooser.Id) needs { FeedProcess } {
+    for i in 0..p.running.len() { if p.running[i].id == id { p.running[i].stop(); p.running[i].stopped = true } }
+}
+
+/// Collects those that ended. Only what a program wrote that ended by itself, with 0, counts.
+fn ChooserPrograms.collect(mut p: ChooserPrograms, now: u64) needs { FeedProcess, os.Spawn, std.os.Libc } {
+    let i: u64 = 0
+    p.look_at = .None
+    while i < p.running.len() {
+        let c = p.running[i]
+        let .Some(end) = os.ended(c.pid) else {
+            if c.watch < 0 { p.watch_again(i, now) }
+            i += 1
+            continue
+        }
+        let _ = p.running.try_remove(i)
+        p.heard += 1
+        if !c.stopped { p.news.push_back(.Ended { id: c.id, wrote: if end is .Exited { status: 0 } { c.answer() } else { [] } }) }
+        c.release()
+    }
+}
+
+/// The number is still its own, because nobody collected it yet.
+priv fn ChooserPrograms.watch_again(mut p: ChooserPrograms, i: u64, now: u64) needs { FeedProcess, os.Spawn } {
+    p.running[i].watch = os.Spawn.watch(p.running[i].pid, 0) ?? -1
+    if p.running[i].watch < 0 { p.look_at = .Some(now.saturating_add(CHOOSER_LOOK_NS)) } else { p.running[i].stop() }
+}
+
+/// The first 8 bytes say how many follow.
+priv fn ChooserProgram.answer(c: ChooserProgram) -> Vec<u8> needs { std.os.Libc } {
+    let room = std.os.from_raw(c.room)
+    defer { let _ = std.os.into_raw(move room) }
+    let .Ok(head) = try os.settled(room, 8) else { return [] }
+    if head.len() < 8 { return [] }
+    let len = head.view_of().load_u64_le(0)
+    if len == 0 || len > chooser.ANSWER_BYTES - 8 { return [] }
+    os.settled(room, len + 8) ?? []
+}
+
+fn ChooserPrograms.list(p: ChooserPrograms, mut into: os.Listing) {
+    for c in p.running { if c.watch >= 0 { into.add("a file chooser", c.watch, p.heard) } }
+    if p.look_at is .Some(at) { into.wake_at("a file chooser without a watch", at, p.heard) }
+    if !p.news.is_empty() { into.run_now() }
+}
+
+/// The windows that requests name, as the compositor knows them.
+layer LiveParents(connection: view std.sync.Mutex<Connection>): chooser.Parents {
+    fn watch(id: chooser.Id, parent: str) -> bool {
+        connection.with { mut c =>
+            if c.lost || c.display.portal == 0 { return false }
+            let .Ok(object) = try c.display.ids.new_id() else { return false }
+            c.display.parents.portal = c.display.portal
+            if (try c.display.parents.watch(object, id, parent, mut c.out.bytes)).is_err() { c.lost = true }
+            !c.lost
+        }
+    }
+    fn forget(id: chooser.Id) { connection.with { mut c => if (try c.display.parents.forget(id, mut c.out.bytes)).is_err() { c.lost = true } } }
+    fn next() -> Option<chooser.ParentNews> { connection.with { mut c => c.display.parents.next() } }
+}
+
+/// Both sides of a chooser: its windows at the compositor, and its process.
+layer LiveChoosers(connection: view std.sync.Mutex<Connection>, programs: view std.sync.Mutex<ChooserPrograms>): requests.Programs, os.Sources needs { os.Sources, os.Polling, FeedProcess, os.Spawn, os.Memory, os.Shm, std.Unsafe, std.os.Libc } {
+    fn start(id: chooser.Id, brief: [u8], parent: str, modal: bool) -> bool {
+        let .Ok((near, far)) = try connected() else { return false }
+        defer std.os.close_quiet(move far)
+        let started = programs.with { mut p => (try p.start(id, brief, far)) == .Ok(true) }
+        if !started { std.os.close_quiet(move near); return false }
+        let hosted = connection.with { mut c => c.host(id, move near, parent, modal) }
+        if !hosted { programs.with { mut p => p.stop(id) } }
+        hosted
+    }
+    fn stop(id: chooser.Id) {
+        connection.with { mut c => if (try c.display.hosts.let_go(id, mut c.out.bytes)).is_err() { c.lost = true } }
+        programs.with { mut p => p.stop(id) }
+    }
+    fn next() -> Option<requests.ProgramNews> {
+        let told = connection.with { mut c => c.display.hosts.next() }
+        if told.is_some() { return told }
+        let ended = programs.with { mut p => p.news.pop_front() }
+        if ended is .Some(.Ended { id, .. }) { connection.with { mut c => if (try c.display.hosts.let_go(id, mut c.out.bytes)).is_err() { c.lost = true } } }
+        ended
+    }
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        programs.with { mut p => p.list(mut into) }
+        if connection.with({ mut c => c.display.parents.has_news() || c.display.hosts.has_news() }) { into.run_now() }
+    }
+    fn hear() {
+        os.Sources.hear()
+        programs.with { mut p => p.collect(os.Polling.now()) }
+    }
+}
+
+/// The compositor's end and the chooser's.
+priv fn connected() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let (near, far) = std.os.unix_pair_nonblocking()?
+    let moved = try high(move far)
+    let .Ok(far_end) = move moved else { std.os.close_quiet(move near); fail std.os.Errno { code: std.os.EMFILE } }
+    (move near, move far_end)
+}
+
+/// Gives the compositor one end of the connection that a chooser has. False if there is no room.
+fn Connection.host(mut c: Connection, id: chooser.Id, move near: std.os.Fd, parent: str, modal: bool) -> bool needs { std.os.Libc } {
+    let object = if c.lost || c.display.portal == 0 || c.out.files.len_linear() >= MOST_OUT { Option<u32>.None } else { (try c.display.ids.new_id()).ok() }
+    let .Some(raw) = object else { std.os.close_quiet(move near); return false }
+    c.out.files.push_linear(move near)
+    if (try c.display.hosts.host(c.display.portal, raw, id, parent, modal, mut c.out.bytes)).is_err() { c.lost = true }
+    !c.lost
+}
+
+/// Descriptors that one message of the kernel can carry, less those of the panels.
+priv const MOST_OUT: u64 = 16

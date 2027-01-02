@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""Every mandatory offline check in one command, with one verdict at the end.
+
+tools/verdict WORK [--base COMMIT] [--limit SECONDS]
+
+WORK is a folder outside the checkout, best in /dev/shm: Blood writes thousands of small files. It takes up to 14 GB.
+  A new WORK      the check from nothing: no store, no compiled object and no program of ours is there, and everything runs.
+  A used WORK     the check of an edit: all that changed since the last run that passed there. Tests that nothing changed can
+                  reach keep their result from it. Blood says what a source reaches, in the old sources and in the new ones.
+                  Any other file means everything. The longest walks (WALKS) wait for the check from nothing.
+A run that failed is never the one to compare with. No result comes from a cache of Blood: a test runs now or is named as kept.
+Everything reads a copy of the checkout in WORK, in its place, that nothing can change while the run goes on.
+Everything is compiled in one store, and the tests and the set to install in copies of it, one for each lane, that keep it for the next run.
+The sources, logs and records of the last runs that failed stay in WORK/failed.
+A test that is listed and not run, skipped, out of time or in no part is a failure, and so is a missing part.
+"""
+
+import argparse
+import collections
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import typing
+
+GENERATOR = "tools/protogen"
+# The longest walks through the states of the compositor. Only a check from nothing runs them, and every other run says so.
+# The owner allowed this for these 33 and for no other test.
+WALKS = ("core.timed windows ", "core.the same holds ", "core.whatever waits when the loop wakes", "core.no window is shown while locked")
+WALKS_COUNT = 33
+# The whole simulated days, by the name of their test: this seed, and two that the source chooses (tools/day/request_rig_tests.blood).
+# Without a seed all would be skipped, and a skipped test fails here. Each leaves its whole record in WORK.
+DAY = "249"
+DAYS = ("day.the day that DAY names is one, from its first turn to its last", "day.the first day that this source chooses is one, and its record makes the same day again",
+        "day.the second day that this source chooses is one, in the other order")
+# These tests read sources as text, or ask Blood about them, and no list of what they reach covers that. So they run whenever
+# something in the folders beside them changed.
+READERS = {
+    "tools/purity/": ("src/", "tools/"),
+    "tools/bench/": ("src/", "tools/"),
+    "tools/x11gen/": ("src/shared/wire/x11/", "tools/x11gen/"),
+    "tools/day/whole_day_tests.blood": ("tools/day/",),
+    "src/compositor/diagnostics/layer_graph_tests.blood": ("src/",),
+    "src/shell/apps/apps_tests.blood": ("src/apps/",),
+}
+# How every state of these windows looks, as numbers. Only the test beside it reads each.
+SHEETS = {"src/apps/files/gallery.txt": "src/apps/files/gallery_tests.blood",
+          "src/apps/preferences/gallery.txt": "src/apps/preferences/gallery_states_tests.blood",
+          "src/shell/shell/gallery.txt": "src/shell/shell/gallery_tests.blood"}
+SHIPPED = {"desktop", "shell", "auth", "portal", "files", "preferences"}
+# Stands in for `blood` while install.sh runs. It builds the programs that $AGAIN names and keeps a copy, and gives the kept
+# one of the others. Everything else that install.sh and its test do is done as always.
+INSTALLER = """#!/bin/sh
+[ "$1" = build ] || exec "$BLOOD" "$@"
+name=${2%.main}
+[ "$#$2$3" = "4$name.main-o" ] || { echo "verdict: install.sh builds in a new way: $*" >&2; exit 1; }
+case " $AGAIN " in
+    *" $name "*) "$BLOOD" "$@" && cp "$4" "$KEPT/shipped-$name" ;;
+    *) cp "$KEPT/shipped-$name" "$4" ;;
+esac
+"""
+# A test that needs a real program of somebody else returns at once without this variable, so here it proves nothing. The tool
+# beside it sets the variable and has the program. A new variable has to be named here or below, or the run fails.
+OUTSIDE = {
+    "PLATELET_TEST_X11": "tools/test-x11",
+    "PLATELET_TEST_TERMINAL": "tools/test-terminal",
+    "PLATELET_TEST_DOCUMENTS": "tools/test-documents",
+    "PLATELET_TEST_ASSOCIATIONS": "tools/test-associations",
+    "PLATELET_TEST_ACCESSIBILITY": "tools/test-accessibility",
+}
+# With these a test starts itself again as a child, finds this folder, or can be told to do something else than it does here.
+INSIDE = {"DAY", "DAY_INTO", "PWD", "PLATELET_TEST_WORKER", "PLATELET_TEST_TEXT", "PLATELET_TEST_FAULT", "PLATELET_RELAY_TEST_FD", "PLATELET_RELAY_TEST_PARENT",
+          "PLATELET_REPLAY_SEED", "PLATELET_REPLAY_BUILD", "PLATELET_PREFERENCE_TMPFS"}
+TEST_LIMIT_S = 240
+# Three lanes test side by side, and each has a store, because Blood lets one call test at a time in a store. More lanes are
+# slower: each checks the compositor again, and 16 threads do only seven times the work of one. A call takes one package after
+# the other and a large one in batches, and each batch waits for its longest test, so the long tests of Core are one call.
+# The first call that fits takes a file.
+CORE = "src/compositor/core/"
+LANES = {
+    "core": [("core-long", (f"{CORE}frame/", *(f"{CORE}{name}_tests.blood" for name in (
+        "sim/gpu_proof", "sim/surfaces_proof", "sim/windows_proof", "sim/input_proof", "sim/panels_proof", "sim/turn", "sim/whole",
+        "desk/names_proof", "desk/desk_proof", "session/run", "apps/apps")))), ("core", (CORE,))],
+    "compositor": [("platelet", ("src/compositor/platelet/",)), ("compositor", ("src/compositor/",))],
+    "shell": [("day", ("tools/day/",)), ("shell", ("",))],
+}
+# The calls that mostly run, and hardly compile. Clang gets -O1 for them instead of -O0, which makes them two to three times as
+# fast. They stay development builds: Blood writes its own checks of arithmetic, bounds and budgets into the code before.
+RUNS_LONG = {"core-long", "platelet", "day"}
+CLANG = """#!/bin/sh
+for each; do shift; [ "$each" = -O0 ] && each=-O1; set -- "$@" "$each"; done
+exec clang "$@"
+"""
+# Where X servers listen.
+DISPLAYS = "/tmp/.X11-unix"
+# How many threads one call of Blood uses.
+WORKERS = 12
+LEAST_FREE_GB = 3
+# So many failed runs stay, each with its sources, for whoever has to see the failure again.
+FAILURES = 3
+# The stores of the lanes grow a little with every edit. Beyond this they are made again.
+LARGEST_GB = 15
+
+
+class Edit(typing.NamedTuple):
+    """What to ask Blood for after an edit: the changed sources as they were and as they are, or why everything runs."""
+    before: list = []
+    after: list = []
+    whole: str = ""
+
+
+def edit(was, now):
+    """Blood knows what a source file can reach, and nothing about any other file. So any other file means everything."""
+    found = Edit([], [])
+    for path in sorted(set(was) | set(now)):
+        if was.get(path) == now.get(path) or path.endswith(".md") and not path.startswith("licenses/"):
+            continue
+        if path in SHEETS and path in was and path in now:
+            found.after.append(SHEETS[path])
+        elif not path.endswith(".blood") or path.endswith(("package.blood", "workspace.blood")) or path.startswith(GENERATOR + "/") or "/" not in path:
+            return Edit(whole=f"{path} changed")
+        else:
+            # A definition can move away, and then a test reaches another one. Both the old and the new way count.
+            if path in was:
+                found.before.append(path)
+            if path in now:
+                found.after.append(path)
+    return found
+
+
+def digests(root, names):
+    """What every one of these files is: its rights and its content."""
+    found = {}
+    for name in names:
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            found[name] = "link " + os.readlink(path)
+        elif os.path.isfile(path):
+            with open(path, "rb") as file:
+                found[name] = ("run " if os.access(path, os.X_OK) else "") + hashlib.file_digest(file, "sha256").hexdigest()
+    return found
+
+
+def under(root):
+    return [os.path.relpath(os.path.join(folder, name), root) for folder, _, names in os.walk(root) for name in names]
+
+
+def seal(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def accepted(work, here):
+    """The last run in `work` that passed, or why no result of it can be kept."""
+    try:
+        with open(f"{work}/accepted.json") as file:
+            found = json.load(file)
+    except (OSError, ValueError):
+        return None, "no run has passed in this folder"
+    if not isinstance(found, dict) or found.pop("seal", None) != seal(found) or "folder" not in found:
+        return None, "accepted.json is not as the last run left it"
+    if found["here"]["checkout"] != here["checkout"]:
+        return None, "the last run was of another checkout"
+    if found["here"] != here:
+        return None, "the last run had other tools"
+    for part in ("sources", "programs"):
+        folder = f"{work}/{found['folder']}/{part}"
+        is_now, was = digests(folder, under(folder)), found[part]
+        for name in sorted(set(is_now) | set(was)):
+            if is_now.get(name) != was.get(name):
+                return None, f"{folder}/{name} is not as the last run left it"
+    return found, ""
+
+
+def mirror(source, copy, files, near="", same=None):
+    """Makes `copy` have these files of `source` and no others, and looks whether it does. `near` has the files of `same`."""
+    was = digests(copy, under(copy))
+    for name in set(was) - set(files):
+        os.remove(f"{copy}/{name}")
+    for name in files:
+        if was.get(name) != files[name]:
+            os.makedirs(os.path.dirname(f"{copy}/{name}"), exist_ok=True)
+            if os.path.lexists(f"{copy}/{name}"):
+                os.remove(f"{copy}/{name}")
+            if (same or {}).get(name) == files[name]:
+                os.link(f"{near}/{name}", f"{copy}/{name}", follow_symlinks=False)
+            else:
+                shutil.copy2(f"{source}/{name}", f"{copy}/{name}", follow_symlinks=False)
+    if digests(copy, under(copy)) != files:
+        raise RuntimeError(f"{source} changed while it was checked, so this run is not kept")
+
+
+def accept(work, here, files, passed, waiting, last=None, until=float("inf")):
+    """Keeps this run: a copy of its sources and programs, and which run each test passed in. The one before, which may be
+    `last`, counts until all of this one is there, so whatever goes wrong on the way leaves it as it is."""
+    try:
+        with open(f"{work}/accepted.json") as file:
+            before = json.load(file)["folder"]
+    except (OSError, ValueError, KeyError, TypeError):
+        before = ""
+    others = [name for name in os.listdir(work) if re.fullmatch(r"accepted-\d+", name)]
+    for name in others:
+        if name != before:  # Of a run that was killed here.
+            shutil.rmtree(f"{work}/{name}")
+    folder = f"accepted-{max([0, *(int(name.split('-')[1]) for name in others)]) + 1}"
+    programs = digests(f"{work}/programs", under(f"{work}/programs"))
+    for part, source, now in (("sources", f"{work}/checkout", files), ("programs", f"{work}/programs", programs)):
+        mirror(source, f"{work}/{folder}/{part}", now, *((f"{work}/{last['folder']}/{part}", last[part]) if last else ()))
+    found = dict(here=here, folder=folder, sources=files, programs=programs, passed=passed, waiting=sorted(waiting))
+    with open(f"{work}/accepted.part", "w") as out:
+        json.dump(dict(found, seal=seal(found)), out)
+    if time.monotonic() >= until:
+        raise RuntimeError("the time was up before this run could be kept")
+    os.rename(f"{work}/accepted.part", f"{work}/accepted.json")
+    if before in others:
+        shutil.rmtree(f"{work}/{before}", ignore_errors=True)
+
+
+def snapshot(work, files):
+    """A copy of the checkout that the parts see in its place. An edit that is undone before the end can't get into a program.
+    It is always the same folder, because Blood knows a checkout by its inode."""
+    copy = f"{work}/checkout"
+    os.makedirs(copy, exist_ok=True)
+    mirror(".", copy, files)
+    # Where the box shows the one of the checkout.
+    if os.path.isdir(".git"):
+        os.makedirs(f"{copy}/.git", exist_ok=True)
+    else:
+        open(f"{copy}/.git", "w").close()
+
+
+def evidence(work):
+    """Moves what a run that didn't pass left here out of the way of the next one, with the sources it had."""
+    try:
+        with open(f"{work}/verdict.json") as file:
+            has_passed = json.load(file).get("ok")
+        at = time.strftime("%Y%m%d-%H%M%S", time.localtime(os.stat(f"{work}/verdict.json").st_mtime))
+    except (OSError, ValueError):
+        return
+    left = [name for name in os.listdir(work) if name.endswith((".log", ".platelet", ".json")) and name != "accepted.json"]
+    if has_passed or left == ["verdict.json"]:
+        return
+    kept = f"{work}/failed/{at}"
+    os.makedirs(kept, exist_ok=True)
+    for name in left:
+        os.replace(f"{work}/{name}", f"{kept}/{name}")
+    if os.path.isdir(f"{work}/checkout"):
+        shutil.copytree(f"{work}/checkout", f"{kept}/sources", symlinks=True, dirs_exist_ok=True)
+    for old in sorted(os.listdir(f"{work}/failed"))[:-FAILURES]:
+        shutil.rmtree(f"{work}/failed/{old}")
+
+
+class Split(typing.NamedTuple):
+    run: set
+    kept: set
+    waiting: set
+
+
+def split(tests, reached, passed, changed=()):
+    """Which of `tests`, names with their files, run now, keep the result they `passed` with, or wait for the check from nothing."""
+    walks = {name for name in tests if name.startswith(WALKS)}
+    readers = tuple(reader for reader, folders in READERS.items() if any(path.startswith(folders) for path in changed))
+    run = {name for name, path in tests.items() if name in reached or name not in passed or path.startswith((*readers, GENERATOR + "/"))}
+    # Blood compiles the tests of a package in batches, and other tests in a batch mean compiling it again. So if those that
+    # run take longer than those that needn't, all of the package run.
+    took = lambda names: sum(passed[name]["ms"] for name in names if name in passed)
+    together = {}
+    for name in tests.keys() - walks:
+        parts = tests[name].split("/")
+        together.setdefault((call_of(tests[name])[1], *parts[:2 if parts[0] == "tools" else 3]), set()).add(name)
+    for names in together.values():
+        if names & run and took(names - run) <= took(names & run):
+            run |= names
+    return Split(run - walks, set(tests) - run, run & walks)
+
+
+def judge(listed, reports, plan=Split(set(), set(), set())):
+    """What is wrong with these test reports, given the names that exactly one of them has to choose. After an edit `plan`
+    says which names no report has to have."""
+    wrong, seen = [], {}
+    for lane, report in reports.items():
+        for choice in report["choices"]:
+            name, end = choice["name"], choice["observation"] or {}
+            # Blood adds neighbours of what a lane names. One of those only has to pass, and the lane that names it counts.
+            if choice["reason"] == "Direct":
+                if name in seen:
+                    wrong.append(f"{name}: chosen for both {seen[name]} and {lane}")
+                seen[name] = lane
+            if choice["cached"]:
+                wrong.append(f"{name}: not run, an earlier answer was used")
+            elif end.get("stop") != "Complete":
+                wrong.append(f"{name}: {end.get('stop') or choice.get('refusal') or 'not run'}")
+            elif end["budget_reached"] or not choice["cases"] or end["ran"] != choice["cases"]:
+                wrong.append(f"{name}: ran {end['ran']} of {choice['cases']} cases")
+        # `omitted` counts tests of other lanes that reach these files. The list below finds one that no lane has.
+        if not report["ok"] or report["exit_code"] or report["failed"] or report["refused"] or report["skipped"]:
+            wrong.append(f"{lane}: Blood reports failed={report['failed']} refused={report['refused']} skipped={report['skipped']}")
+        if report["picked"] != len(report["choices"]):
+            wrong.append(f"{lane}: {report['picked']} tests picked, {len(report['choices'])} reported")
+    for name in sorted(set(listed) - set(seen) - plan.kept - plan.waiting):
+        wrong.append(f"{name}: listed and in no part")
+    for name in sorted((plan.kept | plan.waiting) - set(listed)):
+        wrong.append(f"{name}: kept and not listed")
+    for name in sorted(plan.kept & (plan.run | plan.waiting)):
+        wrong.append(f"{name}: kept, and an edit reaches it")
+    for name in sorted(set(seen) - set(listed)):
+        wrong.append(f"{name}: ran and is not listed")
+    if len(set(listed)) != len(listed) or not listed:
+        wrong.append("the list of tests is empty or has a name twice")
+    return wrong
+
+
+def mixed(a, b):
+    """`wymix` of Blood's library: both halves of the product."""
+    product = a * b
+    return product >> 64 ^ product & 0xFFFF_FFFF_FFFF_FFFF
+
+
+DAY_NS = 8 * 3600 * 10**9
+
+
+def judge_record(lines, source, name):
+    """What is wrong with the record of a day, read without the program that wrote it. `name` is the day that it stands for."""
+    rows, steps, last, held, digest, ends = 0, 0, 0, 0, 0, None
+    if not lines or not lines[0].startswith("platelet-sim-v1 ") or not lines[-1].endswith("\n"):
+        return "cut off, or no record"
+    if len(lines) < 4 or not lines[1].startswith("empty ") or lines[2].split()[:2] != ["source", source]:
+        return "the record of another source"
+    head = lines[0].split()
+    if len(head) != 4 or head[3] not in ("desktop-day", "desktop-day-reverse") or name != f"day-{head[2]}{head[3].removeprefix('desktop-day')}.platelet":
+        return f"the record of another day: {' '.join(head[2:])}"
+    if lines[1].split()[4] != str(DAY_NS):
+        return f"a day of {lines[1].split()[4]} ns"
+    for line in lines[3:-1]:
+        word, _, rest = line.partition(" ")
+        if ends and word != "broken":
+            return f"{word} after the end of the day"
+        if word.isdigit():
+            part = rest.split()
+            if len(part) != 8 or part[1:3] != ["ns", "turn"]:
+                return f"row {rows} is no effect"
+            now, what, a, b = int(part[0]), *map(int, part[5:])
+            if int(word) != rows or now < last:
+                return f"row {rows} is missing or in another place"
+            rows, last = rows + 1, now
+            digest = mixed(mixed(digest ^ what, a ^ 0xE703_7ED1_A0B4_28DB), mixed(b ^ now, 0xA076_1D64_78BD_642F))
+        elif word == "step":
+            if int(rest.split(" ", 1)[0]) != steps:
+                return f"step {steps} is missing or in another place"
+            steps += 1
+        elif word == "broken":
+            return f"the day broke: {rest.strip()}"
+        elif word == "held":
+            held += 1
+        elif word == "clock":
+            ends = rest.split()
+        elif word != "waited":
+            return f"a row that nobody knows: {word}"
+    end = lines[-1].split()
+    if end[:2] != ["end", str(rows)] or steps != int(lines[1].split()[5]) or not rows or not held:
+        return f"it ends with {rows} rows and {steps} steps, and says {' '.join(end[:2])}"
+    if not ends or ends[0] != str(DAY_NS):
+        return f"the clock of the day says {ends and ends[0]}"
+    if end[4:] != [str(digest)]:
+        return "an effect is not as it was"
+    return None
+
+
+def report(path):
+    """A report of `blood --json test`, or why there is none: Blood can end with an error object, or in the middle."""
+    try:
+        with open(path) as file:
+            found = json.load(file)
+    except (OSError, ValueError):
+        return None, "no complete report"
+    if not isinstance(found, dict) or not isinstance(found.get("choices"), list):
+        return None, f"no report: {found.get('error', '')[:300] if isinstance(found, dict) else ''}"
+    return found, None
+
+
+# What Blood says about files that it knows and no test reaches, such as the start of a program. It names a file it doesn't know.
+UNREACHED = [dict(name="", why="no matching tests")]
+
+
+class Run:
+    """The parts of one run. `now` is what the files are, `plan` what the tests do, and `passed` who passed in an earlier run."""
+
+    def __init__(self, work, base, limit, source, name=""):
+        self.work, self.base, self.end, self.origin, self.name = work, base, time.monotonic() + limit, source, name
+        self.steps, self.reports, self.wrong, self.lock = [], {}, [], threading.Lock()
+        self.accepted = ""
+        self.memory = tempfile.mkdtemp(prefix="pv", dir="/dev/shm")
+        self.plan, self.passed = Split(set(), set(), set()), {}
+
+    def step(self, name, *command, folder=".", output=None, old=(), store="store", clang=None, good=(0,)):
+        """Runs one part. Installers and sockets work in memory: a short path, and nobody waits for a disk.
+        `old` are folders of the checkout to show as the accepted run had them."""
+        # Blood shares its workers among all its processes. One that finds none left tests with one worker until its batch ends.
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("BLOOD_", "PLATELET_", "BENCH_"))}
+        env.update(BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBSERVER="off", BLOOD_JOBS=str(WORKERS), BLOOD_CACHE_DIR=f"{self.work}/{store}", BLOOD_CACHE_MAX_GB="40", BLOOD_PKG_CACHE=PACKAGES,
+                   TMPDIR=tempfile.mkdtemp(dir=self.memory), DAY=f"{DAY} source={self.origin}", DAY_INTO=self.work)
+        if clang:
+            env.update(BLOOD_CC=clang, BLOOD_TEST_CC="clang")
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"):
+            env.pop(key, None)
+        log = f"{self.work}/{name}.log"
+        for earlier in (log, f"{log}.time", output):
+            if earlier and os.path.exists(earlier):
+                os.remove(earlier)
+        began = time.monotonic()
+        if began >= self.end:
+            return self.fails(f"{name}: not started, the time was up")
+        if free_gb() < LEAST_FREE_GB:
+            return self.fails(f"{name}: not started, less than {LEAST_FREE_GB} GB of memory is free")
+        # The chain of builds and purity is the longest one with the fewest threads, so it goes first.
+        first = 15 if name == "walks" else 10 if store.startswith("lane-") else 1
+        # No network, no hardware, no way to the desktop this runs on, and nothing in it outlives it.
+        # No open file goes in either: a program that we start again refuses to run with a stray one.
+        box = ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--bind", "/", "/", "--dev", "/dev", "--bind", "/dev/shm", "/dev/shm", "--proc", "/proc",
+               "--tmpfs", "/run", "--dir", "/run/user"]
+        if os.path.isdir(DISPLAYS):
+            box += ["--tmpfs", DISPLAYS]
+        here = os.getcwd()
+        box += ["--ro-bind", f"{self.work}/checkout", here, "--ro-bind", f"{here}/.git", f"{here}/.git"]
+        for each in old:
+            box += ["--ro-bind", f"{self.accepted}/sources/{each}", f"{here}/{each}"]
+        box += ["--", "nice", "-n", str(first), "bash", "-c", 'TIMEFORMAT="%U %S"; { time "$@" 2>&3 3>&-; } 3>&2 2>"$0"', f"{log}.time"]
+        with open(log, "ab") as err, open(output or log, "ab") as out:
+            child = subprocess.Popen(box + list(command), env=env, cwd=folder, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            timer = threading.Timer(max(0, self.end - began), child.kill)
+            timer.daemon = True  # Or a run that is stopped waits for it, and its parts run on.
+            timer.start()
+            short = False
+            while child.poll() is None:
+                try:
+                    child.wait(2)
+                except subprocess.TimeoutExpired:
+                    if free_gb() < LEAST_FREE_GB:
+                        short = True
+                        child.kill()
+            timer.cancel()
+        try:
+            with open(f"{log}.time") as used:
+                processor = round(sum(map(float, used.read().split())), 1)
+        except (OSError, ValueError):
+            processor = None  # It was stopped.
+        with self.lock:
+            self.steps.append(dict(name=name, seconds=round(time.monotonic() - began, 1), processor=processor, code=child.returncode))
+        if child.returncode not in good:
+            late = " when the time was up" if time.monotonic() >= self.end else " when memory ran short" if short else ""
+            return self.fails(f"{name}: ended with {child.returncode}{late}, see {log}")
+        return True
+
+    def fails(self, why):
+        with self.lock:
+            self.wrong.append(why)
+        return False
+
+    def blood(self, name, *arguments, **more):
+        return self.step(name, "blood", "--frozen", *arguments, **more)
+
+    def names(self, name, *arguments, **more):
+        """The tests that Blood lists, with their files. It lists none for a file it doesn't know, and that is a failure."""
+        output = f"{self.work}/{name}.json"
+        asks_reach = "--all-reaching" in arguments
+        if not self.blood(name, "--json", "test", "--list", *arguments, output=output, good=(0, 2) if asks_reach else (0,), **more):
+            return {}
+        found, why = report(output)
+        if asks_reach and found and found["refusals"] == UNREACHED and not found["choices"]:
+            return {}
+        if why or not found["ok"] or found["refused"]:
+            self.fails(f"{name}: {why or 'Blood refused a file'}")
+            return {}
+        return {choice["name"]: choice["path"] for choice in found["choices"]}
+
+    def tests(self, lane, *arguments, **more):
+        output = f"{self.work}/{lane}.json"
+        self.blood(lane, "--json", *arguments, "--timeout", str(TEST_LIMIT_S), "--slowest", "9999", output=output, **more)
+        found, why = report(output)
+        if found:
+            self.reports[lane] = found
+        else:
+            self.fails(f"{lane}: {why}")
+
+    def stores(self):
+        """Gives each lane that has none a copy of the store that has just been checked, before anybody writes to it again. No
+        result of a test is in it."""
+        if sum(os.lstat(f"{self.work}/{name}").st_size for name in under(self.work)) > LARGEST_GB << 30:
+            for lane in (*LANES, "installed"):
+                shutil.rmtree(f"{self.work}/lane-{lane}", ignore_errors=True)
+        fresh = [lane for lane in (*LANES, "installed") if not os.path.exists(f"{self.work}/lane-{lane}")]
+        # What the programs and other tests left there is large and of no use to a lane.
+        others = shutil.ignore_patterns("build", "k2-tests")
+        self.beside(*[lambda lane=lane: shutil.copytree(f"{self.work}/store/v1/ws", f"{self.work}/lane-{lane}/v1/ws", ignore=others) for lane in fresh])
+
+    def suite(self, tests):
+        """Runs these tests in their lanes. The generator's own run in its workspace."""
+        todo = lanes({name: path for name, path in tests.items() if not path.startswith(GENERATOR + "/")})
+        clang = self.script("clang", CLANG)
+
+        def run(lane):
+            store = f"lane-{lane}"
+            # Without this Blood checks the edit again for each batch of tests, and keeps nothing of it.
+            if not self.blood(f"{lane}-check", "check", store=store):
+                return
+            for call, names in todo[lane]:
+                files = sorted({tests[name] for name in names})
+                self.tests(call, "test", *files, "--exact", *[word for name in names for word in ("-k", name)], store=store, clang=clang if call in RUNS_LONG else None)
+        self.beside(*[lambda lane=lane: run(lane) for lane in todo])
+
+    def walks(self, tests):
+        """Optimized, which is four times as fast here and only for these worth the longer build."""
+        self.tests("walks", "--read-only-store", "test", "--release", *sorted(set(tests.values())), "--exact", *[word for name in sorted(tests) for word in ("-k", name)])
+
+    def programs(self, names):
+        """Builds these programs. Purity looks at every program and misses one that is not there."""
+        made = f"{self.work}/programs"
+        for name, mode, file in [(name, "--dev", name) for name in names] + [("portal", "--release", "portal-release")] * ("portal" in names):
+            self.blood(f"build-{file}", "build", f"{name}.main", mode, "-o", f"{made}/{file}")
+
+    def generator(self):
+        self.tests("generator", "test", folder=GENERATOR)
+        self.blood("generated", "run", "protogen.main", "--", "--check", folder=GENERATOR)
+        self.step("markdown", "tools/check-markdown", self.base)
+        self.step("whitespace", "git", "diff", "--check", self.base)
+        self.step("itself", "tools/test-verdict")
+
+    def script(self, name, text):
+        path = f"{self.work}/bin/{name}"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as out:
+            out.write(text)
+        os.chmod(path, 0o700)
+        return path
+
+    def installed(self, programs):
+        """The set that people install, with these programs built again, and what its check refuses."""
+        stand_in = os.path.dirname(self.script("installer/blood", INSTALLER))
+        self.step("installed", "env", f"PATH={stand_in}:{os.environ['PATH']}", f"BLOOD={shutil.which('blood')}", f"AGAIN={' '.join(sorted(programs))}",
+                  f"KEPT={self.work}/programs", "tools/test-shipping", "--install", store="lane-installed")
+
+    def sources(self, programs):
+        """What reads or builds the sources without testing them. The set to install has its own, optimized programs."""
+        def rest():
+            self.programs(programs)
+            self.step("purity", f"{self.work}/programs/purity", f"{self.work}/programs")
+            if {"desktop", "diagnostics"} & set(programs):
+                self.step("commands", "tools/test-shipping", "--programs", f"{self.work}/programs")
+        shipped = SHIPPED & set(programs)
+        self.beside(rest, lambda: self.blood("lint", "--read-only-store", "lint"), lambda: shipped and self.installed(shipped))
+
+    def listed(self):
+        tests = self.names("list", "--read-only-store")
+        if (walks := sum(name.startswith(WALKS) for name in tests)) != WALKS_COUNT:
+            self.fails(f"{WALKS_COUNT} walks may wait for the check from nothing, and {walks} have such a name")
+        for name in DAYS:
+            if name not in tests:
+                self.fails(f"{name}: a whole day that is not listed")
+        for path in (*READERS, *SHEETS.values()):
+            if not any(at.startswith(path) for at in tests.values()):
+                self.fails(f"{path}: this tool names it, and no test is there")
+        return tests
+
+    def everything(self):
+        shutil.rmtree(f"{self.work}/programs", ignore_errors=True)
+        os.makedirs(f"{self.work}/programs")
+        if not self.blood("check", "check"):
+            return {}
+        self.stores()
+        tests = self.listed()
+        walks = {name: path for name, path in tests.items() if name.startswith(WALKS)}
+        self.plan = Split(set(tests), set(), set())
+        every = sorted(name for name, package in packages(f"{self.work}/checkout").items() if package["program"])
+        others = {name: path for name, path in tests.items() if name not in walks}
+        self.beside(lambda: self.suite(others), lambda: self.walks(walks), lambda: self.sources(every), self.generator)
+        self.session(tests)
+        return tests
+
+    def edited(self, change):
+        """What an edit can change. A lane is asked what the old sources reached: its store knows them, unless a run failed since."""
+        changed, reached, tests = {*change.before, *change.after}, set(), {}
+
+        def before():
+            lane = next((f"lane-{lane}" for lane in LANES if os.path.exists(f"{self.work}/lane-{lane}")), "store")
+            reached.update(self.names("before", "--all-reaching", *change.before, old=folders_of(changed, f"{self.accepted}/sources"), store=lane))
+        self.beside(*[before] * bool(change.before), lambda: self.blood("check", "check"))
+        if self.wrong:
+            return {}
+        self.stores()
+        programs = sorted(programs_with(changed, packages(f"{self.work}/checkout")))
+
+        def affected():
+            tests.update(self.listed())
+            if change.after:
+                reached.update(self.names("after", "--read-only-store", "--all-reaching", *change.after))
+            if not self.wrong:
+                self.plan = split(tests, reached, self.passed, changed)
+                self.suite({name: tests[name] for name in self.plan.run})
+        self.beside(affected, lambda: self.sources(programs), self.generator)
+        if changed:
+            self.session(tests)
+        return tests
+
+    def session(self, tests):
+        """It has the machine for itself, and takes the pinned proofs from the results: of this run, or kept from the accepted one."""
+        found = {**{name: self.passed[name] for name in self.plan.kept}, **results(self.reports, self.name)}
+        with open(f"{self.work}/results.json", "w") as out:
+            some = next(iter(self.reports.values()), dict(compiler_hash="", evaluated=""))
+            json.dump(dict(ok=not self.wrong, exit_code=0, failed=0, refused=0, skipped=0, listing=False, release=False,
+                           compiler_hash=some["compiler_hash"], evaluated=some["evaluated"], choices=list(found.values())), out)
+        made = f"{self.work}/programs"
+        self.step("session", f"{made}/bench", "regression", "--made", f"{made}/diagnostics", f"{self.work}/results.json")
+
+    def records(self):
+        """Every day has to leave its record, whole and of this source."""
+        found = {}
+        for name in sorted(f for f in os.listdir(self.work) if f.endswith(".platelet")):
+            with open(f"{self.work}/{name}", errors="replace") as file:
+                lines = file.readlines()
+            wrong = judge_record(lines, self.origin, name)
+            found[name] = wrong or f"{len(lines)} lines"
+            if wrong:
+                self.wrong.append(f"{name}: {wrong}")
+        # A record stands for the day in its name, so each of these names is another day.
+        lived = [name in self.plan.run for name in DAYS]
+        others = [name for name in found if name != f"day-{DAY}.platelet"]
+        reverse = sum(name.endswith("-reverse.platelet") for name in others)
+        if [len(others) < len(found), len(others) - reverse, reverse] != lived:
+            self.wrong.append(f"{sum(lived)} days have to leave a record, and there are {', '.join(found) or 'none'}")
+        return found
+
+    def beside(self, *lanes):
+        threads = [threading.Thread(target=self.guard, args=(lane,), daemon=True) for lane in lanes]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    def guard(self, lane):
+        try:
+            lane()
+        except Exception as problem:  # A lane that breaks must never look like one that passed.
+            self.wrong.append(f"{type(problem).__name__}: {problem}")
+
+
+def text(*command, folder=None):
+    return subprocess.run(command, check=True, capture_output=True, text=True, cwd=folder).stdout
+
+
+def free_gb():
+    with open("/proc/meminfo") as file:
+        return next(int(line.split()[1]) / 1048576 for line in file if line.startswith("MemAvailable"))
+
+
+def folders_of(changed, copy):
+    """The least folders to exchange with `copy` so that all these files are as they are there, also one that is new or gone.
+    Never the checkout itself: Blood knows it by its inode, and would check everything again."""
+    found = set()
+    for path in changed:
+        folder = os.path.dirname(path)
+        while not (os.path.isdir(folder) and os.path.isdir(f"{copy}/{folder}")):
+            folder = os.path.dirname(folder)
+            if not folder:
+                raise RuntimeError(f"nothing of {path} is in the accepted copy")
+        found.add(folder)
+    return sorted(folder for folder in found if not any(folder.startswith(other + "/") for other in found))
+
+
+def call_of(path):
+    """The lane and the call that a file of tests belongs to."""
+    return next((lane, call) for lane in LANES for call, files in LANES[lane] if path.startswith(files))
+
+
+def lanes(tests):
+    """What each lane has to run of these tests: its calls, as (call, names)."""
+    found = {}
+    for name, path in sorted(tests.items()):
+        lane, call = call_of(path)
+        found.setdefault(lane, {}).setdefault(call, []).append(name)
+    return {lane: [(call, found[lane][call]) for call, _ in LANES[lane] if call in found[lane]] for lane in LANES if lane in found}
+
+
+def packages(root="."):
+    """The folder of every package, whether it is a program, and all the packages it names, also those for its tests, as Blood
+    itself resolves them."""
+    found = {}
+    for path in sorted(name for name in under(root) if name.endswith("/package.blood") and not name.startswith(".blood/")):
+        with open(f"{root}/{path}") as file:
+            name = re.search(r'\bname:\s*"(\w+)"', file.read())[1]
+        info = json.loads(text("blood", "--frozen", "--json", "pkg", "info", name, folder=root))
+        if info["source"].get("path") != os.path.dirname(path) or name in found:
+            raise RuntimeError(f"{path}: Blood has {name} somewhere else")
+        found[name] = dict(folder=os.path.dirname(path) + "/", program="entry" in info, needs={*info["deps"], *info.get("test_deps", [])})
+    return found
+
+
+def programs_with(changed, all_packages):
+    """The programs that can hold any of these sources: those of its own package and of all that are named on the way. Blood
+    doesn't look at a file of tests when it builds a program."""
+    changed = [path for path in changed if not path.endswith("_tests.blood")]
+    touched = set()
+    for name, package in all_packages.items():
+        if not package["program"]:
+            continue
+        reached, left = set(), [name]
+        while left:
+            at = left.pop()
+            if at in all_packages and at not in reached:
+                reached.add(at)
+                left += all_packages[at]["needs"]
+        if any(path.startswith(all_packages[at]["folder"]) for path in changed for at in reached):
+            touched.add(name)
+    return touched
+
+
+def titles(text):
+    return re.findall(r'(?m)^test "((?:[^"\\]|\\.)*)"', text)
+
+
+def unproven(paths, root="."):
+    """The tests that return at once here, each with the tool that runs it, and what is wrong with the variables that tests read."""
+    found, wrong, left = {}, [], set(OUTSIDE)
+    for path in paths:
+        if not path.endswith("_tests.blood") or path.startswith("tools/purity/"):  # Those have sources as data.
+            continue
+        with open(f"{root}/{path}") as file:
+            text = file.read()
+        for variable, other in re.findall(r'(?:Env\.var|os\.env)\((?:"(\w+)"|([^)]*)\))', text):
+            if other:
+                wrong.append(f"{path}: reads a variable without a plain name, {other}")
+            elif variable not in OUTSIDE and variable not in INSIDE:
+                wrong.append(f"{path}: reads {variable}, which nobody sets here")
+        space = re.search(r"(?m)^namespace (\S+)", text)
+        for title, body in re.findall(r'(?ms)^test "([^\n]*?)" \{\n(.*?)^\}', text):
+            for variable, tool in OUTSIDE.items():
+                if f'"{variable}"' in body:
+                    left.discard(variable)
+                    found[f"{space[1]}.{title}"] = tool
+    return found, wrong + [f"{OUTSIDE[variable]}: no test reads {variable}" for variable in sorted(left)]
+
+
+def unlisted(paths, tests, root="."):
+    """The files that say of themselves that they have other tests than Blood lists: in no package, or with a name twice."""
+    listed, wrong = collections.Counter(tests.values()), []
+    for path in paths:
+        if path.endswith(".blood"):
+            with open(f"{root}/{path}") as file:
+                count = len(re.findall(r'(?m)^\s*test "', file.read()))
+            if count != listed[path]:
+                wrong.append(f"{path}: has {count} tests, and Blood lists {listed[path]}")
+    return wrong
+
+
+def gone(base, paths, root="."):
+    """The titles of tests that `base` has and this checkout doesn't. Nothing is wrong with that, but nobody may miss it."""
+    was = collections.Counter(titles(text("git", "grep", "-hE", '^test "', base, "--", "*_tests.blood")))
+    for path in paths:
+        if path.endswith("_tests.blood"):
+            with open(f"{root}/{path}") as file:
+                was.subtract(titles(file.read()))
+    return sorted((+was).elements())
+
+
+PACKAGES = os.environ.get("BLOOD_PKG_CACHE") or os.path.expanduser("~/.cache/blood/v1/pkgs")
+
+
+def checkout_files():
+    """Every file that is here, also the ones git ignores: Blood reads those too."""
+    named = text("git", "ls-files", "-z", "--cached", "--others").split("\0")[:-1]
+    return digests(".", [name for name in named if not name.startswith((".blood/", f"{GENERATOR}/.blood/"))])
+
+
+def tools():
+    """What a result depends on besides the checkout: Blood, the compiler, and the programs of this system."""
+    blood = os.path.realpath(shutil.which("blood"))
+    return dict(blood=text("blood", "--version").strip(), binary=[blood, os.stat(blood).st_mtime_ns], clang=text("clang", "--version").split("\n")[0],
+                kernel=os.uname().release, system=[os.stat(folder).st_mtime_ns for folder in ("/usr/bin", "/usr/lib")])
+
+
+def slowest(reports):
+    ms = {each["name"]: each["elapsed_ms"] for part in reports.values() for each in part.get("slowest", [])}
+    return sorted(ms.items(), key=lambda each: -each[1])[:10]
+
+
+def slim(choice, ms, run):
+    """What later runs need of a result, and what tools/bench reads of it."""
+    end = choice["observation"]
+    return dict(name=choice["name"], cached=False, cases=choice["cases"], limit_ms=choice["limit_ms"], ms=ms, run=run,
+                observation=dict(stop=end["stop"], ran=end["ran"], budget_reached=end["budget_reached"]))
+
+
+def results(reports, run):
+    """Who passed in these reports, by name."""
+    found = {}
+    for part in reports.values():
+        ms = {each["name"]: each["elapsed_ms"] for each in part.get("slowest", [])}
+        for choice in part["choices"]:
+            if choice["reason"] == "Direct" and (choice["observation"] or {}).get("stop") == "Complete":
+                found[choice["name"]] = slim(choice, ms.get(choice["name"], 0), run)
+    return found
+
+
+def forget(work):
+    """Removes what a run that was killed left in memory. Its name has to be one that this tool makes: anything else stays."""
+    try:
+        with open(f"{work}/memory") as file:
+            left = re.fullmatch(r"/dev/shm/pv\w{8}", file.read())
+    except (OSError, ValueError):
+        return
+    if left:
+        shutil.rmtree(left[0], ignore_errors=True)
+
+
+def alone(work):
+    """Keeps every other run out of this folder until this process ends, in whatever way."""
+    held = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("verdict: another run is using this folder")
+    return held
+
+
+def main():
+    options = argparse.ArgumentParser(usage="tools/verdict WORK [--base COMMIT] [--limit SECONDS]")
+    options.add_argument("work")
+    options.add_argument("--base", default="origin/main")
+    options.add_argument("--limit", type=float, default=900, help="stop and fail after so many seconds")
+    given = options.parse_args()
+    began = time.monotonic()
+    for each in (signal.SIGTERM, signal.SIGHUP):  # Its folder in memory goes, and the boxes end with it.
+        signal.signal(each, lambda *_: sys.exit("verdict: stopped"))
+    os.chdir(text("git", "rev-parse", "--show-toplevel").strip())
+    base = text("git", "rev-parse", "--verify", "--end-of-options", f"{given.base}^{{commit}}").strip()
+    work = os.path.realpath(given.work)
+    if work == os.getcwd() or work.startswith(os.getcwd() + "/"):
+        sys.exit("verdict: choose a folder outside the checkout")
+    is_new = not os.path.exists(work)
+    if not is_new and not os.path.exists(f"{work}/verdict.json"):
+        sys.exit("verdict: this folder is not from an earlier run")
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    held = alone(work)
+    evidence(work)
+    with open(f"{work}/verdict.json", "w") as out:
+        out.write("{}")
+
+    files, here = checkout_files(), dict(checkout=os.getcwd(), tools=tools())
+    with open("workspace.blood") as file:
+        pin = re.search(r'toolchain: "([^"]+)"', file.read())[1]
+    if here["tools"]["blood"].split()[1:2] != [pin]:
+        sys.exit(f"verdict: this checkout wants Blood {pin}, and here is {here['tools']['blood']}")
+    source = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    name = f"{text('git', 'rev-parse', '--short=12', 'HEAD').strip()} {source[:12]}"
+    record, why = (None, "a new folder") if is_new else accepted(work, here)
+    change = edit(record["sources"], files) if record else Edit(whole=why)
+    forget(work)
+    try:
+        snapshot(work, files)
+    except (OSError, RuntimeError) as problem:
+        sys.exit(f"verdict: {problem}")
+    copy = f"{work}/checkout"
+    run = Run(work, base, began + given.limit - time.monotonic(), source[:32], name)
+    with open(f"{work}/memory", "w") as out:
+        out.write(run.memory)
+    for old in os.listdir(work):  # A part that never starts must not leave an earlier report.
+        if old.startswith("day-") and old.endswith(".platelet") or old.endswith(".json") and old not in ("accepted.json", "verdict.json"):
+            os.remove(f"{work}/{old}")
+    try:
+        if not change.whole:
+            run.passed, run.accepted = record["passed"], f"{work}/{record['folder']}"
+            mirror(f"{run.accepted}/programs", f"{work}/programs", record["programs"])  # A run that failed can have left others.
+        tests = run.everything() if change.whole else run.edited(change)
+    finally:
+        shutil.rmtree(run.memory, ignore_errors=True)
+        os.remove(f"{work}/memory")
+    records = run.records() if tests else {}
+    outside, strange = unproven(files, copy)
+    wrong = run.wrong + strange + (unlisted(files, tests, copy) if tests else [])
+    if any(run.plan):
+        wrong += judge(list(tests), run.reports, run.plan)
+    else:  # An earlier part failed, or this tool has a fault. Neither can pass.
+        wrong.append("no test was chosen")
+    at_end = checkout_files()
+    wrong += [f"{path} changed while it was checked" for path in sorted(set(files) | set(at_end)) if files.get(path) != at_end.get(path)]
+    kind = "from nothing" if is_new else f"of everything ({change.whole})" if change.whole else "after an edit"
+    changed = sorted({*change.before, *change.after})
+    result = dict(ok=not wrong, kind=kind, seconds=0, source=name, here=here, changed=changed, cores=os.cpu_count(), load=os.getloadavg(),
+                  tests=dict(listed=len(tests), run=sorted(run.plan.run), kept={n: run.passed[n]["run"] for n in sorted(run.plan.kept)}, waiting=sorted(run.plan.waiting)),
+                  base=base, unproven=outside, gone=gone(base, files, copy), slowest=slowest(run.reports), records=records, steps=sorted(run.steps, key=lambda step: -step["seconds"]), wrong=wrong)
+    if not wrong:
+        passed = {**{n: run.passed[n] for n in run.plan.kept}, **{n: r for n, r in results(run.reports, name).items() if n in tests}}
+        try:
+            accept(work, here, files, passed, run.plan.waiting, record, run.end)
+        except (OSError, RuntimeError) as problem:
+            result["ok"], result["wrong"] = False, [str(problem)]
+    result["seconds"] = round(time.monotonic() - began, 1)
+    with open(f"{work}/verdict.json", "w") as out:
+        json.dump(result, out, indent=1)
+    os.close(held)
+    tell(result, work)
+    sys.exit(not result["ok"])
+
+
+def tell(result, work):
+    for step in result["steps"]:
+        print(f"{step['seconds']:7.1f} s  {step['processor'] if step['processor'] is not None else 'stopped':>7} s processor  {step['name']}")
+    for problem in result["wrong"][:40]:
+        print(problem, file=sys.stderr)
+    tests, passed = result["tests"], result["ok"]
+    print(f"{'PASSED' if passed else 'FAILED'} the check {result['kind']} in {result['seconds']} s. {len(tests['run'])} of {tests['listed']} tests ran.")
+    if tests["kept"]:
+        print(f"{len(tests['kept'])} keep their result, because nothing that changed since they passed can reach them.")
+    if tests["waiting"]:
+        print(f"NOT RUN: {len(tests['waiting'])} walks of the compositor, which an edit reaches. They wait for a check from nothing.")
+    if not passed:
+        print(f"{len(result['wrong'])} problems. The next run compares with the last one that passed, and moves the sources, logs and records of this one to {work}/failed.")
+    print("Slowest tests: " + ", ".join(f"{ms / 1000:.1f} s {name}" for name, ms in result["slowest"][:5]))
+    cache = "a new one" if result["kind"] == "from nothing" else "kept from earlier runs here, and no result of a test comes from it"
+    print(f"{result['here']['tools']['blood']}, {result['here']['tools']['clang']}, Linux {result['here']['tools']['kernel']}. Store: {cache}. Load {result['load'][0]:.0f} on {result['cores']} threads.")
+    if result["gone"]:
+        print(f"{len(result['gone'])} tests of {result['base'][:12]} are not here under their old title: {'; '.join(result['gone'][:3])}")
+    by_tool = collections.Counter(result["unproven"].values())
+    print(f"NOT PROVEN HERE, because they need real programs, so they return at once: {', '.join(f'{count} of {tool}' for tool, count in by_tool.items())}.")
+    print("Never part of this: a slowdown against an earlier build (bench regression DIR RECEIPT), real apps, hardware, power, physical latency.")
+    print(f"Names and reasons: {work}/verdict.json")
+
+
+if __name__ == "__main__":
+    main()

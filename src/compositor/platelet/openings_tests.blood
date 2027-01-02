@@ -1,0 +1,266 @@
+namespace platelet
+
+priv fn terminal_in(folder: [u8]) -> desk_link.Opening { .Terminal { folder: folder.to_vec() } }
+priv fn terminal_at(folder: str) -> desk_link.Opening { terminal_in(std.bytes.of_str(folder)) }
+
+/// Until the thread has looked at everything.
+priv fn looked(owner: view std.sync.Mutex<OpeningOwner>) needs { os.Waiting, Lookers } {
+    let listing = os.Listing.new()
+    let until = std.perf.now_ns() + 20_000_000_000
+    while owner.with({ mut o => o.rows.any({ r => r.stage == .Looking }) }) {
+        assert std.perf.now_ns() < until
+        listing.clear()
+        owner.with { mut o => { o.list(mut listing, std.perf.now_ns()); o.hear() } }
+        let pause = std.sync.WaitFlag.new()
+        let _ = pause.wait_timeout(1_000_000)
+        std.sync.WaitFlag.close(move pause)
+    }
+}
+
+test "only a folder that a program can start in gets as far as Core, and each request has one end" {
+    provide { std.sys.Host, std.Unsafe, os.Memory, os.Slots, os.Pairs, os.Threads, os.Waiting, std.os.Libc, SettingsThread } {
+        let dir = std.r#test.TempDir.with_prefix("open")?
+        defer dir.close_quiet()
+        let root = dir.path().clone()
+        for name in ["My files", "shut", "gone"] { std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str("$root/$name"), if name == "shut" { 0 } else { 0o700 })? }
+        std.sys.write_text("$root/file", "x")?
+        std.sys.Fs.symlink("$root/My files", "$root/way")?
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("$root/gone"))?
+        let odd = std.path.OsPath.from_str(root).join([0x61, 0xFF])
+        std.sys.Fs.create_dir_mode_os(odd, 0o700)?
+        let owner = opening_owner()
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        provide { SessionOpenings(owner) } {
+            let cases: Vec<(desk_link.Opening, desk_link.Opened)> = [
+                (terminal_at("$root/file"), .NoFolder), (terminal_at("$root/gone"), .NoFolder), (terminal_at("$root/shut"), .Denied), (terminal_in(odd.view_of()), .NotText), (terminal_at("/dev/null"), .NoFolder)
+            ]
+            let requests = [desk_link.Openings.open(what)? for (what, _) in cases]
+            looked(owner)
+            for i in 0..cases.len() { assert desk_link.Openings.opened(requests[i]) == cases[i].1 }
+            assert owner.with({ mut o => o.ready(std.perf.now_ns()) }) == .None
+            let (first, second) = (desk_link.Openings.open(terminal_at("$root/My files"))?, desk_link.Openings.open(terminal_at("$root/way"))?)
+            looked(owner)
+            assert owner.with({ mut o => o.ready(std.perf.now_ns()) }) == .Some("$root/My files") && desk_link.Openings.opened(first) == .Pending
+            owner.with { mut o => o.finish(.Pending) }
+            assert desk_link.Openings.opened(first) == .Pending
+            owner.with { mut o => o.finish(.Sent) }
+            assert desk_link.Openings.opened(first) == .Started && owner.with({ mut o => o.ready(std.perf.now_ns()) }) == .Some("$root/way")
+            owner.with { mut o => o.finish(.Unconfirmed) }
+            assert desk_link.Openings.opened(second) == .Uncertain && owner.with({ mut o => o.ready(std.perf.now_ns()) }) == .None && desk_link.Openings.opened(99) == .Uncertain
+        }
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str("$root/shut"))
+        std.sys.Fs.remove_os(odd)?
+    }
+}
+
+test "the thread gets as many files in one request as another program can send" {
+    provide { std.sys.Host, std.Unsafe, os.Memory, os.Slots, os.Pairs, os.Threads, os.Waiting, std.os.Libc, SettingsThread } {
+        let owner = opening_owner()
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        let path = "/${"n".repeat(desk_link.MOST_PATH_BYTES / desk_link.MOST_DOCUMENTS - 1)}"
+        let groups: Vec<desk_link.AppFiles> = [files_of("a".repeat(255), [path.clone()]) for _ in 0..desk_link.MOST_DOCUMENTS]
+        provide { SessionOpenings(owner) } {
+            let request = desk_link.Openings.open(.Documents { groups })?
+            looked(owner)
+            assert desk_link.Openings.opened(request) == .Partly(desk_link.Undelivered { missing: std.u32.MAX })
+        }
+    }
+}
+
+test "a disk that never answers holds up nothing else, and what it holds up ends in time" {
+    provide { std.sys.Host, std.Unsafe, os.Memory, os.Slots, os.Pairs, os.Threads, os.Waiting, std.os.Libc, SettingsThread } {
+        // Nobody is at the other end of the first line.
+        let caller = os.Caller.open()?
+        let helper = os.Helper.of(caller)
+        let o = OpeningOwner { lines: [LookLine { caller: move caller }] }
+        let began = std.perf.now_ns()
+        let files = o.open(.Documents { groups: [files_of("stuck", ["/a", "/b"]), files_of("gone", ["/c"])] })?
+        let folder = o.open(terminal_at("/"))?
+        let listing = os.Listing.new()
+        o.list(mut listing, began)
+        assert helper.next<OpeningQuestion>() == .Some(OpeningQuestion { number: files, what: .Documents { groups: [files_of("stuck", ["/a", "/b"])] } })
+        assert o.lines.len() == 1
+        let now = began + SLOW_LOOK_NS
+        while !(o.rows.any({ r => r.number == folder && r.stage == .Ready })) {
+            assert std.perf.now_ns() < began + 20_000_000_000
+            o.list(mut listing, now)
+            o.hear()
+            let pause = std.sync.WaitFlag.new()
+            let _ = pause.wait_timeout(1_000_000)
+            std.sync.WaitFlag.close(move pause)
+        }
+        assert o.lines.len() == 2 && o.opened(files) == .Pending && o.ready(now) == .Some("/")
+        o.finish(.Sent)
+        assert o.opened(folder) == .Started
+        // A late answer is for nobody.
+        o.list(mut listing, std.perf.now_ns() + LAST_START_NS)
+        let end = desk_link.Opened.Partly(desk_link.Undelivered { failed: 3, missing: 4 })
+        assert o.opened(files) == end
+        helper.tell(OpeningAnswer { number: files, found: .Call(AppCall { app: "stuck", items: 3 }) })
+        helper.tell(OpeningAnswer { number: files, found: .Files(desk_link.Undelivered {}) })
+        o.hear()
+        assert o.opened(files) == end && o.next_call(now).is_none() && o.lines[0].since.is_none()
+    }
+}
+
+test "a terminal doesn't start once whoever asked has given up" {
+    for (stage, late) in [(OpeningStage.Ready, LAST_START_NS), (.Looking, LAST_START_NS)] {
+        let o = OpeningOwner { rows: [OpeningRow { number: 1, what: terminal_at("/"), stage }] }
+        assert o.ready(late).is_none() && o.opened(1) == .Refused
+        o.found(OpeningAnswer { number: 1, found: .Folder(.None) })
+        assert o.ready(late).is_none() && o.opened(1) == .Refused
+    }
+}
+
+test "what is known already opens before the rest is" {
+    let o = OpeningOwner { calls: 0, rows: [OpeningRow { number: 1, what: some_papers(), parts: [OpeningPart { items: 1 }, OpeningPart { items: 2 }] }] }
+    o.found(OpeningAnswer { number: 1, part: 1, found: .Call(AppCall { app: "b", items: 2 }) })
+    o.found(OpeningAnswer { number: 1, part: 1, found: .Files(desk_link.Undelivered {}) })
+    assert given_out(mut o) == "1:b"
+    o.finish_call(1, .Sent)
+    assert o.opened(1) == .Pending
+    o.found(OpeningAnswer { number: 1, found: .Files(desk_link.Undelivered { unread: 1 }) })
+    assert o.opened(1) == .Partly(desk_link.Undelivered { unread: 1 })
+}
+
+test "every end of a launch has a word for the program that asked" {
+    let ends: Vec<(core.Delivery, desk_link.Opened)> = [
+        (.Sent, .Started), (.Refused(.NoFolder), .NoFolder), (.Refused(.NotText), .NotText), (.Refused(.NoProgram), .NoTerminal), (.Refused(.Busy), .Refused), (.Refused(.Unreachable), .Refused)
+        (.Failed(.NoTerminal), .NoTerminal), (.Failed(.LaunchFailed), .Failed), (.Failed(.NoAnswer), .Uncertain), (.Unconfirmed, .Uncertain)
+    ]
+    for (delivery, expected) in ends {
+        let o = OpeningOwner { rows: [OpeningRow { number: 1, what: terminal_at("/"), stage: .Starting }, OpeningRow { number: 2, what: terminal_at("/"), stage: .Ready }] }
+        o.finish(delivery)
+        assert o.opened(1) == expected && o.opened(2) == .Pending
+    }
+}
+
+test "a desktop without its thread refuses, and finished requests make room for new ones" {
+    let o = OpeningOwner {}
+    assert (try o.open(terminal_at("/"))).err() == .Some(.Refused) && (try o.open(terminal_at("home"))).err() == .Some(.NoFolder)
+    for i in 0..MOST_OVER + 3 { o.rows.push(OpeningRow { number: i + 1, what: terminal_at("/"), stage: .Over(.Started) }) }
+    assert o.opened(1) == .Started && o.opened(MOST_OVER + 4) == .Uncertain
+}
+
+priv fn lay_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.write_text(path, text)? }
+
+/// Apps as a computer in memory has them. The program is there, but nothing runs.
+priv fn furnish_apps() needs { std.sys.Fs } fails { std.sys.IoError } {
+    lay_file("/d/bin/see", "")?
+    for (id, more) in [
+        ("many", "Exec=see --all %F --end\nPath=/work"), ("one", "Exec=see %f\nTerminal=true"), ("org.a.Edit", "Exec=see %U\nDBusActivatable=true"), ("no files", "Exec=see"), ("Hid", "Exec=see %F\nHidden=true")
+        ("io.github.drsh4dow.platelet.Settings", "Exec=see settings")
+    ] { lay_file("/d/data/applications/$id.desktop", "[Desktop Entry]\nType=Application\nName=$id\n$more\n")? }
+}
+
+priv fn apps_there() -> associations.Catalog needs { std.sys.Fs } { associations.Catalog.read(associations.Places.of([("HOME", "/d"), ("XDG_DATA_HOME", "/d/data"), ("XDG_DATA_DIRS", "/d/usr"), ("PATH", "/d/bin")]) ?? associations.Places.none()) }
+
+priv fn files_of(app: str, paths: [str]) -> desk_link.AppFiles { desk_link.AppFiles { app: app.clone(), paths: [std.bytes.of_str(p) for p in paths] } }
+
+/// The calls in one line each, and what no call was made for.
+priv fn calls_for(groups: [desk_link.AppFiles]) -> (Vec<str>, desk_link.Undelivered) needs { std.sys.Fs } {
+    let (calls, lacks): (Vec<str>, desk_link.Undelivered) = ([], desk_link.Undelivered {})
+    for f in found_for(.Documents { groups: groups.to_vec() }, apps_there()) {
+        match f {
+            .Call(c) => calls.push("${c.app} ${c.items} ${if c.words.is_empty() { "bus ${std.text.join(c.uris, "|")}" } else { std.text.join([std.text.from_utf8_lossy(w) for w in c.words], "|") }} ${c.folder}${if c.terminal { " terminal" } else { "" }}")
+            .Files(l) => { lacks = l }
+            _ => { assert false }
+        }
+    }
+    (calls, lacks)
+}
+
+test "each app gets its own files with literal words, and a file or an app that is gone is named by its bit" {
+    provide { std.sys.MemFs } {
+        furnish_apps()?
+        for name in ["/a b", "/c%20", "/e"] { lay_file(name, "x")? }
+        std.sys.Fs.make_dir_all("/folder")?
+        let (calls, lacks) = calls_for([files_of("many", ["/a b", "/gone", "/c%20"]), files_of("one", ["/e", "/a b"]), files_of("org.a.Edit", ["/c%20", "/e"]), files_of("absent", ["/e"])])
+        assert calls == ["many 5 see|--all|/a b|/c%20|--end /work", "one 8 see|/e  terminal", "one 16 see|/a b  terminal", "org.a.Edit 96 bus file:///c%2520|file:///e "]
+        assert lacks == desk_link.Undelivered { missing: 128, unread: 2 }
+        // Nobody else gets them, and a folder is no file.
+        for app in ["Hid", "no files", "../many", ""] { assert calls_for([files_of(app, ["/e"])]) == ([], desk_link.Undelivered { missing: 1 }) }
+        assert calls_for([files_of("many", ["/folder", "/gone"])]) == ([], desk_link.Undelivered { unread: 3 })
+        // The last of 32 bits, and a name that no call has room for.
+        let all: Vec<str> = ["/e" for _ in 0..32u64]
+        assert calls_for([files_of("many", all[..31]), files_of("org.a.Edit", ["/e"])]).0[1] == "org.a.Edit ${0x80000000u32} bus file:///e "
+        let long = "/${"n".repeat(4000)}"
+        lay_file(long, "x")?
+        assert calls_for([files_of("many", [long, "/e"])]) == ([], desk_link.Undelivered { failed: 3 })
+    }
+}
+
+test "Settings opens at a type only if it is installed" {
+    provide { std.sys.MemFs } {
+        assert found_for(.DefaultApp { type: "image/png" }, apps_there()) == [OpeningFound.NoApp]
+        furnish_apps()?
+        let words = [std.bytes.of_str(w) for w in ["see", "settings", "--open-with", "image/png"]]
+        assert found_for(.DefaultApp { type: "image/png" }, apps_there()) == [OpeningFound.Call(AppCall { app: SETTINGS_APP, words }), .Files(desk_link.Undelivered {})]
+    }
+}
+
+priv fn some_papers() -> desk_link.Opening { .Documents { groups: [files_of("many", ["/e"])] } }
+
+/// Rows that the thread is done with, each with calls of these apps and bits.
+priv fn handing(rows: [Vec<(str, u32)>], what: desk_link.Opening = some_papers()) -> OpeningOwner {
+    let o = OpeningOwner {}
+    for calls in rows {
+        o.next += 1
+        o.rows.push(OpeningRow { number: o.next, what: what.clone(), stage: .Looking })
+        for (app, items) in calls { o.found(OpeningAnswer { number: o.next, found: .Call(AppCall { app: app.clone(), items }) }) }
+        o.found(OpeningAnswer { number: o.next, found: .Files(desk_link.Undelivered {}) })
+    }
+    o
+}
+
+priv fn given_out(mut o: OpeningOwner, now: u64 = 0) -> str {
+    let all: Vec<str> = []
+    while o.next_call(now) is .Some((number, call)) { all.push("$number:${call.app}") }
+    std.text.join(all, " ")
+}
+
+test "an app gets its files one call after the other, and no other app waits for it" {
+    let o = handing([[("a", 1), ("a", 2), ("b", 4)], [("a", 1), ("c", 2)]])
+    assert given_out(mut o) == "1:a 3:b 5:c" && o.opened(1) == .Pending
+    o.finish_call(3, .Sent)
+    assert given_out(mut o) == ""
+    o.finish_call(1, .Sent)
+    assert given_out(mut o) == "2:a"
+    // What was told once isn't told again.
+    o.finish_call(1, .Failed(.LaunchFailed))
+    o.finish_call(2, .Sent)
+    assert o.opened(1) == .Started && given_out(mut o) == "4:a"
+    o.finish_call(4, .Sent)
+    assert o.opened(2) == .Pending
+    o.finish_call(5, .Unconfirmed)
+    assert o.opened(2) == .Partly(desk_link.Undelivered { unsure: 2 })
+}
+
+test "an app that didn't start gets nothing more, and its other files count as not sent" {
+    let ends: Vec<(core.Delivery, desk_link.Undelivered)> = [
+        (.Failed(.LaunchFailed), desk_link.Undelivered { failed: 3 }), (.Refused(.Unreachable), desk_link.Undelivered { failed: 3 })
+        (.Unconfirmed, desk_link.Undelivered { unsure: 1, failed: 2 }), (.Failed(.NoAnswer), desk_link.Undelivered { unsure: 1, failed: 2 })
+    ]
+    for (delivery, lacks) in ends {
+        let o = handing([[("a", 1), ("a", 2), ("b", 4)]])
+        assert given_out(mut o) == "1:a 3:b"
+        o.finish_call(1, delivery)
+        assert given_out(mut o) == "" && o.opened(1) == .Pending
+        o.finish_call(3, .Sent)
+        assert o.opened(1) == .Partly(lacks)
+    }
+}
+
+test "nothing starts after the one who asked has given up, and Settings has one end" {
+    let o = handing([[("a", 1), ("a", 2)]])
+    assert given_out(mut o, LAST_START_NS - 1) == "1:a"
+    assert given_out(mut o, LAST_START_NS) == ""
+    o.finish_call(1, .Sent)
+    assert o.opened(1) == .Partly(desk_link.Undelivered { failed: 2 })
+    for (delivery, end) in [(core.Delivery.Sent, desk_link.Opened.Started), (.Failed(.LaunchFailed), .Failed), (.Unconfirmed, .Uncertain), (.Refused(.Busy), .Refused)] {
+        let s = handing([[("settings", 0)]], .DefaultApp { type: "a/b" })
+        assert given_out(mut s) == "1:settings"
+        s.finish_call(1, delivery)
+        assert s.opened(1) == end
+    }
+}

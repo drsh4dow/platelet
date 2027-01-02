@@ -1,16 +1,40 @@
 #!/bin/sh
-# Installs and removes in folders of its own, with a stand-in for `blood`. Says what went wrong, and ends with 1.
+# Installs and removes in folders of its own, with stand-ins for `blood` and for tools/toolkit/prepare. Says what went wrong, and ends with 1.
+# The parts share nothing but the stand-ins, so they run at the same time. With arguments only the parts they name.
 set -u
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
-work=$(mktemp -d) || exit 1
-trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+# The installer waits for the disk after each folder. In memory that takes no time.
+if [ -w /dev/shm ]; then export TMPDIR=/dev/shm; fi
+sh "$repo/src/compositor/platelet/session/cleanup_test.sh" || exit 1
+base=$(mktemp -d) || exit 1
+trap 'chmod -R u+w "$base"; rm -rf "$base"' EXIT
+work=$base
 mkdir "$work/bin"
 cat > "$work/bin/blood" <<'STANDIN'
 #!/bin/sh
 [ -z "${FAIL:-}" ] || exit 1
+[ "${FAIL_ENTRY:-}" != "$2" ] || exit 1
 echo "program $VERSION" > "$4"
 chmod 755 "$4"
 STANDIN
+# What the installer reads of the checkout, so that the toolkit can be a stand-in too.
+checkout=$repo
+repo=$base/repo
+mkdir -p "$repo/src/compositor/platelet" "$repo/src/shell/shell" "$repo/tools/toolkit"
+cp -R "$checkout/install.sh" "$checkout/LICENSE" "$checkout/licenses" "$repo/"
+cp -R "$checkout/src/compositor/platelet/session" "$repo/src/compositor/platelet/"
+cp -R "$checkout/src/shell/shell/fonts" "$repo/src/shell/shell/"
+for app in files preferences; do
+    mkdir -p "$repo/src/apps/$app"
+    cp "$checkout/src/apps/$app"/*.desktop "$checkout/src/apps/$app"/*.svg "$repo/src/apps/$app/"
+done
+cat > "$repo/tools/toolkit/prepare" <<'STANDIN'
+#!/bin/sh
+[ "${FAIL_ENTRY:-}" != toolkit ] || exit 1
+mkdir "$1"
+[ "${FAIL_ENTRY:-}" = library ] || echo "library $VERSION" > "$1/libwgpu_native.so"
+STANDIN
+chmod +x "$repo/tools/toolkit/prepare"
 printf '#!/bin/sh\necho "sudo was asked"\nexit 1\n' > "$work/bin/sudo"
 chmod +x "$work/bin/blood" "$work/bin/sudo"
 PATH=$work/bin:$PATH
@@ -34,10 +58,29 @@ no() { ! "$@"; }
 gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 ended() { [ "$got" = "$1" ]; }
 
+part_plain() {
 new plain
 check "installs into a folder that is not there yet" ended 0
 for file in "$repo"/src/compositor/platelet/session/platelet*; do
     check "installs $(basename "$file")" [ -n "$(find "$root" -name "$(basename "$file")" -exec cmp -s "$file" {} \; -print)" ]
+done
+for weight in Regular Medium SemiBold; do
+    check "installs the font Geist $weight for everyone to read" cmp -s "$repo/src/shell/shell/fonts/Geist-$weight.ttf" "$root/usr/share/platelet/fonts/Geist-$weight.ttf"
+    check "Geist $weight is not a program" [ "$(stat -c %a "$root/usr/share/platelet/fonts/Geist-$weight.ttf")" = 644 ]
+done
+for app in files:Files preferences:Settings; do
+    id=io.github.drsh4dow.platelet.${app#*:}
+    for file in applications/$id.desktop icons/hicolor/scalable/apps/$id.svg; do
+        check "installs $file" cmp -s "$repo/src/apps/${app%:*}/${file##*/}" "$root/usr/share/$file"
+        check "$file is not a program" [ "$(stat -c %a "$root/usr/share/$file")" = 644 ]
+    done
+    entry=$root/usr/share/applications/$id.desktop
+    word=$(printf %s "${app#*:}" | tr A-Z a-z)
+    program=/usr/lib/platelet/$word
+    check "${app#*:} starts from what the login keeps" grep -qx "Exec=/usr/bin/platelet $word" "$entry"
+    check "${app#*:} starts a program that is there" [ -x "$root$program" -a -x "$root/usr/bin/platelet" ]
+    check "${app#*:} is looked for where it is" grep -qx "TryExec=$program" "$entry"
+    check "$id.svg is the picture of ${app#*:}" grep -qx "Icon=$id" "$root/usr/share/applications/$id.desktop"
 done
 (cd "$repo" && find LICENSE licenses -type f) > "$work/licenses"
 while read -r file; do
@@ -52,19 +95,30 @@ FAIL=1 VERSION=3 run
 check "a failed build says so" says "nothing was installed"
 check "a failed build ends with 1" ended 1
 check "a failed build changes nothing" grep -q 2 "$root/usr/bin/platelet"
+check "updates the graphics library" grep -qx "library 2" "$root/usr/lib/platelet/libwgpu_native.so"
+was=$(sums)
+for entry in desktop.main shell.main auth.main portal.main files.main preferences.main toolkit library; do
+    FAIL_ENTRY=$entry VERSION=3 run
+    check "without $entry nothing is installed" ended 1
+    check "without $entry it says so" says "nothing was installed"
+    check "without $entry nothing changes" [ "$(sums)" = "$was" ]
+done
 echo other > "$root/usr/bin/other"
 run remove
 check "removes" ended 0
 check "removes all of its own and nothing else" [ "$(all)" = ./usr/bin/other ]
 check "removes its folders" gone "$root/usr/lib/platelet"
+check "removes the folders of its fonts" gone "$root/usr/share/platelet"
 run remove
 check "removing twice is fine" says "not installed"
 check "removing twice ends with 0" ended 0
+}
 
+part_rollback() {
 # Reuse the exact artifacts in both directions. A failed build must not affect restoration.
 VERSION=before
 new saved
-for helper in shell auth portal; do
+for helper in shell auth portal files settings libwgpu_native.so; do
     check "installs executable $helper" [ -x "$root/usr/lib/platelet/$helper" ]
 done
 check "saved program is the previous version" grep -qx "program before" "$root/usr/bin/platelet"
@@ -88,19 +142,32 @@ cat "$work/destination/usr/lib/platelet/sums" >> "$work/interrupted/usr/lib/plat
 # Include the boundary after publishing both receipts, before the first replacement.
 echo > "$work/names"
 cut -c67- "$work/destination/usr/lib/platelet/sums" >> "$work/names" || exit 1
+count=0
 while IFS= read -r file; do
     if [ -n "$file" ]; then
         cp --preserve=mode "$work/destination/$file" "$work/interrupted/$file" || exit 1
     else
         file="publishing the receipt"
     fi
-    copy_set "$work/interrupted" "$work/repair"
-    root=$work/repair
-    FAIL=1 run restore "$work/saved"
-    check "rollback after $file" ended 0
-    check "complete saved set after $file" [ "$(sums)" = "$original" ]
-    rm -rf "$work/repair"
+    count=$((count + 1))
+    copy_set "$work/interrupted" "$work/repair-$count"
+    (
+        failed=0
+        saved=$work/saved
+        root=$work/repair-$count
+        work=$work/said-$count
+        mkdir "$work"
+        FAIL=1 run restore "$saved"
+        check "rollback after $file" ended 0
+        check "complete saved set after $file" [ "$(sums)" = "$original" ]
+        rm -rf "$root"
+        [ "$failed" = 0 ] || touch "$work/../wrong-$count"
+    ) &
+    [ $((count % 4)) != 0 ] || wait
 done < "$work/names"
+wait
+[ -z "$(find "$work" -maxdepth 1 -name 'wrong-*')" ] || failed=1
+check "tries every place where an update can stop" [ "$count" = 22 ]
 # Even a matching digest in the union receipt cannot authorize a mode change.
 root=$work/interrupted
 chmod 700 "$root/usr/bin/platelet" || exit 1
@@ -126,8 +193,18 @@ check "incomplete set changes nothing" [ "$(sums)" = "$updated" ]
     run remove
     [ "$got" = 1 ] || exit 1
     [ "$(sums)" = "$updated" ]
-) || check "an active session prevents update and removal" false
+) || check "login validation prevents update and removal" false
 VERSION=1
+}
+
+part_changed() {
+new retained
+(
+    exec 7< "$root/usr/lib/platelet/shell" 8< "$root/usr/lib/platelet/auth"
+    VERSION=2 run
+    [ "$got" = 0 ] && [ "$(cat <&7)" = "program 1" ] && [ "$(cat <&8)" = "program 1" ] &&
+        grep -qx 'program 2' "$root/usr/lib/platelet/shell" && grep -qx 'program 2' "$root/usr/lib/platelet/auth"
+) || check "updates preserve the open shell and authentication pair" false
 
 new mode
 chmod 644 "$root/usr/lib/platelet/auth"
@@ -135,6 +212,35 @@ run
 check "an update refuses a locally disabled helper" ended 1
 run remove
 check "removal preserves a locally disabled helper" [ "$(all)" = ./usr/lib/platelet/auth ]
+
+# A program that is gone comes back. One that somebody changed is theirs until they move it away.
+new apps
+for app in files settings libwgpu_native.so; do
+    VERSION=1 run
+    rm "$root/usr/lib/platelet/$app"
+    run
+    check "a missing $app is put back" grep -qE "^(program|library) 1$" "$root/usr/lib/platelet/$app"
+    echo mine >> "$root/usr/lib/platelet/$app"
+    was=$(sums)
+    run
+    check "a changed $app stops an update" ended 1
+    check "a changed $app is named" says "/usr/lib/platelet/$app"
+    check "a changed $app changes nothing else" [ "$(sums)" = "$was" ]
+    rm "$root/usr/lib/platelet/$app"
+done
+run
+check "all of the apps is back" [ "$before" = "$(all)" ]
+
+# An installation from before there were apps.
+was=$(sums)
+for file in $(cd "$root" && find usr/lib/platelet/files usr/lib/platelet/settings usr/lib/platelet/libwgpu_native.so usr/share/applications usr/share/icons -type f); do
+    rm "$root/$file"
+    grep -v "  $file$" "$root/usr/lib/platelet/sums" > "$work/older"
+    cat "$work/older" > "$root/usr/lib/platelet/sums"
+done
+check "the older set has no app" [ "$(wc -l < "$root/usr/lib/platelet/sums")" = 14 ]
+run
+check "an older installation gets the apps" [ "$was" = "$(sums)" ]
 
 new edited
 echo mine >> "$root/usr/lib/systemd/user/platelet.service"
@@ -155,8 +261,10 @@ cp "$work/foreign" "$root/usr/bin/other"
 run remove
 check "a list with more names deletes nothing more" [ -e "$work/foreign" ]
 check "nor beside the program" [ -e "$root/usr/bin/other" ]
+}
 
-for folder in usr usr/bin usr/lib usr/lib/systemd/user usr/share/licenses/platelet usr/lib/platelet; do
+part_neighbours() {
+for folder in usr usr/bin usr/lib usr/lib/systemd/user usr/share/licenses/platelet usr/lib/platelet usr/share/applications usr/share/icons/hicolor; do
     new neighbour; copy_set "$root" "$work/theirs"; root=$work/theirs; was=$(sums)
     root=$work/neighbour
     mv "$root/$folder" "$work/aside"
@@ -170,7 +278,9 @@ for folder in usr usr/bin usr/lib usr/lib/systemd/user usr/share/licenses/platel
     check "installing changes nothing behind a link at $folder" [ "$was" = "$(sums)" ]
     rm -rf "$work/theirs" "$work/neighbour" "$work/aside"
 done
+}
 
+part_foreign() {
 root=$work/taken
 mkdir -p "$root/usr/bin" "$root/usr/share/wayland-sessions"
 echo packaged > "$root/usr/bin/platelet"
@@ -199,9 +309,11 @@ echo theirs > "$root/usr/share/wayland-sessions/other.desktop"
 ln -sf other.desktop "$root/usr/share/wayland-sessions/platelet.desktop"
 run remove
 check "a link in place of a file stays" [ "$(all)" = "$(printf './usr/share/wayland-sessions/other.desktop\n./usr/share/wayland-sessions/platelet.desktop')" ]
+}
 
+part_broken() {
 new broken
-for folder in usr/bin usr/lib/systemd/user usr/share/licenses/platelet usr/share/xdg-desktop-portal; do
+for folder in usr/bin usr/lib/systemd/user usr/share/licenses/platelet usr/share/platelet/fonts usr/share/applications usr/share/icons/hicolor/scalable/apps usr/share/xdg-desktop-portal; do
     VERSION=$folder; export VERSION
     chmod u-w "$root/$folder"
     run
@@ -215,7 +327,9 @@ for folder in usr/bin usr/lib/systemd/user usr/share/licenses/platelet usr/share
 done
 run
 check "and installing again repairs it" [ "$got" = 0 ] && check "with the newest program" grep -q xdg-desktop-portal "$root/usr/bin/platelet"
+}
 
+part_words() {
 (cd "$work" && DESTDIR=here "$repo/install.sh" > "$work/said" 2>&1)
 check "a folder is meant from where the person is" [ -e "$work/here/usr/bin/platelet" ]
 for words in wrong "remove now" --help put delete; do
@@ -224,4 +338,22 @@ for words in wrong "remove now" --help put delete; do
 done
 DESTDIR= FAIL=1 "$repo/install.sh" > "$work/said" 2>&1
 check "nobody is asked for a password before the build is done" no says "sudo was asked"
+}
+
+parts=${*:-plain rollback changed neighbours foreign broken words}
+for part in $parts; do
+    (
+        trap - EXIT
+        work=$base/$part
+        mkdir "$work" || exit 1
+        "part_$part" > "$base/$part.said" 2>&1
+        [ "$?" != 127 ] || exit 1
+        exit $failed
+    ) &
+    eval "pid_$part=$!"
+done
+for part in $parts; do
+    eval "wait \$pid_$part" || { failed=1; echo "part $part:"; }
+    cat "$base/$part.said"
+done
 exit $failed

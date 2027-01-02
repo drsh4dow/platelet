@@ -8,30 +8,79 @@ priv const ACTIVE: str = "org.freedesktop.NetworkManager.Connection.Active"
 priv const POINT: str = "org.freedesktop.NetworkManager.AccessPoint"
 priv const SAVED: str = "org.freedesktop.NetworkManager.Settings.Connection"
 
+/// More networks than are ever around at once. Beyond that, those that are gone lose their number.
+priv const MOST_NUMBERED: u64 = 256
+
 /// Limit the per-snapshot fan-out of GetSettings calls, independent of bus size.
 priv const MOST_SAVED: u64 = 128
 
-/// What NetworkManager says, and which of the networks around are known.
+/// What NetworkManager says, which of the networks around are known, and what we asked it for.
 struct Nets {
     remote: Remote = network_manager()
     /// A person looks at the list, so all that is around counts.
     watched: bool = false
-    saved: Vec<Saved> = []
+    contact: devices.Contact = .Looking
+    /// Counts what `numbers` were given for: one run of NetworkManager with one wireless device.
+    run: u64 = 1
+    priv wifi: str = ""
+    priv numbers: Vec<Numbered> = []
+    priv last_number: u64 = 0
+    profiles: Vec<Profile> = []
+    /// What `shown` told last, for as long as it is learning.
+    priv listed: Vec<devices.WifiNetwork> = []
+    requests: devices.Requests<devices.NetworkChange> = devices.Requests.new<devices.NetworkChange>()
+    priv last: u64 = 0
+    /// Of the one request to join that NetworkManager hasn't got it for yet.
+    priv password: Option<(devices.Request, devices.Password)> = .None
+    priv call: Option<Call> = .None
+    priv attempt: Option<Attempt> = .None
 }
 
-/// A network that the computer has the password for. `ssid` is empty until NetworkManager told it, and for good
-/// if it isn't a wireless one.
-struct Saved { path: str, name: str = "", ssid: str = "" }
+/// What makes a network the same one, whichever access point it comes from.
+@derive(Eq) priv struct Key { ssid: Vec<u8>, kind: Kind }
+
+priv struct Numbered { key: Key, number: u64 }
+
+/// A network with what it takes to join it.
+priv struct Around { number: u64 = 0, key: Key, strength: u32 = 0, proof: Proof = .None, points: Vec<str> = [], profiles: Vec<str> = [] }
+
+/// The question that NetworkManager owes an answer.
+priv struct Call { request: devices.Request, step: Step, profile: str = "", keep: bool = false }
+
+@derive(Copy, Eq) priv enum Step {
+    /// The answer is all there is to it.
+    Change
+    /// To join a saved network with another password: read its profile, change that in memory, and use it.
+    Read
+    Repair
+    Activate
+    Add
+}
+
+/// NetworkManager tries to join a network for us. It says how that goes long after it answered.
+priv struct Attempt {
+    request: devices.Request
+    active: str
+    profile: str = ""
+    /// NetworkManager has the profile in memory only, and it is to stay if this works.
+    keep: bool = false
+    secured: bool = false
+    /// Not one that another program started.
+    ours: bool = true
+    /// It was among the active connections.
+    seen: bool = false
+}
 
 priv fn network_manager() -> Remote {
     Remote {
         name: MANAGER, source: .Tree("/org/freedesktop")
         wanted: [
             (MANAGER, ["State", "PrimaryConnection", "ActivatingConnection", "WirelessEnabled", "WirelessHardwareEnabled"])
-            (DEVICE_ANY, ["AvailableConnections", "DeviceType"])
+            (DEVICE_ANY, ["AvailableConnections", "DeviceType", "Managed"])
             (DEVICE_WIFI, ["AccessPoints"])
             (ACTIVE, ["Connection", "Id", "Type", "SpecificObject", "State"])
-            (POINT, ["Ssid", "Strength"])
+            (POINT, ["Ssid", "Strength", "Flags", "WpaFlags", "RsnFlags"])
+            (SAVED, ["Flags"])
         ]
     }
 }
@@ -41,11 +90,17 @@ priv fn network_manager() -> Remote {
 priv fn Nets.rules(n: Nets) -> Vec<str> {
     let news = "type='signal',sender='$MANAGER'"
     let changes = "$news,member='PropertiesChanged'"
-    if n.watched { return [news] }
+    if n.follows() { return [news] }
     let rules = ["$news,interface='org.freedesktop.DBus.ObjectManager',arg0path='$MANAGER_PATH/Devices/'", "$changes,arg0='$MANAGER'", "$changes,arg0='$ACTIVE'", "$news,interface='org.freedesktop.DBus.ObjectManager',arg0path='$MANAGER_PATH/ActiveConnection/'"]
     if n.point() is .Some(path) { rules.push("$changes,path='$path'") }
     rules
 }
+
+/// Whether every detail counts now. A request needs them until the end, also when the list is closed.
+priv fn Nets.follows(n: Nets) -> bool { n.watched || !n.requests.open.is_empty() || n.attempt.is_some() }
+
+/// Whether the list isn't complete yet. A saved network would look like a new one.
+priv fn Nets.is_learning(n: Nets) -> bool { n.follows() && (n.remote.fetching() || n.remote.wants_details()) }
 
 /// The access point in use.
 priv fn Nets.point(n: Nets) -> Option<str> {
@@ -64,38 +119,191 @@ priv fn Nets.active(n: Nets) -> Option<str> {
 }
 
 fn Nets.start(mut n: Nets) {
-    n.saved.clear()
+    n.profiles.clear()
     n.remote.start(n.rules())
+}
+
+/// Asks the bus again whether NetworkManager is there.
+fn Nets.look(mut n: Nets) {
+    n.remote.gone()
+    n.contact = .Looking
+    n.remote.look_up()
+}
+
+/// The bus is out of reach, and so is NetworkManager.
+fn Nets.lost(mut n: Nets) {
+    n.remote.gone()
+    n.settle()
+    n.contact = .Lost
 }
 
 /// Takes in a message. Whether something may look different.
 fn Nets.hear(mut n: Nets, m: wire.dbus.Message) -> bool {
-    if n.watched && m.kind == .Signal && m.interface == SAVED && (m.member == "Updated" || m.member == "Removed") &&
-        !n.remote.owner.is_empty() && m.sender == n.remote.owner && n.saved.any({ s => s.path == m.path }) {
+    if m.kind == .Signal && m.interface == SAVED && (m.member == "Updated" || m.member == "Removed") &&
+        !n.remote.owner.is_empty() && m.sender == n.remote.owner && n.profiles.any({ p => p.path == m.path }) {
         // The same settings path can now refer to a different network.
         n.remote.forget(m.path)
-        n.saved.retain { s => s.path != m.path }
-        if m.member == "Updated" { n.keep_up() }
+        n.profiles.retain { p => p.path != m.path }
+        n.keep_up()
+        n.settle()
         return true
     }
+    let ended = n.hear_end(m)
     match n.remote.hear(m) {
-        .Nothing => return false
+        .Nothing => {
+            let before = n.contact
+            n.settle()
+            return ended || n.contact != before
+        }
         .Details(path) => n.learn(path, m)
-        .News => {}
+        .Answer => n.answer(m)
+        .News | .Answered(_) | .Step(_) => {}
     }
+    n.settle()
     n.keep_up()
     true
+}
+
+/// Ends what took too long. Whether something may look different.
+fn Nets.expire(mut n: Nets, now: u64) -> bool {
+    let news = n.remote.expire(now)
+    if n.call.is_some() && !n.remote.is_asking() {
+        n.call = .None
+        n.requests.sending = false
+        n.requests.end(.Unconfirmed) { a => a.stage == .Sent }
+    }
+    let open = n.requests.open.len()
+    n.requests.allow(now) { change => change.patience() }
+    n.requests.expire(now)
+    // Nobody waits any more for what never began.
+    if n.attempt is .Some(t) && !t.seen && !n.requests.open.any({ a => a.request == t.request }) { n.attempt = .None }
+    n.settle()
+    n.keep_up()
+    news || n.requests.open.len() != open
+}
+
+fn Nets.deadline(n: Nets) -> Option<u64> {
+    let (a, b) = (n.remote.deadline(), n.requests.wake())
+    if a.is_none() { b } else { .Some(std.num.min(a ?? 0, b ?? std.u64.MAX)) }
+}
+
+/// Compares what was asked for with what NetworkManager says now.
+priv fn Nets.settle(mut n: Nets) {
+    let there = !n.remote.owner.is_empty()
+    if there { n.contact = .Ready } else if n.contact == .Ready {
+        n.contact = .Lost
+        n.renew()
+        n.requests.lose()
+    } else if !n.remote.looking() { n.contact = .Lost }
+    let wifi = if n.radio() is .Some(d) { d.path.clone() } else { "" }
+    if there && wifi != n.wifi {
+        if !n.wifi.is_empty() {
+            n.renew()
+            n.requests.sending = false
+            n.requests.end(.NoDevice) { _ => true }
+        }
+        n.wifi = wifi
+    }
+    if n.attempt.clone() is .Some(t) {
+        let state = if n.remote.at(t.active) is .Some(a) { Option.Some(a.number("State") ?? 0) } else { Option<u64>.None }
+        if state == .Some(2) {
+            if t.keep { n.remote.ask(n.remote.message(t.profile, SAVED, "Save"), .Nothing) }
+            n.attempt = .None
+            n.requests.end(.Confirmed) { a => a.request == t.request }
+        } else if state.is_none() && t.seen { n.fail_attempt(.Refused) }
+        else if state.is_some() && !t.seen { n.attempt = .Some(Attempt { seen: true, ..t }) }
+    }
+    n.drop_password()
+    let on = n.remote.at(MANAGER_PATH) is .Some(m) && m.flag("WirelessEnabled")
+    if n.is_learning() { return }
+    for a in n.requests.open.clone() {
+        if a.stage != .Agreed { continue }
+        let done = match a.wanted {
+            .Wifi(wanted) => on == wanted
+            .Join(_) => false
+            .Leave(id) => n.link_of(id) == .None
+            .Forget(id) => if n.find(id) is .Some(x) { x.profiles.is_empty() } else { true }
+        }
+        if done { n.requests.end(.Confirmed) { b => b.request == a.request } }
+    }
+}
+
+/// Nothing that was numbered before is meant any more.
+priv fn Nets.renew(mut n: Nets) {
+    n.run += 1
+    n.numbers.clear()
+    n.listed.clear()
+    n.profiles.clear()
+    n.call = .None
+    n.attempt = .None
+    n.wipe_password()
+    n.remote.forget_asked()
+}
+
+/// A password lives no longer than its request.
+priv fn Nets.drop_password(mut n: Nets) {
+    if n.password is .Some((request, _)) && !n.requests.open.any({ a => a.request == request }) { n.wipe_password() }
+}
+
+priv fn Nets.wipe_password(mut n: Nets) { if std.mem.replace(mut n.password, .None) is .Some((_, p)) { p.wipe() } }
+
+priv fn Nets.has_password(n: Nets, request: devices.Request) -> bool { n.password is .Some((r, _)) && r == request }
+
+/// Has `write` put the password into `m`, which is wiped once it is sent. Nothing else of the password is left.
+priv fn Nets.hand_over(mut n: Nets, mut m: wire.dbus.Message, room: u64, write: (mut wire.dbus.Message, [u8]) -> bool) -> bool {
+    // Growing would leave copies behind.
+    m.payload = std.bytes.Bytes.with_capacity(room + 1024)
+    m.secret = true
+    let done = if n.password is .Some((_, p)) { write(mut m, p.expose()) } else { write(mut m, []) }
+    n.wipe_password()
+    done
+}
+
+priv fn Nets.fail_attempt(mut n: Nets, ending: devices.Ending) {
+    let .Some(t) = std.mem.replace(mut n.attempt, .None) else { return }
+    let why = ending
+    if ending == .Refused {
+        // The network can be what went away.
+        for a in n.requests.open { if a.request == t.request && n.find(a.device).is_none() { why = .NoDevice } }
+    }
+    n.requests.end(why) { a => a.request == t.request }
+}
+
+/// Only these signals say why a connection failed. Whether it was ours.
+priv fn Nets.hear_end(mut n: Nets, m: wire.dbus.Message) -> bool {
+    if m.kind != .Signal || m.member != "StateChanged" || n.remote.owner.is_empty() || m.sender != n.remote.owner { return false }
+    let .Some(t) = n.attempt else { return false }
+    if m.interface == ACTIVE && m.path == t.active {
+        let c = m.arguments("uu") ?? return false
+        let (state, reason) = (c.u32() ?? 0, c.u32() ?? 0)
+        if state != 4 { return false }
+        // 9 and 10: no password, or one that was refused.
+        n.fail_attempt(if t.secured && (reason == 9 || reason == 10) { .WrongPassword } else { .Refused })
+        return true
+    }
+    if m.interface == DEVICE_ANY && m.path == n.wifi {
+        let c = m.arguments("uuu") ?? return false
+        let (state, _, reason) = (c.u32() ?? 0, c.u32() ?? 0, c.u32() ?? 0)
+        // The access point is gone. The list tells that later.
+        if state == 120 && reason == 53 { n.fail_attempt(.NoDevice); return true }
+        // It needs a password because the access point threw us out. Without a reason that is only a step on the way.
+        // Another program may be asked for one now. We end that, so that nobody is asked twice.
+        if !t.secured || state != 60 || reason != 8 { return false }
+        if t.ours { n.hang_up(t.active) }
+        n.fail_attempt(.WrongPassword)
+        return true
+    }
+    false
 }
 
 fn Nets.watch(mut n: Nets, wanted: bool) {
     if n.watched == wanted { return }
     n.watched = wanted
-    n.remote.failed.clear()
     n.keep_up()
     if !wanted { return }
     let .Some(manager) = n.remote.at(MANAGER_PATH) else { return }
     if !manager.flag("WirelessHardwareEnabled") || !manager.flag("WirelessEnabled") { return }
-    if n.remote.first(DEVICE_WIFI) is .Some(d) {
+    if n.radio() is .Some(d) {
         let m = n.remote.message(d.path, DEVICE_WIFI, "RequestScan")
         m.push_no_options()
         n.remote.ask(move m, .Nothing)
@@ -106,8 +314,8 @@ fn Nets.watch(mut n: Nets, wanted: bool) {
 priv fn Nets.keep_up(mut n: Nets) {
     // What happened before the news was asked for is only in the whole.
     if !n.remote.owner.is_empty() && n.remote.follow(n.rules()) { n.remote.fetch() }
-    if !n.watched || n.remote.owner.is_empty() {
-        n.saved.clear()
+    if !n.follows() || n.remote.owner.is_empty() {
+        n.profiles.clear()
         n.remote.forget_details()
         return
     }
@@ -121,123 +329,295 @@ priv fn Nets.keep_up(mut n: Nets) {
             if path.starts_with("$MANAGER_PATH/Settings/") && !near.contains(path) { near.push(path.clone()) }
         }
     }
-    for s in n.saved { if !near.contains(s.path) { n.remote.forget(s.path) } }
-    n.saved.retain { s => near.contains(s.path) }
+    for p in n.profiles { if !near.contains(p.path) { n.remote.forget(p.path) } }
+    n.profiles.retain { p => near.contains(p.path) }
     for path in near {
-        if n.saved.any({ s => s.path == path }) { continue }
-        n.saved.push(Saved { path: path.clone() })
+        if n.profiles.any({ p => p.path == path }) { continue }
+        n.profiles.push(Profile { path: path.clone() })
         n.remote.ask(n.remote.message(path, SAVED, "GetSettings"), .Details(path.clone()))
     }
 }
 
-/// Reads the name of a saved network.
 priv fn Nets.learn(mut n: Nets, path: str, m: wire.dbus.Message) {
-    let .Some(i) = n.saved.find_index({ s => s.path == path }) else { return }
-    if (try read_saved(m)) is .Ok((name, ssid)) {
-        n.saved[i].name = name.clone()
-        n.saved[i].ssid = ssid.clone()
-    }
+    let .Some(i) = n.profiles.find_index({ p => p.path == path }) else { return }
+    if (try read_profile(m, path)) is .Ok(p) { n.profiles[i] = p }
 }
 
-priv fn read_saved(m: wire.dbus.Message) -> (str, str) fails { wire.dbus.Fault } {
-    let (name, ssid) = ("", "")
-    let c = m.arguments("a{sa{sv}}")?
-    let sections = c.array(8)?
-    while c.before(sections)? {
-        c.enter()?
-        let section = c.text()?.clone()
-        let end = c.array(8)?
-        while c.before(end)? {
-            c.enter()?
-            let key = c.text()?.clone()
-            if section == "connection" && key == "id" {
-                if read_value(mut c)? is .Text(t) { name = t.clone() }
-            } else if section == "802-11-wireless" && key == "ssid" {
-                if read_value(mut c)? is .Bytes(raw) { ssid = readable(raw) }
-            } else { c.skip("v")? }
-        }
-    }
-    (name, ssid)
+/// How an access point is protected, and how to prove the password.
+priv fn protection(o: Object) -> (Kind, Proof) {
+    let all = (o.number("WpaFlags") ?? 0) | (o.number("RsnFlags") ?? 0)
+    if all & 0x100 != 0 { return (.Password, .Psk) }
+    if all & 0x400 != 0 { return (.Password, .Sae) }
+    // An account, or the old kind of password that anybody can find out.
+    if all & 0x2200 != 0 || all == 0 && (o.number("Flags") ?? 0) & 1 != 0 { return (.Other, .None) }
+    (.Open, if all & 0x800 != 0 { .Owe } else { .None })
 }
 
-fn Nets.shown(n: Nets) -> widgets.Connection {
-    let .Some(manager) = n.remote.at(MANAGER_PATH) else { return widgets.Connection {} }
+/// All networks in reach. Several access points can make up one. The best one counts.
+priv fn Nets.around(mut n: Nets) -> Vec<Around> {
+    let all: Vec<Around> = []
+    for o in n.remote.objects {
+        if !o.has(POINT) { continue }
+        let ssid = o.bytes("Ssid")
+        // One that hides its name.
+        if !ssid.any({ b => b != 0 }) { continue }
+        let (kind, proof) = protection(o)
+        let key = Key { ssid, kind }
+        let i = all.find_index({ a => a.key == key }) ?? all.len()
+        if i == all.len() { all.push(Around { key, proof }) }
+        // The older way works at every access point that has both.
+        if proof == .Psk || all[i].proof == .Owe { all[i].proof = proof }
+        all[i].strength = std.num.max(all[i].strength, strength(o))
+        all[i].points.push(o.path.clone())
+    }
+    for a in mut all {
+        for p in n.profiles { if p.ssid == a.key.ssid && p.kind == a.key.kind { a.profiles.push(p.path.clone()) } }
+        if n.numbers.find_index({ k => k.key == a.key }) is .Some(at) { a.number = n.numbers[at].number; continue }
+        n.last_number += 1
+        a.number = n.last_number
+        n.numbers.push(Numbered { key: Key { ssid: a.key.ssid.clone(), kind: a.key.kind }, number: a.number })
+    }
+    if n.numbers.len() > MOST_NUMBERED { n.numbers.retain { k => all.any({ a => a.number == k.number }) } }
+    all
+}
+
+priv fn Nets.find(mut n: Nets, id: devices.Id) -> Option<Around> {
+    if id.run != n.run { return .None }
+    let all = n.around()
+    all.try_remove(all.find_index({ a => a.number == id.number })?)
+}
+
+/// The active connection that `a` is joined with, or is being joined with.
+priv fn Nets.active_of(n: Nets, a: Around) -> Option<view Object> from { n } {
+    for o in n.remote.objects {
+        if !o.has(ACTIVE) { continue }
+        let state = o.number("State") ?? 0
+        if state != 1 && state != 2 { continue }
+        if a.profiles.contains(o.text("Connection")) || a.points.contains(o.text("SpecificObject")) { return .Some(o) }
+    }
+    .None
+}
+
+priv fn Nets.link_of(mut n: Nets, id: devices.Id) -> devices.WifiLink {
+    let .Some(a) = n.find(id) else { return .None }
+    n.link(a)
+}
+
+priv fn Nets.link(n: Nets, a: Around) -> devices.WifiLink {
+    if n.active_of(a) is .Some(o) { if o.number("State") == .Some(2) { .InUse } else { .Joining } } else { .None }
+}
+
+/// Whether NetworkManager keeps the profile when the connection ends.
+priv fn Nets.stays(n: Nets, profile: str) -> bool { !(n.remote.at(profile) is .Some(o) && (o.number("Flags") ?? 0) & 4 != 0) }
+
+fn Nets.shown(mut n: Nets) -> devices.NetworkState {
+    let wishes = [devices.NetworkWish { request: a.request, change: a.wanted } for a in n.requests.open]
+    let c = devices.NetworkState { contact: n.contact, wishes }
+    let .Some(manager) = n.remote.at(MANAGER_PATH) else { return c }
     // NetworkManager may have just its loopback device (type 32).
-    if !n.remote.objects.any({ o => o.has(DEVICE_WIFI) || o.has(DEVICE_ANY) && o.number("DeviceType") is .Some(kind) && kind != 32 && kind != 0 }) && n.active().is_none() { return widgets.Connection {} }
+    if !n.remote.objects.any({ o => o.has(DEVICE_WIFI) || o.has(DEVICE_ANY) && o.number("DeviceType") is .Some(kind) && kind != 32 && kind != 0 }) && n.active().is_none() { return c }
     let state = manager.number("State") ?? 0
-    let c = widgets.Connection {
-        wifi_busy: n.remote.is_busy(MANAGER_PATH), wifi_failed: n.remote.failed.contains(MANAGER_PATH)
-        present: true, limited: state == 50 || state == 60
-        // The switch is no use while there is nothing to switch, or a button on the computer turned it off.
-        has_wifi: n.remote.first(DEVICE_WIFI).is_some() && manager.flag("WirelessHardwareEnabled") && manager.switch("WirelessEnabled").is_some(), wifi_on: manager.flag("WirelessEnabled")
-    }
+    c.present = true
+    c.limited = state == 50 || state == 60
+    // The switch is no use while there is nothing to switch, or a button on the computer turned it off.
+    c.has_wifi = n.has_switch()
+    c.wifi_on = manager.flag("WirelessEnabled")
     if n.active() is .Some(path) && n.remote.at(path) is .Some(a) {
         c.kind = match a.text("Type") { "802-3-ethernet" => .Cable, "802-11-wireless" => .Wifi, _ => .Other }
         c.name = a.text("Id")
         c.joining = a.number("State") == .Some(1)
         if n.point() is .Some(p) && n.remote.at(p) is .Some(o) { c.strength = strength(o) }
     }
-    if n.watched && c.has_wifi && c.wifi_on { c.known = n.known() }
+    if !n.watched || !c.has_wifi || !c.wifi_on { return c }
+    if !n.is_learning() {
+        n.listed.clear()
+        for a in n.around() {
+            let security: devices.Security = match a.key.kind { .Open => .Open, .Other => .Other, .Password => .Password(if a.proof == .Sae { 1 } else { 8 }) }
+            n.listed.push(devices.WifiNetwork {
+                id: devices.Id { run: n.run, number: a.number }, name: readable(a.key.ssid), strength: a.strength, security
+                saved: a.profiles.any({ p => n.stays(p) }), link: n.link(a)
+            })
+        }
+        n.listed.sort_by { a, b => a.order(b) }
+    }
+    c.networks = n.listed.clone()
     c
+}
+
+/// The wireless device to join networks with. NetworkManager leaves some alone, such as one that is an access point.
+priv fn Nets.radio(n: Nets) -> Option<view Object> from { n } {
+    for o in n.remote.objects { if o.has(DEVICE_WIFI) && o.switch("Managed") != .Some(false) { return .Some(o) } }
+    .None
+}
+
+priv fn Nets.has_switch(n: Nets) -> bool {
+    n.radio().is_some() && n.remote.at(MANAGER_PATH) is .Some(m) && m.flag("WirelessHardwareEnabled") && m.switch("WirelessEnabled").is_some()
 }
 
 priv fn strength(point: Object) -> u32 { std.num.min(point.number("Strength") ?? 0, 100).to_u32() }
 
-priv fn Nets.known(n: Nets) -> Vec<widgets.KnownNetwork> {
-    let all: Vec<widgets.KnownNetwork> = []
-    for s in n.saved {
-        if s.ssid.is_empty() { continue }
-        let k = widgets.KnownNetwork { id: s.path.clone(), name: s.name.clone(), failed: n.remote.failed.contains(s.path), joining: n.remote.is_busy(s.path) }
-        // Several access points can make up one network. The best one counts.
-        for o in n.remote.objects {
-            if o.has(POINT) && o.name_of_bytes("Ssid") == s.ssid { k.strength = std.num.max(k.strength, strength(o)) }
-            if o.has(ACTIVE) && o.text("Connection") == s.path {
-                match o.number("State") ?? 0 { 1 => k.joining = true, 2 => k.in_use = true, _ => {} }
-            }
-        }
-        all.push(k)
-    }
-    all.sort_by { a, b => if a.strength != b.strength { b.strength.cmp(a.strength) } else { a.name.cmp(b.name) } }
-    all
+fn Nets.ask(mut n: Nets, change: devices.NetworkChange) -> devices.Request fails { devices.Refusal } {
+    if n.contact != .Ready { fail .NoService }
+    if !n.has_switch() || !(change is .Wifi(_)) && (!n.watched || n.find(change.network()).is_none()) { fail .NoDevice }
+    let request = devices.Request { number: n.last + 1 }
+    n.requests.ask(request, change.network(), change.control(), change)?
+    n.last = request.number
+    n.drop_password()
+    request
 }
 
-fn Nets.turn_wifi(mut n: Nets, on: bool) {
-    let .Some(manager) = n.remote.at(MANAGER_PATH) else { return }
-    if n.remote.first(DEVICE_WIFI).is_none() || !manager.flag("WirelessHardwareEnabled") || manager.switch("WirelessEnabled") != .Some(!on) { return }
-    n.remote.set(MANAGER_PATH, MANAGER, "WirelessEnabled", on)
+fn Nets.join(mut n: Nets, network: devices.Id, move password: devices.Password) -> devices.Request fails { devices.Refusal } {
+    let request = try { n.ask(.Join(network))? } catch { why => { password.wipe(); fail why } }
+    n.wipe_password()
+    n.password = .Some((request, password))
+    request
 }
 
-priv fn Nets.can_use(n: Nets, id: str, joining: bool) -> bool {
-    if !n.watched || n.remote.is_busy(id) || n.remote.is_busy(MANAGER_PATH) { return false }
-    let .Some(manager) = n.remote.at(MANAGER_PATH) else { return false }
-    if !manager.flag("WirelessHardwareEnabled") || !manager.flag("WirelessEnabled") { return false }
-    if !n.saved.any({ s => s.path == id && !s.ssid.is_empty() }) { return false }
-    let connected = false
-    for o in n.remote.objects {
-        if !o.has(ACTIVE) || o.text("Connection") != id { continue }
-        if o.number("State") != .Some(2) { return false }
-        connected = true
-    }
-    connected != joining
+fn Nets.cancel(mut n: Nets, request: devices.Request) -> bool {
+    let gone = n.requests.cancel(request)
+    n.drop_password()
+    gone
 }
 
-fn Nets.join(mut n: Nets, id: str) {
-    if !n.can_use(id, true) { return }
-    let .Some(i) = n.remote.objects.find_index({ o => o.has(DEVICE_WIFI) && o.texts("AvailableConnections").contains(id) }) else { return }
-    let m = n.remote.message(MANAGER_PATH, MANAGER, "ActivateConnection")
-    m.push_path(id)
-    m.push_path(n.remote.objects[i].path)
-    // NetworkManager finds the best access point.
-    m.push_path("/")
-    n.remote.order(id, move m)
+/// Puts the next request into `remote.outbox`, once NetworkManager has answered the one before.
+fn Nets.work(mut n: Nets) {
+    while !n.is_learning() && n.requests.send() is .Some(a) { n.begin(a) }
 }
 
-fn Nets.leave(mut n: Nets, id: str) {
-    if !n.can_use(id, false) { return }
-    let active: Option<str> = .None
-    for o in n.remote.objects { if o.has(ACTIVE) && o.text("Connection") == id { active = .Some(o.path.clone()) } }
-    let .Some(path) = active else { return }
+/// Ends the request that was just sent, before NetworkManager heard of it.
+priv fn Nets.end_sent(mut n: Nets, ending: devices.Ending) {
+    n.requests.sending = false
+    n.requests.end(ending) { a => a.stage == .Sent }
+}
+
+priv fn Nets.say(mut n: Nets, a: devices.Asked<devices.NetworkChange>, step: Step, move m: wire.dbus.Message, profile: str = "", keep: bool = false) {
+    n.call = .Some(Call { request: a.request, step, profile: profile.clone(), keep })
+    n.remote.ask(move m, .Asked)
+}
+
+priv fn Nets.deactivation(n: Nets, active: str) -> wire.dbus.Message {
     let m = n.remote.message(MANAGER_PATH, MANAGER, "DeactivateConnection")
-    m.push_path(path)
-    n.remote.order(id, move m)
+    m.push_path(active)
+    m
+}
+
+priv fn Nets.hang_up(mut n: Nets, active: str) { n.remote.ask(n.deactivation(active), .Nothing) }
+
+priv fn Nets.begin(mut n: Nets, a: devices.Asked<devices.NetworkChange>) {
+    if a.wanted is .Wifi(on) {
+        if n.remote.at(MANAGER_PATH) is .Some(m) && m.flag("WirelessEnabled") == on { n.end_sent(.Confirmed); return }
+        let m = n.remote.message(MANAGER_PATH, VALUES, "Set")
+        m.push_text(MANAGER)
+        m.push_text("WirelessEnabled")
+        m.push_any_bool(on)
+        n.say(a, .Change, move m)
+        return
+    }
+    let .Some(x) = n.find(a.wanted.network()) else { n.end_sent(.NoDevice); return }
+    let active = if n.active_of(x) is .Some(o) { Option.Some((o.path.clone(), o.number("State") == .Some(2))) } else { Option<(str, bool)>.None }
+    match a.wanted {
+        .Forget(_) => {
+            if x.profiles.is_empty() { n.end_sent(.Confirmed); return }
+            for i in 1..x.profiles.len() { n.remote.ask(n.remote.message(x.profiles[i], SAVED, "Delete"), .Nothing) }
+            n.say(a, .Change, n.remote.message(x.profiles[0], SAVED, "Delete"))
+        }
+        .Leave(_) => {
+            n.attempt = .None
+            let .Some((path, _)) = active else { n.end_sent(.Confirmed); return }
+            n.say(a, .Change, n.deactivation(path))
+        }
+        _ => {
+            n.attempt = .None
+            if active is .Some((path, joined)) && !n.has_password(a.request) {
+                // Another program is at it already, or done.
+                if joined { n.end_sent(.Confirmed); return }
+                n.requests.answered(true)
+                n.attempt = .Some(Attempt { request: a.request, active: path, secured: x.key.kind != .Open, ours: false, seen: true })
+                return
+            }
+            n.join_with(a, x)
+        }
+    }
+}
+
+priv fn Nets.join_with(mut n: Nets, a: devices.Asked<devices.NetworkChange>, x: Around) {
+    if x.profiles.len() > 0 {
+        let profile = x.profiles[0].clone()
+        if n.has_password(a.request) { n.say(a, .Read, n.remote.message(profile, SAVED, "GetSettings"), profile); return }
+        n.say(a, .Activate, n.activation(profile), profile)
+        return
+    }
+    if x.key.kind == .Other { n.end_sent(.Refused); return }
+    if x.key.kind == .Password && !n.has_password(a.request) { n.end_sent(.WrongPassword); return }
+    let m = n.remote.message(MANAGER_PATH, MANAGER, "AddAndActivateConnection2")
+    n.hand_over(mut m, 0) { mut m, password => push_profile(mut m, x.key.ssid, x.proof, password); true }
+    m.push_path(n.wifi)
+    m.push_path("/")
+    push_volatile(mut m)
+    n.say(a, .Add, move m, "", true)
+}
+
+/// NetworkManager finds the best access point.
+priv fn Nets.activation(n: Nets, profile: str) -> wire.dbus.Message {
+    let m = n.remote.message(MANAGER_PATH, MANAGER, "ActivateConnection")
+    m.push_path(profile)
+    m.push_path(n.wifi)
+    m.push_path("/")
+    m
+}
+
+/// NetworkManager answered the question in `call`.
+priv fn Nets.answer(mut n: Nets, m: wire.dbus.Message) {
+    let .Some(q) = std.mem.replace(mut n.call, .None) else { return }
+    if m.kind == .Error {
+        // The bus answers for a program that ended.
+        let bad = q.step is .Add | .Repair && m.error.ends_with(".InvalidProperty")
+        n.end_sent(if m.sender == bus.NAME { .NoService } else if bad { .WrongPassword } else { .Refused })
+        return
+    }
+    let .Some(i) = n.requests.open.find_index({ a => a.request == q.request }) else {
+        n.requests.sending = false
+        // Somebody wants to leave instead. The connection may not be among the active ones yet.
+        if n.requests.open.any({ a => a.wanted is .Leave(_) }) && q.active(m) is .Some(path) { n.hang_up(path) }
+        return
+    }
+    let a = n.requests.open[i]
+    match q.step {
+        .Change => n.requests.answered(true)
+        .Read => {
+            let next = n.remote.message(q.profile, SAVED, "Update2")
+            let done = n.hand_over(mut next, m.payload.len()) { mut next, password => (try push_with_password(mut next, m, password)).is_ok() }
+            if !done { n.end_sent(.Refused); return }
+            // In memory only, and not used before we say so.
+            next.push_u32(0x2 | 0x20)
+            next.push_no_options()
+            n.say(a, .Repair, move next, q.profile)
+        }
+        .Repair => n.say(a, .Activate, n.activation(q.profile), q.profile, true)
+        .Activate | .Add => {
+            let .Some(active) = q.active(m) else { n.end_sent(.Refused); return }
+            let profile = if q.step == .Add { q.added(m) } else { q.profile.clone() }
+            n.try_out(a, profile, active, q.keep)
+        }
+    }
+}
+
+/// The connection that the answer `m` is about, if the question was to join.
+priv fn Call.active(q: Call, m: wire.dbus.Message) -> Option<str> {
+    if !(q.step is .Activate | .Add) { return .None }
+    let c = m.arguments(if q.step == .Add { "ooa{sv}" } else { "o" }) ?? return .None
+    // The profile comes first.
+    if q.step == .Add { let _ = c.text() ?? return .None }
+    (try c.text()).ok()
+}
+
+priv fn Call.added(q: Call, m: wire.dbus.Message) -> str {
+    let c = m.arguments("ooa{sv}") ?? return ""
+    c.text() ?? ""
+}
+
+priv fn Nets.try_out(mut n: Nets, a: devices.Asked<devices.NetworkChange>, profile: str, active: str, keep: bool) {
+    n.requests.answered(true)
+    let secured = if n.find(a.wanted.network()) is .Some(x) { x.key.kind != .Open } else { false }
+    n.attempt = .Some(Attempt { request: a.request, active: active.clone(), profile: profile.clone(), keep, secured })
 }

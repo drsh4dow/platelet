@@ -1,0 +1,208 @@
+namespace backlight
+
+/// The lights of one kind, and what this program asked the login service to change. Only that service may write them.
+struct Lights {
+    kind: Kind = .Screen
+    /// What the login service calls the session that has the displays.
+    session: str = "auto"
+    all: Vec<Known> = []
+    ready: bool = false
+    requests: devices.Requests<Level> = devices.Requests.new<Level>()
+    /// To be sent now.
+    outbox: Option<wire.dbus.Message> = .None
+    priv step: Step = .Idle
+    /// The serial of the call that `step` waits for.
+    priv waits_for: Option<u32> = .None
+    priv owner: str = ""
+    priv written: Option<(u64, u32)> = .None
+    priv numbers: u64 = 0
+    priv asked: u64 = 0
+    priv told: devices.BrightnessState = devices.BrightnessState {}
+}
+
+/// A light for as long as it is there.
+@derive(Eq, Show) struct Known { number: u64, lamp: Lamp, doubt: Option<Doubt> = .None }
+
+/// A display refused `claimed`, and the kernel shows it all the same. `real` is what the display said then.
+@derive(Copy, Eq, Show) struct Doubt { claimed: u32, real: Option<u32> }
+
+/// What a request wants, for people and for the kernel.
+@derive(Copy, Eq, Hash, Show) struct Level { percent: u32, raw: u32 }
+
+/// Every request finds the login service and the session anew, so that a restart in between can't mislead it.
+@derive(Copy, Eq, Show) priv enum Step { Idle, Owner, Session, Write }
+
+priv const LOGIND: str = "org.freedesktop.login1"
+priv const DENIED: str = "org.freedesktop.DBus.Error.AccessDenied"
+
+fn Known.value(k: Known) -> Option<u32> { if k.doubt is .Some(d) && k.lamp.value == .Some(d.claimed) { d.real } else { k.lamp.value } }
+
+fn Known.id(k: Known) -> devices.Id { devices.Id { run: 1, number: k.number } }
+
+fn Lights.find(l: Lights, id: devices.Id) -> Option<view Known> from { l } {
+    for k in l.all { if k.id() == id { return .Some(k) } }
+    .None
+}
+
+/// Reads every light. `news` means that the kernel told of a change.
+fn Lights.look(mut l: Lights, news: bool = false) needs { std.sys.Fs } {
+    let next: Vec<Known> = []
+    for lamp in lamps(l.kind) {
+        let old = l.all.find_index({ k => k.lamp.name == lamp.name && k.lamp.inode == lamp.inode && (k.lamp.maximum == lamp.maximum || k.lamp.maximum == 0 || lamp.maximum == 0) })
+        if old is .Some(i) {
+            let doubt: Option<Doubt> = .None
+            if l.all[i].doubt is .Some(d) && lamp.value == .Some(d.claimed) { doubt = .Some(if news { Doubt { claimed: d.claimed, real: lamp.ask_display() } } else { d }) }
+            next.push(Known { number: l.all[i].number, lamp: lamp.clone(), doubt })
+        } else {
+            l.numbers += 1
+            next.push(Known { number: l.numbers, lamp: lamp.clone() })
+        }
+    }
+    l.all = next
+    l.ready = true
+    let here = [k.id() for k in l.all]
+    l.requests.end(.NoDevice) { a => !here.contains(a.device) }
+    let shown = [(k.id(), k.value()) for k in l.all]
+    l.requests.end(.Confirmed) { a => a.stage == .Agreed && shown.any({ s => s.0 == a.device && s.1 == .Some(a.wanted.raw) }) }
+}
+
+fn Lights.ask(mut l: Lights, light: devices.Id, percent: u32) -> devices.Request fails { devices.Refusal } {
+    let wanted = std.num.clamp(percent, devices.DIMMEST, 100)
+    let maximum = if l.find(light) is .Some(k) { k.lamp.maximum } else { 0 }
+    l.want(light, Level { percent: wanted, raw: raw_of(wanted, maximum) })?
+}
+
+fn Lights.want(mut l: Lights, light: devices.Id, level: Level) -> devices.Request fails { devices.Refusal } {
+    if !l.ready { fail .NoService }
+    let usable = if l.find(light) is .Some(k) { k.lamp.value.is_some() } else { false }
+    if !usable { fail .NoDevice }
+    let request = devices.Request { number: l.asked + 1 }
+    l.requests.ask(request, light, .Of(light, 0), level)?
+    l.asked = request.number
+    request
+}
+
+fn Lights.changed(mut l: Lights) -> Option<devices.BrightnessState> {
+    let state = l.state()
+    if state == l.told { return .None }
+    l.told = state.clone()
+    .Some(state)
+}
+
+fn Lights.state(l: Lights) -> devices.BrightnessState {
+    let lights: Vec<devices.Light> = []
+    for k in l.all {
+        let value = k.value()
+        lights.push(devices.Light { id: k.id(), connector: k.lamp.connector.clone(), percent: if value is .Some(v) { .Some(percent_of(v, k.lamp.maximum)) } else { .None } })
+    }
+    devices.BrightnessState { ready: l.ready, lights, wishes: [devices.BrightnessWish { request: a.request, light: a.device, percent: a.wanted.percent } for a in l.requests.open] }
+}
+
+fn Lights.expire(mut l: Lights, now_ns: u64) {
+    l.requests.allow(now_ns) { _ => devices.BRIGHTNESS_PATIENCE_NS }
+    l.requests.expire(now_ns)
+    // A late answer has another serial than what goes out next.
+    if l.requests.gives_up(now_ns) { l.rest() }
+}
+
+/// Whether there is something to say to the login service, or something to hear from it.
+fn Lights.is_busy(l: Lights) -> bool { l.requests.sending || l.requests.open.any({ a => a.stage == .Waiting }) }
+
+/// Starts on the next request.
+fn Lights.work(mut l: Lights) {
+    if l.step != .Idle || l.requests.send().is_none() { return }
+    let m = wire.dbus.Message { kind: .Call, destination: bus.NAME, path: "/org/freedesktop/DBus", interface: bus.NAME, member: "GetNameOwner" }
+    m.push_text(LOGIND)
+    l.step = .Owner
+    l.outbox = .Some(m)
+}
+
+/// What was in `outbox` went out with this serial.
+fn Lights.sent(mut l: Lights, serial: u32) { l.waits_for = .Some(serial) }
+
+/// Nobody can be asked, or nobody will answer any more.
+fn Lights.lose(mut l: Lights) {
+    l.requests.end(.NoService) { a => a.stage == .Sent }
+    l.requests.sending = false
+    l.rest()
+}
+
+priv fn Lights.rest(mut l: Lights) {
+    l.step = .Idle
+    l.outbox = .None
+    l.waits_for = .None
+}
+
+/// Only the answer to the last call counts, and only from who was asked. The bus may refuse a call itself.
+fn Lights.hear(mut l: Lights, m: wire.dbus.Message) needs { std.sys.Fs } {
+    if l.waits_for != .Some(m.reply_to) || !(m.kind is .Reply | .Error) { return }
+    let by_bus = bus.Bus.sent(m)
+    let agreed = m.kind == .Reply
+    let from_asked = if l.step == .Owner { by_bus } else { m.sender == l.owner || by_bus && !agreed }
+    if !from_asked { return }
+    l.waits_for = .None
+    if by_bus && !agreed && m.error != DENIED { l.lose(); return }
+    match l.step {
+        .Idle => {}
+        .Owner => {
+            let owner = if agreed { text_in(m, "s") } else { "" }
+            if !owner.starts_with(":") { l.lose(); return }
+            l.owner = owner
+            l.step = .Session
+            let find = l.call("/org/freedesktop/login1", "org.freedesktop.login1.Manager", "GetSession")
+            find.push_text(l.session)
+            l.outbox = .Some(find)
+        }
+        .Session => {
+            let path = if agreed { text_in(m, "o") } else { "" }
+            if path.starts_with("/org/freedesktop/login1/session/") { l.write(path) } else { l.refuse() }
+        }
+        .Write => if agreed { l.agree() } else { l.refuse() }
+    }
+}
+
+priv fn text_in(m: wire.dbus.Message, signature: str) -> str {
+    let c = m.arguments(signature) ?? return ""
+    let text = c.text() ?? return ""
+    text.clone()
+}
+
+priv fn Lights.call(l: Lights, path: str, interface: str, member: str) -> wire.dbus.Message {
+    wire.dbus.Message { kind: .Call, destination: l.owner.clone(), path: path.clone(), interface: interface.clone(), member: member.clone() }
+}
+
+/// The login service only takes the name of a light, so make sure that it still means the same one. When a newer request
+/// took the place of the one that this began with, the newer one goes out.
+priv fn Lights.write(mut l: Lights, path: str) needs { std.sys.Fs } {
+    l.look()
+    if !l.requests.open.any({ a => a.stage == .Sent }) {
+        l.requests.sending = false
+        if l.requests.send().is_none() { l.step = .Idle; return }
+    }
+    let .Some(i) = l.requests.open.find_index({ a => a.stage == .Sent }) else { l.lose(); return }
+    let (device, wanted) = (l.requests.open[i].device, l.requests.open[i].wanted)
+    let m = l.call(path, "org.freedesktop.login1.Session", "SetBrightness")
+    let .Some(k) = l.find(device) else { l.lose(); return }
+    m.push_text(k.lamp.kind.folder())
+    m.push_text(k.lamp.name)
+    m.push_u32(wanted.raw)
+    l.written = .Some((device.number, wanted.raw))
+    l.step = .Write
+    l.outbox = .Some(m)
+}
+
+priv fn Lights.agree(mut l: Lights) needs { std.sys.Fs } {
+    if l.written is .Some((number, _)) { for k in mut l.all { if k.number == number { k.doubt = .None } } }
+    l.step = .Idle
+    l.requests.answered(true)
+    l.look()
+}
+
+priv fn Lights.refuse(mut l: Lights) needs { std.sys.Fs } {
+    if l.step == .Write && l.written is .Some((number, raw)) {
+        for k in mut l.all { if k.number == number { k.doubt = .Some(Doubt { claimed: raw, real: k.lamp.ask_display() }) } }
+    }
+    l.step = .Idle
+    l.requests.answered(false)
+    l.look()
+}

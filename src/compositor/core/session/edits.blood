@@ -1,20 +1,29 @@
 namespace core
 
-/// Zero is the startup snapshot. A failed edit never changes the published version.
+/// Zero is the startup snapshot. This tracks the last applied preferences,
+/// even when only the display part of a valid save was refused.
 pub fn Core.settings_version(c: Core) -> u64 { c.settings_version }
 
-/// Only the latest complete reading can be adopted. No service sees any change
-/// until all owners have checked it. Held keys and buttons stay with their recipients.
-fn Core.adopt(mut c: Core, move edit: Edit, latest: u64) -> Adoption needs { Clients, Sharing, Pads } {
+/// A malformed save changes nothing. Preflight a valid save as one layout
+/// before publishing any monitor changes. Held input keeps its recipients.
+fn Core.adopt(mut c: Core, move edit: Edit, latest: u64, now_ns: u64 = 0) -> Adoption needs { Clients, Sharing, Pads } {
     if edit.revision != latest || latest <= c.settings_version { return .Stale }
     let Edit { reading, .. } = move edit
-    let settings.Reading { settings: chosen, problems, .. } = move reading
+    let settings.Reading { settings: chosen, problems, stated, .. } = move reading
     if problems.try_remove(0) is .Some(problem) { return .Refused(move problem) }
-    if chosen == c.settings { return .Unchanged }
+    if c.quiet.rests == .AsStated { chosen.idle = chosen.idle.only(stated) }
+    c.check_display(now_ns)
+    c.display.unseen = true
     let screens = c.settings.monitors != chosen.monitors
-    if screens && !c.monitors.can_turn(chosen) {
-        return .Refused(settings.Finding { setting: "monitors", problem: "A monitor cannot turn or change scale safely now.", fix: "Wait until the display recovers, then save again." })
+    if !screens { c.request_shown_layout() }
+    if chosen == c.settings { return .Unchanged }
+    let obstacle: Option<DisplayObstacle> = if screens { c.prepare_display(mut chosen, now_ns) } else { .None }
+    let outcome: Adoption = if obstacle is .Some(why) { .Refused(why.finding()) } else { .Applied }
+    if chosen == c.settings {
+        c.check_display(now_ns)
+        return outcome
     }
+    let layout = c.settings.layout != chosen.layout
     let pads = c.settings.touchpad != chosen.touchpad
     c.request.interrupt()
     c.settings = move chosen
@@ -23,19 +32,27 @@ fn Core.adopt(mut c: Core, move edit: Edit, latest: u64) -> Adoption needs { Cli
         Pads.tune(c.settings.touchpad)
         c.input.scroll_direction(c.settings.touchpad.natural_scrolling)
     }
-    if screens && c.monitors.rotate(c.settings) {
-        c.outputs.rescale(mut c.apps, c.monitors.all())
-        c.panels.resize_for_edit(c.monitors.all())
+    if layout {
+        let _ = c.input.cancel_drag(mut c.desk)
+        c.desk.apply_layout(c.settings.layout)
+    }
+    if screens && c.display.trial.is_some() { c.apply_display() }
+    if layout {
         c.settle()
         c.point()
     }
-    .Applied
+    if screens {
+        c.check_display(now_ns)
+    }
+    outcome
 }
 
 /// A single waiting change. A newer save cancels it even when the newer file is broken.
-struct Edits { priv pending: Option<Edit> = .None, priv seen: u64 = 0 }
+pub struct Edits { priv pending: Option<Edit> = .None, priv seen: u64 = 0 }
 
-fn Edits.apply(mut edits: Edits, mut c: Core) needs { Clients, Sharing, SettingsNews, Pads } {
+pub fn Edits.new() -> Edits { Edits {} }
+
+fn Edits.apply(mut edits: Edits, mut c: Core, now_ns: u64 = 0) needs { Clients, Sharing, SettingsNews, Pads } {
     let .Some(latest) = SettingsNews.latest() else { return }
     if edits.seen != latest { edits.pending = .None }
     if move SettingsNews.take() is .Some(next) {
@@ -49,34 +66,85 @@ fn Edits.apply(mut edits: Edits, mut c: Core) needs { Clients, Sharing, Settings
         edits.pending = .Some(move edit)
         return
     }
-    let outcome = c.adopt(move edit, latest)
+    let outcome = c.adopt(move edit, latest, now_ns)
     SettingsNews.report(c.settings_version, outcome)
 }
 
+/// One save outside of `run_desktop`, for a virtual session. Its next turn is due at once.
+pub fn Session.adopt_saved(mut s: Session, move reading: settings.Reading, now_ns: u64) -> Adoption needs { Clients, Sharing, Pads } {
+    let revision = s.core.settings_version + 1
+    let outcome = s.core.adopt(Edit { revision, reading }, revision, now_ns)
+    Clients.flush()
+    s.until = .Some(0)
+    outcome
+}
+
+/// The newest save of a virtual session that follows a settings file. Nobody drags a finger there, so none has to wait.
+pub fn Session.follow_saved(mut s: Session) needs { Clients, Sharing, SettingsNews, Pads, events.Rest } {
+    let before = s.core.settings_version()
+    let edits = Edits {}
+    edits.apply(mut s.core, events.Rest.now())
+    let again = SettingsNews.wants_again() && s.core.retry_display(events.Rest.now())
+    s.core.show_displays()
+    if !again && before == s.core.settings_version() { return }
+    Clients.flush()
+    s.until = .Some(0)
+}
+
+/// Whether it asks if a new layout may stay.
+pub fn Session.asks(s: Session) -> bool { s.core.display.trial.is_some() }
+
+priv fn Core.remember_refusals(mut c: Core) needs { SettingsNews } {
+    if c.display_refusals() is .Some(refusals) { SettingsNews.remember(refusals) }
+}
+
+priv fn Core.show_displays(mut c: Core) needs { SettingsNews } {
+    if std.mem.replace(mut c.display.unseen, false) { SettingsNews.show(c.displays()) }
+}
+
+pub fn Session.run_desktop(mut s: Session, limit_ns: Option<u64>) -> Ending needs { Outside, SettingsNews, Pads, LevelControls, Sleep, Interruptions, Agents } fails { SessionError, events.Sleepless } {
+    let edits = Edits {}
+    s.core.input.show_locks()
+    s.bounded = limit_ns.is_some()
+    if limit_ns is .Some(ns) { s.lifetime = .Running { until_ns: .Some(events.Rest.now().saturating_add(ns)) } }
+    while true { if s.next_desktop(mut edits)? is .Some(e) { return e } }
+    .TimeUp
+}
+
+/// One sleep and the turn after it, as in `Session.next`, with all that a desktop does besides. For a loop that gives other
+/// programs their turns in between.
+///
 /// Cards first, then the complete edit before the first input of the turn.
 /// If a gesture ends in this turn, the boundary at its end is the first
 /// safe point. Do not keep a busy keyboard from ever reaching that point.
-pub fn Session.run_desktop(mut s: Session, limit_ns: Option<u64>) -> Ending needs { Outside, SettingsNews, Pads, LevelControls } fails { SessionError, events.Sleepless } {
-    let edits = Edits {}
-    s.bounded = limit_ns.is_some()
-    if limit_ns is .Some(ns) { s.lifetime = .Running { until_ns: .Some(events.Rest.now().saturating_add(ns)) } }
-    while true {
-        let woke = s.wait()?
-        if !s.lending.defer_dispatch && s.lifetime is .Running { .. } && woke != .Asked { edits.apply(mut s.core) }
-        if s.turn_after(woke) is .Some(e) { return e }
-        if s.lending.defer_dispatch { continue }
-        if s.lifetime is .Running { .. } && (s.core.controls.active.is_some() || !s.core.controls.waiting.is_empty()) {
-            s.core.control_levels(events.Rest.now())
-        }
-        if s.lifetime is .Running { .. } && edits.pending.is_some() && Pads.between_gestures() {
-            let before = s.core.settings_version()
-            edits.apply(mut s.core)
-            if before != s.core.settings_version() {
-                Clients.flush()
-                Shares.favor(s.core.game(s.core.settings.favor_games))
-                s.until = .Some(0)
-            }
+pub fn Session.next_desktop(mut s: Session, mut edits: Edits) -> Option<Ending> needs { Outside, SettingsNews, Pads, LevelControls, Sleep, Interruptions, Agents } fails { SessionError, events.Sleepless } {
+    let woke = s.wait()?
+    Interruptions.tell(s.core.interruption())
+    if !s.lending.defer_dispatch && s.lifetime is .Running { .. } && woke != .Asked {
+        edits.apply(mut s.core, events.Rest.now())
+        if SettingsNews.wants_again() { let _ = s.core.retry_display(events.Rest.now()) }
+    }
+    // A trial that ends in a black screen is on record before its first picture.
+    s.core.remember_refusals()
+    let ending = s.turn_after(woke)
+    s.core.remember_refusals()
+    s.core.show_displays()
+    Interruptions.tell(s.core.interruption())
+    if ending is .Some(_) { return ending }
+    if s.lending.defer_dispatch { return .None }
+    s.serve_agents()
+    if s.lifetime is .Running { .. } { s.follow_lid(events.Rest.now()) }
+    if s.lifetime is .Running { .. } && (s.core.controls.active.is_some() || !s.core.controls.waiting.is_empty()) {
+        s.core.control_levels(events.Rest.now())
+    }
+    if s.lifetime is .Running { .. } && edits.pending.is_some() && Pads.between_gestures() {
+        let before = s.core.settings_version()
+        edits.apply(mut s.core, events.Rest.now())
+        if before != s.core.settings_version() {
+            Clients.flush()
+            Shares.favor(s.core.game(s.core.settings.favor_games))
+            s.until = .Some(0)
         }
     }
-    .TimeUp
+    .None
 }

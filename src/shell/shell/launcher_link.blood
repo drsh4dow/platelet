@@ -6,6 +6,8 @@ namespace shell
     ears: u32 = 0
     invocation: u32 = 0
     early: Listening = .Off
+    /// The monitor that the next call is for, if a press caused it.
+    on: Option<u32> = .None
 }
 
 @derive(Copy, Eq) enum Listening { Off, Waiting, Focused, Released }
@@ -57,14 +59,121 @@ fn LauncherLink.begin(mut l: LauncherLink, mut ids: Numbers, mut out: Requests, 
     l.stop()
 }
 
-fn LauncherLink.start(l: LauncherLink, mut out: Requests, app: widgets.launcher.App) fails { Failure } {
+/// It starts once the launcher says `enough`. A person who came by mouse was never called by the compositor.
+fn LauncherLink.start(l: LauncherLink, mut out: Requests, app: app_entries.App) fails { Failure } {
     if l.id == 0 { return }
     let launcher = wire.platelet_launcher_v1.Id { raw: l.id }
+    out.send(launcher.request(.Choose))?
     for word in app.words { out.send(launcher.request(.Word { text: wire.wl.Text.new(word) }))? }
     out.send(launcher.request(.Start { app: wire.wl.Text.new(app.id), folder: wire.wl.Text.new(app.folder), terminal: if app.terminal { 1 } else { 0 } }))?
+}
+
+/// The desktop starts it, for the integration that asked.
+fn LauncherLink.open(l: LauncherLink, mut out: Requests, request: u32, app: Result<app_entries.App, wire.platelet_launcher_v1.Cannot>) fails { Failure } {
+    if l.id == 0 { return }
+    let launcher = wire.platelet_launcher_v1.Id { raw: l.id }
+    match app {
+        .Err(why) => out.send(launcher.request(.CannotOpen { request, why }))?
+        .Ok(a) => {
+            for word in a.words { out.send(launcher.request(.OpenWord { request, text: wire.wl.Text.new(word) }))? }
+            out.send(launcher.request(.Open { request, app: wire.wl.Text.new(a.id), folder: wire.wl.Text.new(a.folder), terminal: if a.terminal { 1 } else { 0 } }))?
+        }
+    }
 }
 
 fn LauncherLink.enough(mut l: LauncherLink, mut out: Requests) fails { Failure } {
     l.release()
     if l.id != 0 { out.send(wire.platelet_launcher_v1.Id { raw: l.id }.request(.Enough { invocation: l.invocation }))? }
+}
+
+const LAUNCH_SENDER: str = ":platelet.launch"
+
+@derive(Copy, Eq, Show) enum LaunchWarning { Refused, Failed, Unconfirmed, Gap }
+
+priv const AGAIN: str = "Try again or choose another app."
+priv const TWICE: str = "Check open apps first. Trying again could open the app twice."
+
+/// `items` isn't zero if a file was to be opened.
+fn LaunchWarning.notice(w: LaunchWarning, items: u32 = 0) -> widgets.notifications.Notice {
+    let (title, body): (str, str) = match w {
+        .Refused | .Failed if items != 0 => ("The file couldn’t be opened", "")
+        .Refused => ("Launch request refused", AGAIN.clone())
+        .Failed => ("The app failed to start", AGAIN.clone())
+        .Unconfirmed if items != 0 => ("The file may have opened", TWICE.clone())
+        .Unconfirmed => ("The app may have started", TWICE.clone())
+        .Gap => ("Launch history was lost", TWICE.clone())
+    }
+    widgets.notifications.Notice { sender: LAUNCH_SENDER.clone(), app: "Platelet", sign: .Some(.Warning), title, body }
+}
+
+fn LauncherLink.outcome(l: LauncherLink, mut out: Requests, event: wire.platelet_launcher_v1.Event) -> Option<News> fails { Failure } {
+    if event is .OpenApp { request, name } {
+        return .Some(.OpenApp { request, name: (try std.text.from_utf8_slice(name.bytes())).ok() ?? fail .BadMessage })
+    }
+    let .Outcome { request, group, items, state } = event else { return .None }
+    if group == 0 || request == 0 && state != 5 || request != 0 && state == 5 { fail .BadMessage }
+
+    let kind: LaunchWarning = match state {
+        0 => return .None
+        1 => {
+            out.send(wire.platelet_launcher_v1.Id { raw: l.id }.request(.Acknowledge { request, group }))?
+            return .None
+        }
+        2 => .Refused
+        3 => .Failed
+        4 => .Unconfirmed
+        5 => .Gap
+        _ => fail .BadMessage
+    }
+    .Some(.LaunchWarning(Warning { request, group, items, kind }))
+}
+
+/// Bit zero of items names the first selection; plain starts and gaps use zero.
+@derive(Copy, Eq, Show) struct Warning { request: u32, group: u32, items: u32 = 0, kind: LaunchWarning }
+
+/// At most eight final results and one current coordinator gap. The session
+/// retains each until the notification queue has accepted the warning.
+struct Warnings {
+    waiting: Vec<Warning> = Vec.with_capacity<Warning>(9)
+    retry: Option<u64> = .None
+    latest_gap: u32 = 0
+}
+
+fn Warnings.keep(mut w: Warnings, warning: Warning) fails { Failure } {
+    if warning.kind == .Gap {
+        if warning.group <= w.latest_gap { return }
+        w.latest_gap = warning.group
+        w.waiting.retain { old => old.kind != .Gap }
+    }
+    if w.waiting.contains(warning) { return }
+    if w.waiting.len() == 9 { fail .BadMessage }
+    w.waiting.push(warning)
+}
+
+fn Warnings.admit(mut w: Warnings, mut alerts: widgets.notifications.Notifications, now: u64) -> u64 fails { Failure } {
+    w.retry = .None
+    let count = 0u64
+    for warning in w.waiting {
+        let key = warning.request.to_u64() << 32 | warning.group.to_u64()
+        let _ = alerts.post(warning.kind.notice(warning.items), 0, now, key) catch {
+            widgets.notifications.Refused.Full => {
+                // Also retry on input. Sender limits may clear without it.
+                w.retry = .Some(now.saturating_add(1_000_000_000))
+                break
+            }
+            _ => fail .BadMessage
+        }
+        count += 1
+    }
+    // Admission follows drawing for this turn. Show new cards on the next.
+    if count != 0 { w.retry = .Some(0) }
+    count
+}
+
+fn Warnings.acknowledge(mut w: Warnings, count: u64) needs { Panels } fails { Failure } {
+    for _ in 0..count {
+        let warning = w.waiting[0]
+        Panels.acknowledge(warning.request, warning.group)?
+        let _ = w.waiting.try_remove(0)
+    }
 }

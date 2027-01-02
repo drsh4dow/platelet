@@ -160,10 +160,12 @@ priv struct ChildCalls {
     stopped: Vec<i32> = []
     released: Vec<i32> = []
     launchers: u64 = 0
+    joined: Vec<i32> = []
     can_stop: bool = true
 }
 
-priv layer SimShell(calls: view std.sync.Mutex<ChildCalls>): ShellProcesses {
+priv layer SimShell(calls: view std.sync.Mutex<ChildCalls>): ShellProcesses, ShellAccess {
+    fn join(socket: i32) { calls.with { mut c => c.joined.push(socket) } }
     fn launcher() -> Option<os.Caller> { calls.with { mut c => c.launchers += 1 }; .None }
     fn watch(pid: i32) -> i32 { let _ = pid; calls.with { mut c => c.watch } }
     fn observe(pid: i32) -> ChildState {
@@ -198,7 +200,7 @@ test "a hundred pid notifications retire each private connection before the next
                 let (socket, retained) = std.os.unix_pair_nonblocking()?
                 defer std.os.close_quiet(move retained)
                 calls.with { mut c => c.state = .Alive }
-                worker.tell(ShellLaunch { pid: 10 + i, socket: std.os.into_raw(move socket) })
+                worker.tell(ShellLaunch { pid: 10 + i, socket: std.os.into_raw(move socket), access: 1000 + i })
                 s.listen(mut cs, now)
                 assert !s.waiting && cs.has_shell() && s.wake(true).is_none()
                 let joined = cs.next(mut msg)
@@ -217,6 +219,8 @@ test "a hundred pid notifications retire each private connection before the next
                 delay = std.num.min(5_000_000_000, std.num.max(50_000_000, 2 * delay))
             }
             assert calls.with({ mut c => c.released.len() == 100 && c.stopped.is_empty() && c.launchers == 0 })
+            // The login's owner of integrations got each shell's own link, once.
+            assert calls.with({ mut c => c.joined.clone() }) == [1000 + i for i in 0..100i32]
         }
     }
 }
@@ -239,10 +243,16 @@ test "failure to watch, interruption and loss of child identity never authorize 
             s.helper = .Some(caller.clone())
             s.listen(mut cs, 0)
             assert worker.next<ShellProgram>().is_some()
+            let (access, shell) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move shell)
+            let end = std.os.into_raw(move access)
             let (socket, peer) = std.os.unix_pair_nonblocking()?
             defer std.os.close_quiet(move peer)
-            worker.tell(ShellLaunch { pid: 3, socket: std.os.into_raw(move socket) })
+            worker.tell(ShellLaunch { pid: 3, socket: std.os.into_raw(move socket), access: end })
             s.listen(mut cs, 0)
+            // Nobody can watch this shell, so it gets no say about integrations.
+            let byte: [u8; 1] = [0]
+            assert calls.with({ mut c => c.joined.is_empty() }) && std.os.Libc.read(shell.borrow().raw_fd(), mut byte)? == 0
             assert !cs.has_shell() && s.wake(false) == .Some(50_000_000)
             calls.with { mut c => c.state = .Alive }
             s.listen(mut cs, 49_999_999)
@@ -344,6 +354,59 @@ test "a pending launch reply alone cannot confirm shell teardown" {
             let result = try end_shell(.Some(Supervisor { program, waiting: true, helper: .Some(caller.clone()) }))
             assert result.is_ok() == ended
             assert calls.with({ mut c => c.stopped.is_empty() })
+        }
+    }
+}
+
+test "replacing the private shell link preserves a dispatched preference until its only reply" {
+    let calls = std.sync.Mutex.new(ChildCalls {})
+    defer { let _ = std.sync.Mutex.into_inner(move calls) }
+    provide { std.sys.Host, clients.Host, os.Waiting, os.Slots, os.Pairs, SimShell(calls), FixedSettings, NoReadings, QuietPreferences } {
+        let dir = std.r#test.TempDir.new_in("/dev/shm", "pl")?
+        defer dir.close_quiet()
+        let entrance = std.sync.Mutex.new(clients.Entrance.open(dir.path())?)
+        defer std.sync.Mutex.into_inner(move entrance).close()
+        let line = os.Caller.open()?
+        defer line.close()
+        let saver = os.Helper.of(line)
+        let owner = std.sync.Mutex.new(PreferenceOwner { games: PreferenceWriter { line: .Some(line.clone()) } })
+        defer { let _ = std.sync.Mutex.into_inner(move owner) }
+        provide { clients.Sockets.Live(entrance), SessionPreferencesService(owner), SessionProposals(owner), SessionArranging(owner), SessionUnsaved(owner), SessionSettingsFile(owner), SessionPreferencesSources(owner), SessionSettingsNews(owner) } {
+            let cs = clients.Connections.new()
+            defer cs.close()
+            let caller = os.Caller.open()?
+            defer caller.close()
+            let worker = os.Helper.of(caller)
+            let s = Supervisor { helper: .Some(caller.clone()), program: ShellProgram { file: "/shell", folder: "", display: "" } }
+            let msg = core.Message { object: 0, opcode: 0, body: std.bytes.Bytes.new() }
+            let listing = os.Listing.new()
+            for i in 0..2i32 {
+                s.listen(mut cs, 2)
+                assert s.waiting && worker.next<ShellProgram>().is_some()
+                let (socket, retained) = std.os.unix_pair_nonblocking()?
+                defer std.os.close_quiet(move retained)
+                calls.with { mut c => c.state = .Alive }
+                worker.tell(ShellLaunch { pid: 10 + i, socket: std.os.into_raw(move socket) })
+                s.listen(mut cs, 2)
+                assert cs.next(mut msg) is .Some(.Joined { link: .Shell, .. })
+                cs.flush()
+                if i == 0 {
+                    assert settings.Preferences.save(settings.Preference { value: .FavorGames(false) }) == .Some(1)
+                    os.Sources.list(mut listing)
+                    assert saver.next<SaveOrder>() is .Some(order) && order.revision == 1
+                } else {
+                    assert settings.Preferences.snapshot().result == .Pending
+                    os.Sources.list(mut listing)
+                    assert saver.next<SaveOrder>().is_none()
+                    saver.tell(SaveReply { revision: 1, result: .Saved })
+                    os.Sources.hear()
+                    assert settings.Preferences.snapshot().saved == 1
+                }
+                calls.with { mut c => c.state = .Ended }
+                s.listen(mut cs, 2)
+                assert cs.next(mut msg) is .Some(.Left { reason: .Dropped, .. })
+                cs.flush()
+            }
         }
     }
 }

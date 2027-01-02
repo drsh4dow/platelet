@@ -1,0 +1,142 @@
+namespace platelet
+
+/// A launch that is one call on the session bus instead of a unit of its own.
+linear struct DocumentRequest { priv service: str = "", priv uris: Vec<str> = [], priv file: Vec<std.os.Fd> }
+
+fn DocumentRequest.new() -> DocumentRequest { DocumentRequest { file: Vec.new_linear<std.os.Fd>() } }
+
+fn DocumentRequest.close(move d: DocumentRequest) needs { std.os.Libc } {
+    let DocumentRequest { file, .. } = move d
+    file.drain_with { move fd => std.os.close_quiet(move fd) }
+}
+
+fn DocumentRequest.close_file(mut d: DocumentRequest) needs { std.os.Libc } {
+    if d.file.try_remove(0) is .Some(fd) { std.os.close_quiet(move fd) }
+}
+
+/// An app may start for this, and answers once it has opened its documents.
+priv const APP_ANSWER_NS: u64 = 30_000_000_000
+/// The portal answers once the person has picked an app.
+priv const PERSON_ANSWER_NS: u64 = 300_000_000_000
+
+priv const APPLICATION: str = "org.freedesktop.Application"
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+priv const PORTAL_REQUEST: str = "org.freedesktop.portal.Request"
+
+fn Starts.queue_open(mut s: Starts, app: str, uris: [str], target: core.LaunchGroup) fails { core.StartError } {
+    if !is_service(app) { fail .NoProgram }
+    if uris.len() > MOST_WORDS { fail .TooLong }
+    let left = MOST_TEXT - app.len()
+    for uri in uris {
+        if uri.len() > left { fail .TooLong }
+        left -= uri.len()
+        if !uri.starts_with("file:///") || uri.contains("\0") { fail .NoProgram }
+    }
+    let i = s.admit(target)?
+    s.slots.items[i].args.fill([app.clone()], app, "")
+    // The name of a unit can be shorter than that of the app.
+    s.slots.items[i].documents.service = app.clone()
+    s.slots.items[i].documents.uris = uris.to_vec()
+    s.slots.items[i].phase = .Open
+}
+
+fn Starts.queue_file(mut s: Starts, file: events.Lent, target: core.LaunchGroup) needs { std.os.Libc } fails { core.StartError } {
+    // Nothing is taken before a copy exists. The last place can go to another call after that.
+    let copy = os.keep(file) catch { std.os.Errno { .. } => fail .NoProgram }
+    errdefer std.os.close_quiet(move copy)
+    let i = s.admit(target)?
+    s.slots.items[i].args.fill([PORTAL], PORTAL, "")
+    s.slots.items[i].documents.file.push_linear(move copy)
+    s.slots.items[i].phase = .OpenFile
+}
+
+/// Whether `id` can be the name of a service, whose object has the same path.
+priv fn is_service(id: str) -> bool {
+    let parts = id.split(".")
+    if id.len() > 255 || parts.len() < 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.byte(0) >= '0' && part.byte(0) <= '9' { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+        }
+    }
+    true
+}
+
+priv fn service_path(id: str) -> str { "/${id.replace(".", "/").replace("-", "_")}" }
+
+/// The platform data of the Desktop Entry specification.
+priv fn application_call(app: str, uris: [str], token: str) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Call, destination: app.clone(), path: service_path(app), interface: APPLICATION, member: if uris.is_empty() { "Activate" } else { "Open" } }
+    if !uris.is_empty() { m.push_texts(uris) }
+    if token.is_empty() { m.push_no_options() } else { m.push_text_options([("activation-token", token.clone()), ("desktop-startup-id", token.clone())]) }
+    m
+}
+
+priv fn portal_call(token: str) -> wire.dbus.Message {
+    let m = wire.dbus.Message { kind: .Call, destination: PORTAL, path: PORTAL_PATH, interface: "org.freedesktop.portal.OpenURI", member: "OpenFile" }
+    m.push_text("")
+    m.push_file(0)
+    if token.is_empty() { m.push_no_options() } else { m.push_text_options([("activation_token", token.clone())]) }
+    m
+}
+
+/// Sends the one call of this launch. Nothing went out if this returns false.
+fn Launch.sends_documents(mut l: Launch, path: str, now: u64) -> bool needs { seat.Host } {
+    let b = bus.Bus.open(path) ?? return false
+    l.unit.clear()
+    l.deadline = now.saturating_add(APP_ANSWER_NS)
+    if l.documents.file.try_remove(0) is .Some(file) {
+        let _ = b.ask_bus("AddMatch", ["type='signal',sender='$PORTAL',interface='$PORTAL_REQUEST',member='Response'"])
+        l.phase = .Asking(b.call_with_file(portal_call(l.args.token_text()), move file))
+    } else {
+        l.phase = .Calling(b.call(application_call(l.documents.service, l.documents.uris, l.args.token_text())))
+        l.documents.uris = []
+    }
+    l.bus.push_linear(move b)
+    true
+}
+
+/// The answer to `Open` or `Activate`, or the two answers of the portal: its request, then what became of it.
+fn Launch.document_answer(mut l: Launch, now: u64) -> Answer {
+    match l.phase {
+        .Calling(serial) if l.heard.reply_to == serial => if l.heard.kind == .Reply { .Started } else if l.heard.kind == .Error { failure(l.heard) } else { .Waiting }
+        .Asking(serial) if l.heard.reply_to == serial => {
+            if l.heard.kind == .Error { return failure(l.heard) }
+            if l.heard.kind != .Reply { return .Waiting }
+            let .Ok(request) = try object_path(l.heard) else { return .Problem(.NoAnswer) }
+            l.phase = .Picking { sender: l.heard.sender.clone(), request }
+            l.deadline = now.saturating_add(PERSON_ANSWER_NS)
+            .Waiting
+        }
+        .Picking { sender, request } if l.heard.kind == .Signal && l.heard.sender == sender && l.heard.path == request && l.heard.interface == PORTAL_REQUEST && l.heard.member == "Response" => picked(l.heard) ?? .Problem(.NoAnswer)
+        _ => .Waiting
+    }
+}
+
+/// A question that the portal still shows must not keep a broken coordinator from being replaced.
+fn Starts.hurry_portal(mut s: Starts, now: u64) {
+    for i in 0..PLACES {
+        if s.slots.items[i].phase is .Picking { .. } { s.slots.items[i].deadline = std.num.min(s.slots.items[i].deadline, now.saturating_add(ANSWER_NS)) }
+    }
+}
+
+/// 0 is opened and 1 is called off by the person. The portal gives 2 for all else, which doesn't say how far it came.
+priv fn picked(m: wire.dbus.Message) -> Answer fails { wire.dbus.Fault } {
+    let c = m.arguments("ua{sv}")?
+    match c.u32()? { 0 => .Started, 1 => .Problem(.Refused), _ => .Problem(.NoAnswer) }
+}
+
+/// Only an error that comes before any document could be opened is a failure for sure. The app's own
+/// errors can come after the first of several documents.
+priv fn failure(m: wire.dbus.Message) -> Answer {
+    let start = "org.freedesktop.DBus.Error."
+    if !m.error.starts_with(start) { return .Problem(.NoAnswer) }
+    let name = m.error[start.len()..]
+    if name == "UnknownMethod" || name == "UnknownObject" || name == "UnknownInterface" { return .Problem(.Refused) }
+    if !bus.Bus.sent(m) { return .Problem(.NoAnswer) }
+    if name.starts_with("Spawn.") { return .Problem(.LaunchFailed) }
+    if name == "ServiceUnknown" || name == "NameHasNoOwner" || name == "AccessDenied" || name == "LimitsExceeded" { .Problem(.Refused) } else { .Problem(.NoAnswer) }
+}

@@ -25,8 +25,23 @@ namespace core.frame
     priv painted: u64 = 250_000
     priv direct: u64 = 250_000
     priv delivery: u64 = 500_000
+    /// How long before the first line of a picture its report comes. By then the card has taken it, so a later one waits a refresh.
+    priv ahead: u64 = 0
     priv late: u64 = 0
+    /// The picture that was taken last followed a rest.
+    priv woke: bool = false
+    /// The last picture after a long rest came later than any refresh explains: the panel slept.
+    priv sleeps: bool = false
+    priv roused: u64 = 0
 }
+
+/// How many refreshes without a change a panel stays awake. Linux lets it sleep after six or more.
+priv const PANEL_RESTS: u64 = 8
+/// A picture waits for the next refresh at most, and a little for its card. Intel's takes 3.5 ms more to wake a panel.
+priv const WAKING_NS: u64 = 2_000_000
+
+/// Windows that come back load their newest pictures, and the one that gets the keyboard answers.
+priv const SETTLES_NS: u64 = 500_000
 
 pub fn Clock.new(millihertz: u32) -> Clock {
     Clock { period_ns: if millihertz == 0 { 0 } else { 1_000_000_000_000 / millihertz.to_u64() } }
@@ -37,7 +52,7 @@ priv fn estimate(old: u64, sample: u64, limit: u64) -> u64 {
     std.num.min(limit, std.num.max(sample, old - old / 8))
 }
 
-/// Ask to Drawn includes queueing. With a fence it ends before the GPU finishes.
+/// From the question to the end of the drawing, with queueing. With a fence the end is a guess.
 pub fn Clock.drew(mut c: Clock, since: u64, now: u64) {
     if now >= since { c.render = estimate(c.render, now - since, c.period_ns) }
 }
@@ -57,39 +72,83 @@ pub fn Clock.started(mut c: Clock, d: Deadline, now: u64) {
 /// can't be seen, and lets `platelet probe` tell for certain that there were none.
 priv fn Clock.allowance(c: Clock, path: Path) -> u64 { std.num.max(if c.blind { c.period_ns / 8 } else { 0 }, if path == .Direct { c.direct } else { c.painted }) }
 
-/// A matching report ends the wait even when its time is unknown (zero).
+/// A matching report ends the wait even when its time is unknown (zero). Intel's driver reports before the first line of
+/// the picture goes out, and its time is that of the line: up to one refresh ahead of the clock.
 pub fn Clock.refresh_time(c: Clock, sent: u64, at: u64, now: u64) -> u64 {
-    if at < sent || at > now || (c.refresh is .Some(was) && at <= was) { return 0 }
+    if at < sent || at > now.saturating_add(c.period_ns) || (c.refresh is .Some(was) && at <= was) { return 0 }
     at
+}
+
+/// Whether the refreshes before the last report are no help for a picture at `now`. A card that reports early names none at all, and
+/// a panel that slept starts to count with the picture or the word that wakes it.
+priv fn Clock.has_rested(c: Clock, now: u64) -> bool {
+    c.period_ns > 0 && c.refresh is .Some(last) && now >= last.saturating_add(if c.blind { c.period_ns } else { PANEL_RESTS * c.period_ns })
 }
 
 /// Display queue latency isn't observable separately from waiting for refresh. A miss after
 /// timely submission raises its allowance. Late delivery of the report only changes uncertainty.
 pub fn Clock.flipped(mut c: Clock, plan: Deadline, sent: u64, at: u64, now: u64) {
     if c.refresh_time(sent, at, now) == 0 { return }
-    if c.refresh.is_some() {
-        let missed = at > plan.target.saturating_add(c.period_ns / 2)
+    c.ahead = estimate(c.ahead, at.saturating_sub(now), c.period_ns / 4)
+    let slept = !c.blind && c.has_rested(sent)
+    if c.dozes(sent) { c.sleeps = at - sent > c.period_ns + WAKING_NS }
+    // How long a panel takes to wake up is no delay of the card.
+    if c.refresh.is_some() && !slept {
+        // A card that reports when it takes a picture says by how much a drawing was late, long before that costs a refresh.
+        // A finished picture is never late there: NVIDIA's reports come anywhere in the first 3 ms of a refresh.
+        let missed = at > plan.target.saturating_add(if c.blind && plan.path != .Direct { c.period_ns / 32 } else { c.period_ns / 2 })
         let present = c.allowance(plan.path)
         if missed && sent < plan.target {
-            present = std.num.min(c.period_ns / 2, present + 500_000)
+            present = std.num.min(c.period_ns / 2, present + std.num.min(at - plan.target, 500_000))
         } else if !missed {
             present = std.num.max(200_000, present - present / 32)
         }
         if plan.path == .Direct { c.direct = present } else { c.painted = present }
-        c.delivery = std.num.max(200_000, estimate(c.delivery, now - at, c.period_ns / 4))
+        c.delivery = std.num.max(200_000, estimate(c.delivery, now.saturating_sub(at), c.period_ns / 4))
     }
+    c.woke = slept || c.blind && c.refresh is .Some(was) && at - was >= 2 * c.period_ns
     c.refresh = .Some(at)
+}
+
+/// Whether a panel that sleeps had time to fall asleep, also since it was woken last.
+priv fn Clock.dozes(c: Clock, now: u64) -> bool { !c.blind && c.has_rested(now) && now >= c.roused.saturating_add(PANEL_RESTS * c.period_ns) }
+
+/// Whether the panel sleeps by now and has to be woken. That counts as done.
+fn Clock.rouse(mut c: Clock, now: u64) -> bool {
+    if !c.sleeps || !c.dozes(now) { return false }
+    c.roused = now
+    true
 }
 
 /// Choose once when work arrives. A late wake must still draw, even across a refresh boundary.
 pub fn Clock.plan(c: Clock, path: Path, now: u64) -> Deadline {
-    let render = if path == .Direct || path == .Repeat { 0 } else { c.render }
+    // A GPU that had nothing to do in the last refresh needs a moment to begin.
+    let waits = if c.refresh is .Some(last) && now > last.saturating_add(2 * c.period_ns) { c.period_ns / 16 } else { 0 }
+    let render = if path == .Direct || path == .Repeat { 0 } else { c.render + waits }
     let transfer = if path == .Prepare { c.transfer } else { 0 }
-    let known = c.refresh.is_some() && c.period_ns > 0
-    let left = if known { c.period_ns - now.saturating_sub(c.refresh ?? now) % c.period_ns } else { c.period_ns }
-    let present = c.allowance(path)
+    let last = c.refresh ?? std.u64.MAX
+    let known = c.period_ns > 0 && last <= now.saturating_add(c.period_ns)
+    // The refresh that is about to begin has its picture already.
+    let left = if !known { c.period_ns } else if last > now { last - now + c.period_ns } else { c.period_ns - (now - last) % c.period_ns }
+    let present = c.ahead + c.allowance(path)
     let margin = std.num.max(c.delivery, c.late)
     let lead = render + transfer + present + margin
-    let start = if known { now.saturating_add(left.saturating_sub(lead)) } else { now }
-    Deadline { path, target: now.saturating_add(left), start, render, transfer, present, margin }
+    // Nothing is on its way, so the picture can only gain from going out now, and so does the one that answers it. What the change
+    // itself brings along gets a moment to arrive.
+    if known && (c.woke || c.has_rested(now)) {
+        let start = now.saturating_add(SETTLES_NS)
+        // A panel that was just woken shows nothing before it is awake.
+        if c.sleeps && c.has_rested(now) { start = std.num.max(start, c.roused.saturating_add((c.period_ns + WAKING_NS).saturating_sub(lead))) }
+        return Deadline { path, target: start.saturating_add(c.period_ns), start, render, transfer, present, margin }
+    }
+    // With less than this the drawing ends after the card took its picture. It can be more than the lead, which shrinks with every picture on time.
+    let least = render + transfer + c.ahead + c.period_ns / 32
+    if !known || least <= left {
+        let start = if known { now.saturating_add(left.saturating_sub(lead)) } else { now }
+        return Deadline { path, target: now.saturating_add(left), start, render, transfer, present, margin }
+    }
+    // The drawing ends too late for that. So the picture is for the first refresh that it can make, and has time to spare
+    // until then. An app that gets the keyboard answers within that. Begun at once, the picture would just miss the answer.
+    let first = left + (std.num.max(lead, least) - left + c.period_ns - 1) / c.period_ns * c.period_ns
+    Deadline { path, target: now.saturating_add(first), start: now.saturating_add(std.num.min(SETTLES_NS, first - lead)), render, transfer, present, margin }
 }

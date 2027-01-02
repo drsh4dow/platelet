@@ -6,6 +6,8 @@ struct Head {
     card: os.Device
     route: Route
     plate: Plate
+    /// What Core was told that it can show.
+    offers: Vec<settings.Mode>
     /// The timings as the card's own object.
     timings: u32
     flight: Flight = Flight {}
@@ -47,14 +49,69 @@ priv fn Cards.unplug(mut cs: Cards, card: u64, i: u64) needs { std.sys.Clock, Ca
     cs.forget(i)
 }
 
-priv fn Cards.darken(mut cs: Cards, card: u64, connector: u32) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+fn Cards.darken(mut cs: Cards, card: u64, connector: u32) needs { std.sys.Clock, CardDriver } fails { Refusal } {
     let parts = cs.calls.timed(std.sys.Clock.now(), try CardDriver.parts(cs.cards.view_linear()[card].card))?
     cs.turn_off(card, (try parts.unplugging(connector)).map_err({ move e => refusal(e) })?)?
+}
+
+/// Turns the monitor off and leaves all that drives it as it is. The next frame for it sets everything again, so nothing
+/// that was on it before comes back.
+fn Cards.rest(mut cs: Cards, output: core.OutputId) needs { std.sys.Clock, CardDriver } {
+    let .Some(i) = cs.find(output) else { return }
+    let device = cs.heads[i].card
+    if cs.heads[i].state != .Lit || cs.heads[i].unverified || cs.away.contains(device) || cs.changed.contains(device) { return }
+    let .Some(card) = cs.at(device) else { return }
+    let answer = try cs.turn_off(card, [Setting { object: cs.heads[i].route.crtc, property: cs.heads[i].route.active_property, value: 0 }])
+    if answer is .Err(e) {
+        cs.complain(cs.heads[i].route.name, "its card would not turn it off: ${e.reason}")
+        // It can have done so all the same.
+        if !e.uncertain { return }
+    }
+    cs.heads[i].state = .Unlit
+    cs.heads[i].upload = .None
+}
+
+/// Has the monitor's panel take pictures from its card again, unless one is on its way and does that anyhow.
+fn Cards.rouse(mut cs: Cards, output: core.OutputId) needs { std.sys.Clock, CardDriver } {
+    let .Some(i) = cs.find(output) else { return }
+    let device = cs.heads[i].card
+    if cs.heads[i].state != .Lit || cs.heads[i].unverified || cs.heads[i].flight.stage != .Landed || cs.away.contains(device) || cs.changed.contains(device) { return }
+    let .Some(card) = cs.at(device) else { return }
+    let shown = cs.heads[i].current
+    let .Some(at) = cs.images.find_index({ m => m.output == output && shown == .Some(m.fb) }) else { return }
+    if !cs.cards.view_linear()[card].habits.rouses { return }
+    // If it does not work, the next picture comes as late as it would have.
+    let _ = cs.calls.timed(std.sys.Clock.now(), try CardDriver.rouse(cs.cards.view_linear()[card].card, cs.images[at].raw))
+}
+
+/// The mode that a person chose for the connector `name`.
+fn Cards.wanted(cs: Cards, card: os.Device, name: str) -> Option<settings.Mode> {
+    let connector = (try core.Connector.named(core.GpuId { raw: card.minor }, name)).ok()?
+    for (known, mode) in cs.choices { if known == connector { return .Some(mode) } }
+    .None
+}
+
+/// Has `connector` lit with this mode from now on. A monitor that shows another one is lit anew, and as another output.
+fn Cards.choose(mut cs: Cards, card: os.Device, connector: core.Connector, mode: Option<settings.Mode>, now_ns: u64) needs { Hardware } {
+    cs.choices.retain { c => c.0 != connector }
+    if mode is .Some(m) { cs.choices.push((connector, m)) }
+    // `regain` lights everything anew.
+    if cs.away.contains(card) { return }
+    let .Some(i) = cs.at(card) else { return }
+    if (try cs.settle(i, now_ns)) is .Err(e) { cs.let_go(i, e) }
 }
 
 /// Lights what is plugged into a card and turns off what is not, as far as its driver knows. Lit
 /// monitors are left alone, unless another program may have changed how the card drives them.
 fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } fails { Refusal } {
+    let device = cs.cards.view_linear()[card].device
+    let before = cs.troubles.len()
+    cs.arrange(card, now_ns)?
+    if cs.troubles.len() > before { cs.doubt(device) }
+    if cs.doubts.any({ d => d.card == device }) { cs.account(card, now_ns)? }
+}
+
+priv fn Cards.arrange(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } fails { Refusal } {
     let device = cs.cards.view_linear()[card].device
     let ours = !cs.changed.contains(device)
     let .Some(found) = cs.scan(card)? else { return }
@@ -86,6 +143,7 @@ fn Cards.settle(mut cs: Cards, card: u64, now_ns: u64) needs { std.sys.Clock, Ca
                 cs.unplug(card, i)
                 continue
             }
+            cs.heads[i].told_offers(monitors[m], mut cs.events)
             if verified && cs.heads[i].state != .Refused {
                 lit.push(cs.heads[i].route.way())
                 let _ = monitors.try_remove(m)
@@ -122,7 +180,15 @@ priv fn Cards.link_failed(mut cs: Cards, i: u64, now_ns: u64) {
 /// has to drive it the way it was lit.
 priv fn Head.shows(h: Head, m: Plugged, ours: bool) -> bool {
     let driven = !ours || h.state != .Lit || m.crtc == h.route.crtc && !m.cut_off()
-    m.id == h.route.connector && m.name == h.route.name && driven && (m.plate == h.plate || m.plate == Plate {}) && mode(h.route.timings) == mode(m.modes[native(m.modes)])
+    m.id == h.route.connector && m.name == h.route.name && driven && (m.plate == h.plate || m.plate == Plate {}) && mode(h.route.timings) == mode(m.modes[m.best()])
+}
+
+/// A cable or another monitor on the same dock can change the choice without touching the picture.
+priv fn Head.told_offers(mut h: Head, m: Plugged, mut events: std.VecDeque<core.ScreenEvent>) {
+    let offers = m.offers()
+    if offers == h.offers { return }
+    h.offers = offers.clone()
+    events.push_back(.Offers { output: h.id, modes: offers })
 }
 
 /// Has the monitor `m` lit on its `way` by its next frame. False if that can't be done.
@@ -139,7 +205,7 @@ priv fn Cards.light(mut cs: Cards, card: u64, m: Plugged, way: Option<Way>, part
             cs.heads[i].route = r.clone()
             cs.heads[i].state = .Unlit
             .None
-        } else { (try cs.plug_in(card, r, m.plate)).err() }
+        } else { (try cs.plug_in(card, r, m.plate, m.offers())).err() }
         .Err(e) => {
             if known is .Some(i) { cs.unplug(card, i) }
             .Some(e.clone())
@@ -149,7 +215,7 @@ priv fn Cards.light(mut cs: Cards, card: u64, m: Plugged, way: Option<Way>, part
     failed.is_none()
 }
 
-priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route, plate: Plate) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route, plate: Plate, move modes: Vec<settings.Mode>) needs { std.sys.Clock, CardDriver } fails { Refusal } {
     // Never spill into another worker's range, even across repeated loans of one card.
     let id = core.OutputId { raw: cs.ids }
     if (try id.check(0)) is .Err(e) { fail Refusal { kind: .Refused, reason: e.reason() } }
@@ -158,10 +224,10 @@ priv fn Cards.plug_in(mut cs: Cards, card: u64, r: Route, plate: Plate) needs { 
     let timings = cs.calls.timed(std.sys.Clock.now(), try CardDriver.timings(cs.cards.view_linear()[card].card, r))?
     cs.ids += 1
     let device = cs.cards.view_linear()[card].device
-    cs.heads.push(Head { id, card: device, route: r.clone(), plate: plate.clone(), timings })
+    cs.heads.push(Head { id, card: device, route: r.clone(), plate: plate.clone(), offers: modes.clone(), timings })
     let m = mode(r.timings)
     let layouts: Vec<u64> = if r.layouts.is_empty() { [0] } else { r.layouts.clone() }
-    cs.events.push_back(.Connected { output: id, connector: r.name.clone(), model: plate.model.clone(), serial: plate.serial.clone(), gpu: core.GpuId { raw: device.minor }, layouts, w: m.width.to_i32(), h: m.height.to_i32(), millihertz: m.refresh_millihertz, refresh: core.RefreshSupport { adaptive_sync: r.adaptive_sync }, reads_on: cs.cards.view_linear()[card].habits.early })
+    cs.events.push_back(.Connected { output: id, connector: r.name.clone(), model: plate.model.clone(), serial: plate.serial.clone(), gpu: core.GpuId { raw: device.minor }, layouts, w: m.width.to_i32(), h: m.height.to_i32(), millihertz: m.refresh_millihertz, refresh: core.RefreshSupport { adaptive_sync: r.adaptive_sync }, reads_on: cs.cards.view_linear()[card].habits.early, modes })
 }
 
 fn Cards.forget(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os.Libc } {
@@ -169,6 +235,8 @@ fn Cards.forget(mut cs: Cards, i: u64) needs { std.sys.Clock, CardDriver, std.os
     // A waiting frame never reached the driver. A sent one can still be
     // scanned out, including after a timeout or a blocking disable.
     let sent = h.flight.stage is .Sent(_)
+    // Core would keep an app's buffer for ever if it never heard that the card did not get it.
+    if h.flight.stage is .Waiting(frame) && cs.images.any({ m => m.output == h.id && m.fb == frame.fb && m.app.is_some() }) { cs.events.push_back(.Failed { output: h.id, submission: .Some(h.submission), error: .Gone }) }
     shut(h.flight.end())
     cs.events.push_back(.Gone { output: h.id })
     while cs.images.find_index({ m => m.output == h.id }) is .Some(at) {

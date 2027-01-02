@@ -1,0 +1,473 @@
+namespace core
+
+// Each app's part of memory. Everything that the usual helpers draw is in the first.
+priv const GAME_DYE: u32 = 1
+priv const EDITOR_DYE: u32 = 2
+priv const CHAT_DYE: u32 = 3
+priv const DOCUMENT_DYE: u32 = 4
+priv const CALL_DYE: u32 = 5
+
+/// The first monitor shows 240 pictures a second, and the second one 60.
+priv const FAST_NS: u64 = 4_166_667
+priv const SLOW_STEPS: u64 = 4
+/// The shared document moves 30 times a second, whatever its monitor does.
+priv const DOCUMENT_STEPS: u64 = 8
+/// So long the GPU keeps copies back at the worst moment.
+priv const COPY_STEPS: u64 = 4
+/// The longest that a call can go without the next picture: one of the document's own steps, the copies that are
+/// kept back, and the step in which the call listens.
+priv const GAP_NS: u64 = (DOCUMENT_STEPS + COPY_STEPS + 1) * FAST_NS
+/// What one turn costs.
+priv const TURN_NS: u64 = 50_000
+
+/// What goes wrong on purpose. Each one breaks one promise.
+@derive(Copy, Eq, Show) priv enum Mishap { Nothing, WrongApp, LostKey, StuckCapture, StalledCall, Leak, Stale, ToastInFront, ToastTakesKeys, LooseMouse }
+
+/// A game, a chat, a call and the document that it shares, all at once, and what each of them really got.
+linear struct Evening {
+    c: Core
+    street: std.sync.Mutex<Street>
+    room: std.sync.Mutex<Room>
+    copyist: std.sync.Mutex<Copyist>
+    dye: std.sync.Mutex<Dye>
+    x: Xwayland
+    chat: Guest
+    document: Guest
+    call: Guest
+    shell: Guest
+    noise: Guest
+    ears: Vec<(u32, Devices)>
+    relative: u32 = 0
+    /// What the game holds the mouse with.
+    hold: wire.zwp_locked_pointer_v1.Id = wire.zwp_locked_pointer_v1.Id { raw: 0 }
+    mishap: Mishap
+    /// What apps were sent and nobody looked at yet.
+    mail: Vec<(u32, Vec<u8>)> = []
+    drawn: [u32; 8] = [0; 8]
+    steps: u64 = 0
+    fast_late: bool = false
+    slow_late: bool = false
+    noisy: bool = false
+    /// How large the shared window is.
+    size: wire.capture.Size = wire.capture.Size { w: 800, h: 1200 }
+    /// When the call got each picture, and which drawing of the document it was.
+    got: Vec<(u64, u32)> = []
+    /// Turns that left something for the next one.
+    full: u64 = 0
+    broken: Vec<str> = []
+}
+
+/// Sends the chat's keys to the call, or nowhere.
+priv layer Post(e: Mishap, chat: u32, call: u32): Clients needs { Clients } {
+    fn send(client: ClientId, event: [u8], fds: [events.Lent]) {
+        let key = client.raw == 3 && event.load_u32_le(0) == chat && event.load_u32_le(4) & 0xffff == 3
+        if key && e == .LostKey && event.load_u32_le(16) == 35 { return }
+        if key && e == .WrongApp {
+            let wrong = event.to_vec()
+            std.bytes.store_u32_le_slice(mut wrong, 0, call)
+            Clients.send(ClientId { raw: 5 }, wrong, fds)
+            return
+        }
+        Clients.send(client, event, fds)
+    }
+    ..
+}
+
+/// The portrait monitor is a wide one that stands on its side, at the right of the fast one. The places of windows
+/// on it are from its own corner.
+priv const PORTRAIT: Rect = Rect { x: 1000, y: 0, w: 800, h: 1200 }
+priv const CHAT_AREA: Rect = Rect { x: 100, y: 500, w: 600, h: 600 }
+priv const CALL_AREA: Rect = Rect { x: 50, y: 100, w: 300, h: 200 }
+
+priv fn evening(mishap: Mishap) -> Evening needs { std.test.Asserts } {
+    let street = std.sync.Mutex.new(Street {})
+    let room = std.sync.Mutex.new(Room { screens: [
+        .Connected { output: WALL, connector: "DP-1", gpu: CHIP, w: SCREEN.w, h: SCREEN.h, millihertz: 240000, layouts: [0], reads_on: false }
+        .Connected { output: SIDE, connector: "DP-2", gpu: CHIP, w: PORTRAIT.h, h: PORTRAIT.w, millihertz: 60000, layouts: [0], reads_on: false }
+    ] })
+    let c = Core.new(settings.read("layout = 'tiling'\n[monitors.DP-2]\nturn = 'quarter'").settings.clone(), .Still)
+    settles(mut c, street, room)
+    let (shell, _) = shell_with_ears(mut c, street, room, 71)
+    asks(street, 71, ASKED.request(.Ack { serial: 1 }))
+    acts(mut c, street, room, [goes_to(c, 1500.0, 300.0)])
+    assert c.desk.output() == .Some(SIDE)
+    let apps: Vec<Guest> = []
+    for client in [4u32, 3, 5] {
+        let app = moves_in(mut c, street, client)
+        app.opens(mut c, street, room)
+        settles(mut c, street, room)
+        if client != 4 {
+            assert c.desk.focus() is .Some(w) && w.client.raw == client && c.desk.switch(w.id) && c.desk.put(w.id, if client == 3 { CHAT_AREA } else { CALL_AREA })
+            settles(mut c, street, room)
+        }
+        apps.push(app)
+    }
+    // Each app takes its last size. The pictures that count come later.
+    for app in mut apps {
+        let (_, _, serial) = app.is_told(street)
+        asks(street, app.client, wire.xdg_surface.Id { raw: app.shell }.request(.AckConfigure { serial }))
+        let size = if app.client == 4 { PORTRAIT } else if app.client == 3 { CHAT_AREA } else { CALL_AREA }
+        let _ = app.draws(street, app.surface, size.w, size.h)
+        app.commits(street, app.surface)
+        settles(mut c, street, room)
+    }
+    let (document, chat, call) = (apps[0], apps[1], apps[2])
+    let ears: Vec<(u32, Devices)> = []
+    ears.push((3, chat.gets_devices(mut c, street)))
+    ears.push((4, document.gets_devices(mut c, street)))
+    ears.push((5, call.gets_devices(mut c, street)))
+    ears.push((71, shell.gets_devices(mut c, street)))
+    let noise = moves_in(mut c, street, 6)
+    noise.surface = noise.new_surface(street)
+    let dye = std.sync.Mutex.new(Dye { shared_owner: DOCUMENT_DYE, leak: if mishap == .Leak { CHAT_DYE } else { 0 } })
+    Evening { c: move c, street: move street, room: move room, copyist: std.sync.Mutex.new(Copyist {}), dye: move dye, x: Xwayland { guest: noise }, chat, document, call, shell, noise, ears, mishap }
+}
+
+/// Xwayland starts, and the apps that are there draw something of their own.
+fn Evening.begins(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    e.x = Xwayland.opens(mut e.c, e.street, e.room)?
+    for client in [3u32, 4, 5] { e.paints(client) }
+    e.turns([])?
+}
+
+fn Evening.close(move e: Evening) {
+    let Evening { street, room, copyist, dye, .. } = move e
+    let _ = (std.sync.Mutex.into_inner(move street), std.sync.Mutex.into_inner(move room), std.sync.Mutex.into_inner(move copyist), std.sync.Mutex.into_inner(move dye))
+}
+
+/// The app draws its next picture.
+priv fn Evening.paints(mut e: Evening, client: u32) {
+    let i = client.to_u64()
+    e.drawn[i] += 1
+    match client {
+        3 => e.chat.dyes(e.street, e.chat.surface, CHAT_DYE, e.drawn[i], CHAT_AREA.w, CHAT_AREA.h)
+        4 => e.document.dyes(e.street, e.document.surface, DOCUMENT_DYE, e.drawn[i], PORTRAIT.w, PORTRAIT.h)
+        5 => e.call.dyes(e.street, e.call.surface, CALL_DYE, e.drawn[i], CALL_AREA.w, CALL_AREA.h)
+        _ => {}
+    }
+}
+
+/// Turns until nobody has anything more to say. Each one takes its time.
+fn Evening.turns(mut e: Evening, does: [SeatEvent]) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    let hands = std.sync.Mutex.new(does.to_vec())
+    defer { let _ = std.sync.Mutex.into_inner(move hands) }
+    let (chat, call) = (e.ears[0].1.keyboard.raw, e.ears[2].1.keyboard.raw)
+    for turn in 0..400u64 {
+        let now = e.room.with { mut r => r.now += TURN_NS; r.now }
+        provide { RoomScreens(e.room), RoomPainter(e.room), StreetClients(e.street), Hands(hands), NoSharing(), NoActions(), NoChecks() } {
+            provide { PrivatePainter(e.copyist), PrivateReader(e.copyist), Post(e.mishap, chat, call) } {
+                provide { Dyes(e.dye) } { e.c.turn(now) }
+            }
+        }
+        let letters = e.street.with { mut s => std.mem.replace(mut s.letters, []) }
+        e.x.answers(e.street, letters)?
+        for l in letters { if l.0 != X_CLIENT { e.mail.push(l.clone()) } }
+        let quiet = e.street.with({ mut s => s.waiting.is_empty() }) && e.copyist.with({ mut d => d.answers.is_empty() && d.news.is_empty() })
+        if quiet && e.room.with({ mut r => r.screens.is_empty() && r.answers.is_empty() }) && e.c.wake() != .Some(0) { break }
+        if e.c.more { e.full += 1 }
+        assert turn < 399
+    }
+}
+
+/// One picture of the fast monitor long: the person does something, apps draw, monitors show, and the call listens.
+fn Evening.steps(mut e: Evening, does: [SeatEvent] = []) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    let end = e.room.with { mut r => r.now + FAST_NS }
+    e.steps += 1
+    if e.noisy { for _ in 0..3 * MESSAGES_PER_TURN { asks(e.street, 6, wire.wl_surface.Id { raw: e.noise.surface }.request(.Damage { x: 0, y: 0, width: 1, height: 1 })) } }
+    if !e.fast_late { for i in 0..e.x.windows.len() { if e.x.windows[i].dye != 0 && e.x.windows[i].surface != 0 { e.x.draws(e.street, i) } } }
+    if e.steps % DOCUMENT_STEPS == 0 { e.paints(4) }
+    e.turns(does)?
+    for _ in 0..16u64 {
+        let now = e.room.with { mut r => r.now }
+        let .Some(at) = e.c.wake() else { break }
+        if at >= end { break }
+        e.room.with { mut r => r.now = std.num.max(now, at) }
+        e.turns([])?
+    }
+    e.room.with { mut r =>
+        r.now = std.num.max(r.now, end)
+        if !e.fast_late && r.show_picture(WALL) is .Some(submission) { r.screens.push(.Cleared { output: WALL, submission }) }
+        if !e.slow_late && e.steps % SLOW_STEPS == 0 && r.show_picture(SIDE) is .Some(submission) { r.screens.push(.Cleared { output: SIDE, submission }) }
+    }
+    e.turns([])?
+    e.listens()
+}
+
+/// The call takes the picture that it got, and asks for the next one.
+priv fn Evening.listens(mut e: Evening) {
+    let now = e.room.with { mut r => r.now }
+    let from = e.got.len()
+    let shared = e.dye.with { mut k => k.shared.clone() }
+    e.copyist.with { mut d =>
+        for i in from..d.sent.len() {
+            let image = d.sent[i]
+            let at = d.reads.find_index({ n => n == image.storage }) ?? continue
+            e.got.push((now, if image.stream == RECEIVER && image.size == e.size { shared[at] } else { 0 }))
+            d.news.push(.Room { stream: RECEIVER, number: image.storage })
+        }
+    }
+}
+
+/// The call asks for a window, and the person agrees to the document.
+priv fn Evening.shares(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    let window = e.window(4)
+    assert e.c.desk.focus_on(window)
+    e.steps()?
+    e.copyist.with { mut d => d.news.push(.Share { stream: RECEIVER, cursor: .Hidden }) }
+    e.steps()?
+    let _ = e.shows(stop_panel(), 1001, "platelet-sharing")?
+    asks(e.street, 71, ASKED.request(.ShareAnswer { request: 1, window: window.raw, decision: 2 }))
+    e.steps()?
+}
+
+fn Evening.window(e: Evening, client: u32) -> core.desk.WindowId needs { std.test.Asserts } {
+    let i = e.c.desk.windows().find_index { w => w.client.raw == client }
+    assert i.is_some()
+    e.c.desk.windows()[i ?? 0].id
+}
+
+/// The shell puts a panel on the monitor with this global name.
+fn Evening.shows(mut e: Evening, asks_for: core.panels.Asks, name: u32, label: str) -> PanelSurface needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    let output = e.shell.number()
+    asks(e.street, 71, REGISTRY.request(.Bind { name, id: wire.wl.Bind { interface: wire.wl.Text.new("wl_output"), version: 4, raw: output } }))
+    let panel = e.shell.asks_for_panel(e.street, asks_for, .Some(output), label)
+    e.steps()?
+    e.opens_mail(71)
+    e.shell.fills(e.street, panel)
+    e.steps()?
+    panel
+}
+
+priv fn Evening.opens_mail(mut e: Evening, client: u32) {
+    let mine = [l.clone() for l in e.mail if l.0 == client]
+    e.mail.retain { l => l.0 != client }
+    e.street.with { mut s => s.letters = mine.clone() }
+}
+
+fn Evening.opens_x11(mut e: Evening, id: u32, dye: u32) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    e.x.makes(id, SMALL)
+    if e.x.at(id) is .Some(i) { e.x.windows[i].dye = dye }
+    e.x.wants_shown(e.street, id)?
+    e.steps()?
+}
+
+/// The X11 game opens, covers the fast monitor and takes the mouse and the shortcuts.
+fn Evening.starts_game(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    assert e.c.desk.focus_monitor(.Left)
+    e.opens_x11(PLAYER, GAME_DYE)?
+    e.x.asks_manager(PLAYER, "_NET_WM_STATE", [1, e.x.atom("_NET_WM_STATE_FULLSCREEN"), 0, 1, 0])?
+    e.steps()?
+    e.x.guest.surface = e.x.surface(PLAYER)
+    let devices = e.x.guest.gets_devices(mut e.c, e.street)
+    e.x.keyboard = devices.keyboard.raw
+    e.ears.push((1, devices))
+    let manager = wire.zwp_relative_pointer_manager_v1.Id { raw: e.x.guest.number() }
+    let id = wire.zwp_relative_pointer_v1.New { raw: e.x.guest.number() }
+    bind_game(e.street, 1, manager.object())
+    asks(e.street, 1, manager.request(.GetRelativePointer { id, pointer: devices.pointer }))
+    e.relative = id.raw
+    e.steps([goes_to(e.c, 500.0, 400.0)])?
+    e.hold = wire.zwp_locked_pointer_v1.Id { raw: e.x.guest.constrains(e.street, devices.pointer) }
+    let _ = e.x.guest.inhibits(e.street)
+    for _ in 0..SLOW_STEPS { e.steps()? }
+    assert e.c.input.pointer_locked() && e.c.input.shortcuts_inhibited() && e.x.area(PLAYER) == SCREEN
+    e.dye.with { mut k => k.playing = true }
+    let _ = e.inputs()
+}
+
+/// The keys, buttons and mouse distances that each app got since the last time. Whoever got none is not in it.
+/// The game also tells whether the mouse went to other places, which it doesn't while the game holds it.
+fn Evening.inputs(mut e: Evening) -> Vec<(u32, Vec<str>)> {
+    let all: Vec<(u32, Vec<str>)> = []
+    for (client, devices) in e.ears.clone() {
+        e.opens_mail(client)
+        let moves = if client == 1 { notices(e.street, 1, e.relative).len() } else { 0 }
+        let said = devices.hear(client, e.street)
+        let heard = [w.clone() for w in said.split(", ") if w.starts_with("key ") || w.starts_with("button ")]
+        if moves > 0 { heard.push("$moves moves") }
+        if client == 1 && said.contains("motion ") { heard.push("other places") }
+        if !heard.is_empty() { all.push((client, heard)) }
+    }
+    all
+}
+
+/// Exactly these apps got exactly this input.
+fn Evening.expects(mut e: Evening, when: str, all: Vec<(u32, Vec<str>)>) {
+    let got = e.inputs()
+    if got != all { e.broken.push("input: $when: ${std.text.show(got)}") }
+}
+
+/// The mouse of a player reports a thousand times a second, and a key goes down and up.
+fn Evening.plays(mut e: Evening, steps: u64, code: u32) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    for i in 0..steps {
+        let does: Vec<SeatEvent> = [.Move { dx: 3.0, dy: 1.0, raw_dx: 3.0, raw_dy: 1.0, at_ns: 7_000_000 } for _ in 0..4]
+        if i == 0 { does.push(types(code, true)) }
+        if i + 1 == steps { does.push(types(code, false)) }
+        e.steps(does)?
+    }
+}
+
+priv fn both(code: u32) -> Vec<str> { ["key $code Pressed", "key $code Released"] }
+
+priv const REPLY: [u32; 5] = [35, 18, 38, 38, 24]
+
+/// A passive notification, as the shell asks for one.
+fn Evening.notifies(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    let toast = core.panels.Asks {
+        level: if e.mishap is .ToastInFront | .ToastTakesKeys { .Overlay } else { .Top }
+        keys: if e.mishap == .ToastTakesKeys { .Always } else { .Never }
+        holds: core.panels.Edges { right: true, up: true }, size: TOAST
+    }
+    for name in [1000u32, 1001] { let _ = e.shows(toast, name, "platelet-card")? }
+}
+
+priv const TOAST: core.desk.Size = core.desk.Size { w: 360, h: 120 }
+
+priv fn on_wall(e: Evening, wall: u64, place: Rect) -> bool { sees_on(e.room, wall).any { p => p.0 == place && p.1 != 0 } }
+
+/// Everything of the call since it got its first picture.
+priv fn Evening.judges_call(mut e: Evening) {
+    let now = e.room.with { mut r => r.now }
+    if e.got.is_empty() { e.broken.push("call: nothing came"); return }
+    let (last, drawing) = (e.got[0].0, 0u32)
+    for (at, shown) in e.got {
+        if shown == 0 { e.broken.push("call: other pixels"); break }
+        if drawing != 0 && shown != drawing + 1 { e.broken.push("call: a picture is missing"); break }
+        drawing = shown
+    }
+    for (at, _) in e.got {
+        if at - last > GAP_NS { e.broken.push("call: a gap of ${at - last} ns"); return }
+        last = at
+    }
+    if now - last > GAP_NS { e.broken.push("call: a gap") }
+}
+
+/// The person lets go of the game's mouse with Super and Escape.
+priv fn Evening.releases(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    if e.mishap != .StuckCapture { e.steps([types(125, true), types(1, true), types(1, false), types(125, false)])? }
+    // The game has the shortcuts, so it hears Super itself, but not the Escape that ends that.
+    e.expects("release", if e.mishap == .StuckCapture { [] } else { [(1, both(125))] })
+}
+
+priv fn Evening.clicks_at(mut e: Evening, x: f64, y: f64) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    e.steps([goes_to(e.c, x, y)])?
+    e.steps([clicks(LEFT_BUTTON, true)])?
+    e.steps([clicks(LEFT_BUTTON, false)])?
+}
+
+/// Painters finish nothing for either monitor until `paints_again`.
+priv fn Evening.holds_paint(mut e: Evening) { e.room.with { mut r => r.hold_paint = true } }
+
+priv fn Evening.paints_again(mut e: Evening) {
+    e.room.with { mut r =>
+        r.hold_paint = false
+        for i in 0..2u64 { if r.walls[i].waiting.take() is .Some(done) { r.answers.push(done) } }
+    }
+}
+
+/// The GPU copies nothing for a few pictures, and then all of it at once.
+priv fn Evening.copies_late(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    e.room.with { mut r => r.slow = true }
+    for _ in 0..COPY_STEPS { e.steps()? }
+    e.room.with { mut r => r.slow = false; r.catches_up() }
+    e.steps()?
+}
+
+/// The reply goes to the chat, key by key, while the monitors are behind.
+priv fn Evening.replies(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    e.holds_paint()
+    e.steps()?
+    let (before, pictures) = (e.shown(), e.got.len())
+    if e.mishap == .StalledCall { e.copyist.with { mut d => d.hold = true } }
+    if e.mishap == .Stale { e.dye.with { mut k => k.stale = true } }
+    let typed: Vec<str> = []
+    for code in REPLY {
+        e.steps([types(code, true)])?
+        e.steps()?
+        e.steps([types(code, false)])?
+        e.steps()?
+        typed.append_move(both(code))
+    }
+    // All of that while neither monitor shows anything new, and the call goes on.
+    e.expects("reply", [(3, typed)])
+    if e.shown() != before { e.broken.push("pressure: not there") }
+    if e.got.len() < pictures + 2 { e.broken.push("call: waits for monitors") }
+    e.paints(3)
+    e.paints_again()
+    e.fast_late = false
+    e.steps()?
+    e.copies_late()?
+    if e.mishap == .StalledCall { e.copyist.with { mut d => d.hold = false; d.news.push(.Copied(d.reads[d.reads.len() - 1])) } }
+}
+
+/// How many pictures each monitor was given.
+priv fn Evening.shown(mut e: Evening) -> (u64, u64) { e.room.with { mut r => (r.walls[0].commits, r.walls[1].commits) } }
+
+/// The whole evening in one session. The result is every promise that did not hold.
+priv fn whole_evening(mishap: Mishap) -> Vec<str> needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    let e = evening(mishap)
+    defer e.close()
+    e.begins()?
+    e.shares()?
+    e.starts_game()?
+    let (before, _) = e.shown()
+    e.plays(12, 17)?
+    if e.shown().0 < before + 12 { e.broken.push("game: slow") }
+    e.expects("play", [(1, ["key 17 Pressed", "key 17 Released", "48 moves"])])
+    e.notifies()?
+    e.plays(12, 31)?
+    e.expects("play under a notification", [(1, ["key 31 Pressed", "key 31 Released", "48 moves"])])
+
+    // The fast monitor falls behind and a busy app fills the queue, just as the person turns to the chat.
+    e.fast_late = true
+    e.noisy = true
+    e.releases()?
+    e.clicks_at(1400.0, 800.0)?
+    e.expects("click on the chat", [(3, ["button 272 Pressed", "button 272 Released"])])
+    e.replies()?
+
+    // Now the other monitor is late.
+    e.slow_late = true
+    e.clicks_at(500.0, 400.0)?
+    // The mouse comes over the game before the click that gives it back.
+    e.expects("click on the game", [(1, ["button 272 Pressed", "button 272 Released", "1 moves", "other places"])])
+    if e.mishap == .LooseMouse { asks(e.street, 1, e.hold.request(.Destroy)) }
+    e.plays(24, 57)?
+    e.expects("play again", [(1, ["key 57 Pressed", "key 57 Released", "96 moves"])])
+    e.slow_late = false
+    e.noisy = false
+    e.plays(12, 32)?
+    e.expects("play on", [(1, ["key 32 Pressed", "key 32 Released", "48 moves"])])
+    if !on_wall(e, 1, Rect { x: PORTRAIT.w - TOAST.w, y: 0, w: TOAST.w, h: TOAST.h }) { e.broken.push("notification: lost") }
+    if e.full < 24 { e.broken.push("pressure: not there") }
+    e.judges_call()
+    e.judges_game()?
+    e.broken.clone()
+}
+
+/// People saw nothing but the game, and the notification was there all the time.
+priv fn Evening.judges_game(mut e: Evening) needs { std.test.Asserts } fails { wire.x11.Refusal } {
+    let (played, covered) = e.dye.with { mut k => k.playing = false; (k.played, k.covered) }
+    if played < 60 || covered > 0 { e.broken.push("game: covered in $covered of $played pictures") }
+    e.x.asks_manager(PLAYER, "_NET_WM_STATE", [0, e.x.atom("_NET_WM_STATE_FULLSCREEN"), 0, 1, 0])?
+    for _ in 0..SLOW_STEPS { e.steps()? }
+    if !on_wall(e, 0, Rect { x: SCREEN.w - TOAST.w, y: 0, w: TOAST.w, h: TOAST.h }) { e.broken.push("notification: lost") }
+}
+
+test "a game, a chat, a call and a notification keep their promises in one evening on busy monitors" {
+    assert whole_evening(.Nothing)? == []
+}
+
+test "each planted fault breaks the promise that it is about" {
+    let missed: Vec<str> = []
+    for (mishap, promise) in [
+        (Mishap.WrongApp, "input: reply"), (.LostKey, "input: reply"), (.StuckCapture, "input: click on the chat")
+        (.StalledCall, "call: a gap"), (.Leak, "call: other pixels"), (.Stale, "call: a picture is missing")
+        (.ToastInFront, "game: covered"), (.ToastTakesKeys, "input: play under a notification")
+        (.LooseMouse, "input: play again")
+    ] {
+        let broken = whole_evening(mishap)?
+        if !broken.any({ b => b.starts_with(promise) }) { missed.push("${std.text.show(mishap)}: ${std.text.show(broken)}") }
+    }
+    assert missed == []
+}

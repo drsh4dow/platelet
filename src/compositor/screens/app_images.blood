@@ -1,0 +1,110 @@
+namespace screens
+
+/// Why a card cannot show an app's buffer as it is.
+@derive(Copy) struct Unfit { answer: AppAnswer }
+
+/// Makes an app's buffer showable on a monitor that is lit, and tries it without showing it. A refusal changes nothing
+/// on the card.
+fn Cards.offer(mut cs: Cards, output: core.OutputId, fb: core.FbId, buffer: core.DmaBuf) -> AppAnswer needs { std.sys.Clock, CardDriver } {
+    let .Some(i) = cs.find(output) else { return AppAnswer { check: .Later } }
+    let device = cs.heads[i].card
+    let .Some(card) = cs.at(device) else { return AppAnswer { check: .Later } }
+    if !cs.can_take(i) { return AppAnswer { check: .Later } }
+    let plain = opaque(buffer)
+    if !cs.heads[i].route.reads(plain.modifier) { return AppAnswer { check: .Layout } }
+    let raw = match try cs.take_app_image(card, i, plain) { .Ok(made) => made, .Err(Unfit { answer }) => return answer }
+    let tried = try cs.try_out(card, i, raw)
+    if tried is .Err(e) {
+        // It never was on a plane, so nothing can go dark for it.
+        let dropped = cs.calls.timed(std.sys.Clock.now(), try CardDriver.discard(cs.cards.view_linear()[card].card, .Image, raw))
+        cs.freed("an app's picture", dropped)
+        return AppAnswer { check: if e.kind is .Busy | .Paused | .Gone { .Later } else { .Trial }, code: e.code }
+    }
+    cs.images.push(Image { fb, output, raw, app: .Some(Shape.of(buffer)) })
+    AppAnswer {}
+}
+
+/// Whether a flip alone shows a picture on this monitor now.
+fn Cards.can_take(cs: Cards, i: u64) -> bool {
+    let device = cs.heads[i].card
+    cs.heads[i].state == .Lit && !cs.heads[i].unverified && !cs.away.contains(device) && !cs.changed.contains(device)
+}
+
+/// The app says that it covers everything, so what it left in the alpha channel means nothing. Few planes that fill a monitor take one.
+priv fn opaque(b: core.DmaBuf) -> core.DmaBuf {
+    let format = match b.format { 0x34325241 => 0x34325258u32, 0x34324241 => 0x34324258u32, _ => b.format }
+    core.DmaBuf { format, ..b }
+}
+
+/// A driver that lists nothing only takes the plain layout.
+priv fn Route.reads(r: Route, layout: u64) -> bool { if r.layouts.is_empty() { layout == 0 } else { r.layouts.contains(layout) } }
+
+priv fn Cards.take_app_image(mut cs: Cards, card: u64, i: u64, buffer: core.DmaBuf) -> u32 needs { std.sys.Clock, CardDriver } fails { Unfit } {
+    let start = std.sys.Clock.now()
+    let made = try CardDriver.adopt(cs.cards.view_linear()[card].card, buffer, !cs.heads[i].route.layouts.is_empty())
+    let _ = cs.calls.timed(start, if made.is_ok() { .Ok(0u32) } else { .Err(Refusal { kind: .Refused, reason: "" }) })
+    made?
+}
+
+/// The same flip as later, but the card only says whether it could.
+priv fn Cards.try_out(mut cs: Cards, card: u64, i: u64, raw: u32) needs { std.sys.Clock, CardDriver } fails { Refusal } {
+    cs.batch.clear()
+    cs.batch.add(Setting { object: cs.heads[i].route.plane, property: cs.heads[i].route.picture_property, value: raw.to_u64() })?
+    cs.batch.check()
+    cs.calls.timed(std.sys.Clock.now(), try CardDriver.rehearse(cs.cards.view_linear()[card].card, mut cs.batch))?
+}
+
+/// Sends an app's picture. Whatever the card says of it, the monitor stays lit as it is, and its route too.
+fn Cards.commit_app(mut cs: Cards, card: u64, i: u64, image: Image, shape: Shape, frame: Frame, cookie: Cookie) needs { std.sys.Clock, CardDriver } fails { core.ScreenError } {
+    // A frame that waited for its card can come after another program had that. Only our own picture lights it again.
+    if !cs.can_take(i) { fail .Busy }
+    let .Err(e) = try cs.change(card, i, image, frame, cookie) else { return }
+    let output = cs.heads[i].id
+    if e.uncertain {
+        cs.events.push_back(.Unknown { output, submission: cs.heads[i].submission })
+        return
+    }
+    if e.kind is .Busy | .Paused | .Gone { fail e.kind }
+    cs.app_refusal = .Some(AppNote { output, shape, answer: AppAnswer { check: .Flip, code: e.code } })
+    fail .Refused
+}
+
+/// Makes a framebuffer of an app's buffer. The app may be drawing another picture with the same GPU, so nothing
+/// here waits for drawings: its memory gets ready for the display at the first flip, when it is finished.
+fn Card.adopt(c: Card, buffer: core.DmaBuf, with_layout: bool) -> u32 needs { Drm, std.os.Libc, std.Unsafe } fails { Unfit } {
+    if (try c.driver()) is .Ok(driver) {
+        if !rows_fit(driver, buffer) { fail Unfit { answer: AppAnswer { check: .Rows } } }
+        if driver == "nvidia-drm" && belongs_to_intel(buffer.fd) { fail Unfit { answer: AppAnswer { check: .Foreign } } }
+    }
+    let taken = PrimeHandle { fd: buffer.fd.raw() }
+    if (try Drm.take_buffer(c.raw(), TAKE_BUFFER, mut taken)) is .Err(e) { fail Unfit { answer: AppAnswer { check: .Memory, code: e.code } } }
+    match try c.frame_buffer(taken.handle, buffer, with_layout) {
+        .Ok(id) => id
+        .Err(e) => fail Unfit { answer: AppAnswer { check: .Framebuffer, code: e.code } }
+    }
+}
+
+/// NVIDIA's display reads plain rows in steps of 64 bytes, 256 or more, from a multiple of 1024 on. Its driver cuts
+/// other rows without a word (`EvoFlipC3Common` in `nvkms-evo3.c`, 620.85.02), so nothing else would refuse them.
+fn rows_fit(driver: str, b: core.DmaBuf) -> bool {
+    driver != "nvidia-drm" || b.modifier != 0 || b.stride % 64 == 0 && b.stride >= 256 && b.offset % 1024 == 0
+}
+
+/// NVIDIA's display only reads the card's own memory. Its driver makes a framebuffer of any other, and refuses that in
+/// the trial. Asking the kernel whose memory it is costs less. Only Intel's old driver gives its name there, and all
+/// others say `drm`, so the trial still decides about those.
+priv fn belongs_to_intel(fd: events.Lent) -> bool needs { std.os.Libc } {
+    let opened = try std.os.Libc.open("/proc/self/fdinfo/${fd.raw()}", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let .Ok(raw) = opened else { return false }
+    defer std.os.close_quiet(std.os.from_raw(raw))
+    let info: [u8; 512] = [0; 512]
+    let read = try std.os.Libc.read(raw, mut info)
+    let .Ok(count) = read else { return false }
+    from_intel(info[..count.to_u64()])
+}
+
+fn from_intel(info: [u8]) -> bool {
+    let line = std.bytes.of_str("\nexp_name:\ti915\n")
+    for i in 0..info.len() { if i + line.len() <= info.len() && info[i..i + line.len()] == line.view_of() { return true } }
+    false
+}

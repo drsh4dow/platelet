@@ -1,0 +1,262 @@
+namespace platelet
+
+/// The descriptors in an order belong to the thread once it is on the line.
+@derive(bind.Pack) enum ShotOrder {
+    Begin { shot: core.Shot, picture: ShotPicture }
+    Develop { id: core.ShotId, ready: Option<i32> }
+    Publish(core.ShotId)
+    /// The same for an agent, into memory that the main thread keeps too.
+    Fill { id: core.ShotId, memory: i32 }
+    Discard(core.ShotId)
+    Paste { id: core.ShotId, pipe: i32 }
+    Forget(core.ShotId)
+    /// A text for one reader.
+    Text { id: core.ShotId, text: str, pipe: i32 }
+    Trash(core.ShotId)
+}
+
+/// The thread's words. The descriptors in one belong to the main thread, which hears of a file before its `Done`.
+@derive(bind.Pack) enum ShotWord {
+    News(core.ShotNews)
+    Kept(KeptShot)
+}
+
+/// A file that was saved, and its small picture.
+@derive(Copy, bind.Pack) struct KeptShot { id: core.ShotId, file: i32, small: Option<SmallMemory> }
+
+/// A small picture in memory that nobody can change.
+@derive(Copy, bind.Pack) struct SmallMemory { fd: i32, w: u32, h: u32 }
+
+/// A private picture in plain rows.
+@derive(Copy, bind.Pack) struct ShotPicture { fd: i32, format: u32, modifier: u64, w: u32, h: u32, stride: u32, offset: u32 }
+
+fn ShotOrder.drop(o: ShotOrder) needs { std.os.Libc } {
+    let fd = match o { .Begin { picture, .. } => picture.fd, .Develop { ready: .Some(fd), .. } => fd, .Fill { memory, .. } => memory, .Paste { pipe, .. } | .Text { pipe, .. } => pipe, _ => return }
+    std.os.close_quiet(std.os.from_raw(fd))
+}
+
+/// The main thread's end. Its owner never waits, so orders that the line has no room for stay here.
+struct ShotDesk {
+    priv caller: Option<os.Caller> = .None
+    priv waiting: std.VecDeque<ShotOrder> = std.VecDeque.with_capacity<ShotOrder>(8)
+    priv news: std.VecDeque<core.ShotNews> = std.VecDeque.with_capacity<core.ShotNews>(4)
+    /// Until its `Done` was taken.
+    priv current: core.ShotId = core.ShotId {}
+    priv for_agent: bool = false
+    priv announced: bool = false
+    /// The memory for an agent's PNG, ours alone once its shot is `Kept`.
+    priv kept: Option<AgentShot> = .None
+    priv texts: u64 = 0
+    /// The file that was saved last, to open and to show.
+    priv saved: Option<KeptShot> = .None
+    /// Answers that are still to come.
+    priv throwing: std.VecDeque<core.ShotId> = std.VecDeque.with_capacity<core.ShotId>(4)
+}
+
+fn KeptShot.close(k: KeptShot) needs { std.os.Libc } {
+    std.os.close_quiet(std.os.from_raw(k.file))
+    if k.small is .Some(m) { std.os.close_quiet(std.os.from_raw(m.fd)) }
+}
+
+@derive(Copy) priv struct AgentShot { id: core.ShotId, memory: i32, full: bool = false }
+
+priv const SHOT_WORDS: u64 = 4
+
+fn ShotDesk.over(move caller: os.Caller) -> ShotDesk { ShotDesk { caller: .Some(move caller) } }
+
+/// Without the thread there are no screenshots, and nothing else is missing.
+fn start_screenshots() -> std.sync.Mutex<ShotDesk> needs { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc, std.sys.Stdio } {
+    match move (try start_settings_worker(.Screenshots)) {
+        .Ok(caller) => std.sync.Mutex.new(ShotDesk.over(move caller))
+        .Err(e) => {
+            std.sys.Stdio.eprintln("platelet: cannot take screenshots: ${e.message()}. Sign out and in again to retry.")
+            std.sync.Mutex.new(ShotDesk {})
+        }
+    }
+}
+
+/// The line itself stays open for the thread until the process ends.
+fn stop_screenshots(move desk: std.sync.Mutex<ShotDesk>) needs { std.os.Libc } {
+    let d = std.sync.Mutex.into_inner(move desk)
+    while d.waiting.pop_front() is .Some(o) { o.drop() }
+    d.close_kept()
+    d.forget_file()
+}
+
+priv fn ShotDesk.forget_file(mut d: ShotDesk) needs { std.os.Libc } { if d.saved.take() is .Some(k) { k.close() } }
+
+priv fn ShotDesk.send(mut d: ShotDesk, move o: ShotOrder) needs { std.os.Libc } {
+    if d.waiting.is_empty() && d.hand_over(o) { return }
+    // Whoever pastes can ask again. Everything else has to arrive, and there are only a few of those.
+    if o is .Paste { .. } | .Text { .. } || d.caller.is_none() { o.drop() } else { d.waiting.push_back(move o) }
+}
+
+priv fn ShotDesk.hand_over(mut d: ShotDesk, o: ShotOrder) -> bool needs { std.os.Libc } {
+    let .Some(caller) = std.mem.replace(mut d.caller, .None) else { return false }
+    let taken = caller.order(o)
+    d.caller = .Some(move caller)
+    taken
+}
+
+fn ShotDesk.begin(mut d: ShotDesk, shot: core.Shot, image: core.DmaBuf) -> bool needs { std.os.Libc } {
+    if d.current.raw != 0 || !(d.caller is .Some(c) && !c.has_given_up()) { return false }
+    let .Ok(kept) = try os.keep(image.fd) else { return false }
+    d.current = shot.id
+    d.for_agent = shot.target == .Agent
+    d.send(.Begin { shot, picture: ShotPicture { fd: std.os.into_raw(move kept), format: image.format, modifier: image.modifier, w: image.w, h: image.h, stride: image.stride, offset: image.offset } })
+    true
+}
+
+fn ShotDesk.develop(mut d: ShotDesk, id: core.ShotId, ready: Option<events.Lent>) needs { std.os.Libc } {
+    let fence: Option<i32> = .None
+    if ready is .Some(l) {
+        // Nobody could tell when the picture is complete.
+        let .Ok(kept) = try os.keep(l) else { d.send(.Discard(id)); return }
+        fence = .Some(std.os.into_raw(move kept))
+    }
+    d.send(.Develop { id, ready: fence })
+}
+
+fn ShotDesk.publish(mut d: ShotDesk, id: core.ShotId) needs { os.Shm, std.os.Libc } {
+    if !d.for_agent { d.send(.Publish(id)); return }
+    d.close_kept()
+    // Without memory the thread says that there is none.
+    let .Ok(memory) = try os.shared_memory() else { d.send(.Publish(id)); return }
+    d.kept = .Some(AgentShot { id, memory })
+    let .Ok(theirs) = try os.keep(events.Lent.over(memory)) else { d.close_kept(); d.send(.Publish(id)); return }
+    d.send(.Fill { id, memory: std.os.into_raw(move theirs) })
+}
+
+priv fn ShotDesk.close_kept(mut d: ShotDesk) needs { std.os.Libc } {
+    if d.kept.take() is .Some(k) { std.os.close_quiet(std.os.from_raw(k.memory)) }
+}
+
+fn ShotDesk.lend(d: ShotDesk, id: core.ShotId) -> Option<events.Lent> needs { std.os.Libc } {
+    if d.kept is .Some(k) && k.full && k.id == id { .Some(events.Lent.over(k.memory)) } else { .None }
+}
+
+fn ShotDesk.forget(mut d: ShotDesk, id: core.ShotId) needs { std.os.Libc } {
+    if d.kept is .Some(k) && k.id == id { d.close_kept() } else { d.send(.Forget(id)) }
+}
+
+fn ShotDesk.paste(mut d: ShotDesk, id: core.ShotId, pipe: events.Lent) needs { std.os.Libc } {
+    let .Ok(kept) = try os.keep(pipe) else { return }
+    d.send(.Paste { id, pipe: std.os.into_raw(move kept) })
+}
+
+/// Core counts screenshots from one, and never gets here.
+priv const FIRST_TEXT: u64 = 0x8000_0000_0000_0000
+
+fn ShotDesk.write_text(mut d: ShotDesk, text: str, pipe: events.Lent) needs { std.os.Libc } {
+    let .Ok(kept) = try os.keep(pipe) else { return }
+    d.texts += 1
+    d.send(.Text { id: core.ShotId { raw: FIRST_TEXT + d.texts }, text: text.clone(), pipe: std.os.into_raw(move kept) })
+}
+
+fn ShotDesk.show(d: ShotDesk, id: core.ShotId) -> Option<core.SavedShot> needs { std.os.Libc } {
+    let k = d.saved?
+    if k.id != id { return .None }
+    let preview: Option<core.ShotPreview> = if k.small is .Some(m) { .Some(core.ShotPreview { pixels: events.Lent.over(m.fd), w: m.w, h: m.h }) } else { .None }
+    .Some(core.SavedShot { file: events.Lent.over(k.file), preview })
+}
+
+fn ShotDesk.trash(mut d: ShotDesk, id: core.ShotId) needs { std.os.Libc } {
+    if d.saved is .Some(k) && k.id == id && d.caller is .Some(c) && !c.has_given_up() {
+        d.throwing.push_back(id)
+        d.send(.Trash(id))
+    } else { d.news.push_back(.Trashed { id, gone: false }) }
+}
+
+/// A thread that is behind tells by its line that it takes pastes again.
+fn ShotDesk.idle(d: ShotDesk) -> bool { d.current.raw == 0 && d.throwing.is_empty() && d.waiting.is_empty() && !(d.caller is .Some(c) && c.is_behind()) }
+
+fn ShotDesk.list(d: ShotDesk, mut into: os.Listing) {
+    if !d.idle() && d.caller is .Some(c) { c.list("screenshots", mut into) }
+}
+
+fn ShotDesk.hear(mut d: ShotDesk) needs { os.Waiting, std.os.Libc } {
+    if d.idle() { return }
+    let .Some(caller) = std.mem.replace(mut d.caller, .None) else { return }
+    let _ = caller.caught_up()
+    while d.waiting.get(0) is .Some(o) && caller.order(o) { let _ = d.waiting.pop_front() }
+    for _ in 0..SHOT_WORDS {
+        let heard: Option<os.Heard<ShotWord>> = caller.hear()
+        match move heard {
+            .None => break
+            .Some(.Started { .. }) => {}
+            .Some(.Word(.Kept(k))) => { d.forget_file(); d.saved = .Some(k) }
+            .Some(.Word(.News(word))) => {
+                if word is .Trashed { id, gone } {
+                    let _ = d.throwing.pop_front()
+                    if gone && d.saved is .Some(k) && k.id == id { d.forget_file() }
+                }
+                d.news.push_back(move word)
+            }
+            .Some(.Stopped { .. }) => { d.lose(mut caller); break }
+        }
+    }
+    d.caller = .Some(move caller)
+}
+
+/// The thread is gone, and with it every picture that it held.
+priv fn ShotDesk.lose(mut d: ShotDesk, mut caller: os.Caller) needs { std.os.Libc } {
+    while true {
+        let unread: Option<ShotOrder> = caller.unread()
+        let .Some(o) = move unread else { break }
+        o.drop()
+    }
+    while d.waiting.pop_front() is .Some(o) { o.drop() }
+    let told = false
+    for i in 0..d.news.len() { if d.news.get(i) is .Some(.Done { .. }) { told = true } }
+    while d.throwing.pop_front() is .Some(id) { d.news.push_back(.Trashed { id, gone: false }) }
+    if d.current.raw != 0 && !told { d.news.push_back(.Done { id: d.current, result: .Failed(.Stopped) }) }
+}
+
+/// Says once that there is news, until all of it was taken.
+fn ShotDesk.announce(mut d: ShotDesk) -> bool {
+    let first = !d.news.is_empty() && !d.announced
+    if first { d.announced = true }
+    first
+}
+
+fn ShotDesk.take(mut d: ShotDesk) -> Option<core.ShotNews> needs { std.os.Libc } {
+    let next = d.news.pop_front()
+    if next is .Some(.Done { id, .. }) && id == d.current { d.current = core.ShotId {} }
+    if next is .Some(.Done { id, result }) && d.kept is .Some(k) && k.id == id {
+        if result == .Kept { d.kept = .Some(AgentShot { full: true, ..k }) } else { d.close_kept() }
+    }
+    if next.is_none() { d.announced = false }
+    next
+}
+
+/// Screenshots on a thread of their own, which also writes what apps paste. Nothing here reads a pixel or
+/// touches a disk.
+layer LiveScreenshots(desk: view std.sync.Mutex<ShotDesk>): core.Sharing needs { core.Sharing, os.Shm, std.os.Libc } {
+    fn next() -> Option<core.SharingEvent> {
+        if desk.with({ mut d => d.announce() }) { return .Some(.Shot) }
+        core.Sharing.next()
+    }
+    fn begin_shot(shot: core.Shot, image: core.DmaBuf) -> bool { desk.with { mut d => d.begin(shot, image) } }
+    fn develop_shot(id: core.ShotId, ready: Option<events.Lent>) { desk.with { mut d => d.develop(id, ready) } }
+    fn shot_news() -> Option<core.ShotNews> { desk.with { mut d => d.take() } }
+    fn publish_shot(id: core.ShotId) { desk.with { mut d => d.publish(id) } }
+    fn discard_shot(id: core.ShotId) { desk.with { mut d => d.send(.Discard(id)) } }
+    fn paste_shot(id: core.ShotId, pipe: events.Lent) { desk.with { mut d => d.paste(id, pipe) } }
+    fn paste_text(text: str, pipe: events.Lent) { desk.with { mut d => d.write_text(text, pipe) } }
+    fn kept_shot(id: core.ShotId) -> Option<events.Lent> { desk.with { mut d => d.lend(id) } }
+    fn forget_shot(id: core.ShotId) { desk.with { mut d => d.forget(id) } }
+    fn saved_shot(id: core.ShotId) -> Option<core.SavedShot> { desk.with { mut d => d.show(id) } }
+    fn trash_shot(id: core.ShotId) { desk.with { mut d => d.trash(id) } }
+    ..
+}
+
+layer ScreenshotNews(desk: view std.sync.Mutex<ShotDesk>): os.Sources needs { os.Sources, os.Waiting, std.os.Libc } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        desk.with { mut d => d.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        desk.with { mut d => d.hear() }
+    }
+}

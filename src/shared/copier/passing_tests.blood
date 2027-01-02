@@ -1,0 +1,130 @@
+namespace copier
+
+/// A kernel that copies between open files, but only as the test wants. `at` is the first call that it refuses with `code`, or
+/// with 0 bytes if that is 0.
+priv struct Kernel { code: i32 = 0, at: u64 = std.u64.MAX, short: u64 = std.u64.MAX, calls: u64 = 0, passed: u64 = 0, written: u64 = 0 }
+
+priv layer Choosy(move kernel: std.sync.Shared<std.sync.Mutex<Kernel>>): Attached needs { Attached } {
+    fn pass(from: i32, to: i32, at: u64, most: u64) -> u64 fails { std.os.Errno } {
+        let (refused, code, short) = kernel.with_mutex { mut k => { k.calls += 1; (k.calls >= k.at, k.code, k.short) } }
+        if refused { if code == 0 { return 0 }; fail std.os.Errno { code } }
+        let got = Attached.pass(from, to, at, std.num.min(most, short))?
+        kernel.with_mutex { mut k => { k.passed += got } }
+        got
+    }
+    ..
+}
+
+/// Counts what this process writes itself.
+priv layer Counted(move kernel: std.sync.Shared<std.sync.Mutex<Kernel>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { kernel.with_mutex { mut k => { k.written += bytes.len() } }; std.sys.Fs.write_at(fd, at, bytes)? }
+    ..
+}
+
+/// Not a round number, and more than two pieces.
+priv const SIZE: u64 = 2 * PIECE + 12_345
+
+/// Copies one file of `SIZE` bytes, and returns what the kernel and this process did of it.
+priv fn copied_by(move wanted: Kernel) -> Kernel needs { std.sys.Env, std.sys.Fs, Attached, std.os.Libc } fails { std.sys.IoError } {
+    let dir = scratch("passing")?
+    let root = dir.path().clone()
+    defer { let _ = try dir.close() }
+    folders_in(root)?
+    let text = Vec.filled<u8>(SIZE, 0)
+    for i in 0..text.len() { text[i] = (i * 31 % 251).to_u8() }
+    std.sys.Fs.write_atomic("$root/from/a", text)?
+    let kernel = std.sync.Shared.new_mutex(move wanted)
+    let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/a")], into: path("$root/into") })
+    let end = provide { NoRenames, Choosy(kernel.share()), Counted(kernel.share()) } { provide { Exact } { drive(mut c, root) } }
+    let r = c.report()
+    c.close()
+    let k = kernel.with_mutex { mut k => std.mem.replace(mut k, Kernel {}) }
+    std.sync.Shared.release_mutex(move kernel)
+    assert end is .Over && r.failed == 0 && r.items == transfers.Count { done: 1, total: 1 } && r.bytes == transfers.Count { done: SIZE, total: SIZE }
+    assert std.bytes.eq(std.sys.Fs.read("$root/into/a")?, text)
+    k
+}
+
+test "the kernel copies a file, and nothing of it comes through this process" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let k = copied_by(Kernel {})?
+        assert k.passed == SIZE && k.written == 0
+        // It may stop where it likes.
+        let short = copied_by(Kernel { short: 100_001 })?
+        assert short.passed == SIZE && short.written == 0
+    }
+}
+
+test "whatever the kernel refuses is copied by this process, from where the kernel stopped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        // EXDEV, EINVAL, ENOSYS, EOPNOTSUPP, EPERM, EIO, ENOSPC, and an answer of nothing.
+        for code in [18i32, 22, 38, 95, 1, 5, 28, 0] {
+            let first = copied_by(Kernel { code, at: 1 })?
+            assert first.calls == 1 && first.passed == 0 && first.written == SIZE
+            let later = copied_by(Kernel { code, at: 3, short: 70_000 })?
+            assert later.calls == 3 && later.passed == 140_000 && later.written == SIZE - 140_000
+        }
+    }
+}
+
+/// A drive that says yes to everything at once, or needs `took_ns` for each call from the one with number `slow_from`.
+priv struct Pace { took_ns: u64, slow_from: u64 = std.u64.MAX, slow_ns: u64 = 0, asked: Vec<u64> = [] }
+
+priv layer Paced(move pace: std.sync.Shared<std.sync.Mutex<Pace>>): Traits needs { Traits, std.sys.Fs } {
+    fn pass_on(_source: std.os.Fd, copy: std.os.Fd, at: u64, most: u64) -> Passed {
+        if (try std.sys.Fs.truncate(copy, at + most)).is_err() { return Passed {} }
+        pace.with_mutex { mut p => { p.asked.push(most); Passed { bytes: most, took_ns: if p.asked.len() >= p.slow_from { p.slow_ns } else { p.took_ns } } } }
+    }
+    ..
+}
+
+/// How much is asked for at once while a file of `size` bytes is copied that has nothing in it.
+priv fn asked_for(size: u64, pace: Pace) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, Attached, std.os.Libc } fails { std.sys.IoError } {
+    let dir = scratch("pace")?
+    let root = dir.path().clone()
+    defer { let _ = try dir.close() }
+    folders_in(root)?
+    let file = std.sys.Fs.open("$root/from/a", .CreateNew)?
+    let made = try std.sys.Fs.truncate(file, size)
+    std.sys.Fs.close_quiet(move file)
+    made?
+    let paces = std.sync.Shared.new_mutex(pace.clone())
+    let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/a")], into: path("$root/into") })
+    let end = provide { NoRenames, Exact } { provide { Paced(paces.share()) } { drive(mut c, root) } }
+    let r = c.report()
+    c.close()
+    let asked = paces.with_mutex { mut p => p.asked.clone() }
+    std.sync.Shared.release_mutex(move paces)
+    assert end is .Over && r.bytes.done == size && std.sys.Fs.stat("$root/into/a")?.len == size
+    asked
+}
+
+priv const MIB: u64 = 1 << 20
+
+test "a file that a drive clones at once takes few calls, and one that it copies stays easy to stop" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        // 100 GiB that share their blocks.
+        let cloned = asked_for(100 * 1024 * MIB, Pace { took_ns: 5_000 })?
+        assert cloned.len() < 150 && cloned[0] == MIB && cloned.all({ n => n <= 1024 * MIB })
+        // Another drive of the same kind may have to write.
+        let slowed = asked_for(200 * MIB, Pace { took_ns: 5_000, slow_from: 3, slow_ns: 400_000_000 })?
+        assert slowed[0..5] == [MIB, 2 * MIB, 4 * MIB, MIB, MIB]
+        // Copied in memory, as fast as that can be, and to be written later.
+        assert asked_for(50 * MIB, Pace { took_ns: 80_000 })?.all({ n => n == MIB })
+    }
+}
+
+test "a file that says it is empty and isn't, as those of the kernel, is told and never becomes an empty copy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native } {
+        let dir = scratch("proc")?
+        let root = dir.path().clone()
+        defer { let _ = try dir.close() }
+        folders_in(root)?
+        assert std.sys.Fs.stat("/proc/version")?.len == 0 && !std.sys.Fs.read("/proc/version")?.is_empty()
+        let c = Copy.new(ID, transfers.Order { sources: [path("/proc/version")], into: path("$root/into") })
+        let _ = provide { NoRenames, Exact } { drive(mut c, root) }
+        let r = c.report()
+        c.close()
+        assert r.items.done == 0 && r.failures.len() == 1 && r.failures[0].why == .Changed && seen("$root/into")?.is_empty()
+    }
+}

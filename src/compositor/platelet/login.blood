@@ -1,10 +1,11 @@
 namespace platelet
 
-const USAGE_LOGIN: str = "usage: platelet login
+const USAGE_LOGIN: str = "usage: platelet login [--ignore-display-layouts]
        platelet login --end-session
        platelet login --verify DIR
 
 Starts the desktop on this screen, and lasts until it ends. Login managers run this. From another terminal, --end-session stops Platelet even if frozen. Unsaved work may be lost.
+--ignore-display-layouts starts every monitor upright at 100%, whatever the settings say.
 --verify checks the files in a saved set before ./install.sh restore DIR."
 
 /// The unit that runs the desktop, and what it reads from the person's runtime folder.
@@ -14,6 +15,8 @@ const TARGET: str = "graphical-session.target"
 const FOLDER: str = "platelet"
 const LOGIN_FILE: str = "login.env"
 const DISPLAY_FILE: str = "display.env"
+/// Set for one login, because the unit starts the desktop without arguments of its own.
+const IGNORE_LAYOUTS: str = "PLATELET_IGNORE_DISPLAY_LAYOUTS"
 
 /// Where the journal takes messages from programs that systemd did not start.
 priv const JOURNAL: str = "/run/systemd/journal/socket"
@@ -21,13 +24,21 @@ priv const JOURNAL: str = "/run/systemd/journal/socket"
 /// Hands this login session to `UNIT`, then goes on as the `systemctl` that waits for its end. So the login
 /// manager sees when the desktop ends, and how.
 fn login(arguments: [str]) -> u8 needs { os.Datagrams, os.Programs, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if arguments.len() == 1 && arguments[0] == "--keep" {
+        let damaged = keep_set(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "") catch { Broken { reason } => { std.sys.Stdio.eprintln("platelet: $reason"); return 1 } }
+        if !damaged.is_empty() { std.sys.Stdio.eprintln("platelet: ${damage_report(damaged)}") }
+        return 0
+    }
     if arguments.len() == 1 && arguments[0] == "--cleanup" { return cleanup() }
     if arguments.len() == 1 && arguments[0] == "--end-session" { return end_session() }
     if arguments.len() == 2 && arguments[0] == "--verify" && !arguments[1].is_empty() {
-        try { check_payload(arguments[1])? } catch { Broken { reason } => { std.sys.Stdio.eprintln("platelet: $reason"); return 1 } }
-        return 0
+        let damaged = check_payload(arguments[1], { _, _ => .Ok(()) }) catch { Broken { reason } => { std.sys.Stdio.eprintln("platelet: $reason"); return 1 } }
+        if damaged.is_empty() { return 0 }
+        std.sys.Stdio.eprintln("platelet: Missing or changed in this saved set: ${std.text.join(damaged, ", ")}")
+        return 1
     }
-    if !arguments.is_empty() {
+    let ignoring = arguments.len() == 1 && arguments[0] == "--ignore-display-layouts"
+    if !arguments.is_empty() && !ignoring {
         std.sys.Stdio.eprintln(USAGE_LOGIN)
         return 2
     }
@@ -39,11 +50,11 @@ fn login(arguments: [str]) -> u8 needs { os.Datagrams, os.Programs, std.os.Libc,
         }
         let turn = take_turn(folder)?
         defer std.os.close_quiet(move turn)
-        let pin = installed(true)?
+        let (pin, _) = installed()?
         defer std.os.close_quiet(move pin)
         only_desktop(session, folder)?
         check_units()?
-        hand_over(folder)?
+        hand_over(folder, ignoring)?
         // Reaching a structured exit here means exec failed. A successful exec leaves the file to the service.
         defer { let _ = std.sys.Fs.remove("$folder/$FOLDER/$LOGIN_FILE") ?? () }
         let _ = os.Programs.become(c"/usr/bin/systemctl", c"systemctl", c"--user", c"start", c"--wait", c"platelet.service", 0)?
@@ -73,7 +84,7 @@ fn take_turn(folder: str) -> std.os.Fd needs { std.os.Libc } fails { Broken } {
 
 /// Checks that the desktop can start, clears away the last one, and leaves in `folder` what ours should know
 /// of this login.
-fn hand_over(folder: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Broken } {
+fn hand_over(folder: str, ignore_layouts: bool = false) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Broken } {
     // One user has one graphical session: both would share the portal and the variables of new apps.
     let query: Vec<str> = ["show", "--all", "--property=Id,LoadState,ActiveState,Job", UNIT.clone()]
     for name in SESSION_TARGETS[1..] { query.push(name.clone()) }
@@ -92,7 +103,9 @@ fn hand_over(folder: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fai
             if problem.kind != .NotFound { fail problem }
         }
         let file = std.sys.AtomicFile.create(path, 0o600)?
-        let written = try file.write_all(std.bytes.of_str(login_variables(std.sys.Env.vars())))
+        let variables = login_variables(std.sys.Env.vars())
+        if ignore_layouts { variables.push("$IGNORE_LAYOUTS=\"1\"\n") }
+        let written = try file.write_all(std.bytes.of_str(variables))
         if written is .Err(e) {
             file.abort()
             fail e
@@ -153,29 +166,36 @@ const DESKTOP_MARKS: [str; 29] = [
 
 /// Takes the listed desktop variables from what new apps get. dbus-broker starts them with what systemd has. dbus-daemon has
 /// variables of its own, which can be emptied but not taken away, and it hands what it is told on to systemd.
-fn forget_marks(names: [str]) needs { std.sys.Process } fails { Broken } {
-    // Always try systemd last, even if the bus failed after forwarding an update.
-    let cleared = try forget_bus(names)
+fn forget_marks(names: [str], hook: Option<StopHook> = .None) needs { std.sys.Process } fails { Broken } {
+    // The bus can fail after forwarding an update. Still withdraw the
+    // manager's copy if this invocation owns it.
+    let bus = try systemctl(["show", "--property=Id", "dbus.service"])
+    let cleared: Result<(), Broken> = match bus {
+        .Ok(text) if !text.contains("broker") => {
+            if hook is .Some(h) { h.check()? }
+            try forget_bus(names)
+        }
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(Broken { reason: e.reason.clone() })
+    }
     let forget: Vec<str> = ["unset-environment"]
     for name in names { forget.push(name.clone()) }
+    if hook is .Some(h) { h.check()? }
     let _ = systemctl(forget)?
     if cleared is .Err(e) { fail e }
 }
 
 priv fn forget_bus(names: [str]) needs { std.sys.Process } fails { Broken } {
-    // A bus that nobody has used yet does not run, but its unit has the name of the program.
-    if !systemctl(["show", "--property=Id", "dbus.service"])?.contains("broker") {
-        let empty = std.sys.command("/usr/bin/dbus-update-activation-environment")
-        empty.timeout_ns = 5_000_000_000
-        empty.args = ["$name=" for name in names]
-        // Takes the same way as what dbus-daemon hands on, so when it is answered that has arrived.
-        let arrived = std.sys.command("/usr/bin/busctl")
-        arrived.timeout_ns = 5_000_000_000
-        arrived.args = ["--user", "--quiet", "call", "org.freedesktop.systemd1", "/", "org.freedesktop.DBus.Peer", "Ping"]
-        for step in [empty, arrived] {
-            let done: Option<std.sys.Output> = try std.sys.Process.run(step)
-            if done.is_none() { fail Broken { reason: "Cannot clear D-Bus activation variables: ${step.program} failed" } }
-        }
+    let empty = std.sys.command("/usr/bin/dbus-update-activation-environment")
+    empty.timeout_ns = 5_000_000_000
+    empty.args = ["$name=" for name in names]
+    // Takes the same way as what dbus-daemon hands on, so when it is answered that has arrived.
+    let arrived = std.sys.command("/usr/bin/busctl")
+    arrived.timeout_ns = 5_000_000_000
+    arrived.args = ["--user", "--quiet", "call", "org.freedesktop.systemd1", "/", "org.freedesktop.DBus.Peer", "Ping"]
+    for step in [empty, arrived] {
+        let done: Option<std.sys.Output> = try std.sys.Process.run(step)
+        if done.is_none() { fail Broken { reason: "Cannot clear D-Bus activation variables: ${step.program} failed" } }
     }
 }
 

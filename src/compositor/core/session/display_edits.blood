@@ -1,0 +1,154 @@
+namespace core
+
+fn is_plain(all: settings.Table<settings.Connector, settings.Monitor>) -> bool {
+    !all.entries.any({ entry => entry.1.turn != .Upright || entry.1.scale != 100 || entry.1.mode.is_some() })
+}
+
+fn make_plain(mut all: settings.Table<settings.Connector, settings.Monitor>) {
+    for entry in mut all.entries { entry.1.turn = .Upright; entry.1.scale = 100; entry.1.mode = .None }
+}
+
+/// A monitor section also owns wallpaper and workspace preferences. Carry
+/// those forward when substituting the verified turn and scale.
+priv fn use_geometry(mut into: settings.Table<settings.Connector, settings.Monitor>, source: settings.Table<settings.Connector, settings.Monitor>) {
+    let i: u64 = 0
+    while i < into.entries.len() {
+        let from = settings.geometry_of(source, into.entries[i].0.name)
+        into.entries[i].1.turn = from.turn
+        into.entries[i].1.scale = from.scale
+        into.entries[i].1.mode = from.mode
+        into.entries[i].1.place = from.place
+        if into.entries[i].1 == (settings.Monitor {}) { let _ = into.entries.try_remove(i) } else { i += 1 }
+    }
+    for (key, _) in source.entries {
+        if into.get(key).is_none() { settings.set_geometry(mut into, key.name, settings.geometry_of(source, key.name)) }
+    }
+}
+
+priv fn includes_geometry(a: settings.Table<settings.Connector, settings.Monitor>, b: settings.Table<settings.Connector, settings.Monitor>) -> bool {
+    !b.entries.any({ entry => settings.geometry_of(a, entry.0.name) != settings.geometry_of(b, entry.0.name) })
+}
+
+fn same_geometry(a: settings.Table<settings.Connector, settings.Monitor>, b: settings.Table<settings.Connector, settings.Monitor>) -> bool {
+    includes_geometry(a, b) && includes_geometry(b, a)
+}
+
+/// Why a layout is not even tried. A busy display may take it later.
+@derive(Copy, Eq, Show) enum DisplayObstacle { Repeated, Busy, Unusable, NotOffered }
+
+fn DisplayObstacle.finding(o: DisplayObstacle) -> settings.Finding {
+    let (problem, fix) = match o {
+        .Repeated => ("This display layout was given up before, so it is not tried again by itself.", "Choose another layout. To try this one again, save the settings without it first.")
+        .Busy => ("The display layout was not applied, because a monitor cannot change safely now.", "Save again in a moment.")
+        .Unusable => ("The display layout was not applied. No connected monitor could show it and ask about it.", "Check the connected monitors and choose a smaller scale.")
+        .NotOffered => ("The display layout was not applied, because a monitor doesn't offer this mode.", "Run `platelet probe` to list its modes.")
+    }
+    settings.Finding { setting: "monitors", problem: problem.clone(), fix: fix.clone() }
+}
+
+priv fn Core.obstacle(c: Core, chosen: settings.Settings) -> Option<DisplayObstacle> {
+    if c.repeats(chosen.monitors, .None) { return .Some(.Repeated) }
+    if c.display.recovery.busy() || c.display_blocked() { return .Some(.Busy) }
+    if !c.monitors.offer(chosen) { return .Some(.NotOffered) }
+    if !c.monitors.fits(chosen, c.display.question.art) { return .Some(.Unusable) }
+    if !c.monitors.can_turn(chosen) { return .Some(.Busy) }
+    .None
+}
+
+/// Prepare recovery during adoption, before any geometry is published.
+/// Deadline and failure delivery then only swap ownership, even if a
+/// workspace edit arrived during the trial. An obstacle leaves `chosen`
+/// with the projection in effect and every other preference.
+fn Core.prepare_display(mut c: Core, mut chosen: settings.Settings, now_ns: u64) -> Option<DisplayObstacle> {
+    c.display.requested = chosen.monitors.clone()
+    c.display.asked_for()
+    c.defer_absent(mut chosen)
+    let changes = !same_geometry(c.settings.monitors, chosen.monitors)
+    let obstacle: Option<DisplayObstacle> = if changes || c.display.trial.is_none() && c.repeats(c.display.requested, .None) { c.obstacle(chosen) } else { .None }
+    // Asking for the previous layout again is the way back, not another trial.
+    let back = c.display.trial.is_some() && changes && !c.display_blocked() && same_geometry(chosen.monitors, c.display.previous)
+    // Another edit during a trial leaves its layout on record until somebody keeps it.
+    if !(obstacle is .Some(.Repeated)) && (changes || c.display.trial.is_none()) { c.display.forgive() }
+    if back || obstacle.is_some() {
+        c.display.revert(.Replaced)
+        use_geometry(mut chosen.monitors, c.settings.monitors)
+    }
+    let started = changes && !back && obstacle.is_none()
+    let baseline = c.display.trial.is_some() || c.display.recovery is .Waiting(_)
+    if baseline || started {
+        let backup = chosen.monitors.clone()
+        use_geometry(mut backup, if baseline { c.display.previous } else { c.settings.monitors })
+        c.display.previous = move backup
+    }
+    if started { c.begin_trial(chosen, now_ns) }
+    c.display.obstacle = if back { .None } else { obstacle }
+    c.display.obstacle
+}
+
+/// The file asks for what is in effect. That ends the wait for any other
+/// layout, and a person can then ask for a given up one again.
+fn Core.request_shown_layout(mut c: Core) {
+    c.display.requested = c.settings.monitors.clone()
+    c.display.obstacle = .None
+    c.display.asked_for()
+    c.display.untried.clear()
+    if !c.repeats(c.display.requested, .None) { c.display.forgive() }
+}
+
+/// A second trial replaces the question and keeps the last verified layout.
+priv fn Core.begin_trial(mut c: Core, chosen: settings.Settings, now_ns: u64) {
+    c.monitors.changing(chosen, mut c.display.changed)
+    if c.display.changed.is_empty() { return }
+    c.record_refusals(chosen)
+    c.display.last += 1
+    c.display.question.reset()
+    c.display.question.held = c.agency.physical.held()
+    c.display.recovery = .Settled
+    let trial = DisplayTrial { id: c.display.last, until_ns: now_ns.saturating_add(TRIAL_NS) }
+    c.display.trial = .Some(trial)
+    c.display.becomes(.Trying(trial))
+}
+
+/// A monitor that is away keeps its old projection until it can be asked about. Its place changes at once, as
+/// nobody can see that.
+priv fn Core.defer_absent(mut c: Core, mut chosen: settings.Settings) {
+    c.display.untried.clear()
+    for (key, _) in c.display.requested.entries { c.defer(mut chosen, key.name) }
+    // A section left out asks for the plain projection.
+    for (key, _) in c.settings.monitors.entries { if c.display.requested.get(key).is_none() { c.defer(mut chosen, key.name) } }
+}
+
+priv fn Core.defer(mut c: Core, mut chosen: settings.Settings, connector: str) {
+    let (now, next) = (settings.geometry_of(c.settings.monitors, connector), settings.geometry_of(c.display.requested, connector))
+    if (settings.DisplayGeometry { place: now.place, ..next }) == now || c.monitors.has(connector) { return }
+    c.display.untried.push(connector.clone())
+    settings.set_geometry(mut chosen.monitors, connector, settings.DisplayGeometry { place: next.place, ..now })
+}
+
+/// Start the latest request, as after its monitor arrived.
+fn Core.try_requested(mut c: Core, now_ns: u64) -> bool needs { Clients, Sharing } {
+    let chosen = c.settings.clone()
+    let requested = c.display.requested.clone()
+    use_geometry(mut chosen.monitors, requested)
+    let obstacle = c.prepare_display(mut chosen, now_ns)
+    // Keep the exact request, not one that lost its other preferences.
+    c.display.requested = move requested
+    c.settings.monitors = move chosen.monitors
+    if obstacle.is_some() || c.display.trial.is_none() { return false }
+    c.apply_display()
+    true
+}
+
+/// A person asks for the given up layout again. It is checked against the
+/// current monitors and gets a trial of its own.
+pub fn Core.retry_display(mut c: Core, now_ns: u64) -> bool needs { Clients, Sharing } {
+    c.check_display(now_ns)
+    c.display.asked_for()
+    if c.display.trial.is_some() { return false }
+    let refusals = std.mem.replace(mut c.display.refusals, [])
+    let ignored = std.mem.replace(mut c.display.ignored, .None)
+    if c.try_requested(now_ns) { return true }
+    c.display.refusals = move refusals
+    c.display.ignored = move ignored
+    false
+}

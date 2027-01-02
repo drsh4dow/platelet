@@ -1,0 +1,308 @@
+namespace platelet
+
+/// What other programs of this user asked for through `desk_link.Openings`: a terminal in a folder, files in apps, or a page
+/// of Settings. A thread looks at the folder, the files and the apps first, because their disk may never answer. Then Core
+/// starts everything with what else it starts.
+struct OpeningOwner { lines: Vec<LookLine> = [], next: u64 = 0, calls: u64 = 0, rows: Vec<OpeningRow> = [] }
+
+/// A thread that looks at one thing after the other. `since` is when it got the one that it is at.
+struct LookLine { caller: os.Caller, since: Option<u64> = .None }
+
+struct OpeningRow {
+    number: u64
+    what: desk_link.Opening
+    /// Who asked, or 0.
+    process: i32 = 0
+    stage: OpeningStage = .Looking
+    since_ns: u64 = 0
+    parts: Vec<OpeningPart> = [OpeningPart {}]
+    calls: Vec<RowCall> = []
+    lacks: desk_link.Undelivered = desk_link.Undelivered {}
+}
+
+/// What is looked up on its own: the files of one app, or all of a request without files. `items` are its files, as bits.
+@derive(Copy) struct OpeningPart { items: u32 = 0, stage: PartStage = .Waiting }
+
+@derive(Copy, Eq, Show) enum PartStage { Waiting, Asked, Known }
+
+struct RowCall { number: u64, call: core.DocumentCall, stage: CallStage = .Waiting }
+
+@derive(Copy, Eq, Show) enum CallStage { Waiting, Handed, Over }
+
+@derive(Copy, Eq, Show) enum OpeningStage {
+    /// Not everything is known yet. Core gets the calls that are.
+    Looking
+    /// It is a folder, and Core may start.
+    Ready
+    /// Core is at it.
+    Starting
+    /// Core gets its calls, one after the other for each app.
+    Handing
+    Over(desk_link.Opened)
+}
+
+@derive(Eq, Show, bind.Pack) struct OpeningQuestion { number: u64, part: u64 = 0, first: u32 = 0, what: desk_link.Opening }
+
+/// Requests of all programs that are under way, and how many finished ones are remembered.
+priv const MOST_UNDER_WAY: u64 = 8
+const MOST_OVER: u64 = 16
+/// Whoever asked stops waiting soon after this, so nothing may start any more.
+const LAST_START_NS: u64 = 50_000_000_000
+/// A disk that takes longer than this can be one that never answers. What else there is to open gets a thread of its own.
+const SLOW_LOOK_NS: u64 = 1_000_000_000
+const MOST_LOOKERS: u64 = 4
+
+bundle Lookers = { SettingsThread, os.Memory, os.Slots, os.Pairs, os.Threads, std.os.Libc }
+
+fn opening_owner() -> std.sync.Mutex<OpeningOwner> needs { Lookers } {
+    let o = OpeningOwner {}
+    o.start_looker()
+    std.sync.Mutex.new(move o)
+}
+
+priv fn OpeningOwner.start_looker(mut o: OpeningOwner) needs { Lookers } {
+    if move (try start_settings_worker(.Openings)) is .Ok(caller) { o.lines.push(LookLine { caller: move caller }) }
+}
+
+priv fn OpeningRow.is_over(r: OpeningRow) -> bool { r.stage is .Over(_) }
+
+fn OpeningOwner.open(mut o: OpeningOwner, what: desk_link.Opening, process: i32 = 0) -> u64 fails { desk_link.Opened } {
+    if !what.is_good() { fail if what is .Terminal { .. } { desk_link.Opened.NoFolder } else { desk_link.Opened.Refused } }
+    if o.lines.is_empty() || o.next == std.u64.MAX || o.rows.count({ r => !r.is_over() }) >= MOST_UNDER_WAY { fail .Refused }
+    if o.rows.count({ r => r.is_over() }) >= MOST_OVER && o.rows.find_index({ r => r.is_over() }) is .Some(i) { let _ = o.rows.try_remove(i) }
+    o.next += 1
+    o.rows.push(OpeningRow { number: o.next, what: what.clone(), process, since_ns: std.perf.now_ns(), parts: parts_of(what) })
+    o.next
+}
+
+fn OpeningOwner.opened(o: OpeningOwner, request: u64) -> desk_link.Opened {
+    for r in o.rows { if r.number == request { return if r.stage is .Over(result) { result } else { .Pending } } }
+    .Uncertain
+}
+
+priv fn parts_of(what: desk_link.Opening) -> Vec<OpeningPart> {
+    let .Documents { groups } = what else { return [OpeningPart {}] }
+    let (all, first): (Vec<OpeningPart>, u32) = ([], 0)
+    for g in groups {
+        let count = g.paths.len().to_u32()
+        all.push(OpeningPart { items: (std.u32.MAX >> (32 - count)) << first })
+        first += count
+    }
+    all
+}
+
+priv fn OpeningRow.question(r: OpeningRow, part: u64) -> OpeningQuestion {
+    let .Documents { groups } = r.what else { return OpeningQuestion { number: r.number, what: r.what.clone() } }
+    let first: u32 = 0
+    for g in groups[..part] { first += g.paths.len().to_u32() }
+    OpeningQuestion { number: r.number, part, first, what: .Documents { groups: [groups[part].clone()] } }
+}
+
+/// The row and the part that somebody has to look at next.
+priv fn OpeningOwner.unasked(o: OpeningOwner) -> Option<(u64, u64)> {
+    for i in 0..o.rows.len() {
+        if o.rows[i].stage != .Looking { continue }
+        if o.rows[i].parts.find_index({ p => p.stage == .Waiting }) is .Some(k) { return .Some((i, k)) }
+    }
+    .None
+}
+
+/// Each thread looks at one thing, and wakes us for its answer. A time wakes us for those that never come.
+fn OpeningOwner.list(mut o: OpeningOwner, mut into: os.Listing, now: u64) needs { Lookers } {
+    o.expire(now)
+    while o.unasked() is .Some((i, k)) {
+        let free = o.lines.find_index({ l => l.since.is_none() && !l.caller.is_behind() })
+        if free is .Some(at) {
+            if !o.lines[at].caller.order(o.rows[i].question(k)) { continue }
+            o.lines[at].since = .Some(now)
+            o.rows[i].parts[k].stage = .Asked
+            continue
+        }
+        let slow: u64 = 0
+        for l in o.lines { slow = std.num.max(slow, (l.since ?? now).saturating_add(SLOW_LOOK_NS)) }
+        if o.lines.is_empty() || o.lines.len() >= MOST_LOOKERS { break }
+        if now < slow { into.wake_at("a slow look at what to open", slow, o.next); break }
+        let before = o.lines.len()
+        o.start_looker()
+        if o.lines.len() == before { break }
+    }
+    for l in o.lines { l.caller.list("what to open for another program", mut into) }
+    let due: Option<u64> = .None
+    for r in o.rows { if r.stage is .Looking | .Ready { due = events.sooner(due, .Some(r.since_ns.saturating_add(LAST_START_NS))) } }
+    if due is .Some(at) { into.wake_at("what to open for another program", at, o.next) }
+}
+
+fn OpeningOwner.hear(mut o: OpeningOwner) needs { os.Waiting, std.os.Libc } {
+    let i: u64 = 0
+    while i < o.lines.len() {
+        if o.lines[i].caller.is_behind() { let _ = o.lines[i].caller.caught_up() }
+        let heard: Option<os.Heard<OpeningAnswer>> = o.lines[i].caller.hear()
+        match move heard {
+            .Some(.Stopped { .. }) => { let _ = o.lines.try_remove(i); o.lost_looker() }
+            .Some(.Word(answer)) => { if !(answer.found is .Call(_)) { o.lines[i].since = .None }; o.found(move answer) }
+            .Some(.Started { .. }) => {}
+            .None => i += 1
+        }
+    }
+}
+
+/// Nothing was started for what is still to be looked at, and nobody knows what the lost thread was at.
+priv fn OpeningOwner.lost_looker(mut o: OpeningOwner) { for r in mut o.rows { if r.stage == .Looking { r.give_up() } } }
+
+/// Whoever asked gives up soon, so nothing may start any more.
+priv fn OpeningOwner.expire(mut o: OpeningOwner, now: u64) {
+    for r in mut o.rows { if r.stage is .Looking | .Ready && now.saturating_sub(r.since_ns) >= LAST_START_NS { r.give_up() } }
+}
+
+/// What nobody looked at yet was never sent.
+priv fn OpeningRow.give_up(mut r: OpeningRow) {
+    if !(r.what is .Documents { .. }) { r.stage = .Over(.Refused); return }
+    for p in mut r.parts { if p.stage != .Known { r.lacks.failed |= p.items; p.stage = .Known } }
+    r.stage = .Handing
+    r.drop_waiting(.None)
+}
+
+fn OpeningOwner.found(mut o: OpeningOwner, move answer: OpeningAnswer) {
+    let .Some(i) = o.rows.find_index({ r => r.number == answer.number && r.stage == .Looking }) else { return }
+    match move answer.found {
+        .Folder(problem) => { o.rows[i].stage = if problem is .Some(why) { .Over(why) } else { .Ready } }
+        .Call(call) => { o.calls += 1; o.rows[i].calls.push(RowCall { number: o.calls, call: call.to_core() }) }
+        .Files(lacks) => o.rows[i].knows(answer.part, lacks)
+        .NoApp => { o.rows[i].stage = .Over(.NoApp) }
+    }
+}
+
+priv fn OpeningRow.knows(mut r: OpeningRow, part: u64, lacks: desk_link.Undelivered) {
+    if part >= r.parts.len() { return }
+    r.parts[part].stage = .Known
+    r.lacks.missing |= lacks.missing
+    r.lacks.unread |= lacks.unread
+    r.lacks.failed |= lacks.failed
+    if r.parts.any({ p => p.stage != .Known }) { return }
+    r.stage = .Handing
+    r.settle()
+}
+
+/// The folder that Core starts a terminal in now.
+fn OpeningOwner.ready(mut o: OpeningOwner, now: u64) -> Option<str> {
+    o.expire(now)
+    let i = o.rows.find_index({ r => r.stage == .Ready })?
+    o.rows[i].stage = .Starting
+    o.rows[i].folder()
+}
+
+priv fn OpeningRow.folder(r: OpeningRow) -> Option<str> {
+    let .Terminal { folder } = r.what else { return .None }
+    (try std.text.from_utf8_slice(folder)).ok()
+}
+
+/// What became of that.
+fn OpeningOwner.finish(mut o: OpeningOwner, delivery: core.Delivery) {
+    let result: desk_link.Opened = match delivery {
+        .Pending => return
+        .Sent => .Started
+        .Refused(.NoFolder) => .NoFolder
+        .Refused(.NotText) => .NotText
+        .Refused(.NoProgram) | .Failed(.NoTerminal) => .NoTerminal
+        .Refused(_) => .Refused
+        .Failed(.NoAnswer) | .Unconfirmed => .Uncertain
+        .Failed(_) => .Failed
+    }
+    for r in mut o.rows { if r.stage == .Starting { r.stage = .Over(result); return } }
+}
+
+/// The next call for Core. An app gets one after the other, so that its files stay in order, and no app waits for another.
+fn OpeningOwner.next_call(mut o: OpeningOwner, now: u64) -> Option<(u64, core.DocumentCall)> {
+    for i in 0..o.rows.len() {
+        if !(o.rows[i].stage is .Looking | .Handing) { continue }
+        if now.saturating_sub(o.rows[i].since_ns) >= LAST_START_NS { o.rows[i].drop_waiting(.None); continue }
+        for k in 0..o.rows[i].calls.len() {
+            if o.rows[i].calls[k].stage != .Waiting { continue }
+            let app = o.rows[i].calls[k].call.app.clone()
+            if o.rows.any({ r => r.calls.any({ c => c.stage == .Handed && c.call.app == app }) }) { continue }
+            o.rows[i].calls[k].stage = .Handed
+            return .Some((o.rows[i].calls[k].number, core.DocumentCall { process: o.rows[i].process, ..o.rows[i].calls[k].call.clone() }))
+        }
+    }
+    .None
+}
+
+/// What became of that.
+fn OpeningOwner.finish_call(mut o: OpeningOwner, number: u64, delivery: core.Delivery) {
+    if delivery == .Pending { return }
+    let .Some(i) = o.rows.find_index({ r => r.calls.any({ c => c.number == number && c.stage == .Handed }) }) else { return }
+    o.rows[i].finish_call(number, delivery)
+}
+
+/// An app that didn't start doesn't get the rest of its files either.
+priv fn OpeningRow.finish_call(mut r: OpeningRow, number: u64, delivery: core.Delivery) {
+    let .Some(k) = r.calls.find_index({ c => c.number == number }) else { return }
+    r.calls[k].stage = .Over
+    let unsure = delivery is .Unconfirmed | .Failed(.NoAnswer)
+    if r.what is .DefaultApp { .. } { r.stage = .Over(if delivery == .Sent { .Started } else if unsure { .Uncertain } else if delivery is .Refused(_) { .Refused } else { .Failed }); return }
+    let (app, items) = (r.calls[k].call.app.clone(), r.calls[k].call.items)
+    if delivery == .Sent { r.settle(); return }
+    if unsure { r.lacks.unsure |= items } else { r.lacks.failed |= items }
+    r.drop_waiting(.Some(app))
+}
+
+/// These were never sent, so they can be sent again without a doubt.
+priv fn OpeningRow.drop_waiting(mut r: OpeningRow, app: Option<str>) {
+    for c in mut r.calls {
+        if c.stage != .Waiting || app is .Some(a) && a != c.call.app { continue }
+        c.stage = .Over
+        r.lacks.failed |= c.call.items
+    }
+    r.settle()
+}
+
+priv fn OpeningRow.settle(mut r: OpeningRow) {
+    if r.stage != .Handing || r.calls.any({ c => c.stage != .Over }) { return }
+    r.calls = []
+    r.stage = .Over(if r.what is .DefaultApp { .. } { .Refused } else if r.lacks == (desk_link.Undelivered {}) { .Started } else { .Partly(r.lacks) })
+}
+
+layer SessionOpenings(owner: view std.sync.Mutex<OpeningOwner>): desk_link.Openings {
+    fn open(what: desk_link.Opening) -> u64 fails { desk_link.Opened } { owner.with { mut o => o.open(what)? } }
+    fn open_for(process: i32, what: desk_link.Opening) -> u64 fails { desk_link.Opened } { owner.with { mut o => o.open(what, process)? } }
+    fn opened(request: u64) -> desk_link.Opened { owner.with { mut o => o.opened(request) } }
+}
+
+layer SessionOpeningsSources(owner: view std.sync.Mutex<OpeningOwner>): os.Sources needs { os.Sources, os.Waiting, Lookers } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        owner.with { mut o => o.list(mut into, std.perf.now_ns()) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        owner.with { mut o => o.hear() }
+    }
+}
+
+/// Core hears of them with its other notices. All of those pass through.
+layer OpeningKeys(owner: view std.sync.Mutex<OpeningOwner>): core.Notices needs { core.Notices } {
+    fn terminal_folder() -> Option<str> { owner.with { mut o => o.ready(std.perf.now_ns()) } }
+    fn terminal_asker() -> i32 { owner.with { mut o => if o.rows.find_index({ r => r.stage == .Starting }) is .Some(i) { o.rows[i].process } else { 0 } } }
+    fn terminal_opened(delivery: core.Delivery) { owner.with { mut o => o.finish(delivery) } }
+    fn next_document() -> Option<(u64, core.DocumentCall)> { owner.with { mut o => o.next_call(std.perf.now_ns()) } }
+    fn document_opened(number: u64, delivery: core.Delivery) { owner.with { mut o => o.finish_call(number, delivery) } }
+    ..
+}
+
+fn folder_problem(path: std.path.OsPath) -> Option<desk_link.Opened> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat_follow_os(path) { .Ok(st) => st, .Err(e) => return .Some(problem_of(e.kind)) }
+    if st.kind != .Dir { return .Some(.NoFolder) }
+    // To start there, a program has to enter it. Looking for `.` in it needs the same right.
+    if (try std.sys.Fs.stat_follow_os(path.join_str("."))) is .Err(e) { return .Some(problem_of(e.kind)) }
+    match move (try std.sys.Fs.open_os(path, .ReadNonBlock)) {
+        .Err(e) => return .Some(problem_of(e.kind))
+        .Ok(fd) => {
+            let opened = try std.sys.Fs.stat_fd(fd)
+            std.sys.Fs.close_quiet(move fd)
+            if !(opened is .Ok(now) && now.kind == .Dir && now.dev == st.dev && now.inode == st.inode) { return .Some(.NoFolder) }
+        }
+    }
+    if (try std.text.from_utf8_slice(path.view_of())).is_err() { .Some(.NotText) } else { .None }
+}
+
+priv fn problem_of(kind: std.sys.IoKind) -> desk_link.Opened { match kind { .Denied | .NotPermitted => .Denied, _ => .NoFolder } }

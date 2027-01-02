@@ -1,0 +1,221 @@
+namespace core
+
+/// The painter leaves the picture in plain rows, which a worker can read.
+const ROWS: u64 = 0
+const CHANGED: str = "The desktop changed before it was ready."
+
+/// Why nothing came of a shot.
+@derive(Copy, Eq, Show) enum ShotEnd { Changed, NoClipboard, Broken(ShotError) }
+
+priv fn ShotEnd.text(e: ShotEnd) -> str { match e { .Changed => CHANGED, .NoClipboard => "There is no clipboard here.", .Broken(error) => error.reason() } }
+
+/// How long pixels that are on their way to the GPU can hold up a screenshot.
+priv const LONGEST_WAIT_NS: u64 = 500_000_000
+
+/// Has the painter begin what was asked for, and gives back what the worker is done with.
+fn Core.advance_shot(mut c: Core, now: u64) needs { Clients, Painter, Sharing } {
+    if c.wished(.Trash) is .Some(s) { Sharing.trash_shot(s.shot) }
+    if c.screenshots.work.clone() is .Some(w) && w.poses() { c.pose_shot(w, now) }
+    if c.screenshots.work.clone() is .Some(w) && w.step == .Over {
+        Painter.disconnect(w.output)
+        c.screenshots.work = .None
+    }
+}
+
+priv fn Core.pose_shot(mut c: Core, w: core.screenshots.Work, now: u64) needs { Clients, Painter, Sharing } {
+    if c.is_incomplete(w) {
+        if w.until == 0 { c.screenshots.work = .Some(core.screenshots.Work { until: now.saturating_add(LONGEST_WAIT_NS), ..w }) }
+        else if now >= w.until { c.stop_shot(.Broken(.Unreadable)) }
+        return
+    }
+    if w.step == .Chosen && !c.connect_shot(w) { return }
+    Painter.image(w.output, 0)
+    if c.screenshots.work.clone() is .Some(made) { c.screenshots.work = .Some(core.screenshots.Work { step: .Making, ..made }) }
+}
+
+priv fn Core.connect_shot(mut c: Core, w: core.screenshots.Work) -> bool needs { Clients, Painter, Sharing } {
+    let .Some(size) = c.shot_size(w) else { c.stop_shot(.Broken(.TooLarge)); return false }
+    Painter.connect(w.output, "screenshot", w.gpu, size.w.to_u32(), size.h.to_u32(), [ROWS])
+    Painter.route(w.output, .Copied(w.gpu))
+    true
+}
+
+/// Whether some of it still lacks pixels on the GPU. A monitor keeps its last image then, but this one has none.
+priv fn Core.is_incomplete(c: Core, w: core.screenshots.Work) -> bool {
+    match w.choice {
+        .Part(_) => c.monitors.all().any({ o => o.id == w.place.output && o.candidates() is .Some(shown) && c.pictures.pending_edit(shown.picture, w.gpu) }) ||
+            core.in_front(c.lock, c.desk, c.panels, w.place.output, { entry => c.pictures.pending_edit(entry.picture, w.gpu) })
+        .Window(s) => c.pictures.pending_edit(s.picture, w.gpu) || w.commit != 0 && !c.pictures.shows_since(c.textures, s.picture, w.commit, w.gpu)
+    }
+}
+
+/// All of the private picture. A window is there twice.
+priv fn Core.shot_size(c: Core, w: core.screenshots.Work) -> Option<core.desk.Size> {
+    let part = c.shot_part(w)?
+    let size = match w.choice {
+        .Part(_) => { let whole = w.place.projection.whole(); core.desk.Size { w: whole.w, h: whole.h } }
+        .Window(_) => core.desk.Size { w: part.w.saturating_mul(2), h: part.h }
+    }
+    if (try check_size(size.w, size.h)).is_ok() { .Some(size) } else { .None }
+}
+
+/// In pixels, from the corner of the private picture.
+priv fn Core.shot_part(c: Core, w: core.screenshots.Work) -> Option<Rect> {
+    match w.choice {
+        .Part(r) => .Some(w.place.projection.project(r).cut(w.place.projection.whole()))
+        .Window(s) => .Some(w.place.projection.alone(c.whole_window(s)?).whole())
+    }
+}
+
+/// From its own corner. The window can be larger than its tile, which cuts it off.
+priv fn Core.whole_window(c: Core, s: core.screenshots.Subject) -> Option<Rect> {
+    let area = c.desk.window(s.window)?.area
+    let shown = c.pictures.shown_size(s.picture)
+    .Some(Rect { x: 0, y: 0, w: std.num.max(area.w, shown.w), h: std.num.max(area.h, shown.h) })
+}
+
+/// True if the answer is about a private picture, and no monitor's.
+fn Core.shot_paint(mut c: Core, e: PaintEvent) -> bool needs { Clients, Painter, Sharing } {
+    let output = match e { .Made { output, .. } | .Drawn { output, .. } | .Failed { output, .. } => output, _ => return false }
+    if output.source() != core.screenshots.SOURCE.to_u64() { return false }
+    let .Some(w) = c.screenshots.work.clone() else { return true }
+    if w.output != output { return true }
+    match e {
+        .Made { .. } if w.step == .Making && c.is_incomplete(w) => c.screenshots.work = .Some(core.screenshots.Work { step: .Posing, ..w })
+        .Made { buffer, .. } if w.step == .Making => c.draw_shot(w, buffer)
+        .Drawn { ready, .. } if w.step == .Drawing => {
+            c.screenshots.work = .Some(core.screenshots.Work { step: .Storing, ..w })
+            Sharing.develop_shot(w.shot, ready)
+        }
+        .Failed { .. } if w.step == .Making && !w.own => {
+            // Without a queue for copies the GPU can still show its own memory.
+            c.screenshots.work = .Some(core.screenshots.Work { own: true, ..w })
+            Painter.route(output, .Own)
+            Painter.image(output, 0)
+        }
+        .Failed { .. } => c.stop_shot(.Broken(.Unreadable))
+        _ => {}
+    }
+    true
+}
+
+priv fn Core.draw_shot(mut c: Core, w: core.screenshots.Work, buffer: DmaBuf) needs { Clients, Painter, Sharing } {
+    let .Some(part) = c.shot_part(w) else { c.stop_shot(.Changed); return }
+    // The painter made the image for the size of that time.
+    if !(c.shot_size(w) is .Some(size) && size.w.to_u32() <= buffer.w && size.h.to_u32() <= buffer.h) { c.stop_shot(.Changed); return }
+    let drawn = match w.choice {
+        .Part(_) => c.draw_screen(w)
+        .Window(s) => c.draw_window(w, s, part)
+    }
+    if !drawn { c.stop_shot(.Broken(.Unreadable)); return }
+    if !Sharing.begin_shot(Shot { id: w.shot, target: w.target(), part, twice: w.choice is .Window(_) }, buffer) { c.stop_shot(.Broken(.Stopped)); return }
+    c.screenshots.stack.sampled(mut c.buffers, w.gpu)
+    c.textures.drawing(w.gpu, c.screenshots.stack.scene)
+    if w.choice is .Window(_) { c.screenshots.stack.repeat_on_white(part.w) }
+    Painter.paint(w.output, 0, c.screenshots.stack.scene, Region.of(Rect { x: 0, y: 0, w: buffer.w.to_i32(), h: buffer.h.to_i32() }))
+    c.screenshots.work = .Some(core.screenshots.Work { step: .Drawing, ..w })
+}
+
+priv fn Core.draw_screen(mut c: Core, w: core.screenshots.Work) -> bool {
+    for o in c.monitors.all() {
+        if o.id != w.place.output { continue }
+        o.compose_alone(c.lock, c.desk, c.panels, c.pictures, c.textures, mut c.screenshots.stack)
+        return o.artist() == w.gpu
+    }
+    false
+}
+
+/// Only the window itself, whatever lies on it and however much shines through it on screen.
+priv fn Core.draw_window(mut c: Core, w: core.screenshots.Work, s: core.screenshots.Subject, part: Rect) -> bool {
+    let .Some(whole) = c.whole_window(s) else { return false }
+    if !c.pictures.drawable(c.textures, s.picture, w.gpu) { return false }
+    c.screenshots.stack.begin(.Upright, part, w.place.projection.alone(whole))
+    c.pictures.draw(c.textures, s.picture, w.gpu, whole, mut c.screenshots.stack)
+    c.screenshots.stack.add(.None, Item { to: part, seen: part, fill: .Color(Color { argb: 0xff000000 }) })
+    c.screenshots.stack.scene.items.len() * 2 <= MOST_ITEMS
+}
+
+fn Core.stop_shot(mut c: Core, why: ShotEnd) needs { Clients, Sharing } {
+    if c.screenshots.work.clone() is .Some(w) && c.revoke_shot(w) { c.tell_end(w, why) }
+}
+
+/// It must not come out. What the worker has stays charged until it says that it is done. False if it is too late or
+/// happened already. An agent's is never too late, as nobody has it before the agent.
+fn Core.revoke_shot(mut c: Core, w: core.screenshots.Work) -> bool needs { Sharing } {
+    if w.revoked || w.step == .Over || w.step == .Publishing && w.call().is_none() { return false }
+    if w.step is .Drawing | .Storing | .Publishing { c.screenshots.work = .Some(core.screenshots.Work { revoked: true, ..w }) } else { c.screenshots.over(w) }
+    if w.step is .Drawing | .Storing { Sharing.discard_shot(w.shot) }
+    true
+}
+
+fn Core.tell_end(mut c: Core, w: core.screenshots.Work, why: ShotEnd) needs { Clients } {
+    match w.by {
+        .Person { number, shell, .. } => c.tell_shot(shell, number, .Failed, why.text())
+        .Agent(number) => c.calls.finish(number, .Refused(if why == .Changed { .Stale } else { .Impossible }))
+    }
+}
+
+/// The clipboard has it from now on, before its bytes are there. Whoever pastes at once waits for them.
+priv fn Core.offer_shot(mut c: Core, id: ShotId) -> bool needs { Clients, Sharing } {
+    if !c.data.offer_shot(mut c.apps, id) { return false }
+    c.forget_clip()
+    c.screenshots.clip = id
+    true
+}
+
+priv fn Core.withdraw_shot(mut c: Core, id: ShotId) needs { Clients, Sharing } {
+    c.data.withdraw_shot(mut c.apps, id)
+    c.forget_clip()
+}
+
+fn Core.forget_clip(mut c: Core) needs { Sharing } {
+    if c.screenshots.clip.raw != 0 && c.data.shot() != .Some(c.screenshots.clip) {
+        Sharing.forget_shot(c.screenshots.clip)
+        c.screenshots.clip = ShotId {}
+    }
+}
+
+fn Core.hear_shots(mut c: Core) needs { Clients, Sharing } {
+    while Sharing.shot_news() is .Some(news) {
+        if news is .Trashed { id, gone } {
+            let .Some(s) = c.screenshots.saved else { continue }
+            if s.shot != id { continue }
+            if gone { c.screenshots.saved = .None } else { c.refuse_use(s.number, .Trash) }
+            continue
+        }
+        let .Some(w) = c.screenshots.work.clone() else { continue }
+        match news {
+            .Prepared(id) => {
+                if id != w.shot || w.step != .Storing || w.revoked { continue }
+                if !c.may_show(w) { c.stop_shot(.Changed); continue }
+                // Nothing can come between this decision and the new clipboard.
+                if w.target() == .Clipboard && !c.offer_shot(id) { c.stop_shot(.NoClipboard); continue }
+                c.screenshots.work = .Some(core.screenshots.Work { step: .Publishing, ..w })
+                Sharing.publish_shot(id)
+            }
+            .Trashed { .. } => {}
+            .Done { id, result } => {
+                if id != w.shot || w.step == .Over { continue }
+                c.screenshots.over(w)
+                match w.by {
+                    .Person { number, shell, target } => if !w.revoked { c.end_shot(id, number, shell, target, result) }
+                    .Agent(_) => c.hold_shot(w, result)
+                }
+            }
+        }
+    }
+}
+
+priv fn Core.end_shot(mut c: Core, id: ShotId, number: u32, shell: ClientId, target: ShotTarget, result: ShotResult) needs { Clients, Sharing } {
+    if target == .Clipboard && result != .Copied { c.withdraw_shot(id) }
+    match result {
+        .Saved { folder, .. } => {
+            c.screenshots.saved = .Some(core.screenshots.Saved { shot: id, number })
+            c.preview_shot(shell, number, id)
+            c.tell_shot(shell, number, .Saved, folder)
+        }
+        .Copied => c.tell_shot(shell, number, .Copied, "")
+        .Kept | .Discarded => c.tell_shot(shell, number, .Failed, ShotError.Stopped.reason())
+        .Failed(e) => c.tell_shot(shell, number, .Failed, e.reason())
+    }
+}

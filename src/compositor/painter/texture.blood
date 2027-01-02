@@ -15,6 +15,8 @@ pub linear struct Texture {
     priv view: u64
     /// The commands that take an app's own buffer over from the app, and give it back.
     priv borrow: Option<Borrow> = .None
+    /// Whether the copier can read it as it is. It is then opaque, and stored like a frame.
+    priv copyable: bool = false
 }
 
 @derive(Copy) struct Borrow { take: u64, give: u64 }
@@ -35,9 +37,10 @@ priv const SAMPLED: u32 = 4
 priv const HOST_TRANSFER: u32 = 0x40_0000
 priv const SAMPLED_FEATURE: u32 = 1
 priv const IMPORTABLE: u32 = 4
+const ALONE_ONLY: u32 = 1
 priv const GET_SEALS: i32 = 1034
 priv const FROM_THE_END: i32 = 2
-priv const SHADER_READ: u32 = 32
+const SHADER_READ: u32 = 32
 /// Two monitors can draw the same texture at once.
 priv const AT_ONCE: u32 = 4
 priv const ALWAYS_ONE: u32 = 2
@@ -47,6 +50,9 @@ priv fn stored(format: u32) -> Option<(u32, bool)> {
     let i = FORMATS.find_index { f => f == format }?
     .Some((if i < 2 { BGRA } else { RGBA }, i % 2 == 1))
 }
+
+/// Whether nothing behind a texture of this format shows.
+fn is_solid(format: u32) -> bool { stored(format) is .Some((_, true)) }
 
 /// End of the last row in bytes. Bound the sides before multiplying by the stride.
 fn rows_end(w: u32, h: u32, stride: u32, offset: u32) -> Option<u64> {
@@ -123,30 +129,43 @@ pub fn Gpu.texture(mut gpu: Gpu, id: core.TextureId, format: u32, w: u32, h: u32
 pub fn Gpu.import(mut gpu: Gpu, id: core.TextureId, from: core.DmaBuf) -> Texture needs { Driver, AppMemory, os.Memory, os.Pixels, std.Unsafe, std.os.Libc } fails { DriverError } {
     let .Some((as_stored, opaque)) = stored(from.format) else { fail .NoUsableLayout }
     let device = gpu.device
-    let (image, memory) = gpu.borrowed(from, SAMPLED)?
+    let copyable = gpu.copies_plainly() && from.format == FORMAT && gpu.can(as_stored, from.modifier, from.w, from.h, SAMPLED | COPY_SOURCE, IMPORTABLE, true)
+    let (image, memory) = gpu.borrowed(from, if copyable { SAMPLED | COPY_SOURCE } else { SAMPLED }, copyable)?
     errdefer Vk.destroy_child(gpu.calls.free, device, memory, 0)
     errdefer Vk.destroy_child(gpu.calls.destroy_image, device, image, 0)
     let view = gpu.seen_as(image, as_stored, opaque)?
     errdefer Vk.destroy_child(gpu.calls.destroy_view, device, view, 0)
-    let theirs = Barrier { from_access: 0, to_access: SHADER_READ, from_layout: GENERAL, to_layout: GENERAL, from_family: FOREIGN, to_family: gpu.family, image }
-    let take = gpu.one_barrier(theirs, EVERYTHING, SHADER)?
-    errdefer Vk.free_commands(gpu.calls.free_commands, device, gpu.pool, 1, One { value: take })
-    let give = gpu.one_barrier(Barrier { to_access: 0, from_family: gpu.family, to_family: FOREIGN, ..theirs }, SHADER, EVERYTHING)?
-    Texture { id, format: from.format, w: from.w, h: from.h, serial: gpu.serial(), image, room: Room { memory }, view, borrow: .Some(Borrow { take, give }) }
+    let borrow = gpu.borrow(image)?
+    Texture { id, format: from.format, w: from.w, h: from.h, serial: gpu.serial(), image, room: Room { memory }, view, borrow: .Some(borrow), copyable }
 }
 
-/// An image over an app's own buffer, and its memory.
-fn Gpu.borrowed(mut gpu: Gpu, from: core.DmaBuf, usage: u32) -> (u64, u64) needs { Driver, AppMemory, os.Memory, os.Pixels, std.Unsafe, std.os.Libc } fails { DriverError } {
+/// The shader's queue says its own family, also for an image that the copier reads too. A barrier that names none of
+/// the two would neither take the image from the app nor give it back.
+fn Gpu.borrow(gpu: Gpu, image: u64) -> Borrow needs { Vk } fails { DriverError } {
+    let theirs = Barrier { from_access: 0, to_access: SHADER_READ, from_layout: GENERAL, to_layout: GENERAL, from_family: FOREIGN, to_family: gpu.family, image }
+    let take = gpu.one_barrier(theirs, EVERYTHING, SHADER)?
+    errdefer Vk.free_commands(gpu.calls.free_commands, gpu.device, gpu.pool, 1, One { value: take })
+    Borrow { take, give: gpu.one_barrier(Barrier { to_access: 0, from_family: gpu.family, to_family: FOREIGN, ..theirs }, SHADER, EVERYTHING)? }
+}
+
+/// An image over an app's own buffer, and its memory. `both` as for `can`.
+fn Gpu.borrowed(mut gpu: Gpu, from: core.DmaBuf, usage: u32, both: bool = false) -> (u64, u64) needs { Driver, AppMemory, os.Memory, os.Pixels, std.Unsafe, std.os.Libc } fails { DriverError } {
     let .Some((as_stored, _)) = stored(from.format) else { fail .NoUsableLayout }
     let .Some(end) = rows_end(from.w, from.h, from.stride, from.offset) else { fail .BadMemory }
     if !exported(from.fd)? { fail .BadMemory }
     if !gpu.offered(as_stored).any({ m => m.modifier == from.modifier && m.planes == 1 && m.features & SAMPLED_FEATURE != 0 }) { fail .NoUsableLayout }
-    if !gpu.can(as_stored, from.modifier, from.w, from.h, usage, IMPORTABLE) || !gpu.reaches(from.fd) { fail .NoUsableLayout }
+    let shares = gpu.sharing(as_stored, from.modifier, from.w, from.h, usage, both)
+    if shares & IMPORTABLE == 0 || !gpu.reaches(from.fd) { fail .NoUsableLayout }
     // An app can say anything, and the GPU would read whatever is behind the end.
     let size = AppMemory.lseek(from.fd.raw(), std.ffi.COff.from_i64(0), FROM_THE_END) catch { std.os.Errno { code } => fail inspection_error(code) }
     if size < end.to_i64() { fail .BadMemory }
-    gpu.foreign(from, as_stored, usage, size.to_u64())?
+    gpu.foreign(from, as_stored, usage, size.to_u64(), both, gpu.takes_alone(shares))?
 }
+
+/// Whether the driver has to hear that an app's memory holds this one image. Mesa then lets every drawing wait until nobody
+/// writes into any memory taken in like that, whether the drawing shows it or not. With a game beside, each picture waited for
+/// the game's next ones, and every second refresh was left out. The compositor waits for the pictures that it shows by itself.
+fn Gpu.takes_alone(gpu: Gpu, shares: u32) -> bool { !gpu.connection.fenced || shares & ALONE_ONLY != 0 }
 
 priv fn Gpu.serial(mut gpu: Gpu) -> u64 {
     gpu.textures += 1

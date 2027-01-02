@@ -1,0 +1,146 @@
+namespace core
+
+/// One dispatch within a request. Bit zero names the first selected item;
+/// a plain start uses zero. Never put names or arguments in a notice.
+@derive(Copy, Eq, Show) pub struct LaunchGroup {
+    pub request: u32
+    pub group: u32 = 1
+    pub items: u32 = 0
+}
+
+@derive(Copy, Eq, Show) pub enum Delivery { Pending, Sent, Refused(StartError), Failed(ProgramFailure), Unconfirmed }
+
+@derive(Copy, Eq, Show) pub struct LaunchOutcome { pub target: LaunchGroup, pub delivery: Delivery }
+
+/// Match the eight live systemd connections. Retain in request order across
+/// shell lifetimes, including completed rows until that shell acknowledges.
+@derive(Eq) pub struct Launches {
+    priv generation: u32 = 0
+    priv gap: bool = false
+    priv reported: bool = false
+    priv last: u32 = 0
+    priv count: u64 = 0
+    priv rows: [LaunchOutcome; 8] = [LaunchOutcome { target: LaunchGroup { request: 0 }, delivery: .Pending }; 8]
+    priv published: [bool; 8] = [false; 8]
+}
+
+pub fn Launches.new() -> Launches { Launches {} }
+
+pub fn Launches.reserve(mut l: Launches, items: u32) -> LaunchGroup fails { StartError } { l.reserve_groups([items])?[0] }
+
+/// One request for all calls of a selection, with a group for each in this order. Either all of them get a
+/// place or none does. Only the first `items.len()` targets mean anything.
+pub fn Launches.reserve_groups(mut l: Launches, items: [u32]) -> [LaunchGroup; 8] fails { StartError } requires !items.is_empty() {
+    if items.len() > 8 - l.count || l.last == std.u32.MAX { fail .Busy }
+    l.last += 1
+    let targets = [LaunchGroup { request: 0 }; 8]
+    for i in 0..items.len() {
+        targets[i] = LaunchGroup { request: l.last, group: i.to_u32() + 1, items: items[i] }
+        l.rows[l.count] = LaunchOutcome { target: targets[i], delivery: .Pending }
+        l.published[l.count] = false
+        l.count += 1
+    }
+    targets
+}
+
+fn Launches.has_room(l: Launches) -> bool { l.count < 8 && l.last != std.u32.MAX }
+
+/// The number of the last request.
+fn Launches.latest(l: Launches) -> u32 { l.last }
+
+/// All calls of a request together. One that got through is enough to open a window.
+@derive(Copy, Eq) enum Fate { Pending, Out, Failed }
+
+fn Launches.fate(l: Launches, request: u32) -> Fate {
+    let fate: Fate = .Failed
+    let known = false
+    for i in 0..l.count {
+        if l.rows[i].target.request != request { continue }
+        known = true
+        match l.rows[i].delivery {
+            .Pending => return .Pending
+            .Sent | .Unconfirmed => fate = .Out
+            .Refused(_) | .Failed(_) => {}
+        }
+    }
+    // The shell takes note only of those that are over.
+    if known { fate } else { .Out }
+}
+
+/// `.None` once the shell took note of it.
+fn Launches.delivery(l: Launches, target: LaunchGroup) -> Option<Delivery> {
+    for i in 0..l.count { if l.rows[i].target == target { return .Some(l.rows[i].delivery) } }
+    .None
+}
+
+pub fn Launches.finish(mut l: Launches, outcome: LaunchOutcome) {
+    if outcome.delivery == .Pending { return }
+    for i in 0..l.count {
+        if l.rows[i].target != outcome.target || l.rows[i].delivery != .Pending { continue }
+        l.rows[i] = outcome
+        l.published[i] = false
+        return
+    }
+}
+
+/// A new provider cannot answer for its predecessor. Keep the high-water
+/// mark and terminal outcomes; a delayed result cannot reverse uncertainty.
+fn Launches.hear(mut l: Launches) -> bool needs { Programs } {
+    for _ in 0..9 {
+        match Programs.launch_news() {
+            .None => return false
+            .Some(.Finished(outcome)) => l.finish(outcome)
+            .Some(.Connected) => {
+                l.generation = l.generation.saturating_add(1)
+                if l.generation == 1 { continue }
+                l.gap = true
+                l.reported = false
+                for i in 0..l.count {
+                    if l.rows[i].delivery != .Pending { continue }
+                    l.rows[i].delivery = .Unconfirmed
+                    l.published[i] = false
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn Launches.acknowledge(mut l: Launches, request: u32, group: u32) {
+    if request == 0 && group == l.generation && l.reported { l.gap = false; return }
+    for i in 0..l.count {
+        let row = l.rows[i]
+        if row.target.request != request || row.target.group != group || !l.published[i] || row.delivery == .Pending { continue }
+        l.count -= 1
+        for j in i..l.count {
+            l.rows[j] = l.rows[j + 1]
+            l.published[j] = l.published[j + 1]
+        }
+        return
+    }
+}
+
+fn Launches.reconnect(mut l: Launches) { l.published = [false; 8]; l.reported = false }
+
+pub fn Launches.publication(mut l: Launches, i: u64) -> Option<LaunchOutcome> {
+    if i >= l.count || l.published[i] { return .None }
+    l.published[i] = true
+    .Some(l.rows[i])
+}
+
+fn Core.publish_launches(mut c: Core) needs { Clients } {
+    let .Some(client) = c.early.client else { return }
+    if c.shell.client != .Some(client) || !c.apps.listens(client) || c.lock.locked { return }
+    let id = wire.platelet_launcher_v1.Id { raw: c.early.object }
+    if c.launches.gap && !c.launches.reported {
+        c.apps.send(client, id.event(.Outcome { request: 0, group: c.launches.generation, items: 0, state: 5 }), [])
+        c.launches.reported = true
+    }
+    for i in 0..c.launches.count {
+        let .Some(row) = c.launches.publication(i) else { continue }
+        let state: u32 = match row.delivery {
+            .Pending => 0, .Sent => 1, .Refused(_) => 2, .Failed(_) => 3, .Unconfirmed => 4
+        }
+        c.apps.send(client, id.event(.Outcome { request: row.target.request, group: row.target.group, items: row.target.items, state }), [])
+    }
+}

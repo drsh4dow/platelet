@@ -1,0 +1,616 @@
+namespace screens
+
+/// The life of an app's buffer, on the real main side and the real thread of a card, with a simulated kernel. From a
+/// monitor that shows our own pictures, every order of what an app, core, the thread, the kernel and logind can do is
+/// tried, up to where nothing new comes. Each place is reached anew from the start, so nothing has to be put back.
+///
+/// `Play` keeps what core knows and, apart from that, what the kernel reads. An app may draw into its buffer as soon as
+/// core holds it no more, so the kernel must not read it then.
+priv struct Play {
+    /// What core asked for, what is shown, and what was shown before that and may still be read: 1 and 2 are the
+    /// app's buffers, and the others are ours.
+    pending: Option<(u64, u64)> = .None
+    current: u64 = 0
+    before: u64 = 0
+    /// Gone with the monitor. Core never gives these back.
+    lost: Vec<u64> = []
+    submission: u64 = 0
+    connected: bool = true
+    away: bool = false
+    rested: bool = false
+    /// The app destroyed them, and core told the screens so.
+    destroyed: [bool; 3] = [false; 3]
+    forgotten: [bool; 3] = [false; 3]
+    /// What the kernel still reads besides what the plane has: until the flip, and until a refresh after it.
+    old: u32 = 0
+    older: u32 = 0
+    /// Ours, by their place from 3 on, and which framebuffer is made of which buffer.
+    ours: Vec<core.FbId> = []
+    names: Vec<(core.FbId, u64)> = []
+    raws: Vec<(u32, u64)> = []
+    /// How often each buffer was offered to the card, and how many flips with one of them failed.
+    offers: [u64; 3] = [0; 3]
+    failed: u64 = 0
+    broken: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show) priv enum PlayAct { Game(u64), Draw, Thread, Hear, Flip, Refresh, Pause, Regain, Rest, Pull, Lose, Destroy(u64) }
+
+/// What core or the screens could do wrong here.
+@derive(Copy, Eq) priv enum PlayBug { None, ReleasesAtTheFlip, ReleasesWithTheMonitor, FreesWhatIsShown, AsksAgain }
+
+priv const PLAY_ACTS: [PlayAct; 14] = [.Game(1), .Game(2), .Draw, .Thread, .Hear, .Flip, .Refresh, .Pause, .Regain, .Rest, .Pull, .Lose, .Destroy(1), .Destroy(2)]
+priv const REFRESH_NS: u64 = 20_000_000
+priv const PLAY_ALL: [u64; 2] = [1, 2]
+
+/// Which card it is, how many frames of the app were there already, and what goes wrong.
+@derive(Copy) priv struct Scene { side: u64, frames: u64 = 0, fault: Option<(Doing, core.ScreenError)> = .None, bug: PlayBug = .None
+    /// The kernel takes every frame, but says that it timed out.
+    doubt: bool = false
+}
+
+priv bundle PlaySides = { Hardware, Hotplug, os.Pairs, os.Slots, os.Waiting, std.sys.Clock, std.sys.Clock.TestControl }
+
+priv bundle Kernel = { os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl }
+
+priv fn Scene.card(s: Scene) -> os.Device { [NVIDIA, INTEL][s.side] }
+priv fn Scene.output(s: Scene) -> core.OutputId { [NVIDIA_FIRST, INTEL_FIRST][s.side] }
+
+priv fn Play.wrong(mut p: Play, rule: str) { if p.broken.is_none() { p.broken = .Some(rule.clone()) } }
+priv fn Play.holds(p: Play, t: u64) -> bool { p.pending is .Some((_, n)) && n == t || p.current == t || p.before == t || p.lost.contains(t) }
+priv fn Play.name(p: Play, raw: u32) -> u64 { if p.raws.find_index({ r => r.0 == raw }) is .Some(i) { p.raws[i].1 } else { 0 } }
+
+priv fn app_plan(t: u64, submission: u64) -> core.Plan needs { std.os.Libc } {
+    let source = core.DmaBuf { fd: some_fd(), ..PICTURE_OF_1920 }
+    let app = core.AppImage { source, texture: core.TextureId { raw: t }, to: core.Rect { x: 0, y: 0, w: 1920, h: 1200 } }
+    core.Plan { app: .Some(app), hardware_layers: [], submission: core.Submission { raw: submission }, vrr: false, tearing: false }
+}
+
+priv fn Play.can(p: Play, d: Displays, sent: bool, a: PlayAct) -> bool {
+    match a {
+        .Game(t) => p.connected && p.pending.is_none() && !p.away && !p.destroyed[t] && (!p.holds(t) || p.current == t)
+        .Draw => p.connected && p.pending.is_none() && !p.away
+        .Thread | .Hear => true
+        .Flip => sent
+        .Refresh => p.older != 0
+        .Pause => p.connected && !p.away
+        .Regain => p.away
+        .Rest => p.connected && !p.away && !p.rested && p.pending.is_none()
+        .Pull | .Lose => p.connected && !p.away && d.sides.len() == 2
+        .Destroy(t) => !p.destroyed[t]
+    }
+}
+
+/// As core does it: the app's picture if the card can show it now, and ours otherwise.
+priv fn Play.frame(mut p: Play, s: Scene, mut d: Displays, t: u64) needs { PlaySides } {
+    p.submission += 1
+    let it = app_plan(t, p.submission)
+    if t != 0 && d.accepts(s.output(), it) {
+        if (try d.commit(s.output(), it)).is_ok() { p.pending = .Some((p.submission, t)); p.rested = false; return }
+        p.wrong("accepted, and then refused at once")
+    }
+    if d.with(s.output()) is .Some(i) {
+        for known in d.sides[i].apps.all {
+            if known.texture.raw > 2 || p.names.any({ n => n.0 == known.fb }) { continue }
+            p.names.push((known.fb, known.texture.raw))
+            p.offers[known.texture.raw] += 1
+        }
+    }
+    let own: u64 = 3
+    while p.holds(own) { own += 1 }
+    let h = core.HardwareLayer { fb: p.ours[own - 3], to: core.Rect { x: 0, y: 0, w: 1920, h: 1200 }, ready: .None }
+    let plan = core.Plan { hardware_layers: [h], submission: core.Submission { raw: p.submission }, vrr: false, tearing: false }
+    if (try d.commit(s.output(), plan)).is_ok() { p.pending = .Some((p.submission, own)); p.rested = false }
+}
+
+priv fn Play.hear(mut p: Play, s: Scene, mut d: Displays) needs { PlaySides } {
+    d.listen()
+    while d.next() is .Some(e) {
+        match e {
+            .Flipped { output, submission, .. } if output == s.output() => {
+                let .Some((n, t)) = p.pending else { p.wrong("shown without being asked"); continue }
+                if n != submission.raw || p.before != 0 { p.wrong("shown in the wrong order") }
+                p.before = if s.bug == .ReleasesAtTheFlip { 0 } else { p.current }
+                p.current = t
+                p.pending = .None
+            }
+            .Cleared { output, .. } if output == s.output() => p.before = 0
+            .Failed { output, submission: .Some(_), .. } if output == s.output() => {
+                if p.pending is .Some((_, t)) && t < 3 { p.failed += 1 }
+                p.pending = .None
+            }
+            .Gone { output } if output == s.output() => {
+                if s.bug != .ReleasesWithTheMonitor { p.lost = [p.pending.map({ move q => q.1 }) ?? 0, p.current, p.before] }
+                p.pending = .None
+                p.current = 0
+                p.before = 0
+                p.connected = false
+            }
+            _ => {}
+        }
+    }
+    while d.trouble().is_some() {}
+    while d.news().is_some() {}
+    for t in PLAY_ALL {
+        if !p.destroyed[t] || p.forgotten[t] || p.holds(t) { continue }
+        p.forgotten[t] = true
+        d.forget(core.TextureId { raw: t })
+    }
+}
+
+/// One order of the thread, or all else that it does.
+priv fn Play.thread(mut p: Play, s: Scene, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>) needs { PlaySides } {
+    let (commits, shown) = sim.with { mut n => (n.commits, n.attached[s.side][1]) }
+    if !w.items[s.side].obey_next() { turn_once(mut w, s.side) }
+    for m in w.items[s.side].cards.images {
+        if p.raws.any({ r => r.0 == m.raw }) { continue }
+        if p.names.find_index({ n => n.0 == m.fb }) is .Some(i) { p.raws.push((m.raw, p.names[i].1)) }
+    }
+    let (sent, now, lighting) = sim.with { mut n => (n.commits != commits, n.attached[s.side][1], n.lighting) }
+    if !sent { return }
+    p.old = shown
+    if lighting && p.name(now) != 0 { p.wrong("an app's picture lit the monitor") }
+}
+
+priv fn Play.flip(mut p: Play, s: Scene, mut w: Vec<Worker>) needs { PlaySides } {
+    std.sys.Clock.TestControl.advance(std.time.nanos(REFRESH_NS))
+    w.items[s.side].cards.reply(s.output(), 9, std.sys.Clock.now(), Habits { early: s.side == 0 })
+    p.older = if s.side == 0 { p.old } else { 0 }
+    p.old = 0
+}
+
+priv fn Play.take(mut p: Play, s: Scene, mut d: Displays, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>, a: PlayAct) needs { PlaySides } {
+    match a {
+        .Game(t) => p.frame(s, mut d, t)
+        .Draw => p.frame(s, mut d, 0)
+        .Thread => p.thread(s, mut w, sim)
+        .Hear => p.hear(s, mut d)
+        .Flip => p.flip(s, mut w)
+        .Refresh => { std.sys.Clock.TestControl.advance(std.time.nanos(REFRESH_NS)); p.older = 0 }
+        .Pause => { p.away = true; d.pause(s.card(), p.submission + 1) }
+        .Regain => { p.away = false; d.regain(s.card()) }
+        .Rest => { p.rested = true; d.rest(s.output()) }
+        .Pull => change(sim, if s.side == 0 { [4] } else { [1] }, .Card(s.card()))
+        .Lose => d.remove(s.card())
+        .Destroy(t) => {
+            p.destroyed[t] = true
+            if s.bug == .FreesWhatIsShown {
+                if w.items[s.side].cards.images.find_index({ m => p.name(m.raw) == t }) is .Some(at) { w.items[s.side].cards.discard(at, s.card()) }
+            }
+            p.hear(s, mut d)
+        }
+    }
+    if s.bug == .AsksAgain { if d.with(s.output()) is .Some(i) { for known in mut d.sides[i].apps.all { if known.state == .Refused { known.state = .Later } } } }
+    p.check(s, sim)
+}
+
+priv fn Play.check(mut p: Play, s: Scene, sim: view std.sync.Mutex<Sim>) {
+    let (now, there) = sim.with { mut n => (n.attached[s.side][1], n.attached[s.side][1] == 0 || n.images.contains(n.attached[s.side][1])) }
+    if !there { p.wrong("freed while the plane has it") }
+    for raw in [now, p.old, p.older] {
+        let t = p.name(raw)
+        if t != 0 && !p.holds(t) { p.wrong("the app can draw into what the card reads") }
+    }
+    for t in PLAY_ALL { if p.offers[t] > 1 && !(s.fault is .Some((_, kind)) && kind == .Busy) { p.wrong("asked again") } }
+    if p.failed > 1 && s.fault is .Some((_, kind)) && kind == .Refused { p.wrong("a second flip was refused") }
+}
+
+priv fn sends(w: Vec<Worker>, s: Scene) -> bool { w.view_linear()[s.side].cards.heads.any({ h => h.id == s.output() && h.flight.stage is .Sent(_) }) }
+
+/// The start: the monitor is lit, and ours has been on it.
+priv fn Play.begin(s: Scene, mut d: Displays, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>) -> Play needs { PlaySides } fails { core.ScreenError } {
+    let p = Play {}
+    settle_down(mut d, mut w)
+    while d.next().is_some() {}
+    for _ in 0..3u8 { p.ours.push(image(mut d, mut w, s.output(), core.DmaBuf { fd: some_fd(), ..PICTURE_OF_1920 })?) }
+    for a in [PlayAct.Draw, .Thread, .Flip, .Thread, .Hear, .Refresh, .Thread, .Hear] { p.take(s, mut d, mut w, sim, a) }
+    if s.fault is .Some((of, kind)) { sim.with { mut n => n.faults.push(Fault { of, id: 0, kind }) } }
+    sim.with { mut n => n.timeout_after_accept = s.doubt }
+    // The card gets to know both buffers first, and then shows them by themselves in turn.
+    for i in 0..s.frames { p.whole_frame(s, mut d, mut w, sim, .Game(i % 2 + 1)) }
+    p
+}
+
+/// A frame as it goes when nothing comes between.
+priv fn Play.whole_frame(mut p: Play, s: Scene, mut d: Displays, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>, a: PlayAct) needs { PlaySides } {
+    for b in [a, .Thread, .Thread, .Flip, .Thread, .Refresh, .Thread, .Hear] { p.take(s, mut d, mut w, sim, b) }
+}
+
+/// From here all goes on to an end, where the app destroyed both buffers and our own picture is on the monitor.
+priv fn Play.finish(mut p: Play, s: Scene, mut d: Displays, mut w: Vec<Worker>, sim: view std.sync.Mutex<Sim>) needs { PlaySides } {
+    if p.away { p.take(s, mut d, mut w, sim, .Regain) }
+    for round in 0..4u8 {
+        if round == 1 { for t in PLAY_ALL { if !p.destroyed[t] { p.take(s, mut d, mut w, sim, .Destroy(t)) } } }
+        if p.can(d, false, .Draw) { p.take(s, mut d, mut w, sim, .Draw) }
+        for _ in 0..8u8 {
+            p.take(s, mut d, mut w, sim, .Thread)
+            if sends(w, s) { p.take(s, mut d, mut w, sim, .Flip) }
+            p.take(s, mut d, mut w, sim, .Hear)
+            if p.older != 0 { p.take(s, mut d, mut w, sim, .Refresh) }
+        }
+    }
+    if p.pending.is_some() { p.wrong("core waits for ever") }
+    if w.items[s.side].cards.images.any({ m => m.app.is_some() }) { p.wrong("a framebuffer stays after its buffer") }
+    if d.with(s.output()) is .Some(i) && !d.sides[i].apps.all.is_empty() { p.wrong("a buffer is remembered for ever") }
+    if p.connected && p.current < 3 { p.wrong("our own picture never came") }
+}
+
+/// Takes `path` from the start. Returns all that can make a difference later, what can happen next and what is wrong.
+/// With `ends` it goes on to the end instead.
+priv fn visit(s: Scene, path: [PlayAct], ends: bool) -> (str, Vec<PlayAct>, Option<str>) needs { Kernel } fails { std.os.Errno, core.ScreenError } {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { SimDriver(sim), SimHotplug(sim) } {
+        let before = open_now()
+        let (d, w) = both_lent(sim)?
+        errdefer end(move d, move w)
+        let p = Play.begin(s, mut d, mut w, sim)?
+        for a in path { p.take(s, mut d, mut w, sim, a) }
+        if ends { p.finish(s, mut d, mut w, sim) }
+        let sent = sends(w, s)
+        let next = [a for a in PLAY_ACTS if p.can(d, sent, a)]
+        let key = p.key(s, mut d, w, sim)
+        end(move d, move w)
+        if open_now() != before { p.wrong("a descriptor stays open") }
+        (key, next, p.broken)
+    }
+}
+
+/// Empties the lines on the way.
+priv fn Play.key(p: Play, s: Scene, mut d: Displays, w: Vec<Worker>, sim: view std.sync.Mutex<Sim>) -> str needs { PlaySides } {
+    let all: Vec<str> = ["${p.pending.map({ move q => q.1 }) ?? 0} ${p.current} ${p.before} ${p.lost} ${p.connected} ${p.away} ${p.rested} ${p.failed}"]
+    for t in PLAY_ALL { all.push("${p.destroyed[t]} ${p.forgotten[t]} ${p.offers[t]}") }
+    let attached = sim.with { mut n => n.attached[s.side][1] }
+    for raw in [attached, p.old, p.older] { all.push("reads ${p.name(raw)} ${raw != 0}") }
+    for side in mut d.sides {
+        if side.card != s.card() { continue }
+        for known in side.apps.all { all.push("${known.texture.raw} ${known.state} ${known.tries}") }
+        for at in 0..side.apps.screens.len() { all.push("steady ${side.apps.screens[at].refused[0].is_some()} ${side.apps.screens[at].unfit.is_some()}") }
+        for o in side.spent { all.push(if o is .Release { fb, .. } { "gives up ${p.of(fb)}" } else { "rests" }) }
+        let there = os.Helper.of(side.helper)
+        while true {
+            let order: Option<Order> = there.next()
+            let .Some(o) = order else { break }
+            o.shut()
+            all.push(match o {
+                .Show { fb, .. } => "show ${p.of(fb)}"
+                .Offer { fb, .. } => "offer ${p.of(fb)}"
+                .Release { fb, .. } => "release ${p.of(fb)}"
+                .Rest { .. } => "rest"
+                .Follow { grant, .. } => "follow ${grant.access is .Ours}"
+                _ => "other"
+            })
+        }
+        for said in words_on(side.helper) {
+            all.push(match said.word {
+                .Event(.Flipped { .. }) => "flipped"
+                .Event(.Cleared { .. }) => "cleared"
+                .Event(.Failed { .. }) => "failed"
+                .Event(.Gone { .. }) => "gone"
+                .Answered { fb, answer, .. } => "answered ${p.of(fb)} ${answer.check}"
+                .Follows { .. } => "follows"
+                _ => "word"
+            })
+        }
+    }
+    for h in w.view_linear()[s.side].cards.heads {
+        let stage = match h.flight.stage { .Landed => "landed", .Waiting(_) => "waiting", .Sent(_) => "sent" }
+        all.push("head $stage ${h.state} ${h.unverified} ${h.flight.clears_ns.is_some()}")
+    }
+    for m in w.view_linear()[s.side].cards.images { all.push("image ${p.of(m.fb)}") }
+    std.text.join(all, "|")
+}
+
+priv fn Play.of(p: Play, fb: core.FbId) -> u64 {
+    if p.names.find_index({ n => n.0 == fb }) is .Some(i) { return p.names[i].1 }
+    if p.ours.find_index({ o => o == fb }) is .Some(i) { return i + 3 }
+    0
+}
+
+/// Tries everything up to `depth` steps. Returns how many places there are, or what went wrong and how.
+priv fn explore(s: Scene, depth: u64) -> Result<u64, str> needs { Kernel } fails { std.os.Errno, core.ScreenError } {
+    let seen: Set<str> = Set.new<str>()
+    let (first, next, _) = visit(s, [], false)?
+    let _ = seen.insert(first)
+    let level: Vec<(Vec<PlayAct>, Vec<PlayAct>)> = [([], next)]
+    for _ in 0..depth {
+        let after: Vec<(Vec<PlayAct>, Vec<PlayAct>)> = []
+        for (path, nexts) in level {
+            for a in nexts {
+                let longer = path.clone()
+                longer.push(a)
+                let (key, follow, wrong) = visit(s, longer, false)?
+                if wrong is .Some(rule) { return .Err("$rule: $longer") }
+                if !seen.insert(key) { continue }
+                let (_, _, ending) = visit(s, longer, true)?
+                if ending is .Some(rule) { return .Err("$rule, in the end: $longer") }
+                after.push((longer, follow))
+            }
+        }
+        if after.is_empty() { break }
+        level = after
+    }
+    .Ok(seen.len())
+}
+
+test "no order of things lets the card read an app's buffer that core gave back" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        for side in 0..2u64 {
+            // Our own picture is on the monitor, and then an app's, the second of which replaced the first.
+            for (frames, depth) in [(0u64, 5u64), (4, 6)] {
+                let found = explore(Scene { side, frames }, depth)?
+                assert found is .Ok(places) && places > 500
+            }
+        }
+    }
+}
+
+test "a frame that the kernel took but calls lost still keeps its buffer" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        let found = explore(Scene { side: 0, frames: 4, doubt: true }, 5)?
+        assert found is .Ok(places) && places > 500
+    }
+}
+
+test "a card that refuses an app's buffer costs one frame at most, and is not asked again" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        for (of, kind, frames) in [(Doing.Adopting, core.ScreenError.Refused, 0u64), (.Framing, .Refused, 0), (.Trying, .Refused, 0), (.Trying, .Busy, 1), (.Flipping, .Refused, 2), (.Flipping, .Busy, 2)] {
+            let found = explore(Scene { side: 0, frames, fault: .Some((of, kind)) }, 5)?
+            assert found is .Ok(places) && places > 300
+        }
+    }
+}
+
+test "the walk finds a buffer that is given back too early, and a card that is asked again" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        for (bug, side, rule) in [
+            (PlayBug.ReleasesAtTheFlip, 0u64, "the app can draw into what the card reads"), (.ReleasesWithTheMonitor, 1, "the app can draw into what the card reads")
+            (.FreesWhatIsShown, 1, "freed while the plane has it")
+        ] {
+            let found = explore(Scene { side, frames: 4, bug }, 6)?
+            assert found is .Err(why) && why.starts_with(rule)
+        }
+        let found = explore(Scene { side: 0, fault: .Some((.Trying, .Refused)), bug: .AsksAgain }, 9)?
+        assert found is .Err(why) && why.starts_with("asked again")
+    }
+}
+
+/// Two cards at work with `s.frames` of an app on one of them, for a test that goes one way only.
+priv fn on_stage(s: Scene, sim: view std.sync.Mutex<Sim>) -> (Play, Displays, Vec<Worker>) needs { Kernel, Hardware, Hotplug } fails { std.os.Errno, core.ScreenError } {
+    let (d, w) = both_lent(sim)?
+    errdefer end(move d, move w)
+    let p = Play.begin(s, mut d, mut w, sim)?
+    (move p, move d, move w)
+}
+
+test "an app's buffers get one framebuffer each, and then each frame is a flip that allocates nothing" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let s = Scene { side: 0, frames: 2 }
+        let before = open_now()
+        let (p, d, w) = on_stage(s, sim)?
+        errdefer end(move d, move w)
+        let made = sim.with { mut n => n.made }
+        for i in 0..10u64 {
+            let t = i % 2 + 1
+            p.whole_frame(s, mut d, mut w, sim, .Game(t))
+            assert p.current == t && p.name(sim.with({ mut n => n.attached[0][1] })) == t
+            // Nothing but the picture changes, without a fence, and the mode stays.
+            assert sim.with { mut n => n.made == made && n.changes == 1 && !n.lighting && n.fence.is_none() }
+        }
+        let plan = app_plan(1, p.submission + 1)
+        let allocated = std.perf.heap_allocs()
+        assert d.accepts(NVIDIA_FIRST, plan)
+        assert (try d.commit(NVIDIA_FIRST, plan)).is_ok()
+        assert std.perf.heap_allocs() == allocated
+        assert p.broken.is_none()
+        end(move d, move w)
+        assert open_now() == before
+    } }
+}
+
+/// What the report gets to know of an app's buffer that a card was asked for.
+priv fn notes(mut d: Displays) -> Vec<AppNote> needs { os.Slots } {
+    let all: Vec<AppNote> = []
+    while d.call() is .Some(c) { if c.work is .App(n) { all.push(n) } }
+    all
+}
+
+test "the report says which check an app's buffer failed, and with what error" {
+    for (of, check, code) in [(Option<Doing>.None, AppCheck.Layout, 0i32), (.Some(.Adopting), .Memory, 95), (.Some(.Framing), .Framebuffer, 22), (.Some(.Trying), .Trial, 0), (.Some(.Flipping), .Flip, 0)] {
+        let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+        defer { let _ = std.sync.Mutex.into_inner(move sim) }
+        sim.with { mut n => n.cards[0].lists_layouts = of.is_none() }
+        provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+            let s = Scene { side: 0, fault: of.map({ move o => (o, core.ScreenError.Refused) }) }
+            let before = open_now()
+            let (p, d, w) = on_stage(s, sim)?
+            errdefer end(move d, move w)
+            for _ in 0..3u8 { p.whole_frame(s, mut d, mut w, sim, .Game(1)) }
+            let seen = [n for n in notes(mut d) if n.answer.check != .Taken]
+            assert seen == [AppNote { output: NVIDIA_FIRST, shape: Shape.of(PICTURE_OF_1920), answer: AppAnswer { check, code } }]
+            // It is drawn instead, and the monitor stays lit as it was.
+            p.whole_frame(s, mut d, mut w, sim, .Game(1))
+            assert p.current >= 3 && !sim.with({ mut n => n.lighting }) && w.items[0].cards.heads[0].state == .Lit
+            assert p.broken.is_none()
+            end(move d, move w)
+            assert open_now() == before
+        } }
+    }
+}
+
+test "a card shows an app's buffer without its alpha channel, and only where it covers the whole monitor" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let before = open_now()
+        let (p, d, w) = on_stage(Scene { side: 0 }, sim)?
+        errdefer end(move d, move w)
+        let _ = p.submission
+        let whole = app_plan(1, 9)
+        let app = whole.app ?? core.AppImage { source: PICTURE_OF_1920, texture: core.TextureId { raw: 1 }, to: core.Rect { x: 0, y: 0, w: 0, h: 0 } }
+        for wrong in [
+            core.AppImage { to: core.Rect { x: 0, y: 0, w: 1919, h: 1200 }, ..app }, core.AppImage { to: core.Rect { x: 1, y: 0, w: 1920, h: 1200 }, ..app }
+            core.AppImage { source: core.DmaBuf { w: 960, ..app.source }, ..app }
+        ] { assert !d.accepts(NVIDIA_FIRST, core.Plan { app: .Some(wrong), ..whole.clone() }) }
+        assert d.sides[0].apps.all.is_empty()
+        let source = core.DmaBuf { format: 0x34325241, ..app.source }
+        assert !d.accepts(NVIDIA_FIRST, core.Plan { app: .Some(core.AppImage { source, ..app }), ..whole.clone() })
+        turn_once(mut w, 0)
+        assert sim.with { mut n => n.last_adopted is .Some(b) && b.format == FORMAT && b.stride == source.stride }
+        d.listen()
+        assert d.accepts(NVIDIA_FIRST, core.Plan { app: .Some(core.AppImage { source, ..app }), ..whole.clone() })
+        assert p.broken.is_none()
+        end(move d, move w)
+        assert open_now() == before
+    } }
+}
+
+test "a card remembers a limited number of app buffers and gives up the one that was not used for longest" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let before = open_now()
+        let (p, d, w) = on_stage(Scene { side: 0, frames: 3 }, sim)?
+        errdefer end(move d, move w)
+        assert p.current == 1
+        for t in 3..MOST_APP_PICTURES + 9 {
+            assert !d.accepts(NVIDIA_FIRST, app_plan(t, 99))
+            turn_once(mut w, 0)
+            d.listen()
+            assert d.accepts(NVIDIA_FIRST, app_plan(t, 99))
+            let used = w.items[0].cards.images.count { m => m.app.is_some() }
+            assert used == std.num.min(t, MOST_APP_PICTURES) && d.sides[0].apps.all.len() == used
+        }
+        // The one on the monitor stays, although others were used after it.
+        assert d.sides[0].apps.find(NVIDIA_FIRST, core.TextureId { raw: 1 }).is_some() && d.sides[0].apps.find(NVIDIA_FIRST, core.TextureId { raw: 2 }).is_none()
+        assert p.broken.is_none()
+        end(move d, move w)
+        assert open_now() == before
+    } }
+}
+
+test "a monitor that gets another mode while an app's buffer is on it gets our own picture first" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    sim.with { mut n => n.cards[0].several = true }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let s = Scene { side: 0, frames: 3 }
+        let before = open_now()
+        let (p, d, w) = on_stage(s, sim)?
+        errdefer end(move d, move w)
+        assert p.current == 1
+        let connector = core.Connector.named(core.GpuId { raw: 1 }, "DP-1")?
+        d.choose(connector, .Some(settings.Mode { w: 1280, h: 800, millihertz: mode(SMALL).refresh_millihertz }))
+        for _ in 0..6u8 { turn_once(mut w, 0) }
+        p.hear(s, mut d)
+        // Core keeps the buffer for good, because nothing says when the card stopped reading it.
+        assert !p.connected && p.holds(1) && d.sides[0].apps.all.is_empty() && d.sides[0].apps.screens.is_empty()
+        assert !w.items[0].cards.images.any({ m => m.app.is_some() })
+        p.check(s, sim)
+        assert p.broken.is_none()
+        end(move d, move w)
+        assert open_now() == before
+    } }
+}
+
+test "a frame that another program kept from the card gives its buffer back when the monitor goes, and a shown one does not" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        for kept in [true, false] {
+            let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+            defer { let _ = std.sync.Mutex.into_inner(move sim) }
+            provide { SimDriver(sim), SimHotplug(sim) } {
+                let s = Scene { side: 0, frames: 4 }
+                let (p, d, w) = on_stage(s, sim)?
+                p.whole_frame(s, mut d, mut w, sim, .Draw)
+                let ours = p.current > 2
+                // The kernel says so before logind does.
+                if kept { sim.with { mut n => n.faults.push(Fault { of: .Flipping, id: 0, kind: .Paused }) } }
+                for a in [PlayAct.Game(1), .Thread, .Hear] { p.take(s, mut d, mut w, sim, a) }
+                let waits = p.pending is .Some((_, 1)) && sends(w, s) == !kept
+                p.take(s, mut d, mut w, sim, .Pull)
+                for _ in 0..8u8 { for a in [PlayAct.Thread, .Hear] { p.take(s, mut d, mut w, sim, a) } }
+                end(move d, move w)
+                assert ours && waits && !p.connected && p.broken.is_none()
+                assert p.lost.contains(1) == !kept && p.failed == (if kept { 1u64 } else { 0 })
+            }
+        }
+    }
+}
+
+test "a frame asked for after the card's thread let the monitor go gives its buffer back, and one asked for before does not" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } {
+        for late in [true, false] {
+            let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+            defer { let _ = std.sync.Mutex.into_inner(move sim) }
+            provide { SimDriver(sim), SimHotplug(sim) } {
+                let s = Scene { side: 0, frames: 4 }
+                let (p, d, w) = on_stage(s, sim)?
+                p.whole_frame(s, mut d, mut w, sim, .Draw)
+                let ours = p.current > 2
+                p.take(s, mut d, mut w, sim, .Pull)
+                if late { for _ in 0..8u8 { p.take(s, mut d, mut w, sim, .Thread) } }
+                let there = w.view_linear()[0].cards.heads.any({ h => h.id == s.output() })
+                let before = sim.with { mut n => n.commits }
+                // The main thread heard nothing of it yet.
+                p.take(s, mut d, mut w, sim, .Game(1))
+                let asked = p.pending is .Some((_, 1))
+                p.take(s, mut d, mut w, sim, .Thread)
+                let sent = sim.with { mut n => n.commits } != before
+                for _ in 0..8u8 { for a in [PlayAct.Thread, .Hear] { p.take(s, mut d, mut w, sim, a) } }
+                end(move d, move w)
+                assert ours && asked && there == !late && sent == !late && !p.connected && p.broken.is_none()
+                assert p.lost.contains(1) == !late && p.failed == (if late { 1u64 } else { 0 })
+            }
+        }
+    }
+}
+
+test "a shape is given up after many unfit buffers in a row, until the monitor was dark" {
+    let sim = std.sync.Mutex.new(Sim.new([1, 4]))
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.SystemFs, std.sys.Clock.Test, os.Memory, os.Shm, os.Pairs, os.Slots, os.Waiting, std.os.Libc } { provide { SimDriver(sim), SimHotplug(sim) } {
+        let before = open_now()
+        let (p, d, w) = on_stage(Scene { side: 0, fault: .Some((.Trying, .Refused)) }, sim)?
+        errdefer end(move d, move w)
+        // A game that draws to this monitor's card comes after seven buffers of another card.
+        for t in 1..8u64 { assert !d.accepts(NVIDIA_FIRST, app_plan(t, 99)); turn_once(mut w, 0); d.listen() }
+        sim.with { mut n => n.faults.clear() }
+        assert !d.accepts(NVIDIA_FIRST, app_plan(8, 99))
+        turn_once(mut w, 0)
+        d.listen()
+        assert d.accepts(NVIDIA_FIRST, app_plan(8, 99)) && !d.accepts(NVIDIA_FIRST, app_plan(1, 99))
+        sim.with { mut n => n.faults.push(Fault { of: .Trying, id: 0, kind: .Refused }) }
+        for t in 11..30u64 { assert !d.accepts(NVIDIA_FIRST, app_plan(t, 99)); turn_once(mut w, 0); d.listen() }
+        assert d.sides[0].apps.all.len() == 16
+        assert !d.accepts(NVIDIA_FIRST, app_plan(8, 99))
+        d.pause(NVIDIA, 1)
+        settle_down(mut d, mut w)
+        d.regain(NVIDIA)
+        settle_down(mut d, mut w)
+        sim.with { mut n => n.faults.clear() }
+        while d.next().is_some() {}
+        while d.news().is_some() {}
+        // Not before our own picture was there again.
+        assert !d.accepts(NVIDIA_FIRST, app_plan(8, 99))
+        for a in [PlayAct.Draw, .Thread, .Flip, .Thread, .Hear] { p.take(Scene { side: 0 }, mut d, mut w, sim, a) }
+        assert d.accepts(NVIDIA_FIRST, app_plan(8, 99))
+        end(move d, move w)
+        assert open_now() == before
+    } }
+}
+
+test "only rows that NVIDIA's display can read are given to it" {
+    let b = core.DmaBuf { ..PICTURE_OF_1920 }
+    for driver in ["nvidia-drm", "i915"] { assert rows_fit(driver, b) }
+    for wrong in [core.DmaBuf { stride: 5464, ..b }, core.DmaBuf { stride: 192, ..b }, core.DmaBuf { offset: 512, ..b }] {
+        assert !rows_fit("nvidia-drm", wrong) && rows_fit("i915", wrong)
+        assert rows_fit("nvidia-drm", core.DmaBuf { modifier: 0x0300000000606014, ..wrong })
+    }
+}
+
+test "only the kernel's own line says that a buffer is in Intel's memory" {
+    assert from_intel(std.bytes.of_str("pos:\t0\nflags:\t02\nsize:\t8294400\ncount:\t2\nexp_name:\ti915\n"))
+    for other in ["", "exp_name:\ti915\n", "count:\t2\nexp_name:\tdrm\n", "count:\t2\nexp_name:\tdrm\nname:\texp_name:\ti915\n", "count:\t2\nexp_name:\ti915"] { assert !from_intel(std.bytes.of_str(other)) }
+}

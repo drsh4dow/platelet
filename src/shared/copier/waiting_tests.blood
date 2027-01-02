@@ -1,0 +1,160 @@
+namespace copier
+
+/// Long enough for some steps of a look.
+priv const LONG: u64 = 2 * PIECE + 99
+
+@derive(Copy) priv struct Late { has_come: bool = false, is_done: bool = false }
+
+/// On a thread of its own: opens the file, writes to its beginning, and gives it its time again.
+priv fn write_beside(file: str, modified: std.time.Timestamp, late: view std.sync.Mutex<Late>) needs { std.sys.Fs } {
+    if move (try std.sys.Fs.open(file, .ReadWriteNoFollow)) is .Ok(fd) {
+        let went = try std.sys.Fs.write_at(fd, 0, std.bytes.of_str("late"))
+        let _ = try std.sys.Fs.set_times(held(fd), .Omit, .At(modified))
+        std.sys.Fs.close_quiet(move fd)
+        late.with { mut l => { l.has_come = went.is_ok() } }
+    }
+    late.with { mut l => { l.is_done = true } }
+}
+
+/// Whether the kernel told the one who holds the file that somebody waits for it.
+priv fn is_waited_for(st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("/proc/locks") ?? "").lines().any({ l => l.contains("LEASE") && l.contains("BREAKING") && l.contains(":${st.inode} ") })
+}
+
+/// Until they are done, or wait for the copier.
+priv fn until_there(st: std.sys.Stat, late: view std.sync.Mutex<Late>) needs { std.sys.Fs } {
+    for _ in 0..5000u64 {
+        if late.with({ mut l => l.is_done }) || is_waited_for(st) { return }
+        transfer_link.rest(1_000_000)
+    }
+}
+
+@derive(Show) priv struct Call { kind: transfers.Kind, name: str, is_undo: bool = false, is_stick: bool = false, is_stopped: bool = false }
+
+priv struct CallEnd { steps: u64, has_come: bool, has_waited: bool, r: transfers.Report }
+
+/// Somebody comes to `call.name` after `steps` steps, and everything goes on. Or the transfer stops there, and they come then.
+priv fn called_at(root: str, call: Call, steps: u64, mut c: Copy) -> CallEnd needs { std.sys.Fs, Traits, Volumes, Shifts, Bins, std.tasks.Tasks, Writers } {
+    let late = std.sync.Mutex.new(Late {})
+    let (n, has_waited) = (0u64, false)
+    while n < steps && c.step() is .More { n += 1 }
+    if call.is_stopped { c.quit() }
+    if (try std.sys.Fs.lstat("$root/${call.name}")) is .Ok(st) {
+        scope {
+            let t = fork { write_beside("$root/${call.name}", st.modified, late) }
+            until_there(st, late)
+            has_waited = !late.with { mut l => l.is_done }
+            if !call.is_stopped || has_waited { while c.step() is .More { n += 1 } }
+            t.join_ok()
+        }
+    } else { while c.step() is .More { n += 1 } }
+    CallEnd { steps: n, has_come: std.sync.Mutex.into_inner(move late).has_come, has_waited, r: c.report() }
+}
+
+priv fn called(root: str, call: Call, steps: u64) -> CallEnd needs { std.sys.Fs, Attached, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    for name in ["from", "into", "state"] { let _ = try std.sys.Fs.remove_tree("$root/$name") }
+    folders_in(root)?
+    std.sys.Fs.write("$root/from/a", Vec.filled<u8>(LONG, 7))?
+    std.sys.Fs.set_times("$root/from/a", .Omit, .At(std.time.Timestamp { ns: 1_600_000_000_000_000_000 }))?
+    if call.is_stick { provide { OneTime } { provide { TwoSticks(root.clone()) } { called_on(root, call, steps) } } } else { provide { TwoVolumes(root.clone()) } { called_on(root, call, steps) } }
+}
+
+priv fn called_on(root: str, call: Call, steps: u64) -> CallEnd needs { std.sys.Fs, Attached, Volumes, std.os.Libc, std.tasks.Tasks } {
+    provide { LooksFirst, PlainBins(root.clone()), Exact } {
+        let order = transfers.Order { sources: [path("$root/from/a")], into: path("$root/into"), kind: call.kind }
+        let c = Copy.logged(Log.create("$root/state", ID, order), transfers.Past.of(ID, order))
+        let went = if call.is_undo { let _ = go_until(mut c); CallEnd { steps: 0, has_come: false, has_waited: false, r: c.report() } } else { called_at(root, call, steps, mut c) }
+        c.close()
+        if call.is_undo {
+            let .Some((log, past)) = move Log.open("$root/state/5-1.log") else { return went }
+            let c = Copy.undoing(move log, move past)
+            went = called_at(root, call, steps, mut c)
+            c.close()
+        }
+        went
+    }
+}
+
+/// Where what they wrote is, as it has to be.
+priv fn is_there(root: str) -> bool needs { std.sys.Fs } {
+    for at in ["from", "into"] { for e in std.sys.Fs.list("$root/$at") ?? [] {
+        let text = std.sys.Fs.read("$root/$at/${e.name}") ?? []
+        if text.len() == LONG && std.bytes.eq(text.view_of()[0..4], std.bytes.of_str("late")) { return true }
+    } }
+    false
+}
+
+/// They come after each single step. At least one of them has to wait, because the file is being read.
+priv fn check_calls(calls: [Call]) needs { std.sys.Env, std.sys.Fs, Attached, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let wrong: Vec<str> = []
+    for call in calls {
+        let dir = scratch("late")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let (steps, at, waited): (u64, u64, u64) = (called(root, call, std.u64.MAX)?.steps, 0, 0)
+        while at <= steps {
+            let went = called(root, call, at)?
+            if went.has_waited { waited += 1 }
+            let left = std.text.join(seen(root) ?? ["?"], " ")
+            if went.has_come && !is_there(root) { wrong.push("$call, after step $at: what they wrote is lost, $left, ${went.r}") }
+            if left.contains(".platelet-") && !call.is_stopped { wrong.push("$call, after step $at: half of something is left, $left") }
+            if call.is_stopped && went.has_waited { wrong.push("$call, after step $at: they wait for one that was stopped") }
+            at += 1
+        }
+        if steps < 3 || waited == 0 && !call.is_stopped { wrong.push("$call: $waited of $steps had to wait") }
+    }
+    for w in wrong { dbg(w.clone()) }
+    assert wrong.is_empty()
+}
+
+test "whoever writes to a copy while an undo reads it gets in, and it stays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart, std.tasks.PoolTasks } { provide { TwoDrives } {
+        check_calls([Call { kind: .Copy, name: "into/a", is_undo: true }, Call { kind: .Copy, name: "into/a", is_undo: true, is_stick: true }])?
+    } }
+}
+
+test "whoever writes to an original while a move to FAT reads it once more gets in, and it stays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart, std.tasks.PoolTasks } { provide { TwoDrives } {
+        check_calls([Call { kind: .Move, name: "from/a", is_stick: true }])?
+    } }
+}
+
+test "nobody waits for an undo or a move that was stopped, and nothing is lost" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart, std.tasks.PoolTasks } { provide { TwoDrives } {
+        check_calls([Call { kind: .Copy, name: "into/a", is_undo: true, is_stopped: true }, Call { kind: .Move, name: "from/a", is_stick: true, is_stopped: true }])?
+    } }
+}
+
+test "half a copy goes when it is stopped, unless somebody wrote to it or still can" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } { provide { TwoDrives } {
+        for (is_edited, is_open) in [(false, false), (true, false), (false, true)] {
+            let dir = scratch("half")?
+            defer { let _ = try dir.close() }
+            let root = dir.path().clone()
+            folders_in(root)?
+            std.sys.Fs.write("$root/from/a", Vec.filled<u8>(LONG, 7))?
+            let faults = std.sync.Shared.new_mutex(Faults { can_link: false })
+            defer std.sync.Shared.release_mutex(move faults)
+            let c = Copy.new(ID, transfers.Order { sources: [path("$root/from/a")], into: path("$root/into") })
+            provide { Faulty(faults.share()), FaultyKernel(faults.share()) } { provide { TwoSticks(root.clone()), NoRenames, Exact, PlainBins(root.clone()) } {
+                while c.copied == 0 && c.step() is .More {}
+                let theirs: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                let st = try std.sys.Fs.lstat("$root/into/a")
+                if (is_edited || is_open) && move (try std.sys.Fs.open("$root/into/a", .ReadWriteNoFollow)) is .Ok(fd) {
+                    if is_edited { let _ = try std.sys.Fs.write_at(fd, 0, std.bytes.of_str("late")) }
+                    theirs.push_linear(move fd)
+                }
+                if is_open { c.quit() }
+                theirs.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+                if is_edited && st is .Ok(st) { let _ = try std.sys.Fs.set_times("$root/into/a", .Omit, .At(st.modified)) }
+                if !is_open { c.quit() }
+            } }
+            let r = c.report()
+            c.close()
+            let stays = is_edited || is_open
+            assert std.sys.Fs.exists("$root/into/a")? == stays && std.sys.Fs.read("$root/from/a")?.len() == LONG
+            assert [f.why for f in r.failures] == (if stays { [transfers.Why.Unfinished] } else { [] })
+            if is_edited { assert std.bytes.eq(std.sys.Fs.read("$root/into/a")?.view_of()[0..4], std.bytes.of_str("late")) }
+        }
+    } }
+}

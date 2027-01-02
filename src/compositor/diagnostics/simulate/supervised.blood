@@ -1,0 +1,395 @@
+namespace platelet.simulate
+
+/// The argument selects a fault in a closed fixture. No session, action,
+/// peer, grant, address or script comes from the caller.
+@derive(Copy, Eq, Show) enum MoveCase { Lost, Stop, Before, Expire, After, Disconnect, Scope }
+
+priv fn move_case_name(which: MoveCase) -> str {
+    match which {
+        .Lost => "lost"
+        .Stop => "stop"
+        .Before => "before"
+        .Expire => "expire"
+        .After => "after"
+        .Disconnect => "disconnect"
+        .Scope => "scope"
+    }
+}
+
+fn move_case(args: [str]) -> Option<MoveCase> {
+    if args.len() != 2 || args[0] != "supervised" { return .None }
+    for which in [MoveCase.Lost, .Stop, .Before, .Expire, .After, .Disconnect, .Scope] {
+        if args[1] == move_case_name(which) { return .Some(which) }
+    }
+    .None
+}
+
+fn supervised_command(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let .Some(which) = move_case(args) else {
+        std.sys.Stdio.eprintln("diagnostics simulate supervised lost|stop|before|expire|after|disconnect|scope")
+        return 2
+    }
+    let .Some(report) = rehearse_move(which) else {
+        std.sys.Stdio.eprintln("diagnostics simulate supervised $which: incomplete or inconsistent evidence")
+        return 1
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+@derive(Eq, Show, std.Json) struct MoveReport {
+    version: u64 = 1
+    simulated: bool = true
+    scenario: str
+    before_turn: u64
+    after_turn: u64
+    at_ns: u64
+    until_ns: u64
+    history: str
+    /// Core disposition before the owner revokes duplicate access.
+    refusal: Option<str> = .None
+    enter_client: Option<u32> = .None
+    leave_client: Option<u32> = .None
+    decision: Option<MoveDecision> = .None
+    total_turns: u64 = 0
+}
+
+/// Synthetic verification facts only. Keep the history and wire reply
+/// inside the reservation; no command transport can retrieve them later.
+@derive(Eq, Show, std.Json) struct MoveDecision {
+    id: u64
+    turn: u64
+    result: str
+    delivery: str
+    presentation: str
+    effect: str
+}
+
+/// Reuse the simulation's normal recovery, fresh work and resource checks.
+/// The second app departs only after the observation window has closed.
+priv fn move_plan() -> Plan {
+    let monitor = MonitorKind { gpu: 0, millihertz: 60000, reads_on: true }
+    Plan { setup: Setup { monitors: [monitor], apps: 2, gpus: 1, fences: false }, steps: [
+        Step { event: .Plug(0) },
+        Step { wait_ns: 60 * MS, event: .Join(0) },
+        Step { wait_ns: 60 * MS, event: .Join(1) },
+        Step { wait_ns: 300 * MS, event: .Crash(1) },
+        Step { wait_ns: 60 * MS, event: .Idle }
+    ] }
+}
+
+priv fn paired(w: World) -> bool {
+    if w.at != 3 || w.windows != 2 || w.apps.len() != 2 || w.street.lines.len() != 2 { return false }
+    if w.broken.is_some() || w.paused || w.history_lost || !w.held.is_empty() { return false }
+    for i in 0..2u64 {
+        let .Some(a) = w.apps.get_view(i) else { return false }
+        let .Some(l) = w.street.lines.get_view(i) else { return false }
+        if !a.here || a.frozen || a.client.to_u64() != i + 1 || a.windows.len() != 1 { return false }
+        if a.windows[0].number != i + 1 || !a.windows[0].shows || l.key.is_none() || l.closed || l.retired { return false }
+    }
+    true
+}
+
+priv fn ready_to_move(w: World) -> bool {
+    if !paired(w) || !w.due.is_empty() || w.ready() || w.now >= START_NS + 390 * MS { return false }
+    for i in 0..2u64 {
+        let .Some(a) = w.apps.get_view(i) else { return false }
+        if !a.inbox.is_empty() || a.hears_keys != (i == 1) || a.windows[0].callback != 0 { return false }
+        if w.street.lines[i].sent != w.street.lines[i].expected.len() { return false }
+    }
+    true
+}
+
+priv fn prepare_move(mut s: core.Session, world: view std.sync.Mutex<World>) -> bool needs { core.Outside } {
+    for _ in 0..MAX_TURNS {
+        let step: Option<Option<core.Ending>> = try s.next()
+        if step != .Some(.None) { return false }
+        let (ready, over) = world.with { mut w =>
+            w.turned()
+            (ready_to_move(w), w.broken.is_some() || w.at > 3)
+        }
+        if ready || over { return ready }
+    }
+    false
+}
+
+/// A lexical reservation, valid only for this World's two connected apps.
+/// Stop becomes ready on the command wake; the clock never goes backwards.
+priv struct MovePermit {
+    first: u32
+    second: u32
+    left: core.ClientId
+    right: core.ClientId
+    slot: platelet.PrivateSlot
+    wake: u64
+    which: MoveCase
+}
+
+priv fn provision(w: World, which: MoveCase) -> Option<MovePermit> {
+    if !ready_to_move(w) { return .None }
+    let scope = platelet.CommandScope { run: 1, actor: 2, grant: 3, until_ns: START_NS + 400 * MS }
+    // Arm before the deadline in all three trials. The final reservation
+    // check costs two virtual ns between sampling the owner and reading time.
+    let wake_ns = w.now + w.traffic.cost_ns()
+    if wake_ns >= scope.until_ns { return .None }
+    let until_ns = match which {
+        .Before => wake_ns + 3
+        .Expire => wake_ns + 2
+        .After => wake_ns + 1
+        _ => scope.until_ns
+    }
+    if until_ns > scope.until_ns || wake_ns + 2 >= scope.until_ns { return .None }
+    let slot = platelet.PrivateSlot { scope, channel: 4, request: 1, step: 5, until_ns }
+    // Socket order and Core client numbers are separate namespaces.
+    let a = w.street.lines[0].key?
+    let b = w.street.lines[1].key?
+    if a == b || a > std.u32.MAX.to_u64() || b > std.u32.MAX.to_u64() { return .None }
+    let left = core.ClientId { raw: a.to_u32() }
+    let right = core.ClientId { raw: b.to_u32() }
+    .Some(MovePermit { left, right, first: w.apps[0].windows[0].surface, second: w.apps[1].windows[0].surface, slot, wake: w.turns + 1, which })
+}
+
+priv fn MovePermit.ticket(p: MovePermit) -> core.PrivateTicket {
+    let s = p.slot
+    core.PrivateTicket { run: s.scope.run, channel: s.channel, step: s.step, request: s.request, until_ns: s.until_ns }
+}
+
+priv layer SimMove(world: view std.sync.Mutex<World>, permit: view MovePermit, checks: view std.sync.Mutex<u64>): core.PrivateSupervisor {
+    fn reserved() -> Option<core.PrivateTicket> {
+        world.with { mut w =>
+            if !paired(w) || w.now >= permit.slot.until_ns || w.turns > permit.wake { return .None }
+            if w.apps[0].windows[0].surface != permit.first || w.apps[1].windows[0].surface != permit.second { return .None }
+            if w.street.lines[0].key != .Some(permit.left.raw.to_u64()) || w.street.lines[1].key != .Some(permit.right.raw.to_u64()) { return .None }
+            if w.turns == permit.wake {
+                if permit.which == .Stop { return .None }
+                if permit.which == .Before || permit.which == .Expire || permit.which == .After {
+                    // The first check is at wake, the second after ready work.
+                    // A later check must never renew an expired reservation.
+                    let second = checks.with { mut n =>
+                        if n >= 2 { return false }
+                        n += 1
+                        n == 2
+                    }
+                    if second { w.now += 2 }
+                }
+            }
+            .Some(permit.ticket())
+        }
+    }
+}
+
+priv fn move_observation(v: core.PrivateProjection) -> platelet.PrivateObservation {
+    platelet.PrivateObservation {
+        turn: v.turn, revision: v.revision, focus: v.focus, keyboard: v.keyboard, pictures: v.pictures
+        output_generation: v.output_generation, rotation: v.rotation, home_id: v.home_id, from: v.from, to: v.to
+        source: v.source, target: v.target, focus_after: v.focus_after
+    }
+}
+
+/// One fixed peer message through the ordinary decoder. The supervisor
+/// has already selected the operation, generations and exact recipient.
+priv fn peer_move(until_ns: u64) -> Option<wire.control.Request> {
+    let q = wire.control.Request {
+        version: wire.control.VERSION, id: 1, until_ns
+        ask: .Action { words: ["move-to-workspace", "2"], window: .Some(2) }
+    }
+    wire.control.Request.read(std.bytes.of_str(std.json.encode(q)))
+}
+
+priv fn retained(s: core.Session, mut run: platelet.PrivateRun, p: MovePermit, q: wire.control.Request,
+    done: core.PrivateOutcome, before: core.PrivateProjection) -> Option<MoveDecision> needs { events.Rest, core.PrivateSupervisor } {
+    let slot = p.slot
+    let r = done.reply.clone()
+    if !r.ok || !r.matches(q) || r.turn != before.turn + 1 || r.decision != "applied" { return .None }
+    if r.delivery != "unknown" || r.presentation != "unknown" || r.effect != "unknown" { return .None }
+    let changes = done.selection?
+    if changes.count != 1 || changes.changes[0] != .Some(.ExpectedFocus) { return .None }
+    if !run.finish(slot, r.clone(), events.Rest.now()) { return .None }
+    // Drop the first answer. A conflicting duplicate must leave it intact.
+    run.disconnect(slot)
+    let other = q.clone()
+    other.ask = .Action { words: ["move-to-workspace", "3"], window: .Some(2) }
+    if core.PrivateSupervisor.reserved() != .Some(p.ticket()) || s.is_locked() { return .None }
+    if !(run.admit(slot, .None, move other, events.Rest.now()) is .Conflict) { return .None }
+    if core.PrivateSupervisor.reserved() != .Some(p.ticket()) || s.is_locked() { return .None }
+    let duplicate = run.admit(slot, .None, q.clone(), events.Rest.now())
+    let .Original(saved) = move duplicate else { return .None }
+    if saved != r || s.decision_turn() != r.turn { return .None }
+    // A second observation only: workspace two now contains the exact
+    // hidden generation. The remaining window owns the actual key route.
+    let next_view = s.observe_recipient(p.ticket(), .MoveToWorkspace(before.to), p.left, p.first)?
+    let after = next_view.projection()
+    if after.turn != r.turn || after.to != before.to || after.revision <= before.revision { return .None }
+    if after.from != before.from || after.home_id != before.home_id || after.output_generation != before.output_generation { return .None }
+    if after.source != before.focus_after || after.target != before.source || after.focus_after.is_some() { return .None }
+    if s.is_locked() || core.PrivateSupervisor.reserved() != .Some(p.ticket()) || events.Rest.now() >= slot.until_ns { return .None }
+    .Some(MoveDecision {
+        id: saved.id, turn: saved.turn, result: saved.decision.clone()
+        delivery: saved.delivery.clone(), presentation: saved.presentation.clone(), effect: saved.effect.clone()
+    })
+}
+
+priv fn moves_window(which: MoveCase) -> bool { which == .Lost || which == .Before }
+
+priv fn refusal(done: core.PrivateOutcome, report: MoveReport, which: MoveCase) -> Option<str> {
+    if done.reply.turn != report.after_turn || done.reply.ok || done.reply.decision != "refused" || done.selection.is_some() { return .None }
+    if done.reply.delivery != "none" || done.reply.presentation != "unobserved" || done.reply.effect != "unobserved" { return .None }
+    if done.interrupted() && which == .Stop && report.at_ns < report.until_ns { return .Some("interrupted") }
+    if !done.expired() { return .None }
+    if which == .Expire && report.at_ns == report.until_ns { return .Some("expired") }
+    if which == .After && report.at_ns == report.until_ns + 1 { return .Some("expired") }
+    .None
+}
+
+priv fn exercise(mut s: core.Session, mut run: platelet.PrivateRun, p: MovePermit, which: MoveCase,
+    move baseline: core.PrivateBaseline, q: wire.control.Request) -> Option<MoveReport> needs { core.Outside, core.PrivateSupervisor } {
+    let slot = p.slot
+    let v = baseline.projection()
+    let report = MoveReport {
+        scenario: move_case_name(which), before_turn: v.turn, after_turn: v.turn, history: ""
+        at_ns: events.Rest.now(), until_ns: slot.until_ns
+    }
+    let offered = slot
+    if which == .Scope { offered.scope.actor += 1 }
+    let answer = run.admit(offered, .Some(move_observation(v)), q.clone(), report.at_ns)
+    if which == .Scope {
+        if !(answer is .Denied) { return .None }
+        report.history = "denied"
+        return .Some(move report)
+    }
+    let .Dispatch(d) = move answer else { return .None }
+    if d.slot != slot || d.kind != .Workspace || d.expected != move_observation(v) { return .None }
+    if which == .Disconnect {
+        run.disconnect(slot)
+        if !(run.admit(slot, .None, q.clone(), events.Rest.now()) is .Unknown) { return .None }
+        report.history = "unknown"
+        return .Some(move report)
+    }
+    let platelet.PrivateDispatch { approved, incoming, .. } = move d
+    let outcome: Option<core.PrivateOutcome> = try s.next_supervised(move baseline, .Workspace, v, move approved, move incoming)
+    let .Some(done) = move outcome else { run.disconnect(slot); return .None }
+    report.after_turn = s.decision_turn()
+    report.at_ns = events.Rest.now()
+    if done.ending.is_some() || report.after_turn != v.turn + 1 || done.reply.id != slot.request { return .None }
+    if moves_window(which) {
+        if which == .Before && report.at_ns + 1 != slot.until_ns { return .None }
+        report.decision = .Some(retained(s, mut run, p, q, done, v)?)
+        report.history = "original"
+    } else {
+        if !done.reply.matches(q) || core.PrivateSupervisor.reserved().is_some() { return .None }
+        let reason = refusal(done, report, which)?
+        if which != .Stop && !(run.admit(slot, .None, q.clone(), report.at_ns) is .Expired) { return .None }
+        report.refusal = .Some(move reason)
+        report.history = "revoked"
+    }
+    .Some(move report)
+}
+
+priv fn supervise(mut s: core.Session, p: MovePermit, which: MoveCase) -> Option<MoveReport> needs { core.Outside, core.PrivateSupervisor } {
+    let slot = p.slot
+    let n = settings.workspace_numbers()[1]
+    let b = s.observe_recipient(p.ticket(), .MoveToWorkspace(n), p.right, p.second)?
+    let expected = move_observation(b.projection())
+    if expected.from != settings.FIRST_WORKSPACE || expected.to != n || expected.target.is_some() { return .None }
+    if expected.source?.id != 2 || expected.focus_after?.id != 1 { return .None }
+    let now = events.Rest.now()
+    let op = platelet.PrivateOperation {
+        step: slot.step, kind: .Workspace, action: .MoveToWorkspace(n), expected: move expected, from_ns: now, until_ns: slot.until_ns
+    }
+    let run = platelet.PrivateRun.bind(slot.scope.run, slot.scope, slot.channel, [move op], now)?
+    let .Some(q) = peer_move(slot.until_ns) else { run.revoke(); return .None }
+    let result = exercise(mut s, mut run, p, which, move b, q)
+    run.revoke()
+    if !(run.admit(slot, .None, move q, events.Rest.now()) is .Denied) { return .None }
+    result
+}
+
+/// Inspect bytes delivered by SimSockets, after the decision and outside
+/// SimMove. Both inboxes were empty and both surfaces pinned before the wake.
+@derive(Copy, Eq, Show) enum Crossing { Enter(u32), Leave(u32) }
+
+fn keyboard_crossing(a: App) -> Option<Crossing> {
+    let bytes = a.inbox.view_of()
+    let at: u64 = 0
+    let seen: Option<Crossing> = .None
+    // Reject oversized batches, fragments, duplicate crossings and key input.
+    for _ in 0..32 {
+        if at == bytes.len() { return seen }
+        if bytes.len() - at < 8 { return .None }
+        let object = bytes.load_u32_le(at).to_u64()
+        let header = bytes.load_u32_le(at + 4)
+        let size = (header >> 16).to_u64()
+        if size < 8 || size % 4 != 0 || size > bytes.len() - at || object >= a.objects.len() { return .None }
+        let body = bytes[at + 8..at + size]
+        at += size
+        if a.objects[object] != .Keyboard { continue }
+        let raw = wire.wl.Raw { opcode: (header & 0xffff).to_u16(), body, descriptors: 0 }
+        let .Ok(event) = (try wire.wl_keyboard.Event.decode(raw, 11) { id, interface =>
+            interface == .WlSurface && id.to_u64() < a.objects.len() && a.objects[id.to_u64()] == .Surface
+        }) else { return .None }
+        if event is .Modifiers { .. } { continue }
+        if seen.is_some() { return .None }
+        seen = match event {
+            .Enter { surface, keys, .. } if keys.is_empty() => .Some(.Enter(surface.raw))
+            .Leave { surface, .. } => .Some(.Leave(surface.raw))
+            _ => return .None
+        }
+    }
+    if at == bytes.len() { seen } else { .None }
+}
+
+priv fn check_move(w: World, which: MoveCase, left: u32, right: u32, at_ns: u64) -> Option<(Option<u32>, Option<u32>)> {
+    if !paired(w) || at_ns != w.now { return .None }
+    if w.apps[0].windows[0].surface != left || w.apps[1].windows[0].surface != right { return .None }
+    let first = w.apps.get_view(0)?
+    let second = w.apps.get_view(1)?
+    if !moves_window(which) {
+        if !first.inbox.is_empty() || !second.inbox.is_empty() || first.hears_keys || !second.hears_keys { return .None }
+        return .Some((.None, .None))
+    }
+    if keyboard_crossing(first)? != .Enter(left) || keyboard_crossing(second)? != .Leave(right) { return .None }
+    if !first.hears_keys || second.hears_keys { return .None }
+    .Some((.Some(first.client), .Some(second.client)))
+}
+
+priv fn checked_move(mut s: core.Session, world: view std.sync.Mutex<World>, which: MoveCase,
+    p: MovePermit, move result: Option<MoveReport>) -> Option<MoveReport> needs { core.Outside } {
+    let report = result?
+    let advanced = which != .Scope && which != .Disconnect
+    if report.after_turn != s.decision_turn() || s.focus()?.raw != (if moves_window(which) { 1 } else { 2 }) { return .None }
+    let valid = world.with { mut w =>
+        if advanced { w.turned() }
+        if advanced { w.turns == p.wake } else { w.turns + 1 == p.wake }
+    }
+    if !valid { return .None }
+    let at_ns = report.at_ns
+    let (enter, leave) = world.with({ mut w => check_move(w, which, p.first, p.second, at_ns) })?
+    report.enter_client = enter
+    report.leave_client = leave
+    let outcome = complete_plan(mut s, world)
+    if outcome.broken.is_some() || !outcome.coverage.reached.contains(.Empty) { return .None }
+    report.total_turns = outcome.turns
+    .Some(move report)
+}
+
+/// The only entry creates all state locally, including the two apps, the
+/// clock, transport and Core. No caller-supplied Session or live providers.
+fn rehearse_move(which: MoveCase) -> Option<MoveReport> {
+    let world = std.sync.Mutex.new(World.new(move_plan()))
+    let sockets = std.sync.Mutex.new(clients.Connections.new())
+    let gpu = core.GpuId { raw: 0 }
+    let s = core.Session.new(core.Core.new(settings.Settings { layout: .Tiling }, .Still).on([(gpu, 100)]), [gpu])
+    let result: Option<MoveReport> = provide { SimSockets(world), SimRest(world, sockets), SimCards(), SimClients(world, sockets), SimSeat(world), SimPainter(world), SimScreens(world), SimSharing(world), SimChecks } {
+        let ready = prepare_move(mut s, world)
+        let permit: Option<MovePermit> = if ready { world.with { mut w => provision(w, which) } } else { .None }
+        if permit is .Some(p) {
+            let checks = std.sync.Mutex.new(0u64)
+            let answer = provide { SimMove(world, p, checks) } { supervise(mut s, p, which) }
+            let _ = std.sync.Mutex.into_inner(move checks)
+            checked_move(mut s, world, which, p, move answer)
+        } else { .None }
+    }
+    provide { SimSockets(world) } { std.sync.Mutex.into_inner(move sockets).close() }
+    let _ = std.sync.Mutex.into_inner(move world)
+    result
+}

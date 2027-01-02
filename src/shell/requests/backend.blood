@@ -1,0 +1,151 @@
+namespace requests
+
+/// The portal backend for file choosers: its line to the session bus, and the requests that came over it.
+/// All that is open belongs to this line. Without it nobody could take a request back, so a new line
+/// starts with none.
+pub linear struct Backend {
+    priv path: str
+    priv line: Option<bus.Bus> = .None
+    priv queue: chooser.Queue
+    priv claim: Claim = Claim {}
+    priv message: wire.dbus.Message
+    /// How often the bus went away since it last let us in.
+    priv attempts: u32 = 0
+    /// When to try again, or to give up on a bus that doesn't answer.
+    priv due: Option<u64> = .Some(0)
+    priv more: bool = false
+    /// Messages that may still be read in this turn, however often somebody asks for news.
+    priv left: u64 = CALLS_PER_TURN
+}
+
+/// The name that the portal frontend calls us by.
+pub const NAME: str = "org.freedesktop.impl.portal.desktop.platelet"
+
+const WATCH: str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'"
+priv const CALLS_PER_TURN: u64 = 64
+priv const PATIENCE_NS: u64 = 5_000_000_000
+/// Doubles with each failure, up to 32 s.
+priv const PAUSE_NS: u64 = 250_000_000
+priv const LONGEST_PAUSE: u32 = 7
+
+/// `path` is the session bus that the shell was started with. Without one no request ever comes.
+pub fn Backend.new(path: str) -> Backend {
+    Backend { path: path.clone(), due: if path.is_empty() { .None } else { .Some(0) }, queue: chooser.Queue.new(), message: wire.dbus.Message.roomy() }
+}
+
+pub fn Backend.close(move b: Backend) needs { bus.Host } {
+    let Backend { line, .. } = move b
+    if move line is .Some(l) { l.close() }
+}
+
+/// Answers over the session bus. What the bus and the compositor said before an answer counts before it.
+pub layer Live(backend: view std.sync.Mutex<Backend>): chooser.Requests, os.Sources needs { os.Sources, chooser.Parents, bus.Host, os.Polling } {
+    fn list(mut into: os.Listing) {
+        os.Sources.list(mut into)
+        backend.with { mut b => b.list(mut into) }
+    }
+    fn hear() {
+        os.Sources.hear()
+        backend.with { mut b => { b.left = CALLS_PER_TURN; b.turn(os.Polling.now()) } }
+    }
+    fn next() -> Option<chooser.News> {
+        backend.with { mut b =>
+            let now = os.Polling.now()
+            b.turn(now)
+            b.queue.next(now)
+        }
+    }
+    fn answer(id: chooser.Id, move answer: chooser.Answer, pressed_ns: u64) -> chooser.Verdict {
+        backend.with { mut b =>
+            let now = os.Polling.now()
+            b.turn(now)
+            let verdict = b.queue.answer(id, answer.clone(), pressed_ns)
+            b.turn(now)
+            verdict
+        }
+    }
+}
+
+priv fn Backend.list(b: Backend, mut into: os.Listing) {
+    if b.line is .Some(line) { line.watch("the file chooser portal", mut into) }
+    if b.due is .Some(at) { into.wake_at("the file chooser portal", at, b.attempts.to_u64()) }
+    if b.more { into.run_now() }
+}
+
+fn Backend.turn(mut b: Backend, now: u64) needs { chooser.Parents, bus.Host } {
+    b.more = false
+    if b.due is .Some(at) && now >= at { b.retry(now) }
+    let .Some(line) = std.mem.replace(mut b.line, .None) else { b.ask_parents(); return }
+    match try b.hear(mut line) {
+        .Ok(more) => {
+            b.more = more
+            b.keep(move line)
+            if b.claim.done() { b.due = .None; b.attempts = 0 }
+        }
+        .Err(_) => {
+            line.close()
+            b.lose(now)
+        }
+    }
+}
+
+/// The time is up: for a pause, or for a bus that never let us in.
+priv fn Backend.retry(mut b: Backend, now: u64) needs { bus.Host } {
+    if move std.mem.replace(mut b.line, .None) is .Some(old) {
+        old.close()
+        b.lose(now)
+        return
+    }
+    match move (try bus.Bus.open(b.path, chooser.LARGEST_CALL)) {
+        .Ok(line) => b.start(move line, now)
+        .Err(_) => b.lose(now)
+    }
+}
+
+priv fn Backend.start(mut b: Backend, move line: bus.Bus, now: u64) needs { bus.Host } {
+    b.claim = Claim.start(mut line)
+    b.due = .Some(now.saturating_add(PATIENCE_NS))
+    b.keep(move line)
+}
+
+priv fn Backend.keep(mut b: Backend, move line: bus.Bus) needs { bus.Host } {
+    if move std.mem.replace(mut b.line, .Some(move line)) is .Some(old) { old.close() }
+}
+
+priv fn Backend.lose(mut b: Backend, now: u64) {
+    b.queue.disconnect()
+    b.claim = Claim {}
+    b.due = .Some(now.saturating_add(PAUSE_NS << b.attempts))
+    if b.attempts < LONGEST_PAUSE { b.attempts += 1 }
+}
+
+/// Whether more may wait. Each call is over with before the next one is read, so they keep their order.
+priv fn Backend.hear(mut b: Backend, mut line: bus.Bus) -> bool needs { chooser.Parents, bus.Host } fails { bus.BusError } {
+    while true {
+        b.ask_parents()
+        while b.queue.reply() is .Some(m) { line.say(m.clone()) }
+        if b.left == 0 { break }
+        // This sends what was said, too.
+        if !line.next(mut b.message)? { return line.more_reads() }
+        b.left -= 1
+        if bus.Bus.sent(b.message) {
+            if b.claim.hear(b.message)? { b.queue.serve(b.claim.frontend) }
+        } else { b.queue.hear(b.message) }
+    }
+    line.flush()?
+    true
+}
+
+priv fn Backend.ask_parents(mut b: Backend) needs { chooser.Parents } {
+    loop () {
+        while b.queue.order() is .Some(order) {
+            match order {
+                .Watch { id, parent } => if !chooser.Parents.watch(id, parent) { b.queue.hear_parent(.Ended(id)) }
+                .Forget(id) => chooser.Parents.forget(id)
+            }
+        }
+        let .Some(news) = chooser.Parents.next() else { break }
+        b.queue.hear_parent(news)
+        continue()
+    }
+}

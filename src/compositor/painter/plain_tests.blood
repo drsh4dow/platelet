@@ -1,0 +1,306 @@
+namespace painter
+
+/// What a command says: 1 takes or gives an image, 2 copies one into another.
+@derive(Copy, Eq, Show) @repr(C) priv struct Noted { what: u64 = 0, image: u64 = 0, from: u64 = 0, into: u64 = 0 }
+
+/// The pool is the address of how many commands were made and given back. Each then has room for what it says.
+@c_fn("platelet_test_plain_commands")
+fn plain_make(device: u64, info: u64, made: u64) -> i32 {
+    let _ = device
+    provide { std.Unsafe } {
+        let pool = std.ffi.Ptr.from_raw<CommandsInfo>(info).read().pool
+        put(made, pool + 64 + number(pool) * 256)
+        put(pool, number(pool) + 1)
+    }
+    0
+}
+@c_fn("platelet_test_plain_free")
+fn plain_free(device: u64, pool: u64, count: u32, commands: u64) { let _ = (device, commands); provide { std.Unsafe } { put(pool + 8, number(pool + 8) + count.to_u64()) } }
+
+priv fn note(commands: u64, n: Noted) needs { std.Unsafe } {
+    put(commands + 8 + number(commands) * 32, n)
+    put(commands, number(commands) + 1)
+}
+@c_fn("platelet_test_plain_barrier")
+fn plain_barrier(commands: u64, from: u32, to: u32, flags: u32, memories: u32, memory: u64, buffers: u32, buffer: u64, images: u32, image: u64) {
+    let _ = (from, to, flags, memories, memory, buffers, buffer, images)
+    provide { std.Unsafe } {
+        let families = number(image + 32)
+        note(commands, Noted { what: 1, image: number(image + 40), from: families & 0xffff_ffff, into: families >> 32 })
+    }
+}
+@c_fn("platelet_test_plain_copy")
+fn plain_copy(commands: u64, from: u64, from_layout: u32, into: u64, into_layout: u32, count: u32, part: u64) {
+    let _ = (from_layout, into_layout, count)
+    provide { std.Unsafe } { note(commands, Noted { what: 2, image: number(part + 56), from, into }) }
+}
+/// Takes any image of 64 by 64, but GPU 1 can't copy into layout 0, and GPU 2 into none.
+@c_fn("platelet_test_plain_format")
+fn plain_format(physical: u64, info: u64, properties: u64) -> i32 {
+    provide { std.Unsafe } {
+        let asked = std.ffi.Ptr.from_raw<ImageFormatInfo>(info).read()
+        let layout = std.ffi.Ptr.from_raw<ModifierQuery>(asked.next).read().modifier
+        if asked.usage & COPY_TARGET != 0 && (physical == 2 || physical == 1 && layout == 0) { return -11 }
+        let next = std.ffi.Ptr.from_raw<ImageFormatProperties>(properties).read().next
+        put(properties, ImageFormatProperties { next, w: 64, h: 64 })
+        put(next, ExternalProperties { features: EXPORTABLE })
+    }
+    0
+}
+priv extern service Plainly {
+    @c_symbol("platelet_test_plain_format") fn format() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("platelet_test_plain_commands") fn make() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("platelet_test_plain_free") fn free() -> std.ffi.CFn<fn(u64, u64, u32, u64) -> ()>;
+    @c_symbol("platelet_test_plain_barrier") fn barrier() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u64, u32, u64, u32, u64) -> ()>;
+    @c_symbol("platelet_test_plain_copy") fn copy() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32, u32, u64) -> ()>;
+}
+
+priv bundle Faked = { Driver, Libraries, Obedient, Plainly, os.Memory, std.Unsafe, std.os.Libc, std.sys.Fs }
+
+/// A GPU that copies apart from its drawings, and a frame of it with one picture in it. The page starts with the
+/// copier's queue, the drawing queue, the counter of each and the copier's pool.
+@derive(Copy) priv struct Table { page: u64, drawing: u64, copying: u64, drawn: u64, copied: u64, pool: u64 }
+
+priv fn table(page: os.Pinned) -> Table {
+    Table { page: page.address(0), drawing: page.address(64), copying: page.address(128), drawn: page.address(192), copied: page.address(200), pool: page.address(4096) }
+}
+
+priv fn Table.gpu(t: Table, fenced: bool) -> Gpu needs { Faked } fails { DriverError } {
+    let calls = Calls { submit: Obedient.submit().raw(), copy_image: Plainly.copy().raw(), image_format: Plainly.format().raw(), ..obedient() }
+    let gpu = a_gpu(move calls, fenced)?
+    gpu.counters[0].semaphore = t.drawn
+    gpu.counters[COPIES.to_u64()].semaphore = t.copied
+    gpu.copier = .Some(Copier { family: 1, queue: t.copying, pool: t.pool })
+    gpu
+}
+
+priv fn Table.frame(t: Table, mut gpu: Gpu, route: core.Route = .Own, times: u32 = 1) -> Frame needs { Faked } fails { DriverError } {
+    let frame = gpu.frame(0, 64, 64, [LINEAR], times, route)?
+    errdefer frame.abandon()
+    // Only the copies' commands are kept apart.
+    gpu.calls.allocate_commands = Plainly.make().raw()
+    gpu.calls.free_commands = Plainly.free().raw()
+    gpu.calls.barrier = Plainly.barrier().raw()
+    gpu.pool = t.page + 3072
+    frame.canvas.image = 50
+    frame.queue = t.drawing
+    reads_look_at(mut frame, t.page + 65536)
+    frame
+}
+
+@derive(Copy) priv struct Lent { serial: u64, w: u32 = 64, copyable: bool = true }
+
+priv fn buffer(serial: u64) -> Lent { Lent { serial } }
+
+priv fn whole_window() -> core.Item { core.Item { to: ALL, seen: ALL, fill: .Texture { texture: PICTURE_OF, from: core.Crop.whole(64, 64) } } }
+
+/// Draws it, and says how far the drawing queue and the copier were asked to come.
+priv fn Table.draws(t: Table, mut gpu: Gpu, mut frame: Frame, items: Vec<core.Item>, from: Lent, turn: settings.Turn = .Upright, areas: core.Region = core.Region.of(ALL)) -> (u64, u64) needs { Faked } fails { DriverError } {
+    let textures = Vec.new_linear<Texture>()
+    textures.push_linear(Texture { id: PICTURE_OF, format: FORMAT, w: from.w, h: 64, serial: from.serial, image: 10 * from.serial, room: Room {}, view: 1, borrow: .Some(Borrow { take: 11, give: 14 }), copyable: from.copyable })
+    let drawn = try gpu.draw(mut frame, core.Scene { turn, items: items.clone() }, areas, [0; 12], textures.view_linear())
+    textures.drain_with { move x => x.abandon() }
+    drawn?
+    (gpu.counters[0].sent, gpu.counters[COPIES.to_u64()].sent)
+}
+
+/// The GPU has done everything.
+priv fn Table.ends(t: Table, mut gpu: Gpu, mut frame: Frame) needs { Faked } fails { DriverError } {
+    put(t.drawn, gpu.counters[0].sent)
+    put(t.copied, gpu.counters[COPIES.to_u64()].sent)
+    assert gpu.finished(mut frame)?
+}
+
+test "an app's picture that is all there is goes by the copier, and the frame is busy until the copy is over" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, Plainly, os.Memory, std.os.Libc, std.sys.MemFs } {
+        let page = map(65536 + picture_size())?
+        defer page.close()
+        let t = table(page)
+        let gpu = t.gpu(false)?
+        defer gpu.abandon()
+        let frame = t.frame(mut gpu)?
+        defer gpu.free(move frame)
+        // Anything can be in a new image, so the shader draws the first one.
+        assert t.draws(mut gpu, mut frame, [whole_window()], buffer(1))? == (1, 0) && !frame.copied
+        t.ends(mut gpu, mut frame)?
+        for n in 1..=3u64 {
+            assert t.draws(mut gpu, mut frame, [whole_window()], buffer(1))? == (1, n) && frame.copied
+            assert !gpu.finished(mut frame)? && frame.ready().is_none()
+            assert (try t.draws(mut gpu, mut frame, [whole_window()], buffer(1))) is .Err(.InUse)
+            t.ends(mut gpu, mut frame)?
+        }
+        // Recorded once, and sent three times.
+        assert number(t.pool) == 1 && number(t.pool + 8) == 0
+        let says = [std.ffi.Ptr.from_raw<Noted>(t.pool + 64 + 8).read_at(i) for i in 0..number(t.pool + 64)]
+        let theirs = FOREIGN.to_u64()
+        assert says == [
+            Noted { what: 1, image: 10, from: theirs, into: 1 }, Noted { what: 1, image: 50, from: theirs, into: 1 }
+            Noted { what: 2, image: 64 | 64 << 32, from: 10, into: 50 }
+            Noted { what: 1, image: 10, from: 1, into: theirs }, Noted { what: 1, image: 50, from: 1, into: theirs }
+        ]
+        // The next picture with more in it is the shader's again.
+        assert t.draws(mut gpu, mut frame, [whole_window(), whole_window()], buffer(1))? == (2, 3) && !frame.copied
+        t.ends(mut gpu, mut frame)?
+    } }
+}
+
+test "the shader's queue takes a buffer that the copier reads too, and gives it back" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, Plainly, os.Memory, std.os.Libc, std.sys.MemFs } {
+        let page = map(65536 + picture_size())?
+        defer page.close()
+        let t = table(page)
+        let gpu = t.gpu(false)?
+        defer gpu.abandon()
+        let frame = t.frame(mut gpu)?
+        defer frame.abandon()
+        gpu.family = 2
+        let borrow = gpu.borrow(10)?
+        let says = [std.ffi.Ptr.from_raw<Noted>(commands + 8).read() for commands in [borrow.take, borrow.give]]
+        assert says == [Noted { what: 1, image: 10, from: FOREIGN.to_u64(), into: 2 }, Noted { what: 1, image: 10, from: 2, into: FOREIGN.to_u64() }]
+    } }
+}
+
+test "a monitor whose layouts the copier can't write still gets its pictures, from the shader" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, Plainly, os.Memory, std.os.Libc, std.sys.MemFs } {
+        let page = map(65536 + picture_size())?
+        defer page.close()
+        for (physical, rows, tiles) in [(0u64, true, true), (1, false, true), (2, false, false)] {
+            let t = table(page)
+            let gpu = t.gpu(false)?
+            defer gpu.abandon()
+            gpu.connection.physical = physical
+            assert gpu.copied_into([LINEAR, 7], 64, 64) == [m for m in [LINEAR, 7u64] if m == LINEAR && rows || m == 7 && tiles]
+            let frame = t.frame(mut gpu)?
+            defer frame.abandon()
+            frame.filled = true
+            assert frame.plain == (physical == 0)
+            assert t.draws(mut gpu, mut frame, [whole_window()], buffer(1))? == (if physical == 0 { (0, 1) } else { (1, 0) })
+            put(t.drawn, 0u64)
+            put(t.copied, 0u64)
+        }
+    } }
+}
+
+test "whatever is not one untouched opaque buffer of the monitor's size goes to the shader" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, Plainly, os.Memory, std.os.Libc, std.sys.MemFs } {
+        let page = map(65536 + picture_size())?
+        defer page.close()
+        let w = whole_window()
+        let small = core.Rect { x: 20, y: 20, w: 8, h: 8 }
+        let pointer = core.Item { to: small, seen: small, fill: .Color(core.Color { argb: 0xFFFF_FFFF }) }
+        let wrong: Vec<str> = []
+        let part = core.Crop { x: 0, y: 0, w: 32 * 256, h: 32 * 256 }
+        let cases: Vec<(str, Vec<core.Item>, bool)> = [
+            ("alone", [w.clone()], true)
+            ("under a pointer or a notice", [w.clone(), pointer.clone()], false)
+            ("over something else", [pointer, w.clone()], false)
+            ("nothing", [], false)
+            ("round corners", [core.Item { clip: core.Clip { area: ALL, radius: 8 }, ..w.clone() }], false)
+            ("see-through", [core.Item { opacity: 254, ..w.clone() }], false)
+            ("softened", [core.Item { blur: true, ..w.clone() }], false)
+            ("a turned buffer", [core.Item { transform: 2, ..w.clone() }], false)
+            ("a part of it", [core.Item { fill: .Texture { texture: PICTURE_OF, from: part }, ..w.clone() }], false)
+            ("moved", [core.Item { to: core.Rect { x: 1, ..ALL }, ..w.clone() }], false)
+            ("cut", [core.Item { seen: core.Rect { h: 63, ..ALL }, ..w.clone() }], false)
+        ]
+        for (what, items, plain) in cases {
+            let t = table(page)
+            let gpu = t.gpu(false)?
+            defer gpu.abandon()
+            let frame = t.frame(mut gpu)?
+            defer frame.abandon()
+            frame.filled = true
+            let went = t.draws(mut gpu, mut frame, items, buffer(1))?
+            if went != (if plain { (0, 1) } else { (1, 0) }) { wrong.push(what.clone()) }
+            t.ends(mut gpu, mut frame)?
+            put(t.drawn, 0u64)
+            put(t.copied, 0u64)
+        }
+        assert wrong == []
+    } }
+}
+
+test "the copier takes only buffers and frames that it can copy, and waits for no other card" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, Plainly, os.Memory, std.os.Libc, std.sys.MemFs } {
+        let page = map(65536 + picture_size())?
+        defer page.close()
+        let t = table(page)
+        let wrong: Vec<str> = []
+        let half = core.Region.of(core.Rect { h: 32, ..ALL })
+        for (what, fenced, route, times, copyable, size, turn, areas, plain) in [
+            ("its own card", false, core.Route.Own, 1u32, true, 64u32, settings.Turn.Upright, core.Region.of(ALL), true)
+            ("a card that waits for fences", true, .Own, 1, true, 64, .Upright, core.Region.of(ALL), false)
+            ("another card", false, .Straight(ELSEWHERE), 1, true, 64, .Upright, core.Region.of(ALL), false)
+            ("a slow GPU", false, .Own, 2, true, 64, .Upright, core.Region.of(ALL), false)
+            ("another format", false, .Own, 1, false, 64, .Upright, core.Region.of(ALL), false)
+            ("another size", false, .Own, 1, true, 32, .Upright, core.Region.of(ALL), false)
+            ("a turned monitor", false, .Own, 1, true, 64, .Half, core.Region.of(ALL), false)
+            ("a part that changed", false, .Own, 1, true, 64, .Upright, half, false)
+        ] {
+            let gpu = t.gpu(fenced)?
+            defer gpu.abandon()
+            let frame = t.frame(mut gpu, route, times)?
+            defer frame.abandon()
+            frame.filled = true
+            let went = t.draws(mut gpu, mut frame, [whole_window()], Lent { serial: 1, w: size, copyable }, turn, areas)?
+            if went != (if plain { (0, 1) } else { (1, 0) }) { wrong.push(what.clone()) }
+            put(t.drawn, 0u64)
+            put(t.copied, 0u64)
+        }
+        assert wrong == []
+        // A picture for another card is still on its way through the copier.
+        let gpu = t.gpu(false)?
+        defer gpu.abandon()
+        let frame = t.frame(mut gpu)?
+        defer frame.abandon()
+        frame.filled = true
+        gpu.counters[COPIES.to_u64()].sent = 1
+        gpu.carried = Mark { counter: COPIES, value: 1 }
+        assert t.draws(mut gpu, mut frame, [whole_window()], buffer(1))? == (1, 1)
+        t.ends(mut gpu, mut frame)?
+        assert t.draws(mut gpu, mut frame, [whole_window()], buffer(1))? == (1, 2)
+    } }
+}
+
+test "an app that changes its buffers leaves no commands behind" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, Plainly, os.Memory, std.os.Libc, std.sys.MemFs } {
+        let page = map(65536 + picture_size())?
+        defer page.close()
+        let t = table(page)
+        let gpu = t.gpu(false)?
+        defer gpu.abandon()
+        {
+            let frame = t.frame(mut gpu)?
+            defer gpu.free(move frame)
+            frame.filled = true
+            for serial in 1..=MOST_COPIES + 3 {
+                let _ = t.draws(mut gpu, mut frame, [whole_window()], buffer(serial))?
+                t.ends(mut gpu, mut frame)?
+            }
+            assert number(t.pool) == MOST_COPIES + 3 && number(t.pool + 8) == 3
+            // The newest ones are still there.
+            let _ = t.draws(mut gpu, mut frame, [whole_window()], buffer(MOST_COPIES))?
+            t.ends(mut gpu, mut frame)?
+            assert number(t.pool) == MOST_COPIES + 3
+        }
+        assert number(t.pool + 8) == MOST_COPIES + 3
+    } }
+}
+
+test "a refused copy leaves the frame free for another try" {
+    provide { std.Unsafe } { provide { Vk, Loader.Live, Libraries, Obedient, Plainly, os.Memory, std.os.Libc, std.sys.MemFs } {
+        let page = map(65536 + picture_size())?
+        defer page.close()
+        let t = table(page)
+        let gpu = t.gpu(false)?
+        defer gpu.abandon()
+        let frame = t.frame(mut gpu)?
+        defer frame.abandon()
+        frame.filled = true
+        gpu.copier = .Some(Copier { family: 1, queue: BUSY_QUEUE, pool: t.pool })
+        assert (try t.draws(mut gpu, mut frame, [whole_window()], buffer(1))) is .Err(.Refused { call: "vkQueueSubmit", code: OUT_OF_HOST_MEMORY })
+        assert gpu.finished(mut frame)? && gpu.counters[COPIES.to_u64()].sent == 0
+        gpu.copier = .Some(Copier { family: 1, queue: t.copying, pool: t.pool })
+        assert t.draws(mut gpu, mut frame, [whole_window()], buffer(1))? == (0, 1)
+    } }
+}

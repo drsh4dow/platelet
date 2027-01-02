@@ -18,6 +18,8 @@ pub linear struct Connections {
     priv door_minded: bool
     priv moves: u64
     priv shell: Option<core.ClientId> = .None
+    /// We ended the last engine's connection, and not the engine itself.
+    priv engine_cut: bool = false
 }
 
 /// The defaults keep us below the 1024 descriptors a process usually may have, whatever apps do: a place
@@ -66,23 +68,41 @@ pub fn Connections.close(move cs: Connections) needs { Sockets } {
 }
 
 /// Lets an app in over a socket that is already connected. That is how the shell comes: Platelet starts it
-/// with the other end. Closes the socket and returns false if there is no room.
-pub fn Connections.adopt(mut cs: Connections, move socket: std.os.Fd, link: core.Link) -> bool needs { Sockets } { cs.seat(move socket, link, 0) }
+/// with the other end. Refusal closes the socket. Only open_engine may assign Engine.
+pub fn Connections.adopt(mut cs: Connections, move socket: std.os.Fd, link: core.Link) -> bool needs { Sockets } {
+    if link == .Engine { Sockets.close(move socket); return false }
+    cs.seat(move socket, link, 0).is_some()
+}
 
-priv fn Connections.seat(mut cs: Connections, move socket: std.os.Fd, link: core.Link, pid: i32) -> bool needs { Sockets } {
-    if link == .Shell && cs.has_shell() { Sockets.close(move socket); return false }
+/// Assign the input method before its first request. Only the child end of this
+/// fresh close-on-exec pair may cross exec, as WAYLAND_SOCKET. The supervisor
+/// closes its copy even if launch fails.
+pub fn Connections.open_engine(mut cs: Connections) -> (core.ClientId, std.os.Fd) needs { Sockets, std.os.Libc } fails { SocketError } {
+    // A replacement waits through Left and the flush that retires the old socket.
+    for p in cs.places.view_linear() { if p.link == .Engine && p.stage != .Free { fail .NoRoom } }
+    let (server, child) = try { std.os.unix_pair_nonblocking()? } catch { std.os.Errno { code } => fail SocketError.of(code) }
+    let .Some(client) = cs.seat(move server, .Engine, 0) else {
+        std.os.close_quiet(move child)
+        fail .NoRoom
+    }
+    cs.engine_cut = false
+    (client, move child)
+}
+
+fn Connections.seat(mut cs: Connections, move socket: std.os.Fd, link: core.Link, pid: i32) -> Option<core.ClientId> needs { Sockets } {
+    if link == .Shell && cs.has_shell() { Sockets.close(move socket); return .None }
     let i: u64 = 0
     while i < cs.places.len_linear() && cs.places[i].stage != .Free { i += 1 }
     let round = if i < cs.places.len_linear() { (cs.places[i].round + 1) % ROUNDS } else { 0 }
     if i == PLACES || (try Sockets.watch(socket, key(i, round))).is_err() {
         Sockets.close(move socket)
-        return false
+        return .None
     }
     if i == cs.places.len_linear() { cs.places.push_linear(Place.new(cs.limits.message, cs.limits.unread)) }
     cs.places[i].sit(move socket, link, pid, round)
     if link == .Shell { cs.shell = .Some(cs.id(i)) }
     cs.queue(i)
-    true
+    .Some(cs.id(i))
 }
 
 /// When a turn has something to do if nothing happens before: 0 for at once, and a little after `now_ns`
@@ -274,6 +294,9 @@ pub fn Connections.delivered(cs: Connections, client: core.ClientId) -> Option<b
 /// Whether the socket of the app was full when it was written to last.
 pub fn Connections.is_behind(cs: Connections, client: core.ClientId) -> bool { if cs.find(client) is .Some(i) { cs.places[i].full } else { false } }
 
+/// Whether the app has a whole request here, or its socket something to read, that `next` left for later.
+pub fn Connections.has_more(cs: Connections, client: core.ClientId) -> bool { if cs.find(client) is .Some(i) { cs.places[i].stage == .Open && cs.places[i].queued } else { false } }
+
 /// Asks the kernel once a turn who has something to say, and lets in who is at the door.
 priv fn Connections.look(mut cs: Connections) needs { Sockets } {
     cs.looked = true
@@ -376,6 +399,7 @@ priv fn Connections.cut_off(mut cs: Connections, i: u64, reason: core.LeaveReaso
 /// Hears no more from app `i`. What is queued for it stays.
 priv fn Connections.end(mut cs: Connections, i: u64, reason: core.LeaveReason) needs { Sockets } {
     if cs.places[i].stage != .Open { return }
+    if cs.places[i].link == .Engine { cs.engine_cut = reason != .Closed }
     cs.places[i].stage = .Ending(reason)
     cs.places[i].readable = false
     close_all(mut cs.places[i].arrived)
@@ -436,19 +460,42 @@ priv fn key(i: u64, round: u32) -> u64 { round.to_u64() * PLACES + i }
 
 pub fn Connections.has_shell(cs: Connections) -> bool { cs.shell.is_some() }
 
-/// A child can die with its socket still open elsewhere. Discard its queued traffic immediately.
-/// Keep its place until Core has heard Left, unless it never heard Joined in the first place.
+/// A delayed child exit can only retire the connection created for that child.
+/// Discard queued events too, even if another process holds its socket open.
+pub fn Connections.revoke_engine(mut cs: Connections, client: core.ClientId) needs { Sockets } {
+    if cs.find(client) is .Some(i) && cs.places[i].link == .Engine { cs.revoke(i) }
+}
+
 pub fn Connections.revoke_shell(mut cs: Connections) needs { Sockets } {
     if cs.shell is .Some(client) && cs.find(client) is .Some(i) {
-        if cs.places[i].stage == .New {
-            cs.places[i].hang_up()
-            cs.places[i].stage = .Told
-            cs.mark(i)
-            cs.shell = .None
-        } else {
-            cs.cut_off(i, .Dropped)
-        }
+        if cs.places[i].stage == .New { cs.shell = .None }
+        cs.revoke(i)
     }
+}
+
+/// A failed launch can be cancelled before Joined. Otherwise Core needs
+/// exactly one Left before the next flush gives the place back.
+priv fn Connections.revoke(mut cs: Connections, i: u64) needs { Sockets } {
+    if cs.places[i].stage == .New {
+        cs.places[i].hang_up()
+        cs.places[i].stage = .Told
+        cs.mark(i)
+    } else {
+        cs.cut_off(i, .Dropped)
+    }
+}
+
+/// `cut` says that Platelet ended the last connection. Once it is `clear` another one can open.
+@derive(Copy, Eq, Show) pub struct EngineLink { pub open: bool, pub clear: bool, pub cut: bool }
+
+pub fn Connections.engine(cs: Connections) -> EngineLink {
+    let (open, clear) = (false, true)
+    for p in cs.places.view_linear() {
+        if p.stage == .Free || p.link != .Engine { continue }
+        clear = false
+        if p.stage is .New | .Open { open = true }
+    }
+    EngineLink { open, clear, cut: cs.engine_cut }
 }
 
 /// A new server must wait for both Left events and their flush.
