@@ -286,6 +286,10 @@ _Avoid_: Greeter, display manager
 One password check, from starting the program that asks PAM to its one outcome. Attempts are numbered, and only a yes to the newest one unlocks the session.
 _Avoid_: Try, authentication
 
+**Password agent**:
+The program of others that opens a window when an app needs the admin password. Platelet starts one with the session, unless the person has their own, and never sees what is typed there. It has nothing to do with the lock.
+_Avoid_: Polkit agent, authentication agent
+
 **Service**:
 A named set of operations that Platelet's code can require without knowing who carries them out. The **compositor** reaches monitors, input and apps only through services.
 _Avoid_: Port, interface, daemon

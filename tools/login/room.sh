@@ -1,5 +1,5 @@
-# Sourced by trial.sh and battery.sh, as root in a virtual machine made for it: installs the desktop, plays its card with
-# the kernel's vkms and the processor, adds a person, and has their keyboard and mouse.
+# Sourced by trial.sh, battery.sh and password.sh, as root in a virtual machine made for it: installs the desktop, plays its
+# card with the kernel's vkms and the processor, adds a person, and has their keyboard and mouse.
 set -u
 [[ $# = 3 && -d $1 && -r $2 && -r $3 ]] || { echo "usage: $0 STAGE INSTALL.SH CARD.SO" >&2; exit 2; }
 systemd-detect-virt --quiet --vm || { echo 'trial: this is not a virtual machine' >&2; exit 2; }
