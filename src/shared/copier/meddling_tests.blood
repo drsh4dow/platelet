@@ -58,6 +58,7 @@ priv fn one_time(st: std.sys.Stat) -> std.sys.Stat {
 /// A drive that can't tell who writes to a file, as those of a server.
 layer Untold: Writers {
     fn watch(_file: std.os.Fd) -> Writing { .Unknown }
+    fn holds(_file: std.os.Fd) -> bool { false }
     fn let_go(_file: std.os.Fd) {}
 }
 
@@ -68,6 +69,7 @@ priv layer Noticed(move m: std.sync.Shared<std.sync.Mutex<Meddling>>): Writers n
         if (try std.sys.Fs.lstat(of)) is .Ok(a) && (try std.sys.Fs.stat_fd(file)) is .Ok(b) && a.inode == b.inode { m.with_mutex { mut m => { m.has_looked = true } } }
         Writers.watch(file)
     }
+    fn holds(file: std.os.Fd) -> bool { Writers.holds(file) }
     fn let_go(file: std.os.Fd) { Writers.let_go(file) }
 }
 
@@ -234,34 +236,54 @@ test "nothing that somebody wrote to a file goes with it when that is replaced f
     }
 }
 
-/// A copy whose undo ended at any one call, as if the process had. What is out of the way by then is edited, and the next
-/// process goes on.
-priv fn edited_aside(root: str, is_over: bool, is_stick: bool, at: u64) -> (u64, bool, Option<str>) needs { std.sys.Fs, Attached, std.os.Libc } fails { std.sys.IoError } {
-    for name in ["from", "into", "bin", "state"] { let _ = try std.sys.Fs.remove_tree("$root/$name") }
-    folders_in(root)?
-    if is_stick { provide { TwoSticks(root.clone()) } { edited_on(root, is_over, true, at)? } } else { provide { TwoVolumes(root.clone()) } { edited_on(root, is_over, false, at)? } }
+/// How an undo ends at a call: as if the process had, the same and then somebody makes a file under the name, or from there on the journal
+/// can't be written and nothing that is out of its name can be reached.
+@derive(Copy, Eq, Show) priv enum Ending { Gone, Taken, Full }
+
+/// From the call `at` on.
+priv layer FullUp(move faults: std.sync.Shared<std.sync.Mutex<Faults>>, at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { full_by(faults, at, false)?; std.sys.Fs.stat_os(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { full_by(faults, at, false)?; std.sys.Fs.stat_fd(fd)? }
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { full_by(faults, at, false)?; std.sys.Fs.read_at(fd, from, len, mut into)? }
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { full_by(faults, at, (std.sys.Fs.read_link(held(fd)) ?? "").ends_with(".log"))?; std.sys.Fs.write_at(fd, from, bytes)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { full_by(faults, at, (path.to_str() ?? "").ends_with(".old"))?; std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { full_by(faults, at, (from.to_str() ?? "").ends_with(".old"))?; std.sys.Fs.rename_os(from, to)? }
+    ..
 }
 
-priv fn edited_on(root: str, is_over: bool, is_stick: bool, at: u64) -> (u64, bool, Option<str>) needs { std.sys.Fs, Attached, Volumes, std.os.Libc } fails { std.sys.IoError } {
+priv fn full_by(faults: view std.sync.Shared<std.sync.Mutex<Faults>>, at: u64, is_met: bool) fails { std.sys.IoError } {
+    if faults.with_mutex({ mut f => { f.calls += 1; f.calls >= at } }) && is_met { fail std.sys.io_of(28, "") }
+}
+
+/// A copy whose undo ended at any one call. What is out of its name by then is edited, and the next process goes on.
+priv fn edited_aside(root: str, end: Ending, is_over: bool, is_stick: bool, at: u64) -> (u64, bool, Option<str>) needs { std.sys.Fs, Attached, std.os.Libc } fails { std.sys.IoError } {
+    for name in ["from", "into", "bin", "state"] { let _ = try std.sys.Fs.remove_tree("$root/$name") }
+    folders_in(root)?
+    if is_stick { provide { TwoSticks(root.clone()) } { edited_on(root, end, is_over, true, at)? } } else { provide { TwoVolumes(root.clone()) } { edited_on(root, end, is_over, false, at)? } }
+}
+
+priv fn edited_on(root: str, end: Ending, is_over: bool, is_stick: bool, at: u64) -> (u64, bool, Option<str>) needs { std.sys.Fs, Attached, Volumes, std.os.Libc } fails { std.sys.IoError } {
     std.sys.write_text("$root/from/a", OLD_TEXT)?
     if is_over { std.sys.write_text("$root/into/a", OLDER_TEXT)? }
     dated(root)
     let order = transfers.Order { sources: [path("$root/from/a")], into: path("$root/into") }
-    let faults = std.sync.Shared.new_mutex(Faults { at: if at == 0 { std.u64.MAX } else { at }, is_lasting: true })
+    let faults = std.sync.Shared.new_mutex(Faults { at: if at == 0 || end == .Full { std.u64.MAX } else { at }, is_lasting: true })
     defer std.sync.Shared.release_mutex(move faults)
     provide { LooksFirst, NotedBins(root.clone()), Exact } {
         let c = Copy.logged(Log.create("$root/state", ID, order), transfers.Past.of(ID, order))
         while true { match c.step() { .More => continue, .Blocked(.Taken) => c.say(.Replace), _ => break } }
         c.close()
-        provide { Faulty(faults.share()), FaultyKernel(faults.share()) } { undone_by(root) }
+        if end == .Full { provide { FullUp(faults.share(), if at == 0 { std.u64.MAX } else { at }) } { provide { LooksFirst } { undone_by(root) } } } else { provide { Faulty(faults.share()), FaultyKernel(faults.share()) } { undone_by(root) } }
     }
     let calls = faults.with_mutex { mut f => f.calls }
     let aside = (seen("$root/into") ?? []).filter({ l => has_part(l) })
     let has_done = aside.len() == 1 && edit_unseen("$root/into/${aside[0].split("=")[0]}")
+    let is_taken = end == .Taken && has_done && !std.sys.Fs.exists("$root/into/a")?
+    if is_taken { std.sys.write_text("$root/into/a", "somebody")? }
     let r = provide { LooksFirst, NotedBins(root.clone()), Exact } { if is_stick { provide { OneTime } { undone_by(root) } } else { undone_by(root) } }
     let (all, left) = (texts(root), seen(root) ?? ["?"])
-    let wrong: Option<str> = if !has_done { .None } else if !all.contains(NEW_TEXT) || is_over && !all.contains(OLDER_TEXT) { .Some("something is lost") } else if left.any({ l => has_part(l) }) { .Some("it has no name") } else { .None }
-    (calls, has_done, if wrong is .Some(w) { .Some("over $is_over, stick $is_stick, ended at $at: $w, ${std.text.join(left, " ")}, $r") } else { .None })
+    let wrong: Option<str> = if !has_done { .None } else if !all.contains(NEW_TEXT) || is_over && !all.contains(OLDER_TEXT) || is_taken && !all.contains("somebody") { .Some("something is lost") } else if left.any({ l => has_part(l) }) { .Some("it has no name") } else { .None }
+    (calls, has_done, if wrong is .Some(w) { .Some("$end, over $is_over, stick $is_stick, ended at $at: $w, ${std.text.join(left, " ")}, $r") } else { .None })
 }
 
 fn undone_by(root: str) -> transfers.Report needs { std.sys.Fs, Traits, Volumes, Shifts, Bins, Writers } {
@@ -273,24 +295,35 @@ fn undone_by(root: str) -> transfers.Report needs { std.sys.Fs, Traits, Volumes,
     r
 }
 
-test "what somebody wrote to a copy that an undo left out of the way at its end has a name again" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } { provide { TwoDrives } {
-        let wrong: Vec<str> = []
-        for (is_over, is_stick) in [(false, false), (true, false), (false, true), (true, true)] {
-            let dir = scratch("aside")?
-            defer { let _ = try dir.close() }
-            let root = dir.path().clone()
-            let (calls, at, came): (u64, u64, u64) = (1, 0, 0)
-            while at <= calls {
-                let (n, has_done, what) = edited_aside(root, is_over, is_stick, at)?
-                if at == 0 { calls = n }
-                if has_done { came += 1 }
-                if what is .Some(w) { wrong.push(w) }
-                at += 1
-            }
-            if came == 0 { wrong.push("over $is_over, stick $is_stick: nothing was out of the way at any of $calls calls") }
+priv fn check_asides(end: Ending) needs { std.sys.Env, std.sys.Fs, Attached, std.os.Libc } fails { std.sys.IoError } {
+    let wrong: Vec<str> = []
+    for (is_over, is_stick) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = scratch("aside")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let (calls, at, came): (u64, u64, u64) = (1, 0, 0)
+        while at <= calls {
+            let (n, has_done, what) = edited_aside(root, end, is_over, is_stick, at)?
+            if at == 0 { calls = n }
+            if has_done { came += 1 }
+            if what is .Some(w) { wrong.push(w) }
+            at += 1
         }
-        for w in wrong { dbg(w.clone()) }
-        assert wrong.is_empty()
-    } }
+        // Nothing gets out of its name once the journal is full, so only what was out before that is.
+        if came == 0 { wrong.push("$end, over $is_over, stick $is_stick: nothing was out of the way at any of $calls calls") }
+    }
+    for w in wrong { dbg(w.clone()) }
+    assert wrong.is_empty()
+}
+
+test "what somebody wrote to a copy that an undo left out of the way at its end has a name again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } { provide { TwoDrives } { check_asides(.Gone)? } }
+}
+
+test "it has a second name if somebody took the one it had" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } { provide { TwoDrives } { check_asides(.Taken)? } }
+}
+
+test "nor is it lost if the journal can't be written any more" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Attributes, std.os.Libc, Native, Apart } { provide { TwoDrives } { check_asides(.Full)? } }
 }
