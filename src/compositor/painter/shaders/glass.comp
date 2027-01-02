@@ -1,0 +1,171 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "items.glsl"
+
+// Draws the tiles that show something soft, as sort.comp lists them: glass and what lies behind a backdrop. Every tile
+// of this shader pays for its shared memory, even one that uses none of it, so what shows nothing soft is for scene.comp.
+
+// In upright coordinates a tile and four successive halos occupy at most
+// 40x40 words per plane, within Vulkan's minimum shared-memory guarantee.
+// Read from the scene, never from the presentation image or a neighboring
+// workgroup. Even lanes outside the repair must participate until the end.
+shared uint backdrop[1600];
+shared uint softened[1600];
+
+uint encode(vec3 rgb) {
+    uvec3 c = uvec3(clamp(rgb, 0.0, 1.0) * 255.0 + 0.5);
+    return c.x | (c.y << 8) | (c.z << 16);
+}
+
+// The common one-layer case only needs eight horizontal sums in each
+// padded row. Red and blue occupy separate 16-bit lanes until division.
+shared uvec2 rows[128];
+
+uvec2 taps(int start) {
+    uvec2 sum = uvec2(0);
+    for (int i = 0; i < 9; i++) {
+        uint pixel = backdrop[start + i];
+        sum += uvec2(pixel & 0xff00ffu, pixel & 0xff00u);
+    }
+    return sum;
+}
+
+uint normalized(uvec2 sum) {
+    uint r = ((sum.x & 65535u) + 40u) / 81u;
+    uint b = ((sum.x >> 16) + 40u) / 81u;
+    return r | ((((sum.y >> 8) + 40u) / 81u) << 8) | (b << 16);
+}
+
+uint box_filter(ivec2 center, int side) {
+    uvec2 sum = uvec2(0);
+    for (int y = -4; y <= 4; y++) {
+        if (side == 16) sum += rows[(center.y + y) * 8 + center.x - 4];
+        else sum += taps((center.y + y) * side + center.x - 4);
+    }
+    return normalized(sum);
+}
+
+// What lies behind the last softened item at `at`, softened where that one shows. `start` becomes its number.
+vec3 filtered(ivec2 first, ivec2 size, ivec2 at, out uint start) {
+    ivec2 extent = (p.turn & 1u) == 0u ? size : size.yx;
+    int reach = 4 * int(p.numbered >> 1u), side = 8 + reach * 2;
+    ivec2 origin = min(upright(first, size), upright(first + 7, size)) - reach;
+    start = 0u;
+    for (uint i = 0u; i < p.count; i++) {
+        Item item = p.items[i];
+        int level = int(item.opacity >> 8);
+        if (level == 0) continue;
+        if (any(greaterThanEqual(item.seen.xy, origin + side)) ||
+            any(lessThanEqual(item.seen.xy + item.seen.zw, origin))) continue;
+        for (int k = int(gl_LocalInvocationIndex); k < side * side; k += 64) {
+            ivec2 pos = clamp(origin + ivec2(k % side, k / side), ivec2(0), extent - 1);
+            vec3 base = start == 0u ? vec3(0.0) : unpackUnorm4x8(softened[k]).rgb;
+            backdrop[k] = encode(compose(start, i, pos, base));
+        }
+        barrier();
+        if (side == 16) {
+            for (int k = int(gl_LocalInvocationIndex); k < 128; k += 64)
+                rows[k] = taps((k / 8) * 16 + k % 8);
+            barrier();
+        }
+        // Leave the replicated input padding untouched outside the region
+        // this pass can contribute to a subsequent pass or the final tile.
+        int inset = reach - (level - 1) * 4;
+        for (int k = int(gl_LocalInvocationIndex); k < side * side; k += 64) {
+            ivec2 local = ivec2(k % side, k / side);
+            ivec2 pos = clamp(origin + local, ivec2(0), extent - 1);
+            bool needed = all(greaterThanEqual(local, ivec2(inset))) && all(lessThan(local, ivec2(side - inset)));
+            ivec2 center = clamp(pos - origin, ivec2(4), ivec2(side - 5));
+            uint pixel = backdrop[k];
+            if (needed && inside(pos, item.seen)) {
+                float share = share_of(item, pos);
+                uint soft = box_filter(center, side);
+                pixel = share == 1.0 ? soft : encode(mix(unpackUnorm4x8(pixel).rgb, unpackUnorm4x8(soft).rgb, share));
+            }
+            softened[k] = pixel;
+        }
+        barrier();
+        start = i;
+    }
+    ivec2 local = at - origin;
+    return unpackUnorm4x8(softened[local.y * side + local.x]).rgb;
+}
+
+// Red, green and blue in 10 bits each.
+uint finer(vec3 rgb) {
+    uvec3 c = uvec3(clamp(rgb, 0.0, 1.0) * 1023.0 + 0.5);
+    return c.x | (c.y << 10) | (c.z << 20);
+}
+
+vec3 coarser(uint c) { return vec3(c & 1023u, (c >> 10) & 1023u, c >> 20) / 1023.0; }
+
+// The samples lie on one grid across the whole picture, so repairs of any
+// shape agree. `at` counts from the first sample of the tile in steps.
+float share(float at, int k) { float d = at - float(k); return exp(-d * d / 18.0); }
+
+vec3 veil(vec3 c) {
+    float white = min(c.r, min(c.g, c.b)), past = white - 95.0 / 255.0, room = 16.0 / 255.0;
+    if (past > 0.0) c *= (95.0 / 255.0 + room * past / (room + past)) / white;
+    c.b += 0.16 * max(0.0, white - 130.0 / 255.0);
+    return mix(c, vec3(17.0, 17.0, 27.0) / 255.0, 0.7);
+}
+
+// Every step-th pixel behind the backdrop in reach of this tile, then both
+// directions of the filter. At a step of two and more there are at most 22
+// samples a side. All lanes take part, also outside the repair.
+void look_behind(uint i, ivec2 first, ivec2 size, ivec2 at) {
+    Item item = p.items[i];
+    int gap = int(item.width);
+    ivec2 last = item.to.zw - 1, one = upright(first, size) - item.to.xy, other = upright(first + 7, size) - item.to.xy;
+    ivec2 low = clamp(min(one, other), ivec2(0), last), high = clamp(max(one, other), ivec2(0), last);
+    ivec2 origin = low / gap - 8;
+    int side = max(high.x / gap - low.x / gap, high.y / gap - low.y / gap) + 18;
+    for (int k = int(gl_LocalInvocationIndex); k < side * side; k += 64) {
+        ivec2 pos = clamp((origin + ivec2(k % side, k / side)) * gap, ivec2(0), last) + item.to.xy;
+        backdrop[k] = encode(compose(0u, i, pos, vec3(0.0)));
+    }
+    barrier();
+    for (int k = int(gl_LocalInvocationIndex); k < side * 8; k += 64) {
+        int x = min(low.x + k % 8, high.x), from = x / gap - 8 - origin.x;
+        vec4 sum = vec4(0.0);
+        for (int n = from; n < from + 18; n++)
+            sum += vec4(unpackUnorm4x8(backdrop[(k / 8) * side + n]).rgb, 1.0) * share(float(x) / float(gap), origin.x + n);
+        softened[k] = finer(sum.rgb / sum.a);
+    }
+    barrier();
+    ivec2 here = clamp(at - item.to.xy, low, high);
+    int from = here.y / gap - 8 - origin.y;
+    vec4 sum = vec4(0.0);
+    for (int n = from; n < from + 18; n++)
+        sum += vec4(coarser(softened[n * 8 + here.x - low.x]), 1.0) * share(float(here.y) / float(gap), origin.y + n);
+    behind = veil(sum.rgb / sum.a);
+    barrier();
+}
+
+void main() {
+    uint number = gl_WorkGroupID.y * ACROSS + gl_WorkGroupID.x;
+    if (number >= p.glass.count) return;
+    uint tile = p.rest[p.rest.length() / 3 - 1 - number];
+    ivec4 area = p.areas[tile >> 24];
+    ivec2 in_area = in_area_of(tile);
+    ivec2 size = imageSize(frame), held = area.xy + in_area, first = held - ivec2(gl_LocalInvocationID.xy);
+    ivec2 one = upright(first, size), other = upright(first + 7, size);
+    find_near(min(one, other), max(one, other));
+    uint veiled = 0u; // One past the backdrop, or nothing.
+    bool blurred = false, hides = false;
+    for (uint word = 0u; word < 8u; word++) for (uint left = near[word]; left != 0u; left &= left - 1u) {
+        uint i = word * 32u + uint(findLSB(left));
+        if ((p.items[i].opacity >> 8) != 0u) blurred = true;
+        if (p.items[i].kind == BACKDROP) veiled = i + 1u;
+    }
+    if (veiled != 0u) {
+        look_behind(veiled - 1u, first, size, upright(held, size));
+        hides = (p.items[veiled - 1u].opacity & 255u) == 255u;
+    }
+    vec3 base = vec3(0.0);
+    uint start = 0u;
+    if (blurred && !hides) base = filtered(first, size, upright(held, size), start);
+    if (any(greaterThanEqual(in_area, area.zw))) return;
+    imageStore(frame, held, vec4(compose_near(start, upright(held, size), base), 1.0));
+}
