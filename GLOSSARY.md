@@ -99,7 +99,7 @@ The one window a person agreed to show in another app. The app gets that window 
 _Avoid_: Screencast, capture
 
 **Monitor in use**:
-The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard.
+The monitor that a workspace number and a new window go to: the one a person last went to, by mouse or keyboard. From the start of the session until they do something or a window opens, it is the leftmost one, whichever graphics card is ready first.
 _Avoid_: Active output, focused monitor
 
 **Captured mouse**:
